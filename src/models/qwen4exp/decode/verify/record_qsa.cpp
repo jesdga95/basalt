@@ -54,7 +54,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
     const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
                            qsa_dec_fused_supported(s);
-    // --kv q4_0 in the same prelude: the rotation and the Q4_0 pack live in that launch, so the layer stops paying
+    // NVFP4 in the same prelude: the rotation and pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. The prelude's append writes the
     // streamed cache's host copy (kp.host) as the per-token append does.
     const bool fused_q4 = !fused_pre && st.kv_q4 && st.kv_rot && qsa_dec_fused_supported(s);
@@ -84,7 +84,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qp.q_full = v_.qfull_; qp.qcur = v_.qcur_; qp.pos_q = v_.pos_;
         qp.q_norm = (const float*) wqn->data; qp.q_idx = v_.qidx_; qp.pos_i = pos_i;
         qp.idx_q_norm = (const float*) wiqn->data; qp.eps = EPS;
-        qp.rot = fused_q4 || k8v5_batch;   // q4_0 and k8v5 store rotated keys, so the query rotates with them
+        qp.rot = fused_q4 || k8v5_batch;   // nvfp4 and k8v5 store rotated keys, so the query rotates with them
         return qp;
     };
     // K, V and the indexer key/query each on a branch of their own, beside the query (one row: the
@@ -105,21 +105,6 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         cudaEventRecord(v_.qev_[0], cs);
         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
-        auto launch_wq = [&] {
-            PdlScope pq(pdl);   // after the q8_1 kernel
-            if (qhalf)
-                qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
-                               0, cs);
-            else
-                dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
-        };
-        // --exp qsa_kv_after_q=1: K and V start after the query projection. Their GEMMs cannot share an SM with its
-        // tiles; queued beside it they may hold back the selection's small kernels. The same bits.
-        static const bool kv_after_q = basalt::core::exp_flag("qsa_kv_after_q", 0) != 0;
-        if (kv_after_q) {
-            launch_wq();
-            cudaEventRecord(v_.qev_[0], cs);
-        }
         {
             PdlScope pz(pdl, true);
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
@@ -131,7 +116,6 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_dec_q_post(qi2, n, s, rope_scaling(), v_.qs_[1]);
         }
         cudaEventRecord(v_.qev_[4], v_.qs_[1]);
-        if (kv_after_q) cudaStreamWaitEvent(v_.qs_[1], v_.qev_[0], 0);
         {
             PdlScope pz(pdl, true);
             dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
@@ -162,7 +146,6 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
-        if (kv_after_q) cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
         {
             PdlScope pz(pdl, true);
             dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
@@ -175,7 +158,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             kv_post(ka, v_.qs_[0]);
         }
         cudaEventRecord(v_.qev_[3], v_.qs_[0]);
-        if (!kv_after_q) launch_wq();
+        {
+            PdlScope pq(pdl);   // after the q8_1 kernel
+            if (qhalf)
+                qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
+                               0, cs);
+            else
+                dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+        }
         for (int i = 7; i <= 9; ++i) stamp(l, i);
         {
             QsaDecQPost qp1 = q_post_args();
@@ -226,7 +216,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                 kv_append_k8v5_step(st.k_q80, st.v_q51, st.page_table, step_t,
                                     v_.kcur_ + t * NKV * HD, v_.vcur_ + t * NKV * HD, s, cs,
                                     st.host.k_q80, st.host.v_q51);
-            else if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
+            else if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer_run.cpp)
                 kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
                                   v_.kcur_ + t * NKV * HD, v_.kcur_ + t * NKV * HD, s, cs, nullptr);
                 kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, v_.vcur_ + t * NKV * HD,
@@ -338,7 +328,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(l, 12);
     const QsaAttnPools pools = qsa_attn_pools(st);
-    // staged chunks and the gate in the merge, the same bits. A `--kv q4_0`/nvfp4 cache has rotated keys: the
+    // staged chunks and the gate in the merge, the same bits. An NVFP4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));

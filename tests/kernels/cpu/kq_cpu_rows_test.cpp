@@ -1,4 +1,4 @@
-// tests/kernels/cpu/kq_cpu_rows_test.cpp - bit-exact parity and microbenchmark for AVX2 multi-token
+// tests/kernels/cpu/kq_cpu_rows_test.cpp - bit-exact parity and microbenchmark for AVX2 / AVX-VNNI multi-token
 // K-quant (Q2_K..Q6_K), Q5_0, Q5_1, and Q8_0 expert row kernels against ggml-cpu's single-token vec_dot.
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -22,6 +22,9 @@
 namespace {
 
 using namespace basalt::kernels::cpu;
+
+using KqRowsFn = void (*)(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
+using KqGuFn = void (*)(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int);
 
 std::vector<uint8_t> quantize_rows(ggml_type type, int rows, int cols, uint32_t seed) {
     const auto* qt = ggml_get_type_traits(type);
@@ -83,7 +86,7 @@ std::vector<float> dequant_act(ggml_type act_type, const uint8_t* act, int cols)
     return out;
 }
 
-int test_rows_type(ggml_type type, int rows, int cols, uint32_t seed) {
+int test_rows_type(const char* tag, KqRowsFn fn, ggml_type type, int rows, int cols, uint32_t seed) {
     const auto* tc = ggml_get_type_traits_cpu(type);
     const auto* qt = ggml_get_type_traits(type);
     const size_t rb = ggml_row_size(type, cols);
@@ -107,9 +110,10 @@ int test_rows_type(ggml_type type, int rows, int cols, uint32_t seed) {
         std::vector<float> got((size_t) kMaxNt * rows, kSentinel);
         float* op[kMaxNt];
         for (int t = 0; t < kMaxNt; ++t) op[t] = got.data() + (size_t) t * rows;
+        // Odd span (rows=37 -> 31 rows) and even span (rows=29 -> 22 rows) exercise both R=2 pairs and odd tails.
         const int r0 = rows > 10 ? 3 : 0;
-        const int r1 = rows > 10 ? rows - 4 : rows;
-        kq256_rows((int) type, w.data(), rb, cols, ap, nt, op, r0, r1);
+        const int r1 = rows > 10 ? (rows == 37 ? rows - 3 : rows - 4) : rows;
+        fn((int) type, w.data(), rb, cols, ap, nt, op, r0, r1);
         size_t diff = 0;
         for (int t = 0; t < kMaxNt; ++t) {
             for (int r = 0; r < rows; ++r) {
@@ -119,7 +123,8 @@ int test_rows_type(ggml_type type, int rows, int cols, uint32_t seed) {
             }
         }
         if (diff != 0) {
-            std::printf("FAIL %s rows=%d cols=%d nt=%d: %zu diffs\n", ggml_type_name(type), rows, cols, nt, diff);
+            std::printf("FAIL %s[%s] rows=%d cols=%d nt=%d: %zu diffs\n", ggml_type_name(type), tag, rows, cols, nt,
+                        diff);
             ++failures;
         }
     }
@@ -129,14 +134,35 @@ int test_rows_type(ggml_type type, int rows, int cols, uint32_t seed) {
         std::vector<float> got((size_t) 4 * rows, kSentinel);
         float* op[4];
         for (int t = 0; t < 4; ++t) op[t] = got.data() + (size_t) t * rows;
-        kq256_rows((int) type, w.data(), rb, cols, ap, 4, op, 5, 5);
-        kq256_rows((int) type, w.data(), rb, cols, ap, 4, op, 7, 5);
+        fn((int) type, w.data(), rb, cols, ap, 4, op, 5, 5);
+        fn((int) type, w.data(), rb, cols, ap, 4, op, 7, 5);
         for (float v : got) {
             if (std::memcmp(&v, &kSentinel, sizeof(float)) != 0) {
-                std::printf("FAIL %s empty range overwrote sentinel\n", ggml_type_name(type));
+                std::printf("FAIL %s[%s] empty range overwrote sentinel\n", ggml_type_name(type), tag);
                 ++failures;
                 break;
             }
+        }
+    }
+
+    // Small row-span check (r1 - r0 < 8) to cover the unpacked activation path alongside the packed path.
+    for (int nt : {1, 2, 5, 8}) {
+        std::vector<float> got((size_t) nt * rows, kSentinel);
+        float* op[8];
+        for (int t = 0; t < nt; ++t) op[t] = got.data() + (size_t) t * rows;
+        const int r0 = 1, r1 = 4;
+        fn((int) type, w.data(), rb, cols, ap, nt, op, r0, r1);
+        size_t diff = 0;
+        for (int t = 0; t < nt; ++t) {
+            for (int r = 0; r < rows; ++r) {
+                const size_t idx = (size_t) t * rows + r;
+                const float want = (r >= r0 && r < r1) ? ref[idx] : kSentinel;
+                if (std::memcmp(&got[idx], &want, sizeof(float)) != 0) ++diff;
+            }
+        }
+        if (diff != 0) {
+            std::printf("FAIL %s[%s] small span cols=%d nt=%d: %zu diffs\n", ggml_type_name(type), tag, cols, nt, diff);
+            ++failures;
         }
     }
 
@@ -148,7 +174,7 @@ int test_rows_type(ggml_type type, int rows, int cols, uint32_t seed) {
         std::vector<float> got((size_t) 4 * rows);
         float* op[4];
         for (int t = 0; t < 4; ++t) op[t] = got.data() + (size_t) t * rows;
-        kq256_rows((int) type, w.data(), rb, cols, ap, 4, op, 0, rows);
+        fn((int) type, w.data(), rb, cols, ap, 4, op, 0, rows);
         std::vector<float> wf((size_t) cols);
         const auto a0 = dequant_act(tc->vec_dot_type, acts[0].data(), cols);
         for (int r = 0; r < rows; ++r) {
@@ -162,40 +188,82 @@ int test_rows_type(ggml_type type, int rows, int cols, uint32_t seed) {
         }
         const double rel_tol = (type == GGML_TYPE_Q5_1) ? 5e-2 : 1e-4;
         if (max_rel > rel_tol) {
-            std::printf("FAIL %s double ref cols=%d: max_abs=%.3e max_rel=%.3e\n", ggml_type_name(type), cols, max_abs,
-                        max_rel);
+            std::printf("FAIL %s[%s] double ref cols=%d: max_abs=%.3e max_rel=%.3e\n", ggml_type_name(type), tag, cols,
+                        max_abs, max_rel);
             ++failures;
         }
     }
 
     // Token-position invariance: reversing token order in the window yields identical bits per token.
     {
-        constexpr int kPermNt = 6;
+        constexpr int kPermNt = 8;
         const void* rev_ap[kPermNt];
         for (int t = 0; t < kPermNt; ++t) rev_ap[t] = ap[kPermNt - 1 - t];
         std::vector<float> got((size_t) kPermNt * rows);
         float* op[kPermNt];
         for (int t = 0; t < kPermNt; ++t) op[t] = got.data() + (size_t) t * rows;
-        kq256_rows((int) type, w.data(), rb, cols, rev_ap, kPermNt, op, 0, rows);
+        fn((int) type, w.data(), rb, cols, rev_ap, kPermNt, op, 0, rows);
         size_t pos_diff = 0;
         for (int t = 0; t < kPermNt; ++t) {
             const int src_t = kPermNt - 1 - t;
             pos_diff += std::memcmp(op[t], ref.data() + (size_t) src_t * rows, (size_t) rows * sizeof(float)) != 0;
         }
         if (pos_diff != 0) {
-            std::printf("FAIL %s position invariance cols=%d: %zu token diffs\n", ggml_type_name(type), cols, pos_diff);
+            std::printf("FAIL %s[%s] position invariance cols=%d: %zu token diffs\n", ggml_type_name(type), tag, cols,
+                        pos_diff);
             ++failures;
         }
     }
 
     if (cols == 2304) {
-        std::printf("  %-6s cols=%d: bit-exact vs ggml (0 diffs, width+position invariant); vs double ref max_abs=%.3e max_rel=%.3e\n",
-                    ggml_type_name(type), cols, max_abs, max_rel);
+        std::printf("  %-6s [%-4s] cols=%d: bit-exact vs ggml (0 diffs, width+position invariant); vs double ref "
+                    "max_abs=%.3e max_rel=%.3e\n",
+                    ggml_type_name(type), tag, cols, max_abs, max_rel);
     }
     return failures;
 }
 
-int test_kq256_gu(ggml_type type, int rows, int cols, uint32_t seed) {
+// Extreme int8 saturation boundary check: Q8_0 with -128 weights and -128/+127 activations (pair sum -32768 / +32512).
+int test_q8_0_extremes(const char* tag, KqRowsFn fn) {
+    const auto* tc = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    const int cols = 256, rows = 5, nt = 4;
+    const size_t rb = ggml_row_size(GGML_TYPE_Q8_0, cols);
+    const size_t bs = ggml_type_size(GGML_TYPE_Q8_0);
+    std::vector<uint8_t> w((size_t) rows * rb, 0);
+    std::vector<std::vector<uint8_t>> acts((size_t) nt, std::vector<uint8_t>(rb, 0));
+    const uint16_t one_h = 0x3c00u;   // fp16 1.0
+    const int8_t patterns[4] = {-128, 127, -127, 0};
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < cols / 32; ++b) {
+            uint8_t* p = w.data() + (size_t) r * rb + (size_t) b * bs;
+            std::memcpy(p, &one_h, 2);
+            std::memset(p + 2, (uint8_t) patterns[(r + b) & 3], 32);
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        for (int b = 0; b < cols / 32; ++b) {
+            uint8_t* p = acts[(size_t) t].data() + (size_t) b * bs;
+            std::memcpy(p, &one_h, 2);
+            for (int j = 0; j < 32; ++j) p[2 + j] = (uint8_t) patterns[(t + b + j) & 3];
+        }
+    }
+    const void* ap[4] = {acts[0].data(), acts[1].data(), acts[2].data(), acts[3].data()};
+    std::vector<float> ref((size_t) nt * rows), got((size_t) nt * rows);
+    float* op[4];
+    for (int t = 0; t < nt; ++t) {
+        op[t] = got.data() + (size_t) t * rows;
+        for (int r = 0; r < rows; ++r)
+            tc->vec_dot(cols, &ref[(size_t) t * rows + r], 0, w.data() + (size_t) r * rb, 0, ap[t], 0, 1);
+    }
+    fn((int) GGML_TYPE_Q8_0, w.data(), rb, cols, ap, nt, op, 0, rows);
+    if (std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) != 0) {
+        std::printf("FAIL q8_0[%s] extreme int8 boundary mismatch\n", tag);
+        return 1;
+    }
+    return 0;
+}
+
+int test_kq256_gu(const char* tag, KqGuFn fn, ggml_type type, int rows, int cols, uint32_t seed) {
     const auto* tc = ggml_get_type_traits_cpu(type);
     const size_t rb = ggml_row_size(type, cols);
     const auto wg = quantize_rows(type, rows, cols, seed);
@@ -221,12 +289,12 @@ int test_kq256_gu(ggml_type type, int rows, int cols, uint32_t seed) {
 
     int failures = 0;
     constexpr float kSentinel = -4321.25f;
-    for (int nt : {0, 1, 2, 4, 8, 10}) {
+    for (int nt : {0, 1, 2, 4, 5, 7, 8, 10}) {
         std::vector<float> got((size_t) kMaxNt * rows, kSentinel);
         float* op[kMaxNt];
         for (int t = 0; t < kMaxNt; ++t) op[t] = got.data() + (size_t) t * rows;
         const int r0 = 2, r1 = rows - 3;
-        kq256_gu_rows((int) type, blob.data(), rb, wg.size(), cols, ap, nt, op, r0, r1);
+        fn((int) type, blob.data(), rb, wg.size(), cols, ap, nt, op, r0, r1);
         size_t diff = 0;
         for (int t = 0; t < kMaxNt; ++t) {
             for (int r = 0; r < rows; ++r) {
@@ -236,8 +304,8 @@ int test_kq256_gu(ggml_type type, int rows, int cols, uint32_t seed) {
             }
         }
         if (diff != 0) {
-            std::printf("FAIL kq256_gu_rows %s rows=%d cols=%d nt=%d: %zu diffs\n", ggml_type_name(type), rows, cols,
-                        nt, diff);
+            std::printf("FAIL kq256_gu_rows[%s] %s rows=%d cols=%d nt=%d: %zu diffs\n", tag, ggml_type_name(type), rows,
+                        cols, nt, diff);
             ++failures;
         }
     }
@@ -269,7 +337,7 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
     const auto* tu = ggml_get_type_traits_cpu(up_type);
     const auto* td = ggml_get_type_traits_cpu(d_type);
 
-    constexpr int kNT = 6;
+    constexpr int kNT = 8;
     const auto acts = quantize_acts((ggml_type) f.gu_act, kNT, n_embd, seed + 10);
     const auto hqs = quantize_acts((ggml_type) f.d_act, kNT, n_ff, seed + 20);
     const void* ap[kNT];
@@ -294,7 +362,7 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
     }
 
     int failures = 0;
-    for (int nt : {1, 2, 3, 4, 6}) {
+    for (int nt : {1, 2, 3, 4, 5, 6, 7, 8}) {
         std::vector<float> got_ff((size_t) nt * n_ff), got_out((size_t) nt * n_embd);
         float* ffp[kNT];
         float* outp[kNT];
@@ -320,11 +388,17 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
 }
 
 void run_bench() {
+    const bool vnni = cpu_avxvnni_ok();
     const int rows = 1024;
     const int cols = 5120;
-    std::printf("\n=== AVX2 Multi-Token K-Quant / Q5_0 / Q5_1 / Q8_0 Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
+    std::printf("\n=== AVX2 / AVX-VNNI Multi-Token K-Quant / Q5_0 / Q5_1 / Q8_0 Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
                 rows, cols);
-    std::printf("%-8s %4s %10s %10s %10s %8s\n", "Format", "nt", "ggml_us", "kq256_us", "kq_GB/s", "speedup");
+    if (vnni) {
+        std::printf("%-8s %4s %10s %10s %10s %10s %9s %9s\n", "Format", "nt", "ggml_us", "avx2_base", "avx_vnni",
+                    "vnni_GB/s", "vs_ggml", "vs_base");
+    } else {
+        std::printf("%-8s %4s %10s %10s %10s %8s\n", "Format", "nt", "ggml_us", "avx2_base", "base_GB/s", "vs_ggml");
+    }
     const ggml_type types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
                                GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0};
     for (ggml_type type : types) {
@@ -339,10 +413,11 @@ void run_bench() {
         float* op[8];
         for (int t = 0; t < 8; ++t) op[t] = out.data() + (size_t) t * rows;
 
-        for (int nt : {1, 2, 3, 4, 6, 8}) {
+        for (int nt : {1, 2, 3, 4, 5, 6, 7, 8}) {
             const int reps = nt <= 2 ? 8 : 4;
-            kq256_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
-            std::vector<double> g_ms, k_ms;
+            kq256_rows_base((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+            if (vnni) kq256_rows_vnni((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+            std::vector<double> g_us, b_us, v_us;
             for (int trial = 0; trial < 5; ++trial) {
                 auto t0 = std::chrono::steady_clock::now();
                 for (int it = 0; it < reps; ++it) {
@@ -353,18 +428,32 @@ void run_bench() {
                 }
                 auto t1 = std::chrono::steady_clock::now();
                 for (int it = 0; it < reps; ++it) {
-                    kq256_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+                    kq256_rows_base((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
                 }
                 auto t2 = std::chrono::steady_clock::now();
-                g_ms.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / reps);
-                k_ms.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count() / reps);
+                g_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / reps);
+                b_us.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count() / reps);
+                if (vnni) {
+                    auto t3 = std::chrono::steady_clock::now();
+                    for (int it = 0; it < reps; ++it) {
+                        kq256_rows_vnni((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+                    }
+                    auto t4 = std::chrono::steady_clock::now();
+                    v_us.push_back(std::chrono::duration<double, std::micro>(t4 - t3).count() / reps);
+                }
             }
-            std::sort(g_ms.begin(), g_ms.end());
-            std::sort(k_ms.begin(), k_ms.end());
-            const double us_g = g_ms[2], us_k = k_ms[2];
-            const double gbs = weight_bytes / (us_k * 1e3);
-            std::printf("%-8s %4d %10.1f %10.1f %10.2f %7.2fx\n", ggml_type_name(type), nt, us_g, us_k, gbs,
-                        us_g / us_k);
+            std::sort(g_us.begin(), g_us.end());
+            std::sort(b_us.begin(), b_us.end());
+            if (vnni) {
+                std::sort(v_us.begin(), v_us.end());
+                const double gbs = weight_bytes / (v_us[2] * 1e3);
+                std::printf("%-8s %4d %10.1f %10.1f %10.1f %10.2f %8.2fx %8.2fx\n", ggml_type_name(type), nt, g_us[2],
+                            b_us[2], v_us[2], gbs, g_us[2] / v_us[2], b_us[2] / v_us[2]);
+            } else {
+                const double gbs = weight_bytes / (b_us[2] * 1e3);
+                std::printf("%-8s %4d %10.1f %10.1f %10.2f %7.2fx\n", ggml_type_name(type), nt, g_us[2], b_us[2], gbs,
+                            g_us[2] / b_us[2]);
+            }
         }
     }
 }
@@ -377,6 +466,9 @@ int main(int argc, char** argv) {
         std::printf("kq_cpu_rows_test: AVX2 not present, skipped\n");
         return 77;
     }
+    const bool vnni = cpu_avxvnni_ok();
+    std::printf("kq_cpu_rows_test: %s, AVX-VNNI %s\n", cpu_name().c_str(), vnni ? "yes" : "no (base build only)");
+
     int failures = 0;
     const ggml_type types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
                                GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0};
@@ -385,13 +477,24 @@ int main(int argc, char** argv) {
             std::printf("FAIL kq256_supported(%s) == false\n", ggml_type_name(t));
             ++failures;
         }
-        failures += test_rows_type(t, 37, 256, 10 + (uint32_t) t);
-        failures += test_rows_type(t, 29, 2304, 50 + (uint32_t) t);
+        failures += test_rows_type("base", kq256_rows_base, t, 37, 256, 10 + (uint32_t) t);
+        failures += test_rows_type("base", kq256_rows_base, t, 29, 2304, 50 + (uint32_t) t);
+        if (vnni) {
+            failures += test_rows_type("vnni", kq256_rows_vnni, t, 37, 256, 10 + (uint32_t) t);
+            failures += test_rows_type("vnni", kq256_rows_vnni, t, 29, 2304, 50 + (uint32_t) t);
+        }
+        failures += test_rows_type("disp", kq256_rows, t, 29, 2304, 70 + (uint32_t) t);
     }
 
-    // Plain kq256_gu_rows check on uniform formats
-    for (ggml_type t : {GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0})
-        failures += test_kq256_gu(t, 25, 512, 300 + (uint32_t) t);
+    failures += test_q8_0_extremes("base", kq256_rows_base);
+    if (vnni) failures += test_q8_0_extremes("vnni", kq256_rows_vnni);
+
+    // Plain kq256_gu_rows check on all 8 uniform formats across base, vnni, and dispatched paths
+    for (ggml_type t : types) {
+        failures += test_kq256_gu("base", kq256_gu_rows_base, t, 25, 512, 300 + (uint32_t) t);
+        if (vnni) failures += test_kq256_gu("vnni", kq256_gu_rows_vnni, t, 25, 512, 300 + (uint32_t) t);
+        failures += test_kq256_gu("disp", kq256_gu_rows, t, 25, 512, 350 + (uint32_t) t);
+    }
 
     // End-to-end native_gu_rows / native_down_rows dispatch parity across all 4 SwiGLU/GELU variants and mixed pairs
     const SwiGlu glus[] = {
@@ -405,9 +508,9 @@ int main(int argc, char** argv) {
         failures += test_native_dispatch(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, 512, 256, glus[gi], 410 + (uint32_t) gi);
         failures += test_native_dispatch(GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, 512, 256, glus[gi], 420 + (uint32_t) gi);
         failures += test_native_dispatch(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 512, 256, glus[gi], 430 + (uint32_t) gi);
+        failures += test_native_dispatch(GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, 512, 256, glus[gi], 440 + (uint32_t) gi);
+        failures += test_native_dispatch(GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, 512, 256, glus[gi], 450 + (uint32_t) gi);
     }
-    failures += test_native_dispatch(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_1, 512, 256, glus[0], 440);
-    failures += test_native_dispatch(GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, 512, 256, glus[1], 441);
 
     std::printf("kq_cpu_rows_test: %d failures\n", failures);
     if (failures != 0) return 1;

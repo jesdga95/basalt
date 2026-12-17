@@ -143,13 +143,21 @@ bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admissi
     return (bool) a;
 }
 
-bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
+bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
     basalt::core::Admission why;
     if (capture_admit(need, floor, &why)) return true;
-    if (!conversations) return false;
+    if (!conversations || why.check == basalt::core::AdmitCheck::NoTelemetry) {
+        if (verdict) *verdict = why;
+        return false;
+    }
     (void) shed_park_pool();
-    if (!(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
-        return false;   // (no telemetry is not a shortage: it never sheds)
+    basalt::platform::release_free_heap();
+    if (capture_admit(need, floor, &why)) return true;
+    // Physical-pressure eviction can also drop idle slots, but never the retained reuse buffers.
+    if (!why.may_admit_after_reclaim(conversations->evictable_bytes() + conversations->slot_bytes())) {
+        if (verdict) *verdict = why;
+        return false;
+    }
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
         [&] {
@@ -167,7 +175,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
     if (shed)
         basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
                           shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
-    return capture_admit(need, floor);
+    return capture_admit(need, floor, verdict);
 }
 
 uint64_t Runtime::untiered_park_floor() const {
@@ -200,9 +208,10 @@ void Runtime::parking_admitted() {
                           (unsigned long long) parking_refusals.total());
 }
 
-bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes) {
+bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes,
+                            bool shed) {
     basalt::core::Admission a;
-    if (capture_admit(need, floor, &a)) {
+    if ((shed ? capture_admit_shedding(need, floor, &a) : capture_admit(need, floor, &a))) {
         parking_admitted();
         return true;
     }
@@ -478,13 +487,18 @@ int Runtime::init_protocol() {
 // for good
 void Runtime::note_free_vram() {
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b);
+    if (e != cudaSuccess) {
+        basalt::log::warn("basalt", "could not measure free VRAM after loading (%s)", cudaGetErrorString(e));
+        return;
+    }
     const int64_t free_mib = (int64_t) (free_b >> 20);
-    if (free_mib >= vram_floor_mib()) {
+    const int floor = vram_floor_mib();
+    if (free_mib >= floor) {
         basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
     } else {
-        basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; close other "
-                             "programs that use the GPU", (long long) free_mib);
+        basalt::log::warn("basalt", "requests may stall with %lld MiB of VRAM free after loading (below the %d MiB floor). "
+                                    "With --expert-cache auto, try raising --vram-reserve-mib", (long long) free_mib, floor);
     }
 }
 

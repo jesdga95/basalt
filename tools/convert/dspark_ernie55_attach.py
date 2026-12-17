@@ -43,6 +43,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint_ernie55 as E  # noqa: E402
+import checkpoint_experts as X  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, append_section, undo_append  # noqa: E402
 
@@ -108,7 +109,10 @@ def _worker(job):
                 scales = np.frombuffer(sraw, dtype="<f4").reshape(ssh)
             else:
                 scales = S._bf16_to_f32(np.ascontiguousarray(np.frombuffer(sraw, dtype="<u2").reshape(ssh)))
-            x = E.fp8_block_dequant(codes, scales, block, row0=r0)
+            with np.errstate(over="ignore"):
+                x = E.fp8_block_dequant(codes, scales, block, row0=r0)
+            if not np.isfinite(x).all():
+                return "non-finite value after FP8 dequant"
             return S.q8_0(x)
         if kind == "bf16_q8":
             _, wp, woff, cols, r0, nr = job
@@ -121,13 +125,17 @@ def _worker(job):
         if kind == "mxfp4":
             _, batch = job
             out = bytearray()
-            for items in batch:
+            for s, e, items in batch:
                 for cp, coff, cn, csh, sp, soff, sn, ssh in items:
                     codes = np.frombuffer(E._pread_bytes(cp, coff, cn), dtype=np.uint8).reshape(csh)
                     scales = np.frombuffer(E._pread_bytes(sp, soff, sn), dtype=np.uint8).reshape(ssh)
-                    out += E.mxfp4_rows(codes, scales).tobytes()
+                    if (scales == 255).any():
+                        return f"mtp stage {s} expert {e}: UE8M0 scale byte 255 (NaN)"
+                    out += X.mxfp4_rows(codes, scales).tobytes()
             return bytes(out)
         return f"unknown job kind {kind}"
+    except S.ConvertError as ex:
+        return str(ex)
     except Exception as ex:
         return f"{type(ex).__name__}: {ex}"
 
@@ -436,7 +444,7 @@ class DsparkPlan:
                                     cp, coff, _, csh, cn = self.ck.t[f"{base}.weight"]
                                     sp, soff, _, ssh, sn = self.ck.t[f"{base}.weight_scale_inv"]
                                     items.append((str(cp), coff, cn, csh, str(sp), soff, sn, ssh))
-                                batch.append(items)
+                                batch.append((s, e, items))
                             yield ("mxfp4", batch)
 
                 for b in _run_jobs(pool, expert_jobs()):

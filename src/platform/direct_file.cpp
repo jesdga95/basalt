@@ -49,6 +49,21 @@ void DirectFile::free_aligned(void* p) {
 #endif
 }
 
+std::string os_error_text(uint32_t code) {
+    std::string text;
+#if defined(_WIN32)
+    char buf[512];
+    const DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, (DWORD) code,
+                                   0, buf, (DWORD) sizeof buf, nullptr);
+    text.assign(buf, n);
+#else
+    text = std::strerror((int) code);
+#endif
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ' || text.back() == '.'))
+        text.pop_back();
+    return "error " + std::to_string(code) + (text.empty() ? "" : ": " + text);
+}
+
 namespace {
 /// A queued read: `submit` only queues it; the pool's threads issue it .  One thread
 /// issuing every read would limit the n-gram table's prompt reads to the kernel time per read, while an NVMe
@@ -133,7 +148,8 @@ struct DirectFile::Impl {
                 free_reqs.push_back(r);
                 --inflight;   // a read the kernel never took produces no packet
                 // at or past end of file: a zero-byte completion; anything else: a failed one
-                immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
+                const bool eof = e == ERROR_HANDLE_EOF;
+                immediate.push_back(Completion{p.tag, 0, eof, eof ? 0u : (uint32_t) e});
                 PostQueuedCompletionStatus(port, 0, NUDGE_KEY, nullptr);   // tell a waiter the buffer has work
                 return;
             }
@@ -211,7 +227,7 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (impl_->file == INVALID_HANDLE_VALUE) {
-        err = "DirectFile: cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
+        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) GetLastError()) + ")";
         return false;
     }
     return finish_open(path, err, workers);
@@ -320,6 +336,12 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             c.bytes = entries[i].dwNumberOfBytesTransferred;
             // STATUS_END_OF_FILE is a legal short read at the table's last page.
             c.ok = status == 0 || status == 0xC0000011u;
+            if (!c.ok) {
+                // The packet carries an NTSTATUS; asking for the finished request's result turns it into the
+                // system error code the message can name.
+                DWORD b = 0;
+                c.os_error = GetOverlappedResult(impl_->file, &r->ov, &b, FALSE) ? 0u : (uint32_t) GetLastError();
+            }
             if (n < max) out[n++] = c;
             else impl_->immediate.push_back(c);
             impl_->free_reqs.push_back(r);
@@ -360,12 +382,14 @@ struct DirectFile::Impl {
             lk.unlock();
             uint32_t total = 0;
             bool ok = true;
+            uint32_t os_error = 0;
             auto* dst = static_cast<uint8_t*>(p.buffer);
             while (total < p.length) {
                 const ssize_t got = pread(fd, dst + total, p.length - total, (off_t) (p.offset + total));
                 if (got < 0) {
                     if (errno == EINTR) continue;
                     ok = false;
+                    os_error = (uint32_t) errno;
                     total = 0;
                     break;
                 }
@@ -376,7 +400,7 @@ struct DirectFile::Impl {
             lk.lock();
             // only a waiter that found the list empty is blocked, so only the first completion needs to wake it
             const bool was_empty = done.empty();
-            done.push_back(Completion{p.tag, total, ok});
+            done.push_back(Completion{p.tag, total, ok, os_error});
             if (was_empty) cv_done.notify_all();
         }
     }
@@ -410,7 +434,7 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     }
     if (impl_->fd < 0) {
         impl_->no_buffering = false;
-        err = "DirectFile: cannot open " + path;
+        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
         return false;
     }
     return finish_open(path, err, workers);

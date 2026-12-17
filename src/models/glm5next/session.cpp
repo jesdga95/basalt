@@ -9,6 +9,7 @@
 
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
+#include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
 #include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
@@ -34,19 +35,30 @@ namespace basalt::models::glm5next {
 
 GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context, int n_seq, std::string& err)
     : model_(model), device_(model.device()), dims_(dims), context_(context), n_seq_(n_seq), n_vocab_(model.desc().n_vocab) {
-    if (cudaStreamCreate(&stream_) != cudaSuccess) {
-        err = "glm5next session: cannot create CUDA stream";
+    // The CUDA result is named rather than interpreted: the session builds right after the tiers have committed
+    // their host pins, so a failure deferred from that phase surfaces at the next checked call (#2733, #2350) and
+    // reads as a stream or memory problem only because the code is dropped.
+    const cudaError_t e_stream = cudaStreamCreate(&stream_);
+    if (e_stream != cudaSuccess) {
+        int at = -1;
+        if (cudaGetDevice(&at) != cudaSuccess) at = -1;   // the card the call ran on; unknown if that query failed
+        err = std::string("glm5next session: cannot create CUDA stream: ") + cudaGetErrorString(e_stream) +
+              " (code " + std::to_string((int) e_stream) + "), current device " + std::to_string(at) +
+              ", model device " + std::to_string(device_);
         return;
     }
     if (!caches_.alloc(dims, context, n_seq, err)) return;
     const size_t n_logits = (size_t) n_vocab_;
-    const cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
-    if (e != cudaSuccess) {
-        err = "glm5next session: out of device memory for logits";
+    const cudaError_t e_logits = cudaMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
+    if (e_logits != cudaSuccess) {
+        err = std::string("glm5next session: the logits allocation was refused: ") + cudaGetErrorString(e_logits) +
+              " (code " + std::to_string((int) e_logits) + ")";
         return;
     }
-    if (cudaMalloc(reinterpret_cast<void**>(&pick_), (size_t) kExpertRows * sizeof(int32_t)) != cudaSuccess) {
-        err = "glm5next session: out of device memory for the sampled pick";
+    const cudaError_t e_pick = cudaMalloc(reinterpret_cast<void**>(&pick_), (size_t) kExpertRows * sizeof(int32_t));
+    if (e_pick != cudaSuccess) {
+        err = std::string("glm5next session: the sampled pick allocation was refused: ") +
+              cudaGetErrorString(e_pick) + " (code " + std::to_string((int) e_pick) + ")";
         return;
     }
     basalt::log::info("basalt glm5next session", "context=%llu n_seq=%d caches=%llu bytes", (unsigned long long) context,
@@ -253,26 +265,21 @@ model::ModelSession::ExpertCounts GlmSession::expert_counts() const {
     // The tier counts from the first lookup it served, so these are totals: the serve layer deltas them against what
     // it read when the request started. The drafter's tier is not folded in - the same choice the deepseek41 and
     // hy4flash sessions make - because a draft is one row, and its experts would blur the per-request split.
-    core::ExpertTier* t = model_.tier();
-    if (t == nullptr) return {};
-    return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_counts({&t, 1});
 }
 
 std::vector<model::ModelSession::CardExperts> GlmSession::experts_by_card() const {
     // One line per card the tier keeps a card arena on: the main card and, with `--gpu-mode peer`, each second card.
     // The drafter's tier keeps arenas of its own and is not folded in, as in the deepseek41 and hy4flash sessions,
     // which report the one tier their sessions have.
-    std::vector<CardExperts> out;
-    if (core::ExpertTier* t = model_.tier())
-        for (const core::ExpertTier::CardSlots& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
-    return out;
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_cards({&t, 1});
 }
 
 bool GlmSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    core::ExpertTier* t = model_.tier();
-    if (t == nullptr) return false;
-    t->expert_map(total, homes, routed);
-    return true;
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_map({&t, 1}, total, homes, routed);
 }
 
 model::Result GlmSession::draft_begin(int32_t anchor, int64_t pos, int n) {

@@ -8,8 +8,10 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/win.hpp"
 #endif
 
@@ -19,6 +21,40 @@ void check(bool ok, const std::string& what) {
     std::printf("system %-60s -> %s\n", what.c_str(), ok ? "ok" : "FAILED   <-- WRONG");
     failures |= !ok;
 }
+
+#if defined(_WIN32)
+void trimmed_view_case() {
+    using namespace basalt::platform;
+    constexpr size_t private_bytes = 16ull << 20, view_bytes = 64ull << 20;
+    const std::string path = temp_dir() + "/basalt_footprint_" + std::to_string(process_id()) + ".bin";
+    const int fd = open_write_utf8(path);
+    const bool written = fd >= 0 && pwrite_all(fd, "", 1, view_bytes - 1) && sync_fd(fd);
+    if (fd >= 0) close_fd(fd);
+    auto mapped = written ? MappedFile::open_ro(path, nullptr) : std::nullopt;
+    if (!mapped || mapped->size() != view_bytes) {
+        check(false, "map a read-only file for the trim test");
+        mapped.reset();
+        if (fd >= 0) remove_file(path);
+        return;
+    }
+    const uint8_t* view = mapped->data();
+    const volatile uint8_t* reads = view;
+    for (size_t i = 0; i < view_bytes; i += 4096) (void) reads[i];
+    const ProcessMemory b0 = process_memory();
+    auto* pages = static_cast<uint8_t*>(VirtualAlloc(nullptr, private_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (pages)
+        for (size_t i = 0; i < private_bytes; i += 4096) pages[i] = 1;
+    drop_mapped_view(view, view_bytes, 0, view_bytes);
+    const ProcessMemory b1 = process_memory();
+    check(pages && VirtualFree(pages, 0, MEM_RELEASE), "allocate and release touched private pages");
+    mapped.reset();
+    check(remove_file(path), "remove the mapped file");
+    check(b0.rss_mib > b0.footprint_mib, "mapped pages lift the working set above private commit");
+    check(b1.footprint_mib >= b0.footprint_mib + 15 && b1.footprint_mib <= b0.footprint_mib + 17,
+          "footprint counts private growth across a view trim");
+    check(b1.rss_mib < b0.rss_mib, "trimming the mapped view shrinks the working set");
+}
+#endif
 }  // namespace
 
 int main() {
@@ -43,8 +79,21 @@ int main() {
     }
     check(available_memory() > 0, "available_memory reads");
 
+#if defined(_WIN32)
+    // A small process can have less than one MiB of private commit.
+    const ProcessMemory before = process_memory();
+    void* untouched = VirtualAlloc(nullptr, 16ull << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     const ProcessMemory pm = process_memory();
+    check(untouched && VirtualFree(untouched, 0, MEM_RELEASE), "allocate and release untouched private pages");
+    check(pm.footprint_mib >= before.footprint_mib + 15 && pm.footprint_mib <= before.footprint_mib + 17,
+          "footprint counts untouched private commit");
+    trimmed_view_case();
+#else
+    const ProcessMemory pm = process_memory();
+    check(pm.footprint_mib == pm.rss_mib, "footprint is the resident set");
+#endif
     check(pm.rss_mib > 0 && pm.avail_mib > 0, "process_memory reads this process's resident set");
+    check(pm.footprint_mib > 0, "process_memory reads this process's footprint");
 
     std::string dev;
     const int rot = disk_rotational(temp_dir(), dev);
@@ -67,6 +116,82 @@ int main() {
 
     const std::string os = host_os_name();
     check(gpu_memory_pages() == (os == "Windows" || os == "WSL2"), "gpu_memory_pages: only the Windows driver pages");
+
+    {
+        StayAwake empty;
+        check(!empty.active() && !static_cast<bool>(empty), "default StayAwake is inactive");
+        empty.release();
+        check(!empty.active(), "releasing an inactive StayAwake is a no-op");
+
+#if defined(_WIN32)
+        constexpr bool expect_supported = true;
+#else
+        constexpr bool expect_supported = false;
+#endif
+        check(StayAwake::supported() == expect_supported, "StayAwake::supported matches platform contract");
+
+        StayAwake g = StayAwake::acquire("basalt system_test");
+        check(static_cast<bool>(g) == g.active(), "StayAwake bool conversion matches active()");
+        if (!expect_supported) {
+            check(!g.active(), "StayAwake::acquire is inactive when unsupported");
+        } else {
+            std::printf("system_test: StayAwake::acquire active=%d\n", g.active() ? 1 : 0);
+        }
+
+        if (g.active()) {
+            StayAwake moved(std::move(g));
+            check(moved.active() && !g.active(), "StayAwake move constructor transfers ownership");
+
+            StayAwake dst;
+            dst = std::move(moved);
+            check(dst.active() && !moved.active(), "StayAwake move assignment transfers ownership");
+
+            StayAwake over = StayAwake::acquire("basalt system_test overwrite");
+            check(over.active(), "StayAwake second guard acquired before overwrite");
+            over = std::move(dst);
+            check(over.active() && !dst.active(),
+                  "StayAwake move assignment over an active guard releases and replaces it");
+
+            StayAwake* same = &over;
+            over = std::move(*same);
+            check(over.active(), "StayAwake self-move preserves state");
+
+            over.release();
+            check(!over.active() && !static_cast<bool>(over), "StayAwake release clears active state");
+            over.release();
+            check(!over.active(), "StayAwake release is idempotent");
+
+            StayAwake outer = StayAwake::acquire("basalt system_test outer");
+            check(outer.active(), "StayAwake outer guard acquired");
+            {
+                StayAwake inner = StayAwake::acquire("basalt system_test inner");
+                check(inner.active() && outer.active(), "StayAwake nested guards are independent");
+                inner.release();
+                check(!inner.active() && outer.active(), "StayAwake releasing inner guard leaves outer active");
+            }
+            check(outer.active(), "StayAwake outer guard survives inner scope exit");
+            outer.release();
+            check(!outer.active(), "StayAwake outer guard releases cleanly");
+
+            StayAwake def = StayAwake::acquire(nullptr);
+            check(def.active(), "StayAwake::acquire accepts a null reason");
+            def.release();
+        } else {
+            StayAwake moved(std::move(g));
+            check(!moved.active() && !g.active(), "inactive StayAwake move constructor stays inactive");
+
+            StayAwake dst;
+            dst = std::move(moved);
+            check(!dst.active() && !moved.active(), "inactive StayAwake move assignment stays inactive");
+
+            StayAwake* same = &dst;
+            dst = std::move(*same);
+            check(!dst.active(), "inactive StayAwake self-move stays inactive");
+
+            dst.release();
+            check(!dst.active(), "inactive StayAwake release is a no-op");
+        }
+    }
     const DynLib nvml = DynLib::open_nvml();
     if (nvml) {
         check(nvml.sym<void*>("nvmlInit_v2") != nullptr, "the management library, when present, exports nvmlInit_v2");

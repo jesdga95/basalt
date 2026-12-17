@@ -12,7 +12,7 @@
 using basalt::program::serve::HeldMeet;
 using basalt::program::serve::meet_held;
 using basalt::program::serve::respell_before_media;
-using basalt::program::serve::respell_fits;
+using basalt::program::serve::respell_cap;
 using basalt::program::serve::shared_start;
 using basalt::program::serve::slot_cover;
 using basalt::program::serve::splice_held;
@@ -118,7 +118,18 @@ int run_prefix_anchor_test() {
         for (int i = 0; i < (1 << 17) + 1; ++i) prompt.push_back(5);
         prompt[2] = 3;
         prompt.push_back(4);
-        check(meet(prompt, held).held == 0, "more than a reply's worth past the shared start: as it is");
+        check(meet(prompt, held).held == 0, "another conversation past any length: the bytes part, the prompt is as it is");
+    }
+    {   // the same bytes in other pieces at any length: a reply sent back, however long it is
+        const int64_t m = (1 << 17) + 1;
+        Ids held = {10, 11}, prompt = {10, 11};
+        for (int64_t i = 0; i < m; ++i) held.push_back(7);       // the model's newline pairs: 2m bytes
+        for (int64_t i = 0; i < 2 * m; ++i) prompt.push_back(5); // the tokenizer's single newlines
+        prompt.push_back(4);
+        const HeldMeet r = meet(prompt, held);
+        check(r.held == 2 + m && r.resume == 2 + 2 * m && r.respelled(), "a reply of any length past the shared start keeps the held ids");
+        prompt.pop_back();
+        check(meet(prompt, held).held == 0, "the held ids ending at the prompt's end leave no prompt token to start a window");
     }
     {   // the slot that holds the conversation is told from one that does not
         const Ids prompt = {10, 11, 3, 4, 5, 6};
@@ -137,11 +148,6 @@ int run_prefix_anchor_test() {
         check(cover({3, 4, 5}, {1, 2}) == 0, "another conversation covers nothing");
         check(cover({10, 11, 1, 6, 5, 4}, {10, 11, 1, 2}, false) == 0, "without a tokenizer table only a whole prefix continues");
     }
-    check(respell_fits(7, 6, 16, 8 + 7 + 16), "a longer prompt that leaves max_new room is taken");
-    check(!respell_fits(7, 6, 16, 8 + 6 + 16), "a longer prompt that leaves no max_new room is not");
-    check(respell_fits(6, 6, 16, 8 + 6 + 16 - 100), "a prompt that does not grow always fits");
-    check(!respell_fits(7, 6, LLONG_MAX, 1024), "respell_fits does not overflow on LLONG_MAX want");
-    check(!respell_fits(7, 6, 1, 4), "respell_fits refuses contexts smaller than the 8-token guard");
     {   // a conversation parked in the RAM cache with a reply in the model's pieces: the cache matches by ids, so the
         // canonical prompt reaches it only through the root; respelled against the parked live ids it reaches them all
         using basalt::core::ConversationCache;
@@ -191,6 +197,27 @@ int run_prefix_anchor_test() {
         offered = 0;
         cache.each_live_ids(true, [&](const std::vector<int32_t>&) { ++offered; });
         check(offered == 1, "a parked conversation with pictures is not offered");
+    }
+    constexpr int64_t ctx = 8 + 6 + 16;
+    check(respell_cap(7, 6, 16, ctx + 1, false) == 16, "a longer prompt that leaves max_new room is taken");
+    check(respell_cap(7, 6, 16, ctx, false) == 0, "a fixed answer that filled the context keeps the original prompt");
+    check(respell_cap(7, 6, 16, ctx, true) == 15, "a wrap-up pass asking for the rest follows the new room");
+    check(respell_cap(10, 6, 15, ctx, true) == 0, "a pass capped below the room keeps its whole budget");
+    check(respell_cap(21, 6, 16, ctx, true) == 1, "one token of answer still fits");
+    check(respell_cap(22, 6, 16, ctx, true) == 0, "a respell cannot take the last answer token");
+    check(respell_cap(5, 6, 16, ctx, true) == 16, "a shorter spelling never raises a cap");
+    check(respell_cap(6, 6, 16, ctx, false) == 16, "the same length keeps the admitted cap");
+    check(respell_cap(7, 6, LLONG_MAX, 1024, true) == 0, "a large cap does not overflow the fit check");
+    check(respell_cap(7, 6, 1, 4, true) == 0, "the eight free context positions stay free");
+    {   // A longer parked spelling must not hide a shorter one that fits the admitted answer.
+        HeldMeet best;
+        int64_t cap = 0;
+        const HeldMeet live{101, 100, false}, parked{102, 100, false};
+        check(respell_offer(live, 262125, 10, 262144, false, -1, best, cap), "live spelling fits");
+        check(!respell_offer(parked, 262125, 10, 262144, false, -1, best, cap) && best.held == 101 && cap == 10,
+              "over-cap parked spelling leaves the qualified live spelling");
+        check(respell_offer(parked, 262125, 10, 262145, false, -1, best, cap) && best.held == 102 && cap == 10,
+              "the longer spelling wins when it fits");
     }
     return failures == 0 ? 0 : 1;
 }

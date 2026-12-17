@@ -83,6 +83,28 @@ class Parsing(unittest.TestCase):
             input_messages({"input": [{"type": "reasoning", "encrypted_content": ENCRYPTED_PREFIX + "!!"}]})
         self.assertEqual(e.exception.param, "input[0].encrypted_content")
 
+    def test_reasoning_comes_back_from_summary_parts_when_nothing_else_carries_it(self):
+        enc = ENCRYPTED_PREFIX + base64.b64encode(json.dumps({"text": "hidden"}).encode()).decode()
+        for item, want in (
+                # a client that replays only the summary parts it kept
+                ({"summary": [{"type": "summary_text", "text": "sum "}, {"type": "summary_text", "text": "mary"}]},
+                 "sum mary"),
+                # non-summary_text parts and non-string text are left out
+                ({"summary": [{"type": "summary_text", "text": "a"}, {"type": "text", "text": "skipped"},
+                              {"type": "summary_text", "text": 5}, {"type": "summary_text", "text": "b"}]}, "ab"),
+                # our own encrypted_content wins over the display summary
+                ({"summary": [{"type": "summary_text", "text": "display"}], "encrypted_content": enc}, "hidden"),
+                # inline reasoning_text content wins over both
+                ({"summary": [{"type": "summary_text", "text": "display"}], "encrypted_content": enc,
+                  "content": [{"type": "reasoning_text", "text": "inline"}]}, "inline"),
+                # a foreign encrypted_content is not ours to replay: the summary stands in
+                ({"summary": [{"type": "summary_text", "text": "display"}],
+                  "encrypted_content": "gAAAAAB-someone-elses"}, "display")):
+            with self.subTest(want=want):
+                msgs = input_messages({"input": [{"role": "user", "content": "q"}, {"type": "reasoning", **item},
+                                                 {"role": "assistant", "content": "a"}]})
+                self.assertEqual(msgs[1].get("reasoning_content"), want)
+
     def test_bad_arguments_from_a_cut_off_call_do_not_refuse_the_conversation(self):
         msgs = input_messages({"input": [{"role": "user", "content": "q"},
                                          {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{\"a"},
@@ -285,7 +307,7 @@ class OverHttp(Server):
         rs, msg = r["output"]
         self.assertEqual(rs["type"], "reasoning")
         self.assertEqual(rs["content"], [{"type": "reasoning_text", "text": "Read it.\n"}])
-        self.assertEqual(rs["summary"], [])
+        self.assertEqual(rs["summary"], [{"type": "summary_text", "text": "Read it.\n"}])
         self.assertNotIn("encrypted_content", rs)
         self.assertEqual(msg["type"], "message")
         self.assertEqual(msg["content"][0]["text"], "The file says before.")
@@ -338,8 +360,11 @@ class OverHttp(Server):
         self.assertGreater(deltas_r, 0)
         self.assertGreater(deltas_t, 0)
         self.assertEqual(types, ["response.created", "response.in_progress",
-                                 "response.output_item.added", *["response.reasoning_text.delta"] * deltas_r,
-                                 "response.reasoning_text.done", "response.output_item.done",
+                                 "response.output_item.added", "response.reasoning_summary_part.added",
+                                 *[t for _ in range(deltas_r) for t in ("response.reasoning_text.delta",
+                                                                        "response.reasoning_summary_text.delta")],
+                                 "response.reasoning_text.done", "response.reasoning_summary_text.done",
+                                 "response.reasoning_summary_part.done", "response.output_item.done",
                                  "response.output_item.added", "response.content_part.added",
                                  *["response.output_text.delta"] * deltas_t,
                                  "response.output_text.done", "response.content_part.done",
@@ -352,12 +377,51 @@ class OverHttp(Server):
                          [rs["id"], msg["id"]])
         self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"),
                          msg["content"][0]["text"])
+        self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.reasoning_summary_text.delta"),
+                         rs["content"][0]["text"])
+        self.assertEqual(rs["summary"], [{"type": "summary_text", "text": rs["content"][0]["text"]}])
         self.assertTrue(rs["encrypted_content"].startswith(ENCRYPTED_PREFIX))
         # the encrypted_content alone brings the thinking back into the prompt
         replay = input_messages({"input": [{"role": "user", "content": "hi"},
                                            {"type": "reasoning", "summary": [], "encrypted_content":
                                             rs["encrypted_content"]}, msg]})
         self.assertEqual(replay[1]["reasoning_content"], "Read it.\n")
+
+    def test_summary_only_clients_get_the_thinking_on_the_summary_channel(self):
+        code, events = self.post({"model": "basalt", "input": "hi", "stream": True,
+                                  "reasoning": {"summary": "auto"}})
+        self.assertEqual(code, 200)
+        types = [e["type"] for e in events]
+        r_deltas = [e for e in events if e["type"] == "response.reasoning_text.delta"]
+        s_deltas = [e for e in events if e["type"] == "response.reasoning_summary_text.delta"]
+        self.assertGreater(len(r_deltas), 0)
+        self.assertEqual(len(s_deltas), len(r_deltas))
+        self.assertEqual("".join(e["delta"] for e in s_deltas), "".join(e["delta"] for e in r_deltas))
+        added = next(e for e in events if e["type"] == "response.reasoning_summary_part.added")
+        self.assertEqual((added["summary_index"], added["part"]), (0, {"type": "summary_text", "text": ""}))
+        rs = events[-1]["response"]["output"][0]
+        self.assertEqual(rs["summary"], [{"type": "summary_text", "text": rs["content"][0]["text"]}])
+        # a client that keeps only the summary parts replays the thinking from them
+        replay = input_messages({"input": [{"role": "user", "content": "hi"},
+                                           {"type": "reasoning", "summary": rs["summary"]},
+                                           events[-1]["response"]["output"][1]]})
+        self.assertEqual(replay[1]["reasoning_content"], "Read it.\n")
+
+    def test_summary_none_keeps_the_summary_channel_off(self):
+        for body in ({"model": "basalt", "input": "hi", "stream": True, "reasoning": {"summary": "none"}},
+                     {"model": "basalt", "input": "hi", "reasoning": {"summary": "none"}}):
+            with self.subTest(stream=bool(body.get("stream"))):
+                code, result = self.post(body)
+                self.assertEqual(code, 200)
+                if body.get("stream"):
+                    types = [e["type"] for e in result]
+                    self.assertIn("response.reasoning_text.delta", types)
+                    self.assertNotIn("response.reasoning_summary_part.added", types)
+                    self.assertNotIn("response.reasoning_summary_text.delta", types)
+                    self.assertNotIn("response.reasoning_summary_text.done", types)
+                    result = result[-1]["response"]
+                self.assertEqual(result["output"][0]["summary"], [])
+                self.assertEqual(result["output"][0]["content"][0]["text"], "Read it.\n")
 
     def test_max_output_tokens_ends_incomplete(self):
         code, r = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5})
@@ -607,6 +671,103 @@ class InterruptedToolCall(Server):
                 call = next(item for item in result["output"] if item["type"] == "function_call")
                 self.assertEqual(call["status"], "incomplete")
                 self.assertEqual(call["name"], "read_forecast")
+
+
+class AssemblerStreaming(unittest.TestCase):
+    def test_in_progress_and_failed_flush_buffered_deltas(self):
+        from serve.api.responses import Assembler
+        from serve.frontend import Event, ToolCall
+
+        asm = Assembler({"input": "hi"}, "basalt", 4, {}, True, rid="resp_flush")
+        asm.start()
+        asm.feed(Event("reasoning", "step "))
+        asm.feed(Event("reasoning", "1"))
+        mid_r = asm.in_progress()["response"]["output"]
+        self.assertEqual(mid_r[0]["content"][0]["text"], "step 1")
+        self.assertEqual(mid_r[0]["summary"][0]["text"], "step 1")
+        asm.feed(Event("reasoning", " + 2"))
+        mid_r2 = asm.in_progress()["response"]["output"]
+        self.assertEqual(mid_r2[0]["content"][0]["text"], "step 1 + 2")
+        self.assertEqual(mid_r2[0]["summary"][0]["text"], "step 1 + 2")
+
+        asm.feed(Event("content", "Hello"))
+        asm.feed(Event("content", " 世界"))
+        mid_c = asm.in_progress()["response"]["output"]
+        self.assertEqual(mid_c[1]["content"][0]["text"], "Hello 世界")
+        asm.feed(Event("content", "!"))
+
+        call = ToolCall("read", {"path": "a.txt"}, id="c1")
+        asm.feed(Event("tool_start", call=call))
+        asm.feed(Event("tool_args", '{"path":', call=call))
+        mid_t = asm.in_progress()["response"]["output"]
+        self.assertEqual(mid_t[2]["arguments"], '{"path":')
+        asm.feed(Event("tool_args", '"a.txt"}', call=call))
+        asm.feed(Event("tool_call", call=call))
+
+        done_evs = asm.finish({"finish": "stop", "completion_tokens": 10})
+        final = done_evs[-1]["response"]
+        self.assertEqual(final["output"][0]["content"][0]["text"], "step 1 + 2")
+        self.assertEqual(final["output"][0]["summary"][0]["text"], "step 1 + 2")
+        self.assertTrue(final["output"][0]["encrypted_content"].startswith(ENCRYPTED_PREFIX))
+        self.assertEqual(final["output"][1]["content"][0]["text"], "Hello 世界!")
+        self.assertEqual(final["output"][2]["arguments"], '{"path":"a.txt"}')
+
+        # failed() mid-stream must flush pending chunks into the incomplete item before closing it.
+        asm_fail = Assembler({"input": "hi"}, "basalt", 4, {}, False, rid="resp_fail")
+        asm_fail.start()
+        asm_fail.feed(Event("content", "partial "))
+        asm_fail.feed(Event("content", "text"))
+        failed_ev = asm_fail.failed("engine error")
+        self.assertEqual(failed_ev["response"]["status"], "failed")
+        self.assertEqual(failed_ev["response"]["output"][0]["status"], "incomplete")
+        self.assertEqual(failed_ev["response"]["output"][0]["content"][0]["text"], "partial text")
+
+    def test_long_streams_and_multi_call_logprobs(self):
+        from serve.api.logprobs import REQUEST_KEY as LP_KEY
+        from serve.api.responses import Assembler
+        from serve.frontend import Event, ToolCall
+
+        def lp(tok):
+            return {"token": tok, "logprob": -0.1, "bytes": list(tok.encode()), "top_logprobs": []}
+
+        asm = Assembler({"input": "hi", LP_KEY: 0}, "basalt", 8, {}, False, rid="resp_long")
+        evs = asm.start()
+        n_r, n_c = 2000, 2000
+        for i in range(n_r):
+            tok = f"r{i % 10}"
+            asm.logprob("reasoning", lp(tok))
+            evs += asm.feed(Event("reasoning", tok))
+        for i in range(n_c):
+            tok = f"c{i % 10}"
+            asm.logprob("content", lp(tok))
+            evs += asm.feed(Event("content", tok))
+
+        n_calls = 12
+        for ci in range(n_calls):
+            call = ToolCall(f"fn_{ci}", {}, id=f"call_{ci}")
+            evs += asm.feed(Event("tool_start", call=call))
+            pieces = ['{"k":"', *([f"v{ci}"] * 20), '"}']
+            for piece in pieces:
+                asm.logprob("tool", lp(piece), ci)
+                evs += asm.feed(Event("tool_args", piece, call=call))
+            asm.logprob("tool", lp("end"), ci)
+            evs += asm.feed(Event("tool_call", call=call))
+
+        evs += asm.finish({"finish": "stop", "completion_tokens": n_r + n_c + n_calls * 23})
+        self.assertEqual([e["sequence_number"] for e in evs], list(range(len(evs))))
+        self.assertEqual(sum(1 for e in evs if e["type"] == "response.reasoning_summary_text.delta"), n_r)
+        out = evs[-1]["response"]["output"]
+        self.assertEqual(len(out), 2 + n_calls)
+        self.assertEqual(out[0]["content"][0]["text"], "".join(f"r{i % 10}" for i in range(n_r)))
+        self.assertEqual(out[0]["summary"][0]["text"], out[0]["content"][0]["text"])
+        self.assertEqual(len(out[0]["logprobs"]), n_r)
+        self.assertEqual(out[1]["content"][0]["text"], "".join(f"c{i % 10}" for i in range(n_c)))
+        self.assertEqual(len(out[1]["content"][0]["logprobs"]), n_c)
+        for ci in range(n_calls):
+            item = out[2 + ci]
+            self.assertEqual(item["arguments"], '{"k":"' + f"v{ci}" * 20 + '"}')
+            self.assertEqual(len(item["logprobs"]), 23)
+            self.assertEqual(item["logprobs"][-1]["token"], "end")
 
 
 if __name__ == "__main__":
