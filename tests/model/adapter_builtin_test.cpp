@@ -70,6 +70,8 @@ int main(int argc, char** argv) {
     expect("hy4flash", true);
     // and under the architecture its test pack (made from the AngelSlim GGUF) carries
     check(model::find_adapter("hy_v4_flash") != nullptr, "hy4flash also answers to hy_v4_flash");
+    check(model::find_adapter("hy_v4_flash") != nullptr && std::string(model::find_adapter("hy_v4_flash")->arch()) == "hy4flash",
+          "found by hy_v4_flash, the adapter reports hy4flash (the flag table's key)");
     ++built;
 #else
     expect("hy4flash", false);
@@ -93,6 +95,10 @@ int main(int argc, char** argv) {
     expect("glm5next", true);
     // and under the architecture a pack converted from the release's GGUF keeps in its gguf_kv
     check(model::find_adapter("glm5-next") != nullptr, "glm5next also answers to glm5-next");
+    check(model::find_adapter("glm5-next") != nullptr && std::string(model::find_adapter("glm5-next")->arch()) == "glm5next",
+          "found by glm5-next, the adapter reports glm5next (the flag table's key)");
+    check(model::find_flag("--spec", model::find_adapter("glm5-next")->arch()) != nullptr,
+          "a glm5-next pack takes --spec (#2877)");
     ++built;
 #else
     expect("glm5next", false);

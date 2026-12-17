@@ -168,13 +168,13 @@ checkpoint-pool-mib.help = "--serve: page-locked RAM every slot's checkpoints sh
 checkpoint-pool-mib.doc = {type = "MiB", default = "4096", text = "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."}
 conversation-cache-mib.flag = {value = "N", type = "count", limit = "mib", default = 0, label = "ram-cache"}
 conversation-cache-mib.help = "--serve: RAM budget for parked conversations, held page-locked\nwhile they stay parked (default {default} = off)"
-conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, not counting the idle slots' own (below), held page-locked while they stay parked."}
+conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked."}
 conversation-cache-prefault-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
 conversation-cache-prefault-mib.help = "--serve: background RAM buffer budget for parking (default {default})"
 conversation-cache-prefault-mib.doc = {type = "MiB", default = "0 (off)", text = "Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled."}
 conversation-cache-slots.flag = {value = "N", type = "count", limit = "i32", default = 4}
 conversation-cache-slots.help = "--serve: at most N parked conversations (default {default})"
-conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most parked conversations, not counting the idle slots' own."}
+conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most ordinary parked conversations; idle slots have their own count limit within the same RAM budget."}
 conversation-cache-min-free-mib.flag = {value = "N", type = "count", limit = "mib", default = 2560}
 conversation-cache-min-free-mib.help = "--serve: physical RAM floor when parking (default {default})"
 conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "Physical RAM kept free when parking."}
@@ -184,6 +184,9 @@ ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for
 conversation-cache-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = 0}
 conversation-cache-min-tokens.help = "--serve: park only conversations of at least N tokens (default {default} = park every one)"
 conversation-cache-min-tokens.doc = {type = "tokens", default = "0", text = "Park only conversations of at least this many tokens."}
+conversation-idle-seconds.flag = {value = "S", type = "int", default = 0}
+conversation-idle-seconds.help = "--serve: an idle conversation leaves VRAM once it has had no turn for S seconds,\nto a tier that takes it, else dropped, also when a running request\nwants its room (default {default} = never)"
+conversation-idle-seconds.doc = {type = "seconds", default = "0 (never)", text = "An idle conversation leaves VRAM once it has had no turn for this long: to RAM or the disk tier when one takes it, else it is dropped. Its cells go back to the KV pool and the expert cache. When a running request wants its room, an expired conversation no tier takes is dropped too, where without this setting it stays in VRAM."}
 conversation-cache-disk-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = -1}
 conversation-cache-disk-min-tokens.help = "--serve: the disk tier stores only conversations of at least N\ntokens (default: the model's floor, 8192 for most); RAM parking is unchanged"
 conversation-cache-disk-min-tokens.doc = {type = "tokens", default = "the model's floor (8192 for most)", text = "Store on disk only conversations of at least this many tokens; RAM parking is unchanged."}
@@ -191,8 +194,8 @@ conversation-cache-disk-mib.flag = {value = "N", type = "count", limit = "mib", 
 conversation-cache-disk-mib.help = "--serve: park conversations on disk, at most N MiB, and read them back\nwhen a prompt starts with one, also after a restart (default {default} = off)"
 conversation-cache-disk-mib.doc = {type = "MiB", default = "0 (off)", text = "Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
 conversation-cache-disk-queue-mib.flag = {value = "N", type = "count", limit = "mib", default = 4096}
-conversation-cache-disk-queue-mib.help = "--serve: the conversations on their way to the disk hold at\nmost N MiB of RAM at one time (default {default}); a larger one is not written"
-conversation-cache-disk-queue-mib.doc = {type = "MiB", default = "4096", text = "Most RAM the conversations on their way to the disk hold at one time; a conversation larger than this is not stored. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
+conversation-cache-disk-queue-mib.help = "--serve: at most N MiB of RAM for queued conversation writes\n(default {default}). Direct writes from a session bypass the queue"
+conversation-cache-disk-queue-mib.doc = {type = "MiB", default = "4096", text = "RAM limit for queued snapshots, including the one being written. Direct writes from a session bypass this limit. Set `conversation-cache-disk-mib` to 0 to disable disk caching. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
 conversation-cache-eviction.flag = {value = "NAME", type = "choice", choices = ["lru", "value"], default = "lru", error = "--conversation-cache-eviction: lru or value"}
 conversation-cache-eviction.help = "--serve: which parked conversation leaves the RAM cache first when\nit is under pressure: lru (default, the oldest) or value (the least expected\nprefill saved per MiB of RAM kept)"
 conversation-cache-eviction.doc = {type = "`lru` or `value`", default = "`lru`", text = "Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept."}
@@ -338,10 +341,10 @@ gpu-stages.help = "capture the layer as three graphs (mixer / ffn+router / post)
 gpu-stages.doc = {binary = "CLI", text = "Time each layer's three graphs, print, exit. Not with `gpu-mode split`."}
 expert-profile-save.flag = {value = "P", type = "string", models = ["qwen4exp"]}
 expert-profile-save.help = "--serve: save what the adaptive tier learned (the experts in\nVRAM, then the routing counted since the start) as a profile at P, on\nQUIT and every --expert-profile-save-every MIN minutes (default 10;\n0 = on QUIT only) between requests; a start with P already there\nplaces that profile instead of the engine's; it is the format of\ndata/profiles"
-expert-profile-save.doc = {type = "file", default = "off", text = "Flash-Next only. Save the learned placement on exit and periodically; a start places from it. Needs the adaptive tier."}
+expert-profile-save.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B and Flash-Next. Save the adaptive tier's learned placement on exit and between requests. The next start reads it."}
 expert-profile-save-every.flag = {value = "F", type = "f64", default = 10.0, models = ["qwen4exp"]}
 expert-profile-save-every.help_in = "expert-profile-save"
-expert-profile-save-every.doc = {type = "minutes", default = "10 (`0` = on exit only)", text = "Flash-Next only. Save period."}
+expert-profile-save-every.doc = {type = "minutes", default = "10 (`0` = on exit only)", text = "Minimum minutes between saves. A periodic save waits for the last active request to finish. Zero saves on exit only."}
 expert-cache.flag = {value = "N|auto", type = "custom", default = 0}
 expert-cache.help = "keep N expert blobs resident in VRAM and compute their rows on the\nGPU.  Default auto with an expert profile.  auto = as many as fit in the VRAM\nleft after the weights, the session and --vram-reserve-mib"
 expert-cache.doc = {type = "`auto` or a count", default = "`auto`", text = "Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed."}
@@ -354,28 +357,28 @@ peer-exclusive.flag = {models = ["qwen4exp"]}
 peer-exclusive.help = "with --resident-experts: experts on the peer are held only there, not\nalso in RAM (less RAM).  The peer is filled from the file; swaps move\npeer-held experts between the GPUs and RAM through host memory.  Auto when not set\n(on only when it keeps every expert off the SSD)."
 no-prompt-split.flag = {models = ["qwen4exp"]}
 no-prompt-split.help = "peer mode: the peer takes no prompt layers; long prompts are read\nentirely on the main card.  The peer still computes its experts' rows."
-peer-reserve-mib.flag = {value = "N", type = "int", default = 600}
+peer-reserve-mib.flag = {value = "N[,N..]", form = "list", type = "custom", default = 600}
 peer-reserve-mib.help = [
-  {usage = "--peer-reserve-mib N", text = "VRAM the peer tier leaves free on its card (default {default})", pad = 2},
+  {usage = "--peer-reserve-mib N[,N..]", text = "VRAM each peer leaves free on its card; a list gives one value per peer in --gpu order (default {default})", pad = 2},
 ]
-peer-reserve-mib.doc = {type = "MiB", default = "600", text = "VRAM the second card keeps free after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards)"}
+peer-reserve-mib.doc = {type = "MiB, or a list", default = "600", text = "VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards)"}
 adapt-every.flag = {value = "N", type = "int", default = 4, models = ["qwen4exp"]}
 adapt-every.help = "adaptive expert tier: a round every N decode windows (default 1 for a\nserver, with or without the peer tier; 4 with the layers split over GPUs\nand outside --serve; 0 = the VRAM experts stay as loaded)"
-adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode split` (`0` = off)", text = "Flash-Next only. An adaptive round every N windows. [adaptive](adaptive.md)"}
+adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode split` (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. An adaptive round every N windows. [adaptive](adaptive.md)"}
 adapt-decay.flag = {value = "F", type = "f64", default = 0.7, models = ["qwen4exp"]}
 adapt-decay.help = "factor the routing counts are multiplied by after each round (default\n0.85 on a server with or without the peer tier, 0.7 with the layers\nsplit over GPUs and outside --serve); lower forgets sooner"
-adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Flash-Next only. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
+adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
 prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp"]}
 prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
 prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Flash-Next only. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
 adapt-swaps.flag = {value = "N", type = "int", default = 96, models = ["qwen4exp"]}
 adapt-swaps.help = "most experts a round swaps into the main GPU (default {default}; 0 = off). On a\nserver without a layer split, a round after one that found twice as many\nmisses swaps four times as many, and the RAM copy keeps 4 N free places"
-adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Flash-Next only. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}
+adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}
 peer-adapt-swaps.flag = {value = "N", type = "int", default = -1, models = ["qwen4exp"]}
 peer-adapt-swaps.help = [
   {usage = "--peer-adapt-swaps N", text = "peer cache swaps per adaptation step (default: --adapt-swaps)", pad = 2},
 ]
-peer-adapt-swaps.doc = {type = "integer", default = "`adapt-swaps`", text = "Flash-Next only. Most experts one round swaps into the peer card."}
+peer-adapt-swaps.doc = {type = "integer", default = "`adapt-swaps`", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the peer card."}
 pool-workers.flag = {value = "N", type = "int", default = 0, label = "pool"}
 pool-workers.help = "CPU expert pool worker count.  Auto when not set: every physical core\nexcept the one the host loop spins on (on a hybrid CPU, with --pool-affinity\nauto: P-cores minus 1 plus the E-cores; p-cores: P-cores minus 1),\nlowered so the workers and the host thread fit a cgroup CPU quota\n(container CPU limit).  On a hybrid CPU with neither pool flag set,\nmost models' first decode windows measure that count against the one\nwith half the E-cores and keep the faster of the two (within 2%: the smaller); a count\nbetween them is not measured."
 pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cores", "all"], default = "auto", error = "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", area = "basalt generate"}
@@ -464,6 +467,9 @@ max-running.doc = {type = "1..64", default = "1", text = "The most requests that
 kv-pool.flag = {value = "on|full|N", type = "kv-pool", default = "on", scope = "entry"}
 kv-pool.help = "back every slot's KV cells from one pool (for a model that has one), each slot reaching the whole --max-context. on (default): the pool grows as conversations grow and shrinks as they end. N (a count of tokens: 300000, 300k or 1M; k is x1000, M is x1000000): the KV of N tokens is allocated at start and held, a floor; above it the pool grows and shrinks as with on, never below N. full: the floor is --max-running x --max-context, all allocated at start and never trimmed. A start whose floor does not fit is refused with the largest N that does"
 kv-pool.doc = {type = "true, `\"full\"` or a token count", default = "true", text = "A model with a KV pool backs every slot's cells from one pool, each slot reaching the whole `max-context`. `true`: it grows and shrinks with the conversations. A count (`300000`, `\"300k\"`, `\"1M\"`): that many tokens of KV held from start, a floor; above it the pool grows and shrinks as with `true`. `\"full\"`: each of `max-running` slots holds its whole `max-context`, all allocated at start and never trimmed (`max-running` 1 holds one). A floor that does not fit is refused with the largest count that does."}
+pool-spread.flag = {action = "on-off", default = false}
+pool-spread.help = "in GPU pool mode, route requests without a session ID by load first and shared prompt prefix second (off by default); sessions keep their affinity"
+pool-spread.doc = {type = "switch", default = "off", text = "In request pools, route requests without a session ID by load first, with prompt-prefix matching as the tie-break."}
 config.flag = {value = "FILE", scope = "command-line"}
 config.help = "a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to every model that takes it, a model entry that model's own; a list gives a flag several values; the command line wins over it, for every model"
 config.doc = {type = "path", default = "none", text = "The config file. Command line only."}
@@ -732,6 +738,9 @@ hardware.help = "measure and print this machine's CPU, RAM read speed and, per G
 hardware.doc = {default = "", text = "Measure CPU, RAM and each GPU's link, then exit."}
 model.flag = {value = "FILE", type = "string", section = "engine"}
 model.help = "a .basalt model file"
+config.flag = {value = "FILE", eq = true, type = "string", section = "engine"}
+config.help = "read the model, GPUs and engine flags from a single-model serve config (needs Python).\nCommand-line flags win. Cannot be used with --model, --community or --hardware"
+config.doc = {default = "", text = "Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`."}
 gpu.flag = {value = "A,B,..|all", type = "string", forward = true, section = "engine"}
 gpu.help = "the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n--gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\nother --flag is an engine flag, passed on as given (same names as `basalt`; the engine\nrejects a bad one at startup); --print-command shows the command and exits"
 gpu-mode.flag = {value = "MODE", type = "string", forward = true, section = "engine"}

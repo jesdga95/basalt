@@ -12,7 +12,7 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["en", "es", "it", "ko", "ru", "tr", "zh"]);
+assert.deepEqual(codes, ["ar", "en", "es", "it", "ko", "ru", "tr", "zh"]);
 
 const locales = {};
 for (const code of codes) {
@@ -32,7 +32,7 @@ for (const [key, value] of Object.entries(en.strings)) {
 
 // Other locales have exactly the English keys, no empty values, and the same {placeholders} per key.
 const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
-for (const code of ["es", "it", "ko", "ru", "tr", "zh"]) {
+for (const code of ["ar", "es", "it", "ko", "ru", "tr", "zh"]) {
   const dict = locales[code];
   for (const part of ["strings", "states"]) {
     assert.deepEqual(Object.keys(dict[part]).sort(), Object.keys(en[part]).sort(), `${code}.${part} keys differ from en`);
@@ -134,7 +134,7 @@ assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
-  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-it") > at("i18n-es") && at("i18n-ko") > at("i18n-it") && at("i18n-ru") > at("i18n-ko") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
+  assert.ok(at("i18n-en") >= 0 && at("i18n-ar") > at("i18n-en") && at("i18n-es") > at("i18n-ar") && at("i18n-it") > at("i18n-es") && at("i18n-ko") > at("i18n-it") && at("i18n-ru") > at("i18n-ko") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
   assert.ok(src.includes('<header class="top" id="top">'), `${f}: the top bar (topbar.js fills it, language menu included) is missing`);
   assert.ok(!src.includes("<select"), `${f}: the language list is the "..." menu, not a native select`);
   assert.ok(src.indexOf('<script defer src="web/topbar.js"></script>') > at("i18n"), `${f}: topbar.js must follow the loader`);
@@ -143,6 +143,9 @@ for (const f of ["index.html"]) {
 // selection order: stored choice, else browser language with a dictionary, else English
 for (const [opts, lang, tag] of [
   [{ stored: "es", language: "en-US" }, "es", "es-ES"],
+  [{ stored: "ar", language: "en-US" }, "ar", "ar-u-nu-latn"],
+  [{ language: "ar-SA" }, "ar", "ar-u-nu-latn"],
+  [{ language: "ar" }, "ar", "ar-u-nu-latn"],
   [{ stored: "it", language: "en-US" }, "it", "it-IT"],
   [{ stored: "ko", language: "en-US" }, "ko", "ko-KR"],
   [{ stored: "ru", language: "en-US" }, "ru", "ru-RU"],
@@ -171,6 +174,7 @@ for (const [opts, lang, tag] of [
   assert.equal(picked.BTI18N.lang, lang, JSON.stringify(opts));
   assert.equal(picked.BTI18N.tag, tag, JSON.stringify(opts));
   assert.equal(picked.document.documentElement.lang, lang);
+  assert.equal(picked.document.documentElement.dir, lang === "ar" ? "rtl" : "ltr", `dir for ${lang}`);
 }
 const spanish = loadLoader({ language: "es-MX" });
 assert.equal(spanish.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
@@ -206,6 +210,13 @@ assert.equal(korean.BTI18N.stateLabel("queued"), "대기 중");
 assert.equal(korean.titleEl.attrs.title, "가격 및 누계");
 assert.equal(korean.BTI18N.t("roles.user"), "사용자");
 assert.equal(korean.BTI18N.t("roles.assistant"), "어시스턴트");
+const arabic = loadLoader({ language: "ar-SA" });
+assert.equal(arabic.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
+  "منذ S: P توكن برومبت (U منها من الكاش)، R قراءة، G توليد");
+assert.equal(arabic.BTI18N.stateLabel("queued"), "في الانتظار");
+assert.equal(arabic.titleEl.attrs.title, "الأسعار والإجماليات");
+assert.equal(arabic.BTI18N.t("roles.user"), "المستخدم");
+assert.equal(arabic.BTI18N.num(1234567), "1,234,567");   // Latin digits, so figures read the same as the English console
 
 console.log("Web i18n dictionaries and loader: passed");
 
@@ -261,6 +272,19 @@ for (const f of ["index.html"]) {
   ctx.BTI18N.setLang("en");
   console.error = real;
   assert.ok(reached);
+}
+
+// A right-to-left language switches <html dir> in place, and a left-to-right one switches it back.
+{
+  const ctx = loadLoader({ language: "en-US" });
+  assert.equal(ctx.document.documentElement.dir, "ltr");
+  ctx.BTI18N.setLang("ar");
+  assert.equal(ctx.document.documentElement.dir, "rtl");
+  assert.equal(ctx.document.documentElement.lang, "ar");
+  assert.equal(ctx.BTI18N.stateLabel("queued"), "في الانتظار");
+  ctx.BTI18N.setLang("ko");
+  assert.equal(ctx.document.documentElement.dir, "ltr");
+  assert.equal(ctx.reloads, 0);
 }
 
 // A module that draws from its own state redraws in the new language on the signal: the top bar, over the real loader.

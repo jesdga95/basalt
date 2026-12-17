@@ -46,6 +46,8 @@
     "                     host-to-device copy speed (the figures --community records), then exit; no model, no engine\n"
 #define BASALT_BENCH_HELP_ENGINE \
     "  --model FILE       a .basalt model file\n" \
+    "  --config FILE      read the model, GPUs and engine flags from a single-model serve config (needs Python).\n" \
+    "                     Command-line flags win. Cannot be used with --model, --community or --hardware\n" \
     "  --gpu A,B,..|all   the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n" \
     "                     --gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\n" \
     "                     other --flag is an engine flag, passed on as given (same names as `basalt`; the engine\n" \

@@ -216,6 +216,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
     case Flag::conversation_cache_min_tokens: o.conversation_cache_min_tokens = (int) v.number; break;
+    case Flag::conversation_idle_seconds: o.conversation_idle_seconds = (int) v.number; break;
     case Flag::conversation_cache_disk_min_tokens: o.conversation_cache_disk_min_tokens = (int) v.number; break;
     case Flag::ram_reserve_mib: o.ram_reserve_mib = v.number; break;
     case Flag::checkpoint_pool_mib: o.checkpoint_pool_mib = v.number; break;
@@ -233,7 +234,33 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         o.stop_eos = true;
         break;
     }
-    case Flag::peer_reserve_mib: o.peer_reserve_mib = (int) v.number; break;
+    case Flag::peer_reserve_mib: {
+        // one value for every peer, or a comma-separated list with one per peer in --gpu order
+        const std::string raw = args.next(row.name);
+        std::vector<int> vals;
+        bool ok = !raw.empty();
+        for (size_t pos = 0; ok;) {
+            const size_t comma = raw.find(',', pos);
+            const size_t end = comma == std::string::npos ? raw.size() : comma;
+            int64_t number = 0;
+            const auto r = std::from_chars(raw.data() + pos, raw.data() + end, number);
+            if (end == pos || r.ec != std::errc{} || r.ptr != raw.data() + end || number < 0 || number > INT32_MAX) {
+                ok = false;
+                break;
+            }
+            vals.push_back((int) number);
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        if (!ok) {
+            basalt::log::error("basalt", "--peer-reserve-mib needs a nonnegative integer or comma-separated list (like 450,2600)");
+            return 2;
+        }
+        o.peer_reserve_mib = vals[0];
+        o.peer_reserves_mib.clear();
+        if (vals.size() > 1) o.peer_reserves_mib = std::move(vals);
+        break;
+    }
     case Flag::expert_profile: o.expert_profile = text; break;
     case Flag::resident_budget_gib: {
         const char* raw = args.next(row.name);
