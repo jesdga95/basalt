@@ -1,4 +1,5 @@
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/vmm.hpp"
 #include "common.hpp"
 
 #include <cstring>
@@ -31,10 +32,68 @@ int MtpDrafter::kv_layout(KvArr* out) const {
     return 2;
 }
 
+MtpDrafter::StoreLayout MtpDrafter::store_layout(const ModelGeometry& g, int64_t max_cells, int64_t cells, int max_t, int64_t window) {
+    const basalt::kernels::QsaShapes s = shapes_of(g);
+    const uint64_t rows = (uint64_t) s.n_head_kv * (uint64_t) s.page_size, hd = (uint64_t) s.head_dim;
+    // the drafter's state format (load: K8V4 and K8V5 draft as INT8), the arrays kv_layout lays side by side in a page
+    const bool q4 = qsa_kv_fp4(), int8 = qsa_kv_int8() || qsa_kv_hybrid() || qsa_kv_k8v5();
+    StoreLayout l;
+    if (q4) l.page_bytes = 2 * rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    else if (int8) l.page_bytes = 2 * rows * hd + 2 * rows * (hd / basalt::kernels::KV_Q8_GROUP) * 2;
+    else l.page_bytes = 2 * rows * hd * 2;
+    const int64_t n_pages = (max_cells + s.page_size - 1) / s.page_size;   // the state's pages (kv_plan)
+    const bool windowed = window > 0 && window < max_cells;
+    const int64_t ring = windowed ? (window + kStoreRollback + 4 * (int64_t) max_t + 64 + s.page_size - 1) / s.page_size + 1 : n_pages;
+    const int64_t pages = cells < 0 ? n_pages : std::min<int64_t>(n_pages, (cells + s.page_size - 1) / s.page_size);
+    l.pages = std::min(pages, ring);
+    l.page_cells = s.page_size;
+    l.ahead = 4 * (int64_t) max_t + 64 + 2 * s.page_size;
+    return l;
+}
+
+bool MtpDrafter::view_stores_possible(int64_t max_cells, int64_t window, int stores) {
+    return stores >= 2 && (window <= 0 || window >= max_cells) && (qsa_kv_int8() || qsa_kv_hybrid() || qsa_kv_k8v5()) &&
+           !qsa_kv_fp4() && basalt::core::vmm::supported() && basalt::core::vmm::granularity() > 0;
+}
+
+uint64_t MtpDrafter::store_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, int max_t, int64_t window, uint64_t gran,
+                                       int64_t positions, bool view) {
+    const StoreLayout l = store_layout(g, max_cells, cells, max_t, window);
+    if (view) {
+        const auto s = shapes_of(g);
+        const uint64_t code = (uint64_t) s.n_head_kv * s.page_size * s.head_dim;
+        const uint64_t scale = code / basalt::kernels::KV_Q8_GROUP * 2;
+        return 2 * (KvArena::array_bytes(code, 0, l.pages, l.page_cells, l.ahead, gran, positions) +
+                    KvArena::array_bytes(scale, 0, l.pages, l.page_cells, l.ahead, gran, positions));
+    }
+    return l.page_bytes ? KvArena::array_bytes(l.page_bytes, 0, l.pages, l.page_cells, l.ahead, gran, positions) : 0;
+}
+
+uint64_t MtpDrafter::stores_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, int stores, int max_t, int64_t window) {
+    if (stores <= 0) return 0;
+    const uint64_t gran = KvArena::map_granularity();
+    const int64_t every = int64_t{1} << 40;   // past any ring: load maps a store's every page (map(max_cells()))
+    return (uint64_t) stores * store_floor_bytes(g, max_cells, cells, max_t, window, gran, every,
+                                                view_stores_possible(max_cells, window, stores)) +
+           store_floor_bytes(g, max_cells, -1, max_t, window, gran, every);
+}
+
+uint64_t MtpDrafter::store_floor_bytes(int id, uint64_t gran, int64_t positions) const {
+    if (store_arena(id) == nullptr) return 0;
+    const int64_t cells = id < n_stores_ && (size_t) id < store_cells_.size() ? store_cells_[(size_t) id] : -1;
+    return store_floor_bytes(*g_, st_.n_pages * shapes_of(*g_).page_size, cells, max_t_, window_, gran, positions, in_place(id));
+}
+
+uint64_t MtpDrafter::working_floor_bytes(uint64_t gran, int64_t positions) const {
+    if (st_.kv_arena == nullptr) return 0;
+    return qsa_kv_floor_bytes(*g_, st_.n_pages * shapes_of(*g_).page_size, 1, false, gran, positions, true, -1);
+}
+
 int64_t MtpDrafter::store_mapped(int id) const {
     const KvArena* a = store_arena_[(size_t) id];
-    if (in_place(id))   // the codes back with the sequence, the scales whole
+    if (in_place(id))   // codes and scales back with the sequence
         return (int64_t) std::min<uint64_t>({a->mapped_bytes(0) / view_pb_[0], a->mapped_bytes(1) / view_pb_[1],
+                                             a->mapped_bytes(2) / view_pb_[2], a->mapped_bytes(3) / view_pb_[3],
                                              (uint64_t) store_ring_[(size_t) id]});
     return store_ps_ ? (int64_t) std::min<uint64_t>(a->mapped_bytes() / store_ps_, (uint64_t) store_ring_[(size_t) id]) : 0;
 }
@@ -60,7 +119,7 @@ void MtpDrafter::restored_main(int64_t cells, int64_t held) {
 
 void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int64_t a, int64_t b, const KvArr* lay,
                             int na) {
-    // the working state holds every page in place, or with KV streaming its ring (`block % n_slots`), which reaches as
+    // the working state holds every page in place, or its ring (`block % n_slots`), which reaches as
     // far back as any store (load)
     const int64_t work_ring = st_.kv_mode == 2 ? st_.n_slots : 0;
     // a side's page p of array i: the working state's pages are contiguous per array, a store's one range, page-major
@@ -222,7 +281,7 @@ bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::str
                 const size_t off = (size_t) ((uint64_t) p * lay[i].page_bytes);
                 const uint64_t pb = lay[i].page_bytes;
                 if (!dst[i]->visit(off, (size_t) ((uint64_t) n * pb), [&](uint8_t* q, size_t m, size_t at) {
-                        // bytes [at - off, at - off + m) of the run's pages, which sit `store_ps_` apart in the store
+                        // bytes [at - off, at - off + m) of the run's pages
                         for (size_t done = 0; done < m;) {
                             const size_t rel = at - off + done, pg = rel / pb, in = rel % pb, w = std::min<size_t>(pb - in, m - done);
                             if (basalt::core::device_copy(q + done, store_at((int) id, i, p % ring + (int64_t) pg) + in, w,
@@ -242,6 +301,7 @@ bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::str
 }
 
 bool MtpDrafter::store_source(int id, int64_t cells, ConversationKvSource& out, std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (n_stores_ == 0) return conversation_kv_source(out, st_, *g_, cells, false, err);
     if (id < 0 || id > n_stores_) { err = "mtp: no such K/V store"; return false; }
     const int prev = cur_;
@@ -275,7 +335,7 @@ bool MtpDrafter::store_source(int id, int64_t cells, ConversationKvSource& out, 
                 std::memset(d, 0, (size_t) k);
                 return k == n || read(o + k, d + k, n - k);
             };
-        part = conversation_bytes_over_ring(std::move(part), store_at((int) id, i, 0), lay[i].page_bytes, store_ps_, ring, below, n1);
+        part = conversation_bytes_over_ring(std::move(part), store_at(id, i, 0), lay[i].page_bytes, store_pitch(id, i), ring, below, n1);
         part.read = [read = std::move(part.read), device = device_](uint64_t o, uint8_t* d, uint64_t n) {
             const OnDevice on_device(device);
             return read(o, d, n);
@@ -296,10 +356,10 @@ bool MtpDrafter::ring_to_host(std::string& err) {
     return true;
 }
 
-QsaState& MtpDrafter::kv_state_rw() {
-    std::string e;
-    if (!use_main(e)) basalt::log::error("basalt mtp", "%s", e.c_str());
-    return st_;
+bool MtpDrafter::kv_state_for_store(int id, QsaState*& out, std::string& err) {
+    if (!use_store(id, err)) return false;
+    out = &st_;
+    return true;
 }
 
 

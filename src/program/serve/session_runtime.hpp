@@ -73,12 +73,12 @@ public:
     basalt::model::Result preempt_for(int b, int64_t positions, basalt::model::Result refused);
     void sched_note();
     int sched_running_ = -1, sched_swapped_ = -1;
-    int64_t preempted_total_ = 0;
+    int64_t preempted_total_ = 0, sched_preemptions_ = 0;   // preemptions since the start; as the last INFO line said
+    std::string sched_which_;                                // the preempted slots the last INFO line named
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
-    void between_requests(const std::string&) override {}
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;
@@ -91,6 +91,7 @@ public:
     bool park_idle_slot(int b);
     void park_idle_for(int exclude_session, int64_t kv_need);
     bool park_idle_engine(std::string&) override;
+    double next_park_due() const override;
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
     void kv_ceiling_note() override;
@@ -107,6 +108,7 @@ public:
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+    bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                             const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
     bool writes_beside(const basalt::core::ConversationSource& src) const;
@@ -147,6 +149,7 @@ public:
     bool pool_park(int b, bool yield, bool* failed = nullptr);
     basalt::model::Result pool_back(int b, int64_t positions, bool solo);
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
+    bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
     bool batch_running() const;

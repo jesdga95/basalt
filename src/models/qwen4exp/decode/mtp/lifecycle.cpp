@@ -37,8 +37,7 @@ MtpDrafter::~MtpDrafter() {
     if (pass_arena_) cudaFree(pass_arena_);
     for (KvArena* a : store_arena_) delete a;   // the stores in place before the ranges they borrow
     delete view_work_;
-    delete view_scales_;
-    delete view_codes_;
+    delete view_ranges_;
     if (view_tabs_) cudaFree(view_tabs_);
     if (view_live_) cudaFree(view_live_);
     if (rstage_) cudaFree(rstage_);

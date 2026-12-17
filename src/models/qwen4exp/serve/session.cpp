@@ -25,6 +25,19 @@ void sort_small(int* v, int n, Less less) {
 }
 }  // namespace
 
+Session::Session(Engine& e, int b) : e_(e), b_(b) {
+    draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
+        return cudaMalloc(&bias_buffer_, bytes) == cudaSuccess ? bias_buffer_ : nullptr;
+    });
+}
+
+Session::~Session() {
+    if (bias_buffer_ != nullptr) {
+        const basalt::core::OnDevice head(e_.hist_dev);
+        cudaFree(bias_buffer_);
+    }
+}
+
 void Session::reset() {
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
     acc_ = 0.6;
@@ -112,7 +125,7 @@ void Session::batch_take(const basalt::model::BatchView& v, int i) {
 // (the two last terms) starts from a command, which drains the pipeline first. On a split, a prompt read is one part on
 // the serving thread.
 bool Session::batch_stage0_capable() const {
-    if (!e_.pipe_batch_on || e_.n_stages != 2 || !e_.mtp_on || e_.df_on || e_.dm_on || e_.turns) return false;
+    if (!e_.pipe_batch_on || e_.n_stages != 2 || (!e_.mtp_on && !e_.df_on) || e_.dm_on || e_.turns) return false;
     if (e_.o.diag_batch_check) return e_.ver.zero_doorbell() && e_.stage_ver(1).zero_doorbell();   // the batch check's staged passes
     // (the held flag first: while a prompt chunk reads beside the rounds, its thread writes reading_claims)
     return e_.pipe_batch_on && e_.pipe_ok_ && e_.pipe_since_upkeep_ < Engine::kPipeUpkeepJobs && !e_.o.reproducible &&
@@ -180,7 +193,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_ || r.pos == 0) clear_drawn();
-    if (solo_win_) return e_.solo_window(b_, r);
+    if (solo_win_) return e_.solo_window(*this, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
@@ -226,7 +239,10 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             const Session& s = *static_cast<Session*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
+        const basalt::core::OnDevice on_df(0);
+        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err,
+                                      rt.multi_gpu ? rt.df_tap_dev[rt.pipe_batch_on ? (kc & 1) : 0] : nullptr))
+            return {Status::Error, err};
     }
     if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
@@ -353,10 +369,14 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
                     dr_cfg[ci].pos0 = ps[ci];
                     s.drawn_pos_ = ps[ci];
                     s.drawn_anchor_ = an[ci];
+                    s.drawn_bank_ = rt.pipe_batch_on ? (dc & 1) : 0;
                     any_draw = true;
                 }
             }
-            if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr)) return {Status::Error, err};
+            const basalt::core::OnDevice on_df(0);
+            if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr,
+                                        rt.pipe_batch_on ? (dc & 1) : 0))
+                return {Status::Error, err};
             const uint64_t gen = rt.dflash2.launch_gen();
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
             // host's per-slot work between the windows runs while the drafter does
@@ -478,9 +498,10 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
         const uint64_t gen = std::exchange(take_gen_, 0);
         const bool pending = std::exchange(drawn_pending_, false);
         std::string err;
+        const basalt::core::OnDevice on_df(0);
         if (gen == e_.df_settle_failed_gen_ ||
             !e_.dflash2.take_batch(gen, idx, e_.chain(chain_).v0->stream(), dr_, dp_, basalt::kernels::kVerifyMaxT, n_dr_, err) ||
-            !e_.commit_settle(err)) {
+            !e_.commit_settle(chain_, err)) {
             clear_drawn();
             n = n_dr_ = 0;
             if (err.empty()) err = "qwen4exp: the draft batch's commit failed";
@@ -503,9 +524,11 @@ int Session::own_window(const float* chance, int n) const {
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
-    // DMTP has already paid for both T1 and the parallel block. Keep more of
-    // that block when the extra verification rows cost less than another round.
-    const float threshold = e_.dm_on ? 0.65f * cum.th() : cum.th();
+    // DMTP has already paid for both T1 and the parallel block. Keep more of that block when the extra verification
+    // rows cost less than another round. The 0.7 on every block drafter is the factor a sweep of 0.5-1.4 on a RTX 5090
+    // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
+    constexpr float kBlockKeep = 0.7f;
+    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * cum.th();
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
@@ -539,10 +562,14 @@ Result Session::resample_row(int row, const uint32_t* allow_mask, const float* b
 
 
 Result Session::set_logit_bias(const float* bias) {
-    if (e_.turns) return e_.slot_bias(b_, bias);   // each slot's own bias, set before its window
-    if (solo_now()) return e_.solo_bias(bias);
-    // the verifier's bias is one for every row of a window, so a slot cannot take its own beside the others
-    if (bias != nullptr) return {Status::NotImplemented, "this model takes no logit_bias"};
+    if (bias == nullptr && !draws_.bias_on()) return {};
+    const basalt::core::OnDevice head(e_.hist_dev);
+    const cudaStream_t stream = e_.stage_ver(e_.n_stages - 1).stream();
+    std::string err;
+    if (!draws_.set_bias(bias, stream, err)) return {Status::Error, err};
+    // A pipelined slot can draw on either chain's head stream after admission.
+    if (bias != nullptr && e_.pipe_batch_on && cudaStreamSynchronize(stream) != cudaSuccess)
+        return {Status::Error, "qwen4exp: the logit bias upload failed"};
     return {};
 }
 
@@ -697,11 +724,16 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 // While other slots decode, a prompt reads in chunks on the serving thread and their windows run between the chunks (as
 // deepseek41's past its grid), each chunk's loan going back before them (read_pause). The prompt path lends the expert
-// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. With a layer split,
-// a peer card or a K/V format whose windows run solo, a read stays one part, and so does one of two chunks or less
+// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. With a layer split
+// or a K/V format whose windows run solo, a read stays one part, and so does one of two chunks or less
 // (prefill_between_min_rows): its stall is about a split read's longest anyway (measured: 1.3 s against ~1.8 s for 16K).
+// With one non-exclusive peer card whose start left the prompt split off, chunks of kBetweenRowsPeer read on CUDA0 (as
+// every read there does) and the windows run between them. With the split on, a read stays one part across the cards:
+// chunks on CUDA0 alone would read the queued prompts of a burst about three times slower than the split does.
 int Session::prefill_window_rows() const {
-    return e_.o.batch > 1 && e_.stages.empty() && !e_.turns && !e_.peer.valid() ? kBetweenRows : 0;
+    if (e_.o.batch <= 1 || !e_.stages.empty() || e_.turns) return 0;
+    if (!e_.peer.valid()) return kBetweenRows;
+    return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
@@ -722,7 +754,13 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
         return {};
     }
     if (stopped == 2) return {Status::Refused, err};
-    if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
+    if (r.stop && r.stop()) {   // the engine ends a cancelled read
+        // cancels are ordinary traffic, so the level is info; the message stays because it may be the first
+        // witness of a device error
+        basalt::log::info("basalt serve", "a prompt read stopped (code %lld, pos %lld): %s", (long long) stopped,
+                          (long long) r.pos, err.empty() ? "no message" : err.c_str());
+        return {};
+    }
     return {Status::Error, err};
 }
 

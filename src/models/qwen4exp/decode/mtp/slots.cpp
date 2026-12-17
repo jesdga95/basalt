@@ -16,12 +16,12 @@ namespace {
 int pass_width(int max_t) { return std::min(max_t, 8); }
 }  // namespace
 
-bool MtpDrafter::pass_alloc(std::string& err) {
-    const ModelGeometry& g = *g_;
+uint64_t MtpDrafter::carve_pass_buffers(uint8_t* base, const ModelGeometry& g) {
     const uint64_t R = kPassRows, S = kPassSlots, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const int wide = (int) std::max<uint64_t>(N, NH * HD);
-    auto carve = [&](Bump& b) {
+    Bump b;
+    b.base = base;
         pb_.tok = b.take<int32_t>(R); pb_.step = b.take<int32_t>(R * 4); pb_.pos = b.take<int32_t>(R * NH);
         pb_.out = b.take<int32_t>(2 * S); pb_.prob = b.take<float>(2 * S);   // a tier's picks first apart, then in slot order
         pb_.Rin = b.take<float>(R * HC * N); pb_.R = b.take<float>(R * HC * N);
@@ -38,17 +38,15 @@ bool MtpDrafter::pass_alloc(std::string& err) {
         pb_.xqf = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), (int) S));
         pb_.carry = b.take<float>(S * HC * N);
         neg_ids_ = b.take<int32_t>((uint64_t) kDraftCtxRows);
-    };
-    Bump count;
-    carve(count);
-    Bump real;
-    bool ok = cudaMalloc(&pass_arena_, count.used) == cudaSuccess;
-    if (ok) {
-        real.base = (uint8_t*) pass_arena_;
-        carve(real);
-    }
-    ok = ok && cudaHostAlloc((void**) &h_pout_, (size_t) S * 8, cudaHostAllocDefault) == cudaSuccess &&
-         cudaMemset(pass_arena_, 0, count.used) == cudaSuccess &&
+    return b.used;
+}
+
+bool MtpDrafter::pass_alloc(std::string& err) {
+    const uint64_t bytes = carve_pass_buffers(nullptr, *g_);
+    bool ok = cudaMalloc(&pass_arena_, bytes) == cudaSuccess;
+    if (ok) carve_pass_buffers((uint8_t*) pass_arena_, *g_);
+    ok = ok && cudaHostAlloc((void**) &h_pout_, (size_t) kPassSlots * 8, cudaHostAllocDefault) == cudaSuccess &&
+         cudaMemset(pass_arena_, 0, bytes) == cudaSuccess &&
          cudaMemset(neg_ids_, 0xff, (size_t) kDraftCtxRows * 4) == cudaSuccess;
     if (!ok) {   // the slots draft one by one
         cudaGetLastError();
@@ -61,9 +59,9 @@ bool MtpDrafter::pass_alloc(std::string& err) {
         err = "mtp: the slot pass's buffers do not fit";
         return false;
     }
-    vram_ += count.used;
+    vram_ += bytes;
     basalt::log::info("basalt mtp", "slot drafts in one pass: up to %d slots and %d window rows, %llu bytes of buffers",
-                      kPassSlots, kPassRows, (unsigned long long) count.used);
+                      kPassSlots, kPassRows, (unsigned long long) bytes);
     return true;
 }
 
