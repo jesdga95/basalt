@@ -242,6 +242,22 @@ class EffortTiers(unittest.TestCase):
 
 
 class Budget(unittest.TestCase):
+    def test_model_thinking_defaults_and_explicit_overrides(self):
+        for dialect in (Qwen(), Qwen4(), DeepSeek41(), Ernie55(), Glm5Next(), Gemma4(), Hy4Flash(), Inkling2()):
+            expected = 4096 if isinstance(dialect, (Hy4Flash, Inkling2)) else 0
+            for launch in (None, 0, 8192):
+                with self.subTest(dialect=dialect.name, launch=launch):
+                    tok = ByteTokenizer()
+                    svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(TEMPLATE), dialect=dialect,
+                                  reasoning_budget_tokens=launch)
+                    value = expected if launch is None else launch
+                    self.assertEqual(svc.reasoning_budget({}), value or None)
+                    self.assertEqual(svc.answer_room, "auto")
+                    self.assertEqual(svc.reasoning_budget({"reasoning_budget_tokens": 12000}), 12000)
+                    self.assertIsNone(svc.reasoning_budget({"reasoning_budget_tokens": 0}))
+                    self.assertIsNone(svc.reasoning_budget({"reasoning_budget_tokens": -1}))
+                    self.assertEqual(svc.reasoning_budget({"thinking": {"budget_tokens": 6000}}), 6000)
+
     def kw(self, **req):
         return openai_to_messages({"messages": [{"role": "user", "content": "hi"}], **req})[2]
 

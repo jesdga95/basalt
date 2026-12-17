@@ -160,6 +160,9 @@ positions are masked.
 
 ## Chat, thinking and tools
 
+The default thinking budget is 4096 tokens. A launch or request budget overrides it, including `0` to remove the fixed
+limit. `answer-room` remains `auto`. See [thinking settings](../configuration/sampling.md#thinking) for overrides.
+
 - **Template:** the pack's own Jinja template. Its special tokens carry a suffix (`:opensource` in Tencent's release, another in
   AngelSlim's), which the server reads from the template, so the stop token, thinking tags, tool tags and image tokens follow the
   pack. Token text inside a message stays text.

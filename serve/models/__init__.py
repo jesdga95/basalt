@@ -18,6 +18,7 @@ def chat_protocol(kv: dict) -> str | None:
 
 
 class Dialect:
+    default_reasoning_budget_tokens = 0     # thinking limit when neither launch nor request supplies one
     name = ""
     uses_template_source = True             # template() reads the supplied Jinja source
     stop_texts: tuple[str, ...] = ()        # texts that end the model's turn

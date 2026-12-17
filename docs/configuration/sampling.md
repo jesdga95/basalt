@@ -76,6 +76,12 @@ them, and decode speed stays within a few percent.
 
 ## Thinking
 
+Hy4-flash and Inkling 2 Mini default to a 4096-token thinking budget; other models have no fixed thinking budget.
+`--reasoning-budget-tokens N` or a model entry's `reasoning-budget-tokens` overrides the model default, and a request's
+`reasoning_budget_tokens` overrides both. A launch value of `0` removes the fixed limit while keeping automatic answer
+reservation. An explicit request budget of `0` also opts out of answer reservation. For a workload that needs more
+thinking, increase the budget in steps of 2048 and check the answer against independent correctness tests.
+
 - **Budget:** `answer-room` keeps output tokens for the answer by limiting the thinking to the cap minus the reserve and minus the
   wrap-up sentence the server writes at the limit, so the answer keeps the whole reserve. A cap too small to hold the wrap-up past the
   reserve closes the thinking with the bare close instead. A smaller budget (the request's, else the entry's
