@@ -243,10 +243,15 @@ int run_conversation_cache_test() {
             return parked;
         };
         ConversationCache cache(0, 1);
-        cache.put_slot(recyclable(1), 1);
+        auto first = recyclable(1);
+        first.kv[0].v.resize(17, 1);   // a tail that cannot be recycled
+        const size_t first_bytes = first.bytes();
+        cache.put_slot(std::move(first), 1);
         cache.put_slot(recyclable(2), 1, segment);
         check(cache.segment_pool().bytes() == segment && cache.size() == 1,
               "ordinary replacement recycles the discarded image without occupying a cache slot");
+        check(cache.take_freed() == first_bytes - segment,
+              "the un-recycled tail and metadata count as freed, the full recycled segment does not");
         auto incoming = cache.take(0);
         check(incoming.kv[0].k.size() == segment, "take leaves incoming bytes intact until restore ends");
         cache.recycle_slot(std::move(incoming), segment);

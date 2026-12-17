@@ -48,6 +48,15 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(retained > 0 && with.take_freed() == 0, "retaining counts no free");
         with.drop_reuse_unless(&other);   // another owner arrives: the retained buffers die
         check(with.take_freed() == retained, "a shed retained set counts its bytes");
+        off.put_slot(image({1, 2, 3}), 1);
+        check(off.drop_untiered_park() && off.take_freed() == one, "untiered eviction counts its destroyed image");
+        off.put_slot(image({1, 2, 3}), 1);
+        off.clear();
+        check(off.take_freed() == one, "clear counts destroyed images");
+        off.set_spill(true);
+        off.put_slot(image({1, 2, 3}), 1);
+        off.clear();
+        check(off.take_freed() == 0 && off.take_spilled().size() == 1, "clear moving a park to disk frees nothing");
     }
     {   // one slot, no budget: a side request displaces the conversation, the next turn takes it back, the side one waits
         ConversationCache off(0, 4);

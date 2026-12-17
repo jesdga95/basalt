@@ -161,7 +161,7 @@ bool SessionRuntime::park_idle_slot(int b) {
                 // the park's evictions and sheds freed host memory the allocator holds; hand it to the OS once
                 // for the round, so an idle engine's RSS follows the parked set down without waiting for the
                 // RAM guard's shed to notice (#2568)
-                if (conversations->take_freed() != 0) basalt::platform::release_free_heap();
+                release_park_heap();
             }
         } catch (const std::bad_alloc&) {
             basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM: allocation failed", who.c_str());

@@ -503,10 +503,8 @@ public:
     /// the caller shed either kind.  Retained K/V is excluded (the RAM-shed contract).
     size_t evictable_bytes() const { return bytes_; }
     size_t evictions() const { return evictions_; }
-    /// Bytes of parked images the cache destroyed since the last call: what evictions, superseded drops and
-    /// retained-K/V sheds handed back to the allocator (not what they recycled into the segment pool or moved to
-    /// `take_spilled`, which the tier below still holds).  A serve caller that sees a non-zero figure has just
-    /// freed host memory it owns the release of, and calls `platform::release_free_heap()` once for the round.
+    /// Accounted bytes of destroyed parks and retained buffers since the last call, excluding recycled segments
+    /// and images moved to the disk tier. A nonzero figure tells the serve path to release its free heap.
     size_t take_freed() { const size_t f = freed_; freed_ = 0; return f; }
     ConversationSegmentPool& segment_pool() { return segment_pool_; }
     const ConversationSegmentPool& segment_pool() const { return segment_pool_; }
@@ -533,8 +531,10 @@ public:
     void recycle_slot(SavedConversation&& image, size_t limit, bool replace_pool = true) {
         if (!image.from_slot || !image.recycle_segments || enabled() || spill_) return;
         image.recycle_segments = false;
-        if (replace_pool) { freed_ += segment_pool_.bytes(); segment_pool_.clear(); }
-        if (limit < ConversationBuffer::segment_bytes || segment_pool_.bytes() >= limit) return;
+        if (replace_pool) { freed_ += segment_pool_.bytes(); segment_pool_.clear(false); }
+        const size_t before = segment_pool_.bytes();
+        if (limit < ConversationBuffer::segment_bytes || before >= limit) return;
+        const size_t image_before = image.bytes();
         for (auto& layer : image.kv) {
             segment_pool_.recycle(layer.k, limit);
             segment_pool_.recycle(layer.v, limit);
@@ -542,9 +542,10 @@ public:
             segment_pool_.recycle(layer.v_scale, limit);
             segment_pool_.recycle(layer.pooled, limit);
         }
+        const size_t removed = image_before - image.bytes();
+        freed_ += removed - std::min(removed, segment_pool_.bytes() - before);
     }
-    /// the entry at `index` was just taken for a request: it paid for its RAM, so the value policy weighs its
-    /// reuse. Out-of-range indices are ignored.
+    /// Record reuse for the value policy. Out-of-range indices are ignored.
     void note_hit(size_t index) {
         if (index >= entries_.size()) return;
         entries_[index].hits += 1;
@@ -574,10 +575,7 @@ public:
     /// The image parks either way, only slower to bring back; without this count the difference is invisible.
     size_t lock_skipped_bytes() const { return skipped_; }
 
-    // Retain only the restored K/V buffers, not duplicate running checkpoints.
-    // This optimization never evicts a parked conversation to make itself fit.
-    // `stage_kv`: with a layer split, the later stages' restored K/V (one per stage), retained with the first's.
-    // `owner`: the session the buffers were restored into; only that session's own state may be captured with them.
+    // Retain restored K/V (including later split stages) for this session without evicting parked conversations.
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, const void* owner = nullptr) {
         drop_reuse();
@@ -587,14 +585,14 @@ public:
         // Retained buffers are admitted into what remains after every park, including idle slots.
         if (enabled() && bytes_ <= budget_ && prefault_bytes() <= budget_ - bytes_ &&
             candidate.bytes() <= budget_ - bytes_ - prefault_bytes()) reuse_ = std::move(candidate);
+        else freed_ += candidate.bytes();
     }
     void limit_reuse(int64_t first_dirty) {
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
         for (auto& s : reuse_.stages) s.unchanged_tokens = std::min(s.unchanged_tokens, first_dirty);
         if (reuse_.unchanged_tokens <= 0) drop_reuse();
     }
-    // Buffers retained for another session (a batch slot's, or the one a slot's copy has since overwritten) hold
-    // another conversation's K/V: they are dropped, never handed to this session's capture.
+    // Buffers retained for another session are dropped, never passed to this session's capture.
     void drop_reuse_unless(const void* owner) {
         if (owner != reuse_owner_) drop_reuse();
     }
@@ -689,7 +687,8 @@ public:
     // Release the old one-slot park before allocating its replacement.
     bool drop_untiered_park(size_t recycle_limit = 0) {
         if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
-        recycle_slot(take(0), recycle_limit, /*replace_pool=*/false);
+        SavedConversation gone = take(0);
+        drop_image(gone, recycle_limit, /*replace_pool=*/false);
         ++evictions_;
         return true;
     }
@@ -724,9 +723,7 @@ public:
         return true;
     }
 
-    /// One park's page-lock: the image's K/V bytes it holds locked and the bytes its ranges asked for and did not get
-    /// (the cap's leftover or the OS's refusal).  A caller reports these instead of differencing `locked_bytes()`
-    /// across the park: the same park evicts an older locked image, which moves that total the other way.
+    /// One park's lock figures, independent of locked pages evicted from other images.
     struct LockFigures {
         size_t locked = 0, skipped = 0;
     };
@@ -841,8 +838,7 @@ public:
                 SavedConversation gone = std::move(entries_[i]);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
                 forget(gone);
-                recycle_slot(std::move(gone), recycle_limit);
-                freed_ += gone.bytes();   // the un-recycled remainder dies with `gone`
+                drop_image(gone, recycle_limit);
                 ++dropped;
                 continue;
             }
@@ -858,11 +854,11 @@ public:
     size_t clear() {
         const size_t freed = bytes();
         for (const auto& e : entries_) lock_image(e, false);   // a spilled one lives on in spilled_, unlocked
-        if (spill_)
-            for (auto& e : entries_) spilled_.push_back(std::move(e));
+        if (spill_) for (auto& e : entries_) spilled_.push_back(std::move(e));
+        else freed_ += bytes_;
         entries_.clear();
         freed_ += segment_pool_.bytes();
-        segment_pool_.clear();
+        segment_pool_.clear(false);
         bytes_ = 0;
         slot_bytes_ = 0;
         slot_count_ = 0;
@@ -885,9 +881,7 @@ public:
     }
 
 private:
-    /// Everything the cache counts against the global budget: every parked conversation, idle slots' included (a
-    /// slot's park is RAM the cache holds, so it is bounded by the budget like the rest), and the retained K/V
-    /// buffers admitted into what is left of it.
+    /// All budgeted and idle-slot parks, plus retained K/V admitted into the remaining space.
     size_t accounted_bytes() const { return bytes_ + reuse_.bytes(); }
     std::shared_ptr<std::atomic<size_t>> prefault_reserved_;
     /// Every K/V range of an image, segment by segment: the buffers a restore copies back into the device.
@@ -941,21 +935,20 @@ private:
         });
         return img;
     }
-    // a retained set that died rather than being handed out: its buffers reach the allocator at this statement
+    // A retained set destroyed instead of handed back to a session.
     void drop_reuse() { freed_ += reuse_.bytes(); reuse_ = {}; }
-    // the bookkeeping of an entry that has left `entries_`: its lock goes with it, whether the image goes back to a
-    // session (take), to the tier below (a spill) or to the allocator (an eviction)
+    void drop_image(SavedConversation& gone, size_t recycle_limit, bool replace_pool = true) {
+        recycle_slot(std::move(gone), recycle_limit, replace_pool);
+        freed_ += gone.bytes();
+    }
+    // Remove an entry's accounting and unlock its ranges on any kind of departure.
     void forget(const SavedConversation& e) {
         lock_image(e, false);
         const size_t n = e.bytes();
         bytes_ -= n;
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
     }
-    // the entry that leaves first: under Lru the oldest of one kind (an idle slot's or a budgeted one); under the
-    // value policy the lowest score instead -- expected prefill tokens saved per MiB of RAM kept, (1 + hits) over
-    // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
-    // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
-    // that kind.
+    // Evict the oldest (LRU) or lowest-value entry of the requested kind; false if none exists.
     bool evict_oldest(bool from_slot, size_t recycle_limit = 0) {
         size_t pick = entries_.size();
         double best = 0;
@@ -977,9 +970,7 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
         forget(gone);
         if (spill_) spilled_.push_back(std::move(gone));
-        else recycle_slot(std::move(gone), recycle_limit);
-        // whatever the segment pool did not take back dies with `gone` at the scope's end
-        if (!spill_) freed_ += gone.bytes();
+        else drop_image(gone, recycle_limit);
         ++evictions_;
         return true;
     }

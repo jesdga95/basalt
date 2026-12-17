@@ -249,6 +249,7 @@ void Runtime::start_guard() {
         shed_park_pool();
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
+        (void) conversations->take_freed();   // the guard reclaims the heap below
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
             if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
@@ -282,6 +283,9 @@ void Runtime::clear_conversation_cache() {
         ram_bytes = conversations->clear();
         (void) conversations->take_spilled();   // what leaves is not written to the disk tier
         conversations->segment_pool().clear();
+        (void) conversations->take_freed();
+        (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+        basalt::platform::release_free_heap();
     }
     const basalt::core::ConversationStore::Cleared gone = disk.clear();
     basalt::log::info("basalt serve", "conversation cache cleared: %zu parked conversations (%zu MiB) and %zu on disk "
@@ -309,6 +313,7 @@ void Runtime::shed_if_low() {
     if (conversations) {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
+        (void) conversations->take_freed();   // the guard reclaims the heap below
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
             if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
@@ -327,6 +332,12 @@ void Runtime::shed_if_low() {
     const uint64_t after = basalt::platform::available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+}
+
+void Runtime::release_park_heap() {
+    if (!conversations || conversations->take_freed() == 0) return;
+    (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+    basalt::platform::release_free_heap();
 }
 
 bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
