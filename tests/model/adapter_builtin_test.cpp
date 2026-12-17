@@ -242,6 +242,36 @@ int main(int argc, char** argv) {
             check(!accepts("x]]><![CDATA[y"), "reject arbitrary adjacent text sections");
             check(!accepts("x]]]]><![CDATA[y"), "require the final character after reopening");
         }
+        check(gr::tool_form().trigger == "<function name=\"", "trigger requires the complete function opening");
+        const auto lazy = gr::grammar_from_request(
+            R"({"kind":"tools","tool_choice":"auto","tools":[{"name":"run","parameters":{"type":"object","properties":{}}}]})", err);
+        check(bool(lazy.grammar), "minicpm5 auto tool grammar");
+        if (lazy.grammar) {
+            gr::GrammarState state(lazy.grammar, lazy.triggers);
+            check(state.accept("<functionality> <function") && !state.active() &&
+                      state.accept(" name=\"") && state.active() && state.accept("run\"></function>") && state.accepting(),
+                  "activate only on the complete trigger across fragments");
+        }
+        const auto typed = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"run","parameters":{"type":"object","properties":{"code":{"type":"string"},)"
+            R"("data":{"type":"array","items":{"type":"string","maxLength":40}},"meta":{"type":"object"}}}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        check(bool(typed), "minicpm5 compiles plain and wrapped parameter alternatives");
+        if (typed) {
+            auto accepts = [&](const std::string& key, const std::string& payload) {
+                gr::GrammarState state(typed);
+                return state.accept(R"(<function name="run"><param name=")" + key + "\">" + payload +
+                                    "</param></function>") && state.accepting();
+            };
+            check(accepts("code", "v]>") && accepts("code", ""), "plain text and empty strings");
+            check(!accepts("code", "a<b") && !accepts("code", "x]]>"), "markup requires a section");
+            check(!accepts("meta", R"({"k":["</param>"]})") &&
+                      accepts("meta", R"(<![CDATA[{"k":["</param>"]}]]>)"), "nested JSON respects its enclosing delimiter");
+            check(accepts("data", R"(["\u003c/param>"])"), "escaped JSON delimiter");
+            check(!accepts("data", R"(["</param>"])") && !accepts("data", R"(["</function>"])"), "no raw JSON tags");
+            check(accepts("data", R"(<![CDATA[["</param></function>"]]]>)"), "wrapped JSON with literal tags");
+            check(!accepts("data", "[1]") && !accepts("data", "<![CDATA[[1]]]>"), "both branches enforce item type");
+        }
         gr::set_tool_form(saved);
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {

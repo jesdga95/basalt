@@ -87,6 +87,7 @@ std::string sanitize(const std::string& in);
 std::string build_repetition(const std::string& item_rule, int min_items, int max_items,
                              const std::string& separator_rule = "");
 void build_min_max_int(bool has_min, int64_t min_value, bool has_max, int64_t max_value, std::stringstream& out, int decimals_left = 16);
+std::string json_char_rule(const std::string& excluded);
 const std::unordered_map<std::string, BuiltinRule>& primitive_rules();
 const std::unordered_map<std::string, BuiltinRule>& string_format_rules();
 bool is_reserved_name(const std::string& name);
@@ -134,7 +135,8 @@ struct SchemaConverter::Impl {
                                   const SchemaNode* additional_properties, bool in_order = false,
                                   bool any_order = false);
 
-    static std::string generate_constant_rule(const JsonValue& value) { return gbnf_format_literal(value.dump()); }
+    std::string escape_json(std::string json) const;
+    std::string generate_constant_rule(const JsonValue& value) const { return gbnf_format_literal(escape_json(value.dump())); }
     std::string visit_primitive(const std::string& rule_name, const std::string& type);
     std::string visit_all_of(const SchemaNode& schema, const std::string& name, const std::string& rule_name);
     std::string visit(const SchemaNode& schema, const std::string& name);

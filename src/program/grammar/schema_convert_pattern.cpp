@@ -248,7 +248,7 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
     std::vector<std::string> encoded;
     encoded.reserve(strings.size());
     for (const auto& s : strings) {
-        std::string q = JsonValue::quote(s);
+        std::string q = escape_json(JsonValue::quote(s));
         encoded.push_back(q.substr(1, q.size() - 2));
     }
     Trie trie(encoded);
@@ -276,6 +276,7 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
     std::function<void(size_t, bool, int)> walk = [&](size_t idx, bool after_bs, int hex_rem) {
         const auto& node = trie.nodes[idx];
         std::string rejects;
+        if (excl_tag_pts.size() == 1) rejects = class_hex_escape(excl_tag_pts.front());
         bool has_backslash_child = false;
         bool first = true;
         for (const auto& kv : node.children) {

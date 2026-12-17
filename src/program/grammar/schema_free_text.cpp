@@ -86,6 +86,11 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
         c.add_rule("free-text-" + std::to_string(i), join_alts(alts, " | "));
         if (reserve_object) add_leading_rule(c, lead, "free-text-", alpha, excluded, i, true);
     }
+    if (!tool_form().text_reopen.empty()) {
+        // Plain XML text cannot contain markup or the section terminator.
+        return c.add_rule("parameter-text", R"gbnf(([^<&\n\x5d] | "]" [^<&\n\x5d] | "]]" "]"* [^<&\n\x5d>])* "]"* | )gbnf" +
+                          gbnf_format_literal(tool_form().text_reopen) + " free-text-0 " + gbnf_format_literal(tag));
+    }
     return reserve_object ? "free-text-lead-0" : "free-text-0";
 }
 

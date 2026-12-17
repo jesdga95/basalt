@@ -202,6 +202,7 @@ bool only_objects(const JsonValue* ps, const JsonValue* root, int depth = 0) {
 std::string text_literal(std::string value) {
     const auto& form = tool_form();
     if (!form.text_reopen.empty() && !form.text_end.empty()) {
+        const bool plain = value.find_first_of("<&\n") == std::string::npos && value.find(form.text_end) == std::string::npos;
         const std::string boundary = form.text_end + form.text_reopen;
         size_t pos = 0;
         while ((pos = value.find(form.text_end, pos)) != std::string::npos) {
@@ -209,6 +210,8 @@ std::string text_literal(std::string value) {
             value.insert(pos, boundary);
             pos += boundary.size() + 1;
         }
+        const auto wrapped = literal(form.text_reopen + value + form.text_end);
+        return plain ? "(" + literal(value) + " | " + wrapped + ")" : wrapped;
     }
     return literal(value);
 }
@@ -508,7 +511,17 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         return "";
     }
     SchemaConverter c;
-    if (!form.json_args) c.set_excluded_string_tag(form.text_end);
+    const bool sections = !form.text_reopen.empty();
+    if (!form.json_args && !sections) c.set_excluded_string_tag(form.text_end);
+    auto json_value = [&](const std::string& name, const SchemaNode& schema) {
+        if (!sections) return c.add_schema(name, schema);
+        // Escape the first delimiter character in JSON strings. Each branch keeps the same schema.
+        c.set_excluded_string_tag(form.param_close.substr(0, 1));
+        const auto plain = c.add_schema(name, schema);
+        c.set_excluded_string_tag(form.text_end.substr(0, 1));
+        const auto wrapped = c.add_schema(name + "-wrapped", schema);
+        return "(" + plain + " | " + literal(form.text_reopen) + " " + wrapped + " " + literal(form.text_end) + ")";
+    };
     std::string text_rule, text_rule_strict, object_text_rule, object_text_rule_strict;
     std::vector<std::string> fns;
     for (size_t ti = 0; ti < tools.items.size(); ++ti) {
@@ -563,7 +576,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + mid) + " " + args + " " + literal(form.fn_close)));
             continue;
         }
-        const bool split_mids = form.param_mid_text != form.param_mid_value;
+        const bool split_mids = sections || form.param_mid_text != form.param_mid_value;
         const std::string& tclose = form.param_close_text.empty() ? form.param_close : form.param_close_text;
         std::vector<std::string> req_items, opt_items, req_items_strict;
         struct ParamItem { std::string name, rule; bool req; };
@@ -639,7 +652,10 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     }
                 }
                 if ((raw || mixed_split) && value.empty()) {
-                    if (mixed_split && !split_mids) {
+                    if (mixed_split && sections) {
+                        err = "tools: " + nm->s + "." + m.first + ": ambiguous text and JSON parameter";
+                        return "";
+                    } else if (mixed_split && !split_mids) {
                         if (object_text_rule.empty()) object_text_rule = free_text_rule(c, form.text_end, form.param_close,
                                                                                        form.param_open, form.fn_close, false, true);
                     } else if (text_rule.empty()) {
@@ -651,7 +667,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     try {
                         SchemaDocument d = build_schema_document(*json_schema, params);
                         mark_any_order(d);
-                        value = c.add_schema(fn_id + "-" + m.first + (mixed_split ? "-json" : ""), *d.root);
+                        value = json_value(fn_id + "-" + m.first + (mixed_split ? "-json" : ""), *d.root);
                     } catch (const std::exception& e) {
                         err = "tools: " + nm->s + "." + m.first + ": " + e.what();
                         return "";
@@ -711,6 +727,10 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 if (has_text && !has_rest) {
                     extra_raw = true;
                 } else if (has_text && has_rest) {
+                    if (sections) {
+                        err = "tools: " + nm->s + ": ambiguous text and JSON additionalProperties";
+                        return "";
+                    }
                     extra_split = true;
                     extra_schema = &extra_rest;
                 } else if (!has_rest) {
@@ -721,7 +741,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 try {
                     SchemaDocument d = build_schema_document(*extra_schema, params);
                     mark_any_order(d);
-                    extra_value = c.add_schema(fn_id + "-extra", *d.root);
+                    extra_value = json_value(fn_id + "-extra", *d.root);
                 } catch (const std::exception& e) {
                     err = "tools: " + nm->s + ".additionalProperties: " + e.what();
                     return "";
