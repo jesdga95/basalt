@@ -23,6 +23,11 @@ block-scaled MXFP8 tensor cores, at level quality ([precision](../precision/inkl
 Build it from the release directory: `tools/convert/convert.py --checkpoint DIR` reads both safetensors files, the quant config,
 the tokenizer and the template, and writes the MX8 form.
 
+The released pack supplies a sampling temperature of `1.0`. Without an override, `top_p=1.0` and `top_k=0` leave both tail
+filters off. If a sampled reply loses coherence after adding a repetition penalty, repeat the same request and seed with
+`repetition_penalty=1.0`. To keep the penalty, try either `top_p=0.95` or `top_k=40`.
+See [sampling defaults](../configuration/sampling.md#the-model-files-defaults).
+
 ## Architecture
 
 The `inkling2` architecture (code in `src/models/inkling2`): 24 physical layers, 2,304 wide, no rotary positions anywhere in
