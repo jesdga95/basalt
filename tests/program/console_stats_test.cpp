@@ -103,6 +103,23 @@ void clusters() {
     t.take(n);
     CHECK(n[17] == 0 && n[10239] == 0);   // counts start again
 
+    // Dense lead layer: the first routed pair starts the map, with its own home and count.
+    t.open(28, 160);
+    t.note(1, 0);
+    t.note(27, 159);
+    std::vector<uint8_t> pairs;
+    auto sample = [&] {
+        t.take_routed(pairs, n, [](int l) { return l > 0; }, [](int l, int e) {
+            return l == 1 && e == 0 ? ExpertHome::Ram : ExpertHome::Vram;
+        });
+    };
+    sample();
+    CHECK(pairs.size() == 4320 && n.size() == pairs.size());
+    basalt::core::expert_map_build(pairs, n, h, r);
+    CHECK(h.front() == (uint8_t) ExpertHome::Ram && r.front() == 1 && r.back() == 1);
+    sample();
+    CHECK(n.front() == 0 && n.back() == 0);
+
     // a cell's home: the slowest tier serving over a quarter of its lookups
     const uint8_t V = (uint8_t) ExpertHome::Vram, P = (uint8_t) ExpertHome::Peer, M = (uint8_t) ExpertHome::Ram,
                   F = (uint8_t) ExpertHome::File;
