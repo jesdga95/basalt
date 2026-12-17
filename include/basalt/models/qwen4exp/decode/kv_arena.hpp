@@ -68,6 +68,8 @@ public:
     /// first `cells` cells and `margin_cells` past them: whole pages and whole granules of `gran` bytes, at most the array.
     static uint64_t array_bytes(uint64_t page_bytes, uint64_t tail_bytes, int64_t pages, int64_t page_cells, int64_t margin_cells,
                                 uint64_t gran, int64_t cells);
+    /// The granule an arena on the current device maps in: the VMM granularity, or 2 MiB where an arena is allocated whole.
+    static uint64_t map_granularity();
     /// VRAM backing the arrays now, and what backing the first `cells` cells takes.
     uint64_t mapped_bytes() const;
     uint64_t bytes_for(int64_t cells) const;

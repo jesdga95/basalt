@@ -105,8 +105,8 @@ uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budge
 /// The share of total RAM a page-locked arena's roof allows (pinned_arena_roof).
 inline constexpr uint64_t kPinnedArenaRoofPercent = 45;
 
-/// The most one page-locked arena may take: the RAM room the machine offers, capped at kPinnedArenaRoofPercent of its
-/// total RAM (0 total: no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count
+/// The most one page-locked arena may take under the Windows driver model (Windows, and WSL2 through it):
+/// the RAM room the machine offers, capped at kPinnedArenaRoofPercent of its total RAM (0 total: no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count
 /// against it.
 uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram);
 

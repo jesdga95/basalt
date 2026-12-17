@@ -136,7 +136,7 @@ SplitCut plan_split(const GpuCards& c, const std::vector<CardRoom>& rooms, const
 
 /// gpu-mode peer with experts dealt as the start deals them: model::deal_peers of `s` over the peers' rooms, each a card's
 /// free memory less `keep` (per card: what it holds before its experts); one CardMemory a peer ("peer"), `keep` as its
-/// runtime and the spec's reserve as its reserve, its experts at start and at the whole context. A peer that would hold
+/// runtime and the spec's reserve for that peer as its reserve, its experts at start and at the whole context. A peer that would hold
 /// nothing sets p.why to the start's refusal. Returns the deal.
 PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, const PeerSpec& s, const std::vector<uint64_t>& keep,
                          MemoryPlan& p);
@@ -168,11 +168,12 @@ struct TierFit {
 TierFit plan_tier(const TierAsk& a);
 
 /// gpu-mode peer of an expert tier: the cards (the main one first), each second card's room less `keep` (what it holds before
-/// its slots) and the reserve it leaves free beside them.
+/// its slots) and the reserve it leaves free beside them (`reserves`: one a peer in --gpu order, past its end `reserve`).
 struct TierPeers {
     const GpuCards* cards = nullptr;
     std::vector<CardRoom> rooms;
     uint64_t keep = 0, reserve = 0;
+    std::vector<uint64_t> reserves;
 };
 
 /// The main card of an expert-tier start once its weights, KV and workspace are counted in `c`: the tier's placement

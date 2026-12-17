@@ -34,7 +34,8 @@ public:
         int stage_bufs = 2;            ///< groups staged at once (1 to 3)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
     };
-    /// Device bytes on the second card, and pinned host bytes, `open` takes.
+    /// Device bytes on each card, and pinned host bytes, `open` takes.
+    static uint64_t main_bytes(const Dims& d);
     static uint64_t peer_bytes(const Dims& d);
     static uint64_t host_bytes(const Dims& d);
 
@@ -72,6 +73,9 @@ public:
         std::function<void(const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* stage, void* stream)> stage;
         /// The step between the MMQ products: gu [rows][2 n_ff] -> h [rows][n_ff].
         std::function<void(const float* gu, float* h, const Launch& l, void* stream)> act;
+        /// Optional fused step between the MMQ products: gu [rows][2 n_ff] -> hq (q8_1 for d_type).
+        /// When set, replaces `act` + `mmq::quantize`.
+        std::function<void(const float* gu, void* hq, const Launch& l, void* stream)> act_quant;
     };
     /// An expert (or a piece of one) the second card computes: its blob on the second card, or in pinned portable host
     /// memory; its row i reads row tok[i] of x (it may have none). `group`: it starts a new group, and so a new launch.

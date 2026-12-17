@@ -62,6 +62,14 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
 endif()
 
+# Qwen4 or Flash-Next: a request's bias follows its own rows in solo and shared windows.
+if(BASALT_SLOT_BIAS_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME slot_logit_bias_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/slot_logit_bias_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_SLOT_BIAS_MODEL} ${BASALT_SLOT_BIAS_ARGS})
+  set_tests_properties(slot_logit_bias_test PROPERTIES TIMEOUT 600)
+endif()
+
 # where batch invariance ends for a model with experts in RAM: a short request alone, then beside a conversation whose cache
 # grow evicts card copies (configure with -DBASALT_COPY_EVICTION_MODEL=/path/to/inkling2.basalt and optional
 # -DBASALT_COPY_EVICTION_ARGS=...)
@@ -547,6 +555,9 @@ endif()
 add_executable(quantize_act_parity tests/kernels/quantize_act_parity.cpp)
 target_include_directories(quantize_act_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(quantize_act_parity PRIVATE kernels ${_gpu_runtime_target})
+# its host transcription of ggml's Q8_K reference rounds through nearest_int as ggml does: no FMA contraction (see
+# ggml_quants in cpu_prefill_libs.cmake), which C++ applies by default whenever the flags carry FMA
+target_compile_options(quantize_act_parity PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
 basalt_gpu_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
 
 if(BASALT_MODEL_QWEN4EXP)
