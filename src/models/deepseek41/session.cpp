@@ -23,9 +23,14 @@ Session::~Session() {
         op_[(size_t) c].reset();
     }
     for (int c = 0; c < nc_; ++c) free_card(c);
+    if (head_q8_) {
+        core::OnDevice here(cs_[(size_t) head_].dev);
+        cudaFree(head_q8_);
+        head_q8_ = nullptr;
+    }
     for (float* h : erow_h_) cudaFreeHost(h);
     if (h_next_) cudaFreeHost(h_next_);
-    if (h_emb4_) cudaFreeHost(h_emb4_);
+    if (h_emb_) cudaFreeHost(h_emb_);
     if (h_drawn_) cudaFreeHost(h_drawn_);
 }
 
@@ -94,8 +99,7 @@ bool Session::init(std::string& err) {
         erow_h_.push_back(h);
     }
     if (cudaHostAlloc((void**) &h_next_, (size_t) W * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_emb4_, (size_t) kHcMult * (size_t) g_.n_embd * W * sizeof(float),
-                      cudaHostAllocPortable) != cudaSuccess) {
+        cudaHostAlloc((void**) &h_emb_, (size_t) g_.n_embd * W * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
         err = "out of pinned host memory for the session";
         return false;
     }
@@ -455,5 +459,19 @@ uint64_t DsModel::session_rows_bytes(int card, bool logits_only) const {
     const uint64_t logits = card == head_card() ? ((uint64_t) geo().n_vocab * kMaxWindow * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
     return logits + (logits_only || !tiers().draft ? 0 : dspark_feature_bytes(pack()));
 }
+
+size_t session_vhead_bytes(int n_embd) { return kernels::native_q8_1_bytes(n_embd, kMaxWindow); }
+
+void Session::attach_vhead() {
+    if (head_q8_ || !m_.vhead_proxy() || !m_.vhead_ws()) return;
+    core::OnDevice here(cs_[(size_t) head_].dev);
+    const size_t bytes = session_vhead_bytes((int) g_.n_embd);
+    if (cudaMalloc(&head_q8_, bytes) != cudaSuccess) {
+        head_q8_ = nullptr;
+        cudaGetLastError();
+    }
+}
+
+void attach_session_vhead(model::ModelSession& session) { static_cast<Session&>(session).attach_vhead(); }
 
 }  // namespace basalt::models::deepseek41
