@@ -158,18 +158,18 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
                           (unsigned long long) (queue_cap >> 20));
         return false;
     }
-    // the projected total over the budget: make room least recently used first; refusal is the last resort, when
-    // nothing evictable remains (a write in progress and a file a read holds open are not evicted early)
-    if (counted_bytes_locked() + bytes > budget_) {
-        evict_locked(bytes);
+    // Refuse without draining the LRU when even the reclaimable files cannot fund the incoming image.
+    // Otherwise trim the LRU before queuing; a write or read in progress cannot be evicted.
+    if (const uint64_t counted = counted_bytes_locked(); counted > budget_ - bytes) {
+        if (projected_budget_locked(bytes, counted)) evict_locked(bytes);
         const uint64_t have = counted_bytes_locked();
-        if (have + bytes > budget_) {
+        if (have > budget_ - bytes) {
             ++refused_budget_;
             const bool say = !over_said_.exchange(true);
             lk.unlock();
             if (say)
                 basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to "
-                                  "disk: the folder holds %llu MiB of %llu MiB and nothing evictable is left "
+                                  "disk: the folder holds %llu MiB of %llu MiB and no eviction can make room "
                                   "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
                                   (unsigned long long) (have >> 20), (unsigned long long) (budget_ >> 20));
             return false;
@@ -271,7 +271,14 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     {
         std::lock_guard<std::mutex> lk(mu_);
         --direct_waiting_;
+        if (!projected_budget_locked(job.bytes, counted_bytes_locked())) {
+            ++refused_budget_;
+            cv_.notify_all();
+            error = "conversation store: the disk budget has no room for the write";
+            return false;
+        }
         revision = revision_;
+        active_write_ = &job;
     }
     // The conversation file stays beside its name until it has been checked: the index and the files it names are
     // as they were while this can still fail.  What a write that is not published holds goes whichever way it ends.
@@ -288,6 +295,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
             } catch (const std::bad_alloc&) {
             }
             std::lock_guard<std::mutex> lk(st.mu_);
+            st.active_write_ = nullptr;
             if (!published) {
                 st.release_locked(job.held);
                 ++st.stats_.dropped;
@@ -357,6 +365,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         Entry& e = place_locked(std::move(fresh));
         const uint64_t entry_id = e.id;
         end.published = true;
+        active_write_ = nullptr;
         ++stats_.written;
         ++stats_.streamed;   // the caller-thread path: no image of it was ever in RAM
         stats_.streamed_bytes += wrote;
@@ -397,6 +406,7 @@ void ConversationStore::writer() {
             queue_.pop_front();
             queue_bytes_ -= job->bytes;
             writing_bytes_ = job->bytes;
+            active_write_ = job.get();
             busy_ = true;
         }
         std::string why;
@@ -405,6 +415,7 @@ void ConversationStore::writer() {
         if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", why.c_str());
         std::unique_lock<std::mutex> lk(mu_);
         writing_bytes_ = 0;
+        active_write_ = nullptr;
         stats_.written_bytes += wrote;
         Entry* mine = nullptr;
         for (auto& e : entries_) if (e->job == job) mine = e.get();

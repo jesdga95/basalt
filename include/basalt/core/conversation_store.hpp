@@ -204,9 +204,9 @@ private:
     /// its image — and every shared file's, one a read still holds open included; other settings' included.  The
     /// figure evict_locked() compares against `budget_` (with the room an admission asks for), and stats() reports.
     uint64_t counted_bytes_locked() const;
-    /// What an eviction could free now: the bytes of the entries without a job (a queued or active write is not
-    /// evicted early).  The figure fits() weighs a projected refusal against.
+    /// What evicting every jobless, unread entry and reclaiming its unshared part files could free.
     uint64_t evictable_bytes_locked() const;
+    bool projected_budget_locked(uint64_t need, uint64_t counted) const;
     /// Whether the budget holds an image of `bytes` at all.  One larger would push every other conversation out and
     /// then itself: it is not written, which is said once until a conversation is written again.
     bool within_budget(uint64_t bytes) const;
@@ -230,10 +230,11 @@ private:
     int direct_waiting_ = 0;                  ///< write() calls waiting for write_mu_
     std::condition_variable cv_, idle_;
     std::map<std::string, int> reading_;      ///< files a ConversationKvRead holds open: removed once it closed them
-    std::vector<std::string> unlinked_;       ///< conversation files dropped while open for such a read
+    std::map<std::string, uint64_t> unlinked_; ///< dropped files whose removal waits for a read or the OS
     std::vector<std::unique_ptr<Entry>> entries_;
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
     std::deque<std::shared_ptr<Job>> queue_;
+    Job* active_write_ = nullptr;           ///< whose remaining on-disk reservation is held under mu_
     uint64_t queue_bytes_ = 0, writing_bytes_ = 0, clock_ = 0, next_id_ = 0;
     uint64_t revision_ = 0;                   ///< counts the entries indexed and dropped
     bool stop_ = false, busy_ = false;
