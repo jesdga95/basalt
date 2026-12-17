@@ -158,6 +158,23 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
                           (unsigned long long) (queue_cap >> 20));
         return false;
     }
+    // the projected total over the budget: make room least recently used first; refusal is the last resort, when
+    // nothing evictable remains (a write in progress and a file a read holds open are not evicted early)
+    if (counted_bytes_locked() + bytes > budget_) {
+        evict_locked(bytes);
+        const uint64_t have = counted_bytes_locked();
+        if (have + bytes > budget_) {
+            ++refused_budget_;
+            const bool say = !over_said_.exchange(true);
+            lk.unlock();
+            if (say)
+                basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to "
+                                  "disk: the folder holds %llu MiB of %llu MiB and nothing evictable is left "
+                                  "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
+                                  (unsigned long long) (have >> 20), (unsigned long long) (budget_ >> 20));
+            return false;
+        }
+    }
     auto job = std::make_shared<Job>();
     job->image = std::move(image);
     auto fresh = entry_of(image_source(job->image), bytes);
@@ -315,8 +332,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     if (ok) {
         superseded = superseded_locked(*fresh);
         entries_.reserve(entries_.size() + 1);
-        // what the budget keeps once it has evicted every other conversation: this one's files (the queued images
-        // are not counted against it)
+        // what the budget keeps once it has evicted every other conversation: this one's files against the whole
+        // budget — the queued images count against it too, and files larger than it are not put in place
         std::vector<std::string> held = job.held;
         std::sort(held.begin(), held.end());
         held.erase(std::unique(held.begin(), held.end()), held.end());

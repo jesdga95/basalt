@@ -336,14 +336,14 @@ void ConversationStore::gc_locked(int64_t min_age) {
     }
 }
 
-void ConversationStore::evict_locked() {
+void ConversationStore::evict_locked(uint64_t need) {
     auto total = [&]() { return counted_bytes_locked(); };
     uint64_t have = total();
-    if (have > budget_) {   // what nobody uses goes first
+    if (have + need > budget_) {   // what nobody uses goes first
         gc_locked(0);
         have = total();
     }
-    while (have > budget_) {
+    while (have + need > budget_) {
         size_t victim = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i)
             if (!entries_[i]->job && (victim == SIZE_MAX || entries_[i]->used < entries_[victim]->used)) victim = i;
@@ -400,10 +400,20 @@ ConversationStore::Stats ConversationStore::stats() const {
 
 uint64_t ConversationStore::counted_bytes_locked() const {
     uint64_t t = 0;
+    // every entry counts by its bytes, a queued or active write by its estimate of its image: queue_bytes_ and
+    // writing_bytes_ are never added on top, so a write in progress is counted exactly once (evict_locked skips
+    // entries with a job as victims, and gc_locked skips the part files of one in progress, refs >= 1)
+    for (const auto& e : entries_) t += e->bytes;
+    // every part file counts, one a read still holds open included: the file occupies the folder until the read
+    // closes it, and no eviction drops it (gc_locked skips reading_)
+    for (const auto& [n, p] : parts_) t += p.bytes;
+    return t;
+}
+
+uint64_t ConversationStore::evictable_bytes_locked() const {
+    uint64_t t = 0;
     for (const auto& e : entries_)
         if (!e->job) t += e->bytes;
-    // (a file nothing refers to that a read still holds open goes when the read closes it, not by an eviction)
-    for (const auto& [n, p] : parts_) if (p.refs > 0 || !reading_.count(n)) t += p.bytes;
     return t;
 }
 
@@ -442,6 +452,25 @@ bool ConversationStore::within_queue(uint64_t bytes, uint64_t queue_cap) const {
 
 bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
     if (!open_ || !within_budget(bytes) || !within_queue(bytes, queue_cap)) return false;
+    // the projection: what the folder holds plus what would join it.  fits() is a question and never evicts, so it
+    // refuses only when not even evicting everything evictable could make room (put() makes room first).  The
+    // figures are captured under mu_; queued_bytes() takes mu_ itself and is called after the lock is released.
+    uint64_t counted = 0;
+    bool projected = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        counted = counted_bytes_locked();
+        projected = counted + bytes <= budget_ || counted + bytes <= budget_ + evictable_bytes_locked();
+    }
+    if (!projected) {
+        ++refused_budget_;
+        if (!over_said_.exchange(true))
+            basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to disk: "
+                              "the folder holds %llu MiB of %llu MiB and no eviction can make room "
+                              "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
+                            (unsigned long long) (counted >> 20), (unsigned long long) (budget_ >> 20));
+        return false;
+    }
     const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
     const bool room = free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
                       bytes <= free_bytes - kSpaceFloor - queued;
