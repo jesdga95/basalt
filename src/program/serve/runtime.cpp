@@ -172,7 +172,7 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) 
         o.prompt_cache <= 0 || park_prefault_disabled_.load()) return;
     if (!exact && park_prefault_pos_ >= 0 && positions >= park_prefault_pos_ &&
         positions - park_prefault_pos_ < 256) return;
-    const size_t target = park_prefault_segments(positions);
+    const size_t target = conversations->untiered_prefault_target(park_prefault_segments(positions));
     if (target == 0 && !park_pool_active()) {
         park_prefault_pos_ = positions;
         return;
@@ -598,6 +598,7 @@ void Runtime::trace_error_dump() {
 }
 
 int Runtime::execute() {
+    init_stay_awake();
     basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
     if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
         std::string rerr;

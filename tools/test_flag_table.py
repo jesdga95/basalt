@@ -51,8 +51,8 @@ class FlagTable(unittest.TestCase):
                           "| `kv` | | | | |", "| `ppl=K` | request key | | | left as it stands |", "", "| `port` | not | a | marked | table |"])
         used = []
         self.assertEqual(docs_out.written(table, page, used).split("\n")[3:], [
-            "| `port` | server | integer | `8080` | TCP port. |", "| `seed`, `top-k` | entry | integer | | Seed. |",
-            "| `kv` | engine | name | | KV. |", "| `ppl=K` | request key | | | left as it stands |", "",
+            "| `port` | server | integer | `8080` | TCP port. |", "| `seed`, `top-k` | entry or engine | integer | | Seed. |",
+            "| `kv` | entry or engine | name | | KV. |", "| `ppl=K` | request key | | | left as it stands |", "",
             "| `port` | not | a | marked | table |"])
         self.assertEqual(used, [("server", "port"), ("server", "seed"), ("engine", "kv")])
         with self.assertRaisesRegex(ValueError, "top-k has no doc"):
