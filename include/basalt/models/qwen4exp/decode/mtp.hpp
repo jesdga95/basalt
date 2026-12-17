@@ -355,6 +355,7 @@ public:
     /// the rows one prefill group takes (prefill_cur splits a call into groups of this many rows)
     int prefill_group() const { return (int) std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT); }
     int device() const { return device_; }
+    const ModelGeometry* geometry() const { return g_; }
     bool idle(std::string& err) {
         if (dead_) { err = kDeadMsg; return false; }
         const OnDevice on_device(device_);
