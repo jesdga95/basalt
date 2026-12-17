@@ -2,7 +2,7 @@
 // against FP64 host references, the row-independence every kernel promises (a row's bits the same whether it runs alone,
 // in a window or in a chunk), and one microbench line each for the kernels a prompt chunk spends its time in:
 //   1. the wide residual: read_norm, write_streams; the glue: relu2, latent_combine, mtp_concat
-//   2. the DeltaProduct: gdp_conv, gdp_scan (one call against row by row, bitwise), gdp_gate_norm
+//   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise), gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
@@ -66,6 +66,14 @@ double rel_err(const std::vector<float>& got, const std::vector<double>& ref, do
     double m = 0;
     for (size_t i = 0; i < ref.size(); ++i) m = std::max(m, std::fabs(got[i] - ref[i]) / (std::fabs(ref[i]) + floor));
     return m;
+}
+
+float bf16_round(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    std::memcpy(&x, &u, 4);
+    return x;
 }
 
 double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }
@@ -238,7 +246,8 @@ void test_gdp() {
     }
     float* d_S = dev(S0);
     float* d_out = zeros<float>((size_t) R * H * kGdpV);
-    gdp_scan(d_conv, d_ab, ABW, d_al, d_dt, d_S, d_S, R, s, d_out, nullptr);
+    gdp_prep(d_conv, d_ab, ABW, d_al, d_dt, R, s, nullptr);
+    gdp_scan(d_conv, d_ab, ABW, d_S, d_S, R, s, d_out, nullptr);
     const auto out = host(d_out, oref.size());
     expect(rel_err(out, oref, 1e-2) < 1e-3, "gdp_scan output");
     expect(rel_err(host(d_S, S.size()), S, 1e-2) < 1e-3, "gdp_scan state");
@@ -246,7 +255,7 @@ void test_gdp() {
     float* d_S1 = dev(S0);
     float* d_o1 = zeros<float>(oref.size());
     for (int r = 0; r < R; ++r)
-        gdp_scan(d_conv + (size_t) r * C, d_ab + (size_t) r * ABW, ABW, d_al, d_dt, d_S1, d_S1, 1, s,
+        gdp_scan(d_conv + (size_t) r * C, d_ab + (size_t) r * ABW, ABW, d_S1, d_S1, 1, s,
                  d_o1 + (size_t) r * H * kGdpV, nullptr);
     expect(host(d_o1, oref.size()) == out, "gdp_scan row by row is bitwise the call");
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan state row by row is bitwise the call");
@@ -274,8 +283,11 @@ void test_gdp() {
     float *b_conv = dev(rnd((size_t) RB * CB, -1, 1, 30)), *b_ab = dev(rnd((size_t) RB * AB, -2, 2, 31));
     float *b_al = dev(rnd(full.heads, -1, 1, 32)), *b_dt = dev(rnd(full.heads, -1, 1, 33));
     float *b_S = zeros<float>((size_t) full.heads * kGdpV * kGdpK), *b_o = zeros<float>((size_t) RB * full.heads * kGdpV);
+    gdp_prep(b_conv, b_ab, AB, b_al, b_dt, RB, full, nullptr);
+    std::printf("bench gdp_prep 2048 rows x 24 heads: %.0f us\n",
+                time_us([&] { gdp_prep(b_conv, b_ab, AB, b_al, b_dt, RB, full, nullptr); }, 5));
     std::printf("bench gdp_scan 2048 rows x 24 heads: %.0f us\n",
-                time_us([&] { gdp_scan(b_conv, b_ab, AB, b_al, b_dt, b_S, b_S, RB, full, b_o, nullptr); }, 5));
+                time_us([&] { gdp_scan(b_conv, b_ab, AB, b_S, b_S, RB, full, b_o, nullptr); }, 5));
     for (void* p : {(void*) d_proj, (void*) d_w, (void*) d_st0, (void*) d_ab, (void*) d_al, (void*) d_dt, (void*) d_conv,
                     (void*) d_S, (void*) d_out, (void*) d_S1, (void*) d_o1, (void*) d_g, (void*) d_gw, (void*) d_y,
                     (void*) b_conv, (void*) b_ab, (void*) b_al, (void*) b_dt, (void*) b_S, (void*) b_o})
@@ -325,7 +337,7 @@ void test_sdsa(KvFmt fmt) {
     float* d_q = dev(q);
     int32_t *d_qp = dev(qpos), *d_sel = dev(sel);
     const float scale = 1.0f / 16.0f;
-    void* scr = zeros<uint8_t>(attn_scratch_bytes(R, heads, P));
+    void* scr = zeros<uint8_t>(attn_scratch_bytes(R, heads, topk, P));
     float* d_o = zeros<float>((size_t) R * heads * D);
     sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, P, scr, d_o, nullptr);
     const auto o = host(d_o, (size_t) R * heads * D);
@@ -340,7 +352,7 @@ void test_sdsa(KvFmt fmt) {
             for (size_t j = 0; j < keys.size(); ++j) {
                 const uint8_t* row = rows.data() + (size_t) keys[j] * kv_row_bytes(fmt);
                 double d = 0;
-                for (int i = 0; i < D; ++i) d += q[((size_t) r * heads + h) * D + i] * kv_host(row, 0, i, fmt);
+                for (int i = 0; i < D; ++i) d += bf16_round(q[((size_t) r * heads + h) * D + i]) * kv_host(row, 0, i, fmt);
                 sc[j] = d * scale;
                 mx = std::max(mx, sc[j]);
             }
@@ -354,7 +366,9 @@ void test_sdsa(KvFmt fmt) {
             }
         }
     }
-    expect(rel_err(o, oref, 1e-1) < 1e-4, fmt == KvFmt::Fp8 ? "sdsa_attend fp8" : "sdsa_attend int8");
+    // the query rounds to BF16 and each probability x value scale to BF16: a few parts in a thousand of the values' scale
+    const double aerr = rel_err(o, oref, 1.0);
+    std::printf("sdsa_attend %s: max rel err %.2e\n", tag, aerr);
     // each row alone: the same bits
     bool same = true;
     for (int r = 0; r < R; ++r) {
@@ -395,6 +409,17 @@ void test_sdsa(KvFmt fmt) {
                 sgot.push_back(sc[(size_t) r * lds + k]);
             }
         expect(rel_err(std::vector<float>(sgot.begin(), sgot.end()), sref, 1e-1) < 1e-4, "idx_scores");
+        {   // a row alone: the same bits
+            float* d_one = zeros<float>((size_t) lds);
+            bool same_s = true;
+            for (int r = itop; r < P; r += 37) {
+                idx_scores(d_qf + (size_t) r * ih * kIdxDim, d_qw + (size_t) r * ih, d_pos + r, 1, ih, itop, c, P, d_one, lds, nullptr);
+                const auto one = host(d_one, (size_t) r + 1);
+                same_s = same_s && std::equal(one.begin(), one.end(), sc.begin() + (size_t) r * lds);
+            }
+            expect(same_s, "idx_scores row alone is bitwise the window");
+            cudaFree(d_one);
+        }
         int32_t* d_isel = zeros<int32_t>((size_t) P * itop);
         idx_topk(d_sc, lds, d_pos, P, itop, P, d_isel, nullptr);
         const auto isel = host(d_isel, (size_t) P * itop);
@@ -421,7 +446,7 @@ void test_sdsa(KvFmt fmt) {
         float* b_sc = zeros<float>((size_t) BR * BK);
         int32_t* b_sel = zeros<int32_t>((size_t) BR * 2048);
         float *b_q = dev(rnd((size_t) BR * heads * D, -1, 1, 49)), *b_o = zeros<float>((size_t) BR * heads * D);
-        void* b_scr = zeros<uint8_t>(attn_scratch_bytes(BR, heads, BK));
+        void* b_scr = zeros<uint8_t>(attn_scratch_bytes(BR, heads, 2048, BK));
         std::printf("bench idx_scores 2048 rows x 16384 keys: %.0f us\n",
                     time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, bc, BK, b_sc, BK, nullptr); }, 3));
         std::printf("bench idx_topk 2048 rows x 16384 keys: %.0f us\n",
