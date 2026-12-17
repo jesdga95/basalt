@@ -15,6 +15,8 @@
 // q80p screen kernel's threshold computation (which reads each lane's own histogram bin back after the reduction)
 // against the CPU suffix scan on both cards. Skipped (77) unless one card below sm_80 and one at sm_80 or above exist.
 
+#include "basalt/kernels/turing_mma.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -35,135 +37,44 @@ struct Frag {
 
 struct Out { int d[4]; };
 
-__device__ __forceinline__ void mma_wide(int (&d)[4], const Frag& f) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-                 : "r"(f.a[0]), "r"(f.a[1]), "r"(f.a[2]), "r"(f.a[3]), "r"(f.b[0]), "r"(f.b[1]), "r"(0));
-#endif
-}
-
-// The four mma.m8n8k16 of q80_vhead.cu's sm_75 fallback, in the same order and pairing.
-__device__ __forceinline__ void mma_narrow(int (&d)[4], const Frag& f) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};"
-                 : "=r"(d[0]), "=r"(d[1]) : "r"(f.a[0]), "r"(f.b[0]), "r"(0));
-    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-                 : "+r"(d[0]), "+r"(d[1]) : "r"(f.a[2]), "r"(f.b[1]));
-    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};"
-                 : "=r"(d[2]), "=r"(d[3]) : "r"(f.a[1]), "r"(f.b[0]), "r"(0));
-    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-                 : "+r"(d[2]), "+r"(d[3]) : "r"(f.a[3]), "r"(f.b[1]));
-#endif
-}
-
-__global__ void run_wide(const Frag* in, Out* out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Calls the shipped turing_mma_s8 (header): on sm_80+ it is m16n8k32, below sm_80 four m8n8k16.
+__global__ void run_s8(const Frag* in, Out* out) {
     int d[4] = {0, 0, 0, 0};
-    mma_wide(d, in[threadIdx.x]);
+    const Frag& f = in[threadIdx.x];
+    basalt::kernels::turing_mma_s8(d, f.a[0], f.a[1], f.a[2], f.a[3], f.b[0], f.b[1]);
     Out o{{d[0], d[1], d[2], d[3]}};
     out[threadIdx.x] = o;
-#endif
 }
 
-__global__ void run_narrow(const Frag* in, Out* out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    int d[4] = {0, 0, 0, 0};
-    mma_narrow(d, in[threadIdx.x]);
-    Out o{{d[0], d[1], d[2], d[3]}};
-    out[threadIdx.x] = o;
-#endif
-}
-
-// The warp sum of every histogram row, on each card's own instruction: __reduce_add_sync (sm_80+) or the butterfly.
-// f16 m16n8k16 (sm_80+) vs 2 x m16n8k8 (sm_75), the fallback in exl3_rows.cuh: small half values so every sum is
-// exact in f32 whichever grouping the hardware uses.
 struct F16Frag { uint32_t a[4], b[2]; };
 struct F16Out { float d[4]; };
 
-__device__ __forceinline__ void mma_f16_wide(float (&d)[4], const F16Frag& f) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(f.a[0]), "r"(f.a[1]), "r"(f.a[2]), "r"(f.a[3]), "r"(f.b[0]), "r"(f.b[1]));
-#endif
-}
-
-__device__ __forceinline__ void mma_f16_narrow(float (&d)[4], const F16Frag& f) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(f.a[0]), "r"(f.a[1]), "r"(f.b[0]));
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(f.a[2]), "r"(f.a[3]), "r"(f.b[1]));
-#endif
-}
-
-__global__ void run_f16_wide(const F16Frag* in, F16Out* out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Calls the shipped turing_mma_f16 (header): on sm_80+ it is m16n8k16, below sm_80 two m16n8k8.
+__global__ void run_f16(const F16Frag* in, F16Out* out) {
     float d[4] = {0, 0, 0, 0};
-    mma_f16_wide(d, in[threadIdx.x]);
+    const F16Frag& f = in[threadIdx.x];
+    basalt::kernels::turing_mma_f16(d, f.a, f.b[0], f.b[1]);
     F16Out o{{d[0], d[1], d[2], d[3]}};
     out[threadIdx.x] = o;
-#endif
 }
 
-__global__ void run_f16_narrow(const F16Frag* in, F16Out* out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    float d[4] = {0, 0, 0, 0};
-    mma_f16_narrow(d, in[threadIdx.x]);
-    F16Out o{{d[0], d[1], d[2], d[3]}};
-    out[threadIdx.x] = o;
-#endif
-}
-
+// The shipped full-warp add (turing_warp_sum_add) for every histogram row.
 __global__ void reduce_case(const unsigned* in, unsigned* out) {
     const int lane = threadIdx.x;
     for (int i = 0; i < kHistRows; ++i) {
         const unsigned v = in[i * 32 + lane];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-        unsigned s = v;
-        for (int m = 16; m; m >>= 1) s += __shfl_xor_sync(0xffffffffu, s, m, 32);
-        out[i * 32 + lane] = s;
-#else
-        out[i * 32 + lane] = __reduce_add_sync(0xffffffffu, v);
-#endif
+        out[i * 32 + lane] = basalt::kernels::turing_warp_sum_add(v);
     }
 }
 
-// q80p_screen_kernel's last-block threshold computation: per-lane v[i] is kept (the suffix scan below reads it back
-// as row_v) while the warp total goes to tot[i].
+// The shipped q80p screen threshold computation: turing_warp_sum_add for the row totals, then turing_screen_bin
+// (which reads this lane's own v[i] back as row_v).
 __global__ void screen_case(const unsigned* hist, unsigned want, int* bin_out) {
     const int lane = threadIdx.x;
     unsigned v[kHistRows], tot[kHistRows];
     for (int i = 0; i < kHistRows; ++i) v[i] = hist[i * 32 + lane];
-    for (int i = 0; i < kHistRows; ++i) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-        unsigned s = v[i];
-        for (int m = 16; m; m >>= 1) s += __shfl_xor_sync(0xffffffffu, s, m, 32);
-        tot[i] = s;
-#else
-        tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
-#endif
-    }
-    unsigned run = 0, row_v = 0;
-    int rw = -1;
-    for (int i = kHistRows - 1; i >= 0; --i)
-        if (rw < 0) {
-            if (run + tot[i] >= want) { rw = i; row_v = v[i]; }
-            else run += tot[i];
-        }
-    int bin = -1;
-    if (rw >= 0) {
-        unsigned suf = row_v;
-        for (int o = 1; o < 32; o <<= 1) {
-            const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
-            if (lane + o < 32) suf += u;
-        }
-        const unsigned m = __ballot_sync(0xffffffffu, run + suf >= want);
-        bin = rw * 32 + 31 - __clz((int) m);
-    }
+    for (int i = 0; i < kHistRows; ++i) tot[i] = basalt::kernels::turing_warp_sum_add(v[i]);
+    const int bin = basalt::kernels::turing_screen_bin<kHistRows>(v, tot, want, lane);
     if (lane == 0) *bin_out = bin;
 }
 
@@ -330,7 +241,7 @@ int main() {
         std::vector<Frag> f(kLanes);
         pack(A, B, f);
         std::vector<Out> got_wide(kLanes), got_narrow(kLanes);
-        if (!mma_on(dev_hi, run_wide, f, got_wide) || !mma_on(dev_lo, run_narrow, f, got_narrow)) return 1;
+        if (!mma_on(dev_hi, run_s8, f, got_wide) || !mma_on(dev_lo, run_s8, f, got_narrow)) return 1;
         int want[kLanes][4];
         dot(A, B, want);
         for (int l = 0; l < kLanes; ++l)
@@ -361,7 +272,7 @@ int main() {
             f[l].b[1] = pack_half2(B[8 + 2 * t][g], B[8 + 2 * t + 1][g]);
         }
         std::vector<F16Out> got_w(kLanes), got_n(kLanes);
-        if (!mma_f16_on(dev_hi, run_f16_wide, f, got_w) || !mma_f16_on(dev_lo, run_f16_narrow, f, got_n)) return 1;
+        if (!mma_f16_on(dev_hi, run_f16, f, got_w) || !mma_f16_on(dev_lo, run_f16, f, got_n)) return 1;
         for (int l = 0; l < kLanes; ++l) {
             const int g = l / 4, t = l % 4;
             for (int rr = 0; rr < 2; ++rr)
