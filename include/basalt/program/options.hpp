@@ -149,7 +149,7 @@ struct CommonOptions {
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
     /// --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
     int diag_tier_ram = model::flag_default::diag_tier_ram, diag_tier_vram = model::flag_default::diag_tier_vram;
-    int diag_tier_homes = -1;
+    int diag_tier_homes = model::flag_default::diag_tier_homes;
     std::string diag_tier_package;
     bool diag_tier_guard = false;
     std::string diag_tier_trace;

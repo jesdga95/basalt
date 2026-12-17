@@ -187,9 +187,6 @@ def fixed_homes_flags(args):
     main_homes = getattr(args, 'main_homes', -1)
     if main_homes >= 0:
         flags += ['--diag-tier-homes', str(main_homes)]
-    vram = getattr(args, 'diag_tier_vram', -1)
-    if vram >= 0:
-        flags += ['--diag-tier-vram', str(vram)]
     return flags
 
 

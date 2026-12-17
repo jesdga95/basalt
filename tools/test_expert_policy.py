@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -31,6 +32,11 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(stats['seen'], 40)
         self.assertLessEqual(stats['occupied_bytes'], stats['allocated_bytes'])
         self.assertTrue(np.isfinite(buffer.sample(8)[3]).all())
+
+    def test_capture_placement_flags(self):
+        import capture
+        self.assertEqual(capture.fixed_homes_flags(SimpleNamespace(main_homes=0)), ['--diag-tier-homes', '0'])
+        self.assertEqual(capture.fixed_homes_flags(SimpleNamespace(main_homes=-1)), [])
 
     def test_reference_package_contains_runtime_definition_and_training(self):
         if gradient_replay is None:
