@@ -364,7 +364,8 @@ bool Model::ensure_chunk(std::string& err, bool is_stage) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
         const bool fixed = is_stage || split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
-        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
+        const size_t headroom = tp ? (192ull << 20) : kChunkHeadroom;
+        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= headroom))) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             if (is_stage) err += " on the receiving card (try a smaller share with --gpu-share)";

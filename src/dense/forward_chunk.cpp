@@ -50,19 +50,37 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     size_t next_target = 0;
     if (taps)
         while (next_target < taps->target_layers.size() && taps->target_layers[next_target] < l0) ++next_target;
+    bool qkv_pre = false;
     for (int il = l0; il < l1; ++il) {
         const Layer& L = w.layers[(size_t) il];
         const bool unread = il == g.n_layers - 1 && !last_read;
+        const bool can_fuse = m.tp != nullptr && !unread && g.moe_experts == 0 &&
+                              T <= kernels::tp_sync_max_chunk_rows(*m.tp, g.n_embd) &&
+                              all_nvfp4({&L.gate, &L.up, &L.down}) &&
+                              ((L.kind == Mixer::Gdn && all_nvfp4({&L.qkv, &L.z, &L.out})) ||
+                               (L.kind == Mixer::Attention && all_nvfp4({&L.q, &L.k, &L.v, &L.o})));
+        const bool is_tap = taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il;
+        const Layer* next_qkv_L = nullptr;
+        if (can_fuse && !is_tap && il + 1 < l1) {
+            const Layer& NL = w.layers[(size_t) (il + 1)];
+            const bool next_unread = (il + 1) == g.n_layers - 1 && !last_read;
+            if (!next_unread && ((NL.kind == Mixer::Gdn && all_nvfp4({&NL.qkv, &NL.z, &NL.out})) ||
+                                 (NL.kind == Mixer::Attention && all_nvfp4({&NL.q, &NL.k, &NL.v, &NL.o})))) {
+                next_qkv_L = &NL;
+            }
+        }
         if (L.kind == Mixer::Gdn) {
-            chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
+            chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s, can_fuse ? &L : nullptr, next_qkv_L, qkv_pre);
         } else {
             const int ai = m.attn_index[(size_t) il];
-            chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai]);
+            chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai],
+                       can_fuse ? &L : nullptr, next_qkv_L, qkv_pre);
             if (!unread) prefetch_from(il + 1);
         }
+        qkv_pre = (next_qkv_L != nullptr);
         if (unread) break;
-        chunk_ffn(m, L, T, s);
-        if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
+        if (!can_fuse) chunk_ffn(m, L, T, s);
+        if (is_tap)
             chunk_tap(m, st, T, *taps, next_target++);
     }
 }
@@ -150,6 +168,7 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
 
 bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos,
                    const int32_t* pos3, std::string& err, bool paced) {
+    if (m.tp_peer) return tp_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
     chunk_start(m, st, tokens, rows, T, pos3);
