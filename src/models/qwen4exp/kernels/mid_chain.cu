@@ -51,7 +51,6 @@ __device__ __forceinline__ const float* i8row_scale(const uint8_t* w, int n_out,
 // the kernel's argument record
 struct MP {
     Geo geo;
-    int T;                               // window rows (the instance's TM when TM <= RXT)
     const uint8_t* xq;                   // the first read's q8_1 rows
     const uint8_t *wq, *wz, *wo;
     DecRecArgs rec;
@@ -142,11 +141,11 @@ __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
     p.stamps[((size_t) p.lay * kMidStampCtas + b) * kMidStampPts + pt] = t;
 }
 
-// TM: the window's rows, or (TM > RXT) their bound, the rows then read from p.T
+// TM: the window's rows
 template <int TM, int FQ, int FZ, int FO, bool ST>
 __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    const int T = TM <= RXT ? TM : p.T;
+    const int T = TM;
 #define STP(cond, pt) do { if constexpr (ST) { if (cond) stamp_at(p, b, pt); } } while (0)
     extern __shared__ __align__(128) char sm_dyn[];
     char* sm = sm_dyn;
@@ -672,13 +671,17 @@ MFn mid_pick_st(int q, int z, int o) {
     if (q == 14 && z == 14 && o == 14) return k_mid<T, 14, 14, 14, true>;
     return k_mid<T, 0, 0, 0, true>;
 }
-// a window of more than RXT rows: one instance per type triple, the rows at run time
+// one instance per window width (the loops over the rows unroll) and type triple
 MFn mid_pick(int T, int q, int z, int o, bool st = false) {
+    static_assert(XT == 8, "a case per window width");
     switch (T) {
         case 1: return st ? mid_pick_st<1>(q, z, o) : mid_pick_t<1>(q, z, o);
         case 2: return st ? mid_pick_st<2>(q, z, o) : mid_pick_t<2>(q, z, o);
         case 3: return st ? mid_pick_st<3>(q, z, o) : mid_pick_t<3>(q, z, o);
         case 4: return st ? mid_pick_st<4>(q, z, o) : mid_pick_t<4>(q, z, o);
+        case 5: return st ? mid_pick_st<5>(q, z, o) : mid_pick_t<5>(q, z, o);
+        case 6: return st ? mid_pick_st<6>(q, z, o) : mid_pick_t<6>(q, z, o);
+        case 7: return st ? mid_pick_st<7>(q, z, o) : mid_pick_t<7>(q, z, o);
         default: return st ? mid_pick_st<XT>(q, z, o) : mid_pick_t<XT>(q, z, o);
     }
 }
@@ -706,7 +709,7 @@ void MID_FN(mid_chain_init)() {
               cudaMemset(d.cnt, 0, (FLG0 + 2 * NFLG) * 4) == cudaSuccess &&
               cudaMalloc((void**) &d.abv, (size_t) R_HV * 2 * XT * 4) == cudaSuccess &&
               cudaMemcpyToSymbol(mkb_word, &word, sizeof word) == cudaSuccess;
-    for (const int t : {1, 2, 3, 4, XT}) {
+    for (const int t : {1, 2, 3, 4, 5, 6, 7, XT}) {
         if (!ok) break;
         ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 0), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
         if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 0, true), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
@@ -761,7 +764,6 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     }
     MP p{};
     p.geo = make_geo(a.type_q, a.type_z, a.type_o, o_rc(a.T));
-    p.T = a.T;
     p.xq = static_cast<const uint8_t*>(a.xq);
     p.wq = static_cast<const uint8_t*>(a.wq);
     p.wz = static_cast<const uint8_t*>(a.wz);
