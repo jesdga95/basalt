@@ -79,6 +79,8 @@ public:
     /// The next runs read their first chunk with at most `tokens` tokens (0: every chunk is `chunk()` long), so the
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
+    /// Cap each chunk step to at most `tokens` tokens (0: use the full `chunk()` size) without reallocating buffers.
+    void set_step_cap(int64_t tokens) { step_cap_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
     void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
@@ -249,6 +251,7 @@ private:
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
+    int64_t step_cap_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     std::vector<float*> df_taps_ring_;
     size_t df_tap_slot_ = 0;

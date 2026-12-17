@@ -748,6 +748,20 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         return back.finish({}, e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
+        const int64_t cap = (r.between && !stages.empty()) ? Session::kSplitBetweenMicro : 0;
+        struct CapGuard {
+            Engine& e;
+            bool on;
+            ~CapGuard() {
+                if (!on) return;
+                e.sp.set_step_cap(0);
+                for (auto& st : e.stages) st->sp.set_step_cap(0);
+            }
+        } cap_guard{*this, cap > 0};
+        if (cap > 0) {
+            sp.set_step_cap(cap);
+            for (auto& st : stages) st->sp.set_step_cap(cap);
+        }
         PromptRead rd(*this, &view, ids, last, b);
         loan_part_complete_ = false;
         const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);

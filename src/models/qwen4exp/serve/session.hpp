@@ -11,6 +11,7 @@ namespace basalt::models::qwen4exp::serve {
 class Session final : public basalt::model::BatchSession {
 public:
     static constexpr int kBetweenRows = 8192;   ///< a read's chunk while other slots decode (prefill_window_rows)
+    static constexpr int64_t kSplitBetweenMicro = 2048;   ///< micro-chunk step cap inside a split-mode between-rounds read
     static constexpr int kBetweenRowsPeer = 4096;   ///< with a peer card (= Engine::kBesideChunkFloor)
     static constexpr int kAloneRows = 65536;    ///< a read's part while none does (prefill_alone_rows)
     static constexpr int kAloneMinRows = 16384; ///< the fewest rows of such a part (prefill_alone_min_rows)
