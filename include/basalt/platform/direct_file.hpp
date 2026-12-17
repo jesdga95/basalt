@@ -1,13 +1,13 @@
-// include/basalt/platform/direct_file.hpp - unbuffered asynchronous file reads.
+// include/basalt/platform/direct_file.hpp - unbuffered asynchronous reads and aligned positional I/O.
 //
-// The n-gram table (26.8 GiB) stays on the SSD and out of the process's memory. A memory map cannot promise that;
-// a positional read can. Linux reads it with O_DIRECT preads issued from a thread pool (submit only queues), so
-// many reads are in flight and the OS file cache never holds it. Windows reads the same file with overlapped reads
-// completed through an I/O completion port, with FILE_FLAG_NO_BUFFERING unless `open` is told the file is mapped
-// elsewhere; the queue of reads is the same either way.
+// Keeps large backing files (the n-gram table, KV disk backing) out of the OS page cache. Linux uses O_DIRECT
+// preads/pwrites (with buffered fallback when the filesystem rejects O_DIRECT); Windows uses overlapped I/O with
+// FILE_FLAG_NO_BUFFERING completed through an I/O completion port for async reads or a thread-local event for
+// synchronous positional reads/writes.
 //
-// Contract of every read: offset, length and buffer address are multiples of `alignment()` (4096 here).
-// Reads past end of file return the bytes that exist; `Completion::bytes` says how many.
+// Contract of every request: offset, length and buffer address are multiples of `alignment()` (4096 here).
+// Async reads past end of file return the bytes that exist; `Completion::bytes` says how many. Synchronous
+// `read_all` / `write_all` require exact full-length transfers and fail on EOF or short I/O.
 #pragma once
 
 #include <cstdint>
@@ -40,6 +40,10 @@ public:
     /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it. The alignment contract
     /// does not change.
     bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
+    /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
+    /// synchronous positional I/O (`read_all`/`write_all`). Uses direct I/O when supported, falling back to buffered
+    /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.
+    bool create_rw(const std::string& path, std::string& err, int workers = 0);
     void close();
     bool is_open() const;
     /// Whether the open file is read around the file cache. False for `mapped_elsewhere` on Windows, or when Linux
@@ -51,6 +55,14 @@ public:
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
+
+    /// Synchronously write `length` bytes at `offset`. `offset`, `length` and `buffer` must be multiples of
+    /// `alignment()` and `length > 0`. Fails if not opened via `create_rw`, unaligned, or on short/failed write.
+    bool write_all(uint64_t offset, const void* buffer, uint64_t length, std::string& err);
+
+    /// Synchronously read `length` bytes at `offset`. `offset`, `length` and `buffer` must be multiples of
+    /// `alignment()` and `length > 0`. Fails on short read / EOF or any OS error.
+    bool read_all(uint64_t offset, void* buffer, uint64_t length, std::string& err);
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.

@@ -295,13 +295,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
         {
             PdlScope pr(pdl, qsaf_wide);   // after the top-k, or (wide) after the join of the selection's branch
-            if (v_.batch_stream_) {
-                if (qsa_kv_ssd_enabled()) {
-                    kv_ssd_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
-                } else {
-                    kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
-                }
-            }
+            if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
         }
         stamp(l, 12);
         if (st.kv_k8v5) {

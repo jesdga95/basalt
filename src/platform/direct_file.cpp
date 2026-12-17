@@ -3,6 +3,7 @@
 
 #include "basalt/platform/file.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -16,6 +17,7 @@
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
+#include <winioctl.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -80,6 +82,17 @@ bool valid_workers(int workers, std::string& err) {
     err = "DirectFile: workers must be 0 (default) or 1..256";
     return false;
 }
+
+bool valid_aligned_io(uint64_t offset, const void* buffer, uint64_t length) {
+    const uint32_t a = DirectFile::alignment();
+    return length != 0 && (offset % a) == 0 && (length % a) == 0 && (((uintptr_t) buffer) % a) == 0;
+}
+
+void update_size(std::atomic<uint64_t>& sz, uint64_t end_off) {
+    uint64_t cur = sz.load(std::memory_order_acquire);
+    while (cur < end_off && !sz.compare_exchange_weak(cur, end_off, std::memory_order_acq_rel)) {
+    }
+}
 }  // namespace
 
 #if defined(_WIN32)
@@ -98,13 +111,26 @@ struct Req {
 /// associated with (0) and it always carries an OVERLAPPED.
 constexpr ULONG_PTR WAKE_KEY = 1;
 constexpr ULONG_PTR NUDGE_KEY = 2;
+
+struct DirectThreadEvent {
+    HANDLE h = nullptr;
+    ~DirectThreadEvent() {
+        if (h != nullptr) CloseHandle(h);
+    }
+    HANDLE get() {
+        if (h == nullptr) h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        return h;
+    }
+};
+thread_local DirectThreadEvent tls_sync_event;
 }  // namespace
 
 struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
     bool no_buffering = false;          // opened with FILE_FLAG_NO_BUFFERING
+    bool writable = false;
     HANDLE port = nullptr;
-    uint64_t size = 0;
+    std::atomic<uint64_t> size{0};
     std::mutex mu;                      // guards everything below
     std::deque<Req*> free_reqs;
     std::vector<Req*> all_reqs;
@@ -224,12 +250,41 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
     const DWORD buffering = mapped_elsewhere ? 0 : FILE_FLAG_NO_BUFFERING;
     impl_->no_buffering = buffering != 0;
+    impl_->writable = false;
     impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (impl_->file == INVALID_HANDLE_VALUE) {
+        impl_->no_buffering = false;
         err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) GetLastError()) + ")";
         return false;
     }
+    return finish_open(path, err, workers);
+}
+
+bool DirectFile::create_rw(const std::string& path, std::string& err, int workers) {
+    close();
+    if (!valid_workers(workers, err)) return false;
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const DWORD base_flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+    impl_->no_buffering = true;
+    impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr, CREATE_ALWAYS,
+                              FILE_FLAG_NO_BUFFERING | base_flags, nullptr);
+    if (impl_->file == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED) {
+            impl_->no_buffering = false;
+            impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr,
+                                      CREATE_ALWAYS, base_flags, nullptr);
+        }
+    }
+    if (impl_->file == INVALID_HANDLE_VALUE) {
+        impl_->no_buffering = false;
+        err = "DirectFile: cannot create " + path + " (" + os_error_text((uint32_t) GetLastError()) + ")";
+        return false;
+    }
+    DWORD bytes_ret = 0;
+    (void) DeviceIoControl(impl_->file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
+    impl_->writable = true;
     return finish_open(path, err, workers);
 }
 
@@ -240,7 +295,7 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
         close();
         return false;
     }
-    impl_->size = (uint64_t) sz.QuadPart;
+    impl_->size.store((uint64_t) sz.QuadPart, std::memory_order_release);
     impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 1);
     if (impl_->port == nullptr) {
         err = "DirectFile: CreateIoCompletionPort failed (error " + std::to_string(GetLastError()) + ")";
@@ -266,7 +321,9 @@ void DirectFile::close() {
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
-    impl_->size = 0;
+    impl_->no_buffering = false;
+    impl_->writable = false;
+    impl_->size.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->immediate.clear();
     impl_->queue.clear();
@@ -275,11 +332,11 @@ void DirectFile::close() {
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
-uint64_t DirectFile::size() const { return impl_->size; }
+uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
+    if (!valid_aligned_io(offset, buffer, length)) {
         err = "DirectFile: unaligned request";
         return false;
     }
@@ -288,6 +345,99 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
         impl_->queue.push_back(Pending{offset, buffer, length, tag});
     }
     impl_->cv.notify_one();
+    return true;
+}
+
+bool DirectFile::write_all(uint64_t offset, const void* buffer, uint64_t length, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
+    if (!impl_->writable) { err = "DirectFile: not writable"; return false; }
+    if (!valid_aligned_io(offset, buffer, length)) { err = "DirectFile: unaligned request"; return false; }
+    const HANDLE evt = tls_sync_event.get();
+    if (evt == nullptr) {
+        err = "DirectFile: event allocation failed (" + os_error_text((uint32_t) GetLastError()) + ")";
+        return false;
+    }
+    const uint8_t* p = static_cast<const uint8_t*>(buffer);
+    uint64_t off = offset, left = length;
+    while (left > 0) {
+        const DWORD want = (DWORD) (left < (1ull << 30) ? left : (1ull << 30));
+        ResetEvent(evt);
+        OVERLAPPED ov{};
+        ov.Offset = (DWORD) (off & 0xFFFFFFFFull);
+        ov.OffsetHigh = (DWORD) (off >> 32);
+        // Set bit 0 so this synchronous overlapped write never posts a packet to impl_->port.
+        ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(evt) | 1ull);
+        DWORD put = 0;
+        if (!WriteFile(impl_->file, p, want, &put, &ov)) {
+            const DWORD e = GetLastError();
+            if (e != ERROR_IO_PENDING) {
+                err = "DirectFile: write failed (" + os_error_text((uint32_t) e) + ")";
+                return false;
+            }
+            if (WaitForSingleObject(evt, INFINITE) != WAIT_OBJECT_0 ||
+                !GetOverlappedResult(impl_->file, &ov, &put, FALSE)) {
+                err = "DirectFile: write failed (" + os_error_text((uint32_t) GetLastError()) + ")";
+                return false;
+            }
+        }
+        if (put == 0) {
+            err = "DirectFile: short write";
+            return false;
+        }
+        p += put;
+        off += put;
+        left -= put;
+    }
+    update_size(impl_->size, offset + length);
+    return true;
+}
+
+bool DirectFile::read_all(uint64_t offset, void* buffer, uint64_t length, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
+    if (!valid_aligned_io(offset, buffer, length)) { err = "DirectFile: unaligned request"; return false; }
+    const HANDLE evt = tls_sync_event.get();
+    if (evt == nullptr) {
+        err = "DirectFile: event allocation failed (" + os_error_text((uint32_t) GetLastError()) + ")";
+        return false;
+    }
+    uint8_t* p = static_cast<uint8_t*>(buffer);
+    uint64_t off = offset, left = length;
+    while (left > 0) {
+        const DWORD want = (DWORD) (left < (1ull << 30) ? left : (1ull << 30));
+        ResetEvent(evt);
+        OVERLAPPED ov{};
+        ov.Offset = (DWORD) (off & 0xFFFFFFFFull);
+        ov.OffsetHigh = (DWORD) (off >> 32);
+        // Set bit 0 so this synchronous overlapped read never posts a packet to impl_->port.
+        ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(evt) | 1ull);
+        DWORD got = 0;
+        if (!ReadFile(impl_->file, p, want, &got, &ov)) {
+            const DWORD e = GetLastError();
+            if (e == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(evt, INFINITE) != WAIT_OBJECT_0) {
+                    err = "DirectFile: read failed (" + os_error_text((uint32_t) GetLastError()) + ")";
+                    return false;
+                }
+                if (!GetOverlappedResult(impl_->file, &ov, &got, FALSE)) {
+                    const DWORD ge = GetLastError();
+                    err = ge == ERROR_HANDLE_EOF ? "DirectFile: short read / EOF"
+                                               : "DirectFile: read failed (" + os_error_text((uint32_t) ge) + ")";
+                    return false;
+                }
+            } else {
+                err = e == ERROR_HANDLE_EOF ? "DirectFile: short read / EOF"
+                                          : "DirectFile: read failed (" + os_error_text((uint32_t) e) + ")";
+                return false;
+            }
+        }
+        if (got == 0) {
+            err = "DirectFile: short read / EOF";
+            return false;
+        }
+        p += got;
+        off += got;
+        left -= got;
+    }
     return true;
 }
 
@@ -364,7 +514,8 @@ void DirectFile::wake() {
 struct DirectFile::Impl {
     int fd = -1;
     bool no_buffering = false;
-    uint64_t size = 0;
+    bool writable = false;
+    std::atomic<uint64_t> size{0};
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
     std::deque<Pending> queue;
@@ -425,6 +576,7 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     if (!valid_workers(workers, err)) return false;
     (void) mapped_elsewhere;   // a mapping of the file does not hold up O_DIRECT reads of it here
     impl_->no_buffering = true;
+    impl_->writable = false;
     impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (impl_->fd < 0 && errno == EINVAL) {
         // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
@@ -440,10 +592,28 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     return finish_open(path, err, workers);
 }
 
+bool DirectFile::create_rw(const std::string& path, std::string& err, int workers) {
+    close();
+    if (!valid_workers(workers, err)) return false;
+    impl_->no_buffering = true;
+    impl_->fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0600);
+    if (impl_->fd < 0 && errno == EINVAL) {
+        impl_->no_buffering = false;
+        impl_->fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    }
+    if (impl_->fd < 0) {
+        impl_->no_buffering = false;
+        err = "DirectFile: cannot create " + path + " (" + os_error_text((uint32_t) errno) + ")";
+        return false;
+    }
+    impl_->writable = true;
+    return finish_open(path, err, workers == 0 ? 64 : workers);
+}
+
 bool DirectFile::finish_open(const std::string& path, std::string& err, int workers) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
-    impl_->size = (uint64_t) st.st_size;
+    impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
     const int n = workers == 0 ? 256 : workers;
     try {
@@ -462,18 +632,19 @@ void DirectFile::close() {
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
     impl_->no_buffering = false;
-    impl_->size = 0;
+    impl_->writable = false;
+    impl_->size.store(0, std::memory_order_release);
     impl_->done.clear();
     impl_->queue.clear();
 }
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
-uint64_t DirectFile::size() const { return impl_->size; }
+uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
+    if (!valid_aligned_io(offset, buffer, length)) {
         err = "DirectFile: unaligned request";
         return false;
     }
@@ -482,6 +653,32 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
         impl_->queue.push_back(Pending{offset, buffer, length, tag});
     }
     impl_->cv_work.notify_one();
+    return true;
+}
+
+bool DirectFile::write_all(uint64_t offset, const void* buffer, uint64_t length, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
+    if (!impl_->writable) { err = "DirectFile: not writable"; return false; }
+    if (!valid_aligned_io(offset, buffer, length)) { err = "DirectFile: unaligned request"; return false; }
+    errno = 0;
+    if (!pwrite_all(impl_->fd, buffer, length, offset)) {
+        const int e = errno;
+        err = e != 0 ? "DirectFile: write failed (" + os_error_text((uint32_t) e) + ")" : "DirectFile: short write";
+        return false;
+    }
+    update_size(impl_->size, offset + length);
+    return true;
+}
+
+bool DirectFile::read_all(uint64_t offset, void* buffer, uint64_t length, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
+    if (!valid_aligned_io(offset, buffer, length)) { err = "DirectFile: unaligned request"; return false; }
+    errno = 0;
+    if (!pread_all(impl_->fd, buffer, length, offset)) {
+        const int e = errno;
+        err = e != 0 ? "DirectFile: read failed (" + os_error_text((uint32_t) e) + ")" : "DirectFile: short read / EOF";
+        return false;
+    }
     return true;
 }
 

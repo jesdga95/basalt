@@ -34,7 +34,6 @@
 #include "basalt/core/weights.hpp"
 
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
@@ -274,8 +273,6 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
-    uint64_t host_pinned_bytes = 0;  ///< size of `host_pinned` for accurate release accounting
-    basalt::kernels::KvSsdTier* ssd_tier = nullptr;  ///< 3-tier NVMe backing when --kv-ssd is enabled (kv_mode == 1, int8 or nvfp4)
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s
@@ -300,26 +297,11 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
-/// 3-tier NVMe SSD backing for streamed INT8 or NVFP4 QSA layers (`--kv-ssd`, `--kv-ssd-dir`, `--kv-ram-mib`).
-void qsa_set_kv_ssd(bool enabled, const std::string& dir, int64_t ram_mib, int64_t ring_blocks = 1024);
-bool qsa_kv_ssd_enabled();
-/// Flush committed complete blocks `[old .. committed_cells / 4)` from the write-ring to SSD (+ optional RAM L2).
-bool qsa_ssd_flush_committed(const QsaState& st, int64_t committed_cells, bool cache_in_ram = true, bool force = false);
-/// Stage `[0 .. n_blocks)` from SSD/RAM L2 + write-ring into a prefill staging pool.
-bool qsa_ssd_stage_from_tier(const QsaState& st, const basalt::kernels::KvHostPools& stage, int64_t n_blocks, void* stream);
-/// Rewind SSD tier + VRAM residency to `pos_cells` on checkpoint restore / branch.
-bool qsa_ssd_rewind(const QsaState& st, const ModelGeometry& g, int64_t pos_cells, void* stream);
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
-/// Pinned host bytes the streamed states hold (including KV SSD tier metadata/scales/staging/shared L2).
+/// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
-/// Live breakdown of page-locked host memory held across active --kv-ssd tiers + shared RAM L2.
-basalt::kernels::KvSsdPinnedBytes qsa_kv_ssd_pinned();
-/// Estimated process-wide shared RAM L2 pinned bytes under the active --kv-ssd / --kv-ram-mib / KV format switches.
-uint64_t qsa_kv_ssd_shared_bytes();
-/// Estimated lazy prompt chunk write-ring pinned bytes for `chunk_tokens` under --kv-ssd.
-uint64_t qsa_kv_ssd_prompt_ring_bytes(int64_t chunk_tokens);
 /// What the elastic K/V of `states` QSA layers of a session of `max_cells` cells maps to back `cells` cells, as their
 /// arenas lay it out in the format set now (its pool arrays, pooled keys and, for the session that owns it, the rope
 /// table; whole pages and granules of `gran` bytes): a pure function of the geometry, for the KV floor. 0 when such a

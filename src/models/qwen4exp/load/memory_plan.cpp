@@ -36,13 +36,12 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
-    KvSwitches(const std::string& kv, int64_t resident, bool kv_ssd, int64_t kv_ram_mib, int64_t ring_blocks) {
+    KvSwitches(const std::string& kv, int64_t resident) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
         basalt::core::qsa_set_kv_k8v5(kv == "k8v5");
         basalt::core::qsa_set_kv_resident(resident);
-        basalt::core::qsa_set_kv_ssd(kv_ssd, "", kv_ram_mib, ring_blocks);
     }
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
@@ -50,18 +49,13 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_hybrid(false);
         basalt::core::qsa_set_kv_k8v5(false);
         basalt::core::qsa_set_kv_resident(0);
-        basalt::core::qsa_set_kv_ssd(false, "", 2048, 1024);
     }
 };
-
-int64_t effective_kv_resident(const Options& o) {
-    return (o.kv_ssd && o.kv_resident <= 0) ? core::qsa_kv_resident_min() : o.kv_resident;
-}
 
 // The elastic KV's base cells per session (elastic_kv_floor), 0 when the start backs the whole context.
 int64_t elastic_base(const Options& o, int64_t want) {
     const int64_t base = o.batch > 0 ? core::kElasticKvBaseBatch : core::kElasticKvBase;
-    return o.serve && effective_kv_resident(o) == 0 && !o.vram_elastic && want > base ? base : 0;
+    return o.serve && o.kv_resident == 0 && !o.vram_elastic && want > base ? base : 0;
 }
 
 // As in sessions(), only the solo session owns scratch and the RoPE table. Extra slots share both.
@@ -181,9 +175,8 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     const bool has_split_drafter =
         (!srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2")) ||
         (!srcs.mtp_dense.empty() && (o.drafter.empty() || o.drafter == "mtp"));
-    const int64_t kv_resident = effective_kv_resident(o);
     const bool pair = n == 2 && o.serve && o.batch > 1 && has_split_drafter &&
-                      !o.reproducible && !o.vision && cli::kv_has_batch_kernels(ask.kv, (int) kv_resident);
+                      !o.reproducible && !o.vision && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
     const uint64_t keep = reserve + (pair ? (uint64_t) serve::kPipeReserveMib * kMiB : 0);
     std::vector<uint64_t> extra(n, 0);
     for (size_t i = 0; i < n; ++i)
@@ -228,7 +221,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     // the KV floor (--kv-pool), held once everything else is placed: each card's layers' conversations beside the room its
     // cache leaves above the slots a token needs (the start's hold_pool_floor)
     std::vector<model::KvFloorLaid> laid(p.cards.size());
-    const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) kv_resident));
+    const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident));
     if (o.kv_floor != 0 && floor > 0 && p.why.empty()) {
         std::vector<model::KvFloorAt> at;
         for (size_t i = 0; i < p.cards.size(); ++i) {
@@ -382,19 +375,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "qwen4exp: the dry run covers the chosen cards, not --diag-gpu-same";
         return;
     }
-    const int64_t kv_resident = effective_kv_resident(o);
-    if (const char* reason = cli::kv_streaming_error(ask.kv, kv_resident)) {
+    if (const char* reason = cli::kv_streaming_error(ask.kv, o.kv_resident)) {
         p.reason = std::string("qwen4exp: ") + reason;
         return;
     }
-    if (o.kv_ssd && ask.kv != "int8" && ask.kv != "nvfp4") {
-        p.reason = "qwen4exp: --kv-ssd requires --kv int8 or nvfp4";
-        return;
-    }
-    const int64_t kv_ssd_ring_blocks = o.kv_ssd ? std::max<int64_t>(96, (o.short_read + 3) / 4 + 64) : 1024;
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's
-    const KvSwitches kv_switches(ask.kv, kv_resident, o.kv_ssd, o.kv_ram_mib, kv_ssd_ring_blocks);
+    const KvSwitches kv_switches(ask.kv, o.kv_resident);
     const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;
@@ -470,28 +457,19 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     // Without a layer split the solo session doubles as slot 0.
     size_sessions(c, g, want, kv_floor_elastic, o.serve ? sessions - 1 : 0);
-    // KV streaming (--kv-resident / --kv-ssd): every session's K/V + tier overhead, the drafter's, and
-    // the shared RAM L2 + prompt ring, page-locked in RAM. What one card's start has registered by the time it
-    // sizes its cache (the n-gram table, the embedding, the block drafter's codebooks, those K/V copies) costs
-    // that card the mapping's page tables out of the free memory the cache is sized from.
-    const bool kv_ssd_active = o.kv_ssd && want > kv_resident && (ask.kv == "int8" || ask.kv == "nvfp4");
-    const uint64_t kv_ssd_extra_pinned =
-        kv_ssd_active ? (core::qsa_kv_ssd_shared_bytes() +
-                         (r.prefill_chunk > 0 ? core::qsa_kv_ssd_prompt_ring_bytes(r.prefill_chunk) : 0))
-                      : 0;
-    const uint64_t kv_pinned_host =
-        (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want) +
-        (mtp_on ? core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0)) : 0) +
-        kv_ssd_extra_pinned;
+    // KV streaming (--kv-resident): every session's K/V, and the drafter's, page-locked in RAM. What one card's start has
+    // registered by the time it sizes its cache (the n-gram table read from RAM, the embedding, the block drafter's
+    // codebooks, those K/V copies) costs that card the mapping's page tables out of the free memory the cache is sized from.
     if (!split) {
-        p.host.pinned += kv_pinned_host;
+        p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want) +
+                         (mtp_on ? core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0)) : 0);
         const uint64_t ple = ask.req.ple_io == "ram" ? tensor_bytes(tensors, "per_layer_token_embd.weight") : 0;
         c.workspace += core::pin_mapping_bytes(p.host.pinned + ple);
     }
 
     // what the start allocates after the cache, beside the reserve: cache_size's late terms, from the same functions
     // (late_bytes.hpp), at the window rows the start picks from the memory free when it sizes its cache
-    const bool slot_windows = o.batch > 0 && cli::kv_has_batch_kernels(ask.kv, (int) kv_resident);
+    const bool slot_windows = o.batch > 0 && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
     const bool batch_windows = o.serve && o.batch >= 2 && !split;
     generate::LateAsk la;
     la.g = &g;
@@ -558,7 +536,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // beside the room the cache leaves above the slots a token needs; the cells the start backs count toward it
         // (with the whole context backed at start, the floor is held already)
         const int64_t least = g.n_expert_used * g.n_layers;
-        const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) kv_resident));
+        const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident));
         if (o.kv_floor != 0 && kv_floor_elastic > 0) {
             model::KvFloorAt fc = floor_at(o, g, draft_ptr, kv_floor_elastic, want, 0, -1, "");
             // the room the start's hold finds (pool_floor_room): its free memory above the reserve and the headroom, and the
@@ -608,7 +586,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // adaptive swaps' spares); the start refuses a machine whose RAM cannot hold every expert (weights)
     p.host.experts = n_experts - on_gpus_full;
     p.host.expert_bytes = experts_bytes;
-    if (split) p.host.pinned += kv_pinned_host;
     p.host.pinned += checkpoints;
     if (const uint64_t ple = tensor_bytes(tensors, "per_layer_token_embd.weight"); ple > 0) {
         p.host.ple_mode = ask.req.ple_io;

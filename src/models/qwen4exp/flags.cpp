@@ -151,9 +151,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         }
         break;
     }
-    case Flag::kv_ssd: o.kv_ssd = true; break;
-    case Flag::kv_ssd_dir: o.kv_ssd_dir = text; break;
-    case Flag::kv_ram_mib: o.kv_ram_mib = std::max<int64_t>(64, value.number); break;
     default: return false;
     }
     return true;
