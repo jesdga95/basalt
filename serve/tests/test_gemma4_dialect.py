@@ -12,6 +12,7 @@ from serve.frontend import openai_to_messages
 from serve.models import dialect_for
 from serve.models.gemma4 import (BOS, CALL, CALL_END, CHANNEL, CLOSE, END_TURN, EOS, HEAD, IMAGE, IMAGE_END, IMAGE_PAD,
                                  OWN_TOKENS, QUOTE, RESPONSE, Gemma4, Gemma4Parser)
+from serve.prompt import PromptText
 from serve.service import Service
 from serve.tests.support import merged
 from serve.util.text import ByteTokenizer
@@ -418,6 +419,39 @@ class Run(unittest.TestCase):
         events = [item for kind, item in out if kind == "event"]
         self.assertEqual(merged(events), [("reasoning", "Look."), ("content", "On it."), ("args", '{"city":"Paris"}'),
                                           ("call", "get_weather", {"city": "Paris"})])
+
+    def test_json_schema_grammar_think_flag(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+        for thinking, want in ((True, {"kind": "json_schema", "schema": schema}),
+                               (False, {"kind": "json_schema", "schema": schema, "think": False})):
+            svc = service('{"a":1}')
+            svc.grammar_engine = True
+            list(svc.run(svc.tok.encode("x"), thinking, None, 64,
+                         {"_grammar": {"kind": "json_schema", "schema": schema}}, threading.Event()))
+            self.assertEqual(svc.engine.requests[-1][1]["_grammar"], want, thinking)
+
+    def test_structured_reply_with_optional_thought_channel(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+        answer = '{"a":1}'
+        thought = '{"considered":true}'
+        for grammar in ({"kind": "json_schema", "schema": schema}, {"kind": "json_object"}):
+            for prefix, script, want in (
+                ("<|turn>model\n", answer, [("content", answer)]),
+                ("<|turn>model\n", HEAD + thought + CLOSE + answer, [("reasoning", thought), ("content", answer)]),
+                ("<|turn>model\n" + HEAD, thought + CLOSE + answer, [("reasoning", thought), ("content", answer)]),
+            ):
+                for text_prompt in (False, True):
+                    with self.subTest(grammar=grammar["kind"], prefix=prefix, script=script, text_prompt=text_prompt):
+                        svc = service(script)
+                        svc.grammar_engine = True
+                        prompt = (PromptText(svc.tok, prefix) if text_prompt else
+                                  svc.tok.encode(prefix, parse_special=True))
+                        out = list(svc.run(prompt, True, None, 128, {"_grammar": grammar}, threading.Event()))
+                        self.assertEqual(merged([item for kind, item in out if kind == "event"]), want)
+                        self.assertEqual(len(svc.engine.requests), 1)
+                        done = out[-1][1]
+                        self.assertEqual(done["finish"], "stop")
+                        self.assertEqual(done["reasoning_tokens"] > 0, want[0][0] == "reasoning")
 
 
 if __name__ == "__main__":
