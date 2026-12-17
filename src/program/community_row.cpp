@@ -108,6 +108,7 @@ std::string community_row_text(const CommunityRow& r) {
     t += "  \"os\": " + json_quote(r.os) + ",\n";
     t += "  \"quant\": " + json_quote(r.quant) + ",\n";
     t += "  \"kv\": " + json_quote(r.kv) + ",\n";
+    if (!r.ple_io.empty()) t += "  \"ple_io\": " + json_quote(r.ple_io) + ",\n";
     t += "  \"prefill_16k_tps\": " + num(r.prefill_16k_tps, 1) + ",\n";
     t += "  \"prefill_64k_tps\": " + num(r.prefill_64k_tps, 1) + ",\n";
     t += "  \"decode_tps\": " + num(r.decode_tps, 1);
@@ -133,6 +134,9 @@ std::string lower_ascii(std::string s) {
 // A value the setup rule compares: empty or 0 is a field the row lacks, which matches anything.
 bool same_text(const std::string& a, const std::string& b) { return a.empty() || b.empty() || a == b; }
 bool same_num(double a, double b) { return a == 0 || b == 0 || a == b; }
+// the read mode the run was under: a row with no mode field predates the flag and ran the default, and the
+// community gate refused the flag under --community, so every such row is a direct row
+const char* setup_mode(const std::string& mode) { return mode.empty() ? "direct" : mode.c_str(); }
 
 void append_utf8(std::string& o, unsigned cp) {
     if (cp < 0x80) {
@@ -253,6 +257,7 @@ bool community_parse_row(const std::string& text, CommunityRow& row, std::string
             else if (key == "cpu") row.cpu = s;
             else if (key == "notes") row.notes = s;
             else if (key == "ram_gib") row.ram_gib = number;
+            else if (key == "ple_io") row.ple_io = s;
         }
     }
     return closed ? true : bad("the row is not closed");
@@ -260,7 +265,8 @@ bool community_parse_row(const std::string& text, CommunityRow& row, std::string
 
 bool community_same_setup(const CommunityRow& a, const CommunityRow& b) {
     if (!same_text(lower_ascii(a.submitter), lower_ascii(b.submitter)) || !same_text(a.model, b.model) || !same_text(a.quant, b.quant) ||
-        !same_text(a.cpu, b.cpu) || !same_text(a.os, b.os) || !same_num(a.ram_gib, b.ram_gib))
+        !same_text(a.cpu, b.cpu) || !same_text(a.os, b.os) || !same_num(a.ram_gib, b.ram_gib) ||
+        std::strcmp(setup_mode(a.ple_io), setup_mode(b.ple_io)) != 0)
         return false;
     if (a.gpus.empty() || b.gpus.empty()) return true;
     if (a.gpus.size() != b.gpus.size()) return false;
@@ -322,7 +328,10 @@ std::string community_model_slug(const std::string& model) { return lower_ascii(
 
 std::string community_run_id(const CommunityRow& r) {
     std::string t = "[" + json_quote(lower_ascii(r.submitter)) + "," + json_quote(r.model) + "," + json_quote(r.quant) + "," + json_quote(r.cpu) +
-                    "," + num(r.ram_gib, 0) + "," + json_quote(r.os) + ",[";
+                    "," + num(r.ram_gib, 0) + "," + json_quote(r.os);
+    const char* mode = setup_mode(r.ple_io);
+    if (std::strcmp(mode, "direct") != 0) t += "," + json_quote(mode);   // a mode off the default is its own file; a row without it keeps the name it has always had
+    t += ",[";
     for (size_t i = 0; i < r.gpus.size(); ++i)
         t += std::string(i ? "," : "") + "[" + json_quote(r.gpus[i].name) + "," + num(r.gpus[i].vram_gib, 0) + "," + num(r.gpus[i].power_w, 0) + "]";
     return sha256_hex(t + "]]").substr(0, 12);

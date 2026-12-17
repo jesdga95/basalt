@@ -27,7 +27,8 @@ MAX_NEW_ROWS = 12
 PRESET = "community-1"
 # The engine arguments the community preset passes (bench_main.cpp; the cards, their mode and shares are the submitter's): anything else is a lossy or off-preset run.
 ENGINE_FLAGS = {"--gpu": r"\d+(,\d+)*", "--gpu-mode": "peer|split|tensor", "--gpu-share": r"\d+(\.\d+)?(,\d+(\.\d+)?)*",
-                "--max-context": r"\d{4,7}", "--kv": "|".join(re.escape(k) for k in cb.KV_FORMATS)}
+                "--max-context": r"\d{4,7}", "--kv": "|".join(re.escape(k) for k in cb.KV_FORMATS),
+                "--ple-io": "direct|ram"}
 # Band: a new row's decode_tps and prefill_16k_tps must lie in [lowest/BAND, highest*BAND] of the earlier rows of the
 # same model, GPU name and GPU count (different quants of one card spread widely).
 BAND = 2.5
@@ -97,9 +98,20 @@ def check_engine_args(row, label, gate):
     while i < len(toks):
         pat = ENGINE_FLAGS.get(toks[i])
         if pat is None or i + 1 >= len(toks) or not re.fullmatch(pat, toks[i + 1]):
-            gate.fail(f"{label}: engine_args has '{toks[i]}' outside the community preset's --gpu, --gpu-mode, --gpu-share, --max-context and --kv (a lossy or off-preset run)")
+            gate.fail(f"{label}: engine_args has '{toks[i]}' outside the community preset's --gpu, --gpu-mode, "
+                      "--gpu-share, --max-context, --kv and --ple-io (a lossy or off-preset run)")
             return
         i += 2
+    # the row's recorded n-gram read mode and the engine args must say the same thing (#2303)
+    ple = row.get("ple_io")
+    if ple is not None and ple not in cb.PLE_IO:
+        gate.fail(f"{label}: ple_io must be one of " + ", ".join(cb.PLE_IO))
+        return
+    at = toks.index("--ple-io") if "--ple-io" in toks else -1
+    passed = toks[at + 1] if 0 <= at < len(toks) - 1 else None
+    if passed is not None or ple is not None:
+        if ple != passed:
+            gate.fail(f"{label}: ple_io must match the --ple-io the engine_args record")
 
 
 def plausible(row, earlier, label, gate):

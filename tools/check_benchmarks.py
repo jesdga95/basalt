@@ -21,11 +21,13 @@ TEST_TPS = tuple(f"decode_{t}_tps" for t in TESTS)
 TEST_ACCEPT = tuple(f"accept_{t}_pct" for t in TESTS)
 TEST_DRAFT = tuple(f"draft_len_{t}" for t in TESTS)
 OPTIONAL = {"notes", "cpu", "ram_gbps", "engine_args", "engine_version", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
+OPTIONAL |= {"ple_io"}
 GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps"}
 PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 SYSTEMS = ("Linux", "Windows", "WSL2")
+PLE_IO = ("direct", "ram")   # the --ple-io modes of the n-gram table's read path (#2303)
 MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Qwen4-35B-A3B", "DeepSeek-V4.1-Flash", "Hy4-flash", "Inkling-2-Mini", "ERNIE-5.5-Flash",
           "Gemma-4-26B-A4B", "Gemma-4-31B", "Gemma-4-12B", "GLM-5.3-Flash")   # the model names of src/program/model_registry.cpp (tools/test_model_registry.py compares)
 KV_FORMATS = ("fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "fp8+fp4", "fp8")  # the cache formats the engine reports (DeepSeek --kv fp8 is fp8+fp4)
@@ -138,12 +140,22 @@ def check_row(r, err):
         err("model must be one of " + ", ".join(MODELS))
     if "kv" in r and r["kv"] not in KV_FORMATS:
         err("kv must be one of " + ", ".join(KV_FORMATS))
+    if "ple_io" in r and r["ple_io"] not in PLE_IO:
+        err("ple_io must be one of " + ", ".join(PLE_IO))
+    args = r["engine_args"].split() if isinstance(r.get("engine_args"), str) else []
+    at = args.index("--ple-io") if "--ple-io" in args else -1
+    passed = args[at + 1] if 0 <= at < len(args) - 1 else None
+    if at >= 0 and passed is None:
+        err("engine_args ends with --ple-io and no mode")
+    elif passed is not None or "ple_io" in r:
+        if r.get("ple_io") != passed:
+            err("ple_io must match the --ple-io the engine_args record")
     if "notes" in r and not (isinstance(r["notes"], str) and len(r["notes"]) <= 200):
         err("notes must be a string of at most 200 characters")
 
 
 ROW_ORDER = ("submitter", "date", "commit", "engine_version", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
-             "quant", "kv", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT,
+             "quant", "kv", "ple_io", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT,
              "engine_args", "notes")
 GPU_ORDER = ("name", "vram_gib", "power_w", "pcie", "h2d_gbps")
 RUNS_DIR = "runs"
@@ -184,9 +196,11 @@ def model_slug(model):
 
 def row_id(row):
     """The file name (without .json) of a run: the first ID_LEN hex digits of the sha256 of the setup the "same setup"
-    rule compares, taken as exact values: the submitter in ASCII lower case, model, quant, cpu, ram_gib, os and every
-    GPU's name, vram_gib and power_w. A field the row lacks is empty. The text hashed is a compact JSON array, numbers
-    as "%.0f" and strings quoted as json_quote in community_row.cpp does, so the bench computes the same id."""
+    rule compares, taken as exact values: the submitter in ASCII lower case, model, quant, cpu, ram_gib, os, every
+    GPU's name, vram_gib and power_w, and the n-gram read mode when it is off the default. A field the row lacks is
+    empty; a row without the mode predates the flag and is `direct`, so it keeps the id it has always had. The text
+    hashed is a compact JSON array, numbers as "%.0f" and strings quoted as json_quote in community_row.cpp does, so
+    the bench computes the same id."""
     def q(v):
         return json.dumps(v if isinstance(v, str) else "", ensure_ascii=False)
 
@@ -195,9 +209,13 @@ def row_id(row):
     gpus = row.get("gpus")
     gpus = [g for g in gpus if isinstance(g, dict)] if isinstance(gpus, list) else []
     sub = row.get("submitter")
+    mode = row.get("ple_io")
+    mode = mode if isinstance(mode, str) and mode else "direct"
     parts = [q(lower_ascii(sub) if isinstance(sub, str) else ""), q(row.get("model")), q(row.get("quant")), q(row.get("cpu")),
-             n(row.get("ram_gib")), q(row.get("os")),
-             "[" + ",".join(f"[{q(g.get('name'))},{n(g.get('vram_gib'))},{n(g.get('power_w'))}]" for g in gpus) + "]"]
+             n(row.get("ram_gib")), q(row.get("os"))]
+    if mode != "direct":   # a mode off the default is its own file; the rows before the flag keep theirs
+        parts.append(q(mode))
+    parts.append("[" + ",".join(f"[{q(g.get('name'))},{n(g.get('vram_gib'))},{n(g.get('power_w'))}]" for g in gpus) + "]")
     text = "[" + ",".join(parts) + "]"
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:ID_LEN]
 
@@ -209,17 +227,23 @@ def run_path(row):
 
 def same_setup(a, b):
     """True when two rows are one setup: submitter (ASCII case-insensitive), model, quant, every GPU (name, vram_gib,
-    power_w, in order), cpu, ram_gib and os all match. A field missing from either row matches; kv is not compared (the
-    preset fixes it and only the engine version changes it)."""
+    power_w, in order), cpu, ram_gib, os and n-gram read mode all match. A field missing from either row matches
+    except the mode: a row without one predates the flag and reads as the default, `direct`, matching only another
+    direct row. kv is not compared (the preset fixes it and only the engine version changes it)."""
     def eq(x, y):
         if x is None or y is None:
             return True
         if isinstance(x, str) and isinstance(y, str):
             return x == y
         return is_num(x) and is_num(y) and x == y
+    def mode_of(row):
+        m = row.get("ple_io")
+        return m if isinstance(m, str) and m else "direct"
     sa, sb = a.get("submitter"), b.get("submitter")
     if isinstance(sa, str) and isinstance(sb, str):
         sa, sb = lower_ascii(sa), lower_ascii(sb)
+    if mode_of(a) != mode_of(b):
+        return False
     if not all(eq(x, y) for x, y in ((sa, sb), *((a.get(k), b.get(k)) for k in ("model", "quant", "cpu", "ram_gib", "os")))):
         return False
     ga, gb = a.get("gpus"), b.get("gpus")

@@ -286,6 +286,9 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
             if (perf_args[k] == "--model") { ++k; continue; }
             crow.engine_args += (crow.engine_args.empty() ? "" : " ") + perf_args[k];
         }
+        // the n-gram read mode the run passed, when it passed one: the row records what was in force (#2303)
+        for (size_t k = 0; k + 1 < perf_args.size(); ++k)
+            if (perf_args[k] == "--ple-io") { crow.ple_io = perf_args[k + 1]; break; }
         community_row = basalt::program::community_row_text(crow);
         rep += "\n" + hardware_text(hw, cards);
         rep += fmt("\ncommunity-1: prefill 16K %.1f t/s (%.1f s), prefill 64K %.1f t/s (%.1f s), decode %.1f t/s (%.0f tokens in %.1f s), "

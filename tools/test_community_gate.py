@@ -402,5 +402,66 @@ class Workflows(unittest.TestCase):
         self.assertEqual(t.count("actions/checkout"), 1)
 
 
+class PleIo(unittest.TestCase):
+    """The n-gram read mode the row records (#2303): the checker and the gate hold it to the engine args."""
+
+    def test_the_checker_holds_ple_io_to_the_engine_args(self):
+        r = good_row(ple_io="ram", engine_args="--gpu 0 --ple-io ram")
+        errs = []
+        cb.check_row(r, errs.append)
+        self.assertEqual(errs, [])
+        r = good_row(ple_io="ram")                       # the mode without the argument it records
+        errs = []
+        cb.check_row(r, errs.append)
+        self.assertTrue(any("ple_io" in e for e in errs), errs)
+        r = good_row(ple_io="mmap", engine_args="--gpu 0 --ple-io mmap")
+        errs = []
+        cb.check_row(r, errs.append)
+        self.assertTrue(any("ple_io" in e for e in errs), errs)
+        r = good_row(engine_args="--gpu 0 --ple-io")            # a dangling mode: an error, not a traceback
+        errs = []
+        cb.check_row(r, errs.append)
+        self.assertTrue(any("--ple-io" in e for e in errs), errs)
+        r = good_row()                                   # an older row without the field
+        errs = []
+        cb.check_row(r, errs.append)
+        self.assertEqual(errs, [])
+
+    def test_the_mode_splits_the_setup_and_the_id_only_off_the_default(self):
+        # a row without the mode predates the flag and is a direct row: one setup and one id with one
+        # recorded direct, another setup and another file with one recorded ram (#2616)
+        a = good_row(ple_io="ram")
+        b = good_row(ple_io="direct")
+        c = good_row()
+        self.assertFalse(cb.same_setup(a, b))
+        self.assertFalse(cb.same_setup(a, c))
+        self.assertTrue(cb.same_setup(b, c))
+        self.assertEqual(cb.row_id(b), cb.row_id(c))
+        self.assertNotEqual(cb.row_id(a), cb.row_id(c))
+        self.assertNotEqual(cb.run_path(a), cb.run_path(c))   # the ram run is its own file beside the direct one
+        self.assertRegex(cb.row_id(a), rf"^[0-9a-f]{{{cb.ID_LEN}}}$")   # a mode's id is spelled like any other
+        for junk in ("", None, 5):                       # a malformed value is no mode: it reads as direct, as the C++
+            self.assertTrue(cb.same_setup(good_row(ple_io=junk), c))    # parse reads it too, and it is a direct row
+            self.assertEqual(cb.row_id(good_row(ple_io=junk)), cb.row_id(c))
+            self.assertFalse(cb.same_setup(good_row(ple_io=junk), a))
+
+    def test_the_gate_holds_the_mode_to_the_engine_args(self):
+        r = good_row(ple_io="ram", engine_args="--gpu 0 --ple-io ram")
+        g = run(added=[r])
+        self.assertEqual((g.status, g.reasons), ("pass", []))
+        r = good_row(ple_io="ram")                       # the mode without the argument
+        g = run(added=[r])
+        self.assertEqual(g.status, "fail")
+        self.assertTrue(any("ple_io" in why for why in g.reasons), g.reasons)
+        r = good_row(ple_io="ram", engine_args="--gpu 0 --ple-io mmap")
+        g = run(added=[r])
+        self.assertEqual(g.status, "fail")
+        self.assertTrue(any("--ple-io" in why for why in g.reasons), g.reasons)
+        r = good_row(engine_args="--gpu 0 --ple-io")     # a dangling mode in engine_args
+        g = run(added=[r])
+        self.assertEqual(g.status, "fail")
+        self.assertTrue(any("--ple-io" in why for why in g.reasons), g.reasons)
+
+
 if __name__ == "__main__":
     unittest.main()

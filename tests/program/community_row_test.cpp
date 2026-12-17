@@ -157,6 +157,40 @@ int main(int argc, char** argv) {
         check(community_model_slug("Qwen3.8-Flash-Next") == "qwen3.8-flash-next" && community_model_slug("Hy4-flash") == "hy4-flash", "model slug");
     }
 
+    // the n-gram read mode: recorded when the run passed one, absent otherwise. A row without it predates the flag
+    // and ran the default, so it is a direct row: one setup and one file with one that recorded direct, another
+    // with one that recorded ram (#2616: the id must not fold two setups into one file).
+    {
+        CommunityRow r = plain_row();
+        r.ple_io = "ram";
+        const std::string text = community_row_text(r);
+        check(text.find("\"kv\": \"int8\",\n  \"ple_io\": \"ram\",\n") != std::string::npos,
+              "the mode is written after the kv", text);
+        CommunityRow back;
+        check(community_parse_row(text, back, err) && back.ple_io == "ram", "the mode reads back", err);
+        r.ple_io = "direct";
+        check(community_row_text(r).find("\"ple_io\": \"direct\"") != std::string::npos &&
+                  community_parse_row(community_row_text(r), back, err) && back.ple_io == "direct",
+              "the default mode is written and reads back as given", err);
+        const std::string base_id = community_run_id(plain_row());
+        check(community_run_id(r) == base_id, "a run of the default mode is the file of the row that never recorded it");
+        r.ple_io = "ram";
+        const std::string ram_id = community_run_id(r);
+        check(ram_id != base_id && ram_id.find_first_not_of("0123456789abcdef") == std::string::npos,
+              "the ram mode is an id of its own", ram_id);
+        CommunityRow direct = plain_row();
+        direct.ple_io = "direct";
+        CommunityRow ram = plain_row();
+        ram.ple_io = "ram";
+        check(community_same_setup(plain_row(), direct) && community_same_setup(direct, plain_row()),
+              "same_setup: a row without the mode is a direct row");
+        check(!community_same_setup(plain_row(), ram) && !community_same_setup(ram, plain_row()),
+              "same_setup: a row without the mode is not a ram row");
+        check(!community_same_setup(direct, ram), "same_setup: ram and direct are two setups");
+        check(community_same_setup(direct, direct) && community_same_setup(ram, ram), "same_setup: each mode matches itself");
+        check(community_row_text(plain_row()) == one, "a row without the mode is the row it was");
+    }
+
     // writing a run: a file under runs/<slug>/<id>.json; the same setup again overwrites it and keeps its notes
     {
         const std::string dir = basalt::platform::temp_dir() + "/community_row_test_" + community_run_id(plain_row());
@@ -182,7 +216,31 @@ int main(int argc, char** argv) {
                   text.find("\"decode_tps\": 99.9") != std::string::npos && text.find("\"submitter\": \"TESTER\"") != std::string::npos &&
                   text == e3.row_text + "\n" && community_parse_row(text, back, err) && back.notes == r.notes,
               "the same setup again overwrites the file with the new figures and keeps the notes", err + text);
+        // two modes of one machine are two setups: two files side by side, each with its own notes (#2616)
+        CommunityRow ram = plain_row();
+        ram.ple_io = "ram";
+        ram.notes = "the share's arm";
+        CommunityEdit e4;
+        const std::string ram_path = dir + "/runs/qwen3.8-flash-next/" + community_run_id(ram) + ".json";
+        std::remove(ram_path.c_str());
+        check(community_write_run(dir, ram, err, &e4) && !e4.replaced && e4.path == ram_path && e4.path != e3.path,
+              "the ram run writes its own file beside the direct one", err + e4.path);
+        CommunityRow ram2 = plain_row();
+        ram2.ple_io = "ram";   // no notes: the ram file's own carry over, not the direct file's
+        CommunityEdit e5;
+        check(community_write_run(dir, ram2, err, &e5) && e5.replaced && e5.notes == "the share's arm",
+              "the ram file keeps its own notes", err);
+        text.clear();
+        check(read_all(e5.path.c_str(), text) && text.find("the share's arm") != std::string::npos &&
+                  text.find(r.notes) == std::string::npos && community_parse_row(text, back, err) && back.ple_io == "ram",
+              "the ram file holds the ram row and not the direct one's notes", err + text);
+        CommunityRow direct = plain_row();
+        direct.ple_io = "direct";   // the default stated: the row that never recorded it, overwritten
+        CommunityEdit e6;
+        check(community_write_run(dir, direct, err, &e6) && e6.replaced && e6.path == e3.path && e6.notes == r.notes,
+              "the stated default overwrites the modeless row's file", err);
         std::remove(e3.path.c_str());
+        std::remove(e5.path.c_str());
     }
     {
         CommunityRow x;

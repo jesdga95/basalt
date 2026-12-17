@@ -132,6 +132,30 @@ int main(int argc, char** argv) {
         v.insert(v.end(), tail.begin(), tail.end());
         return v;
     };
+    // --ple-io under --community is the mode the row records, not an off-preset flag (#2303): it leaves the
+    // refusal set here, and the engine args and the row both carry it
+    if (o.community) {
+        std::vector<std::string> rest;
+        bool seen = false;
+        for (size_t i = 0; i < o.passthrough.size(); ++i) {
+            if (o.passthrough[i] == "--ple-io") {
+                if (seen || i + 1 == o.passthrough.size()) {
+                    basalt::log::error("basalt-bench", "--ple-io takes one mode, direct or ram");
+                    return 2;
+                }
+                const std::string& mode = o.passthrough[i + 1];
+                if (mode != "direct" && mode != "ram") {
+                    basalt::log::error("basalt-bench", "--ple-io is direct or ram, not %s", mode.c_str());
+                    return 2;
+                }
+                seen = true;
+                ++i;
+                continue;
+            }
+            rest.push_back(o.passthrough[i]);
+        }
+        o.passthrough.swap(rest);
+    }
     if (o.community && (!o.passthrough.empty() || !o.sets.empty())) {
         // any engine flag is refused; the engine's plan for them says which are lossy, so the refusal can name those
         std::vector<std::string> extra = o.passthrough;
