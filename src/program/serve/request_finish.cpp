@@ -197,6 +197,7 @@ Flow Request::complete() {
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
+                            sl.grammar_resamples = grammar_resamples;
                             sl.script_guard = script_guard;
                             sl.bias = req_bias_present ? req_bias : std::vector<float>{};
             // the slot keeps its conversation's shortest checkpoint (the system prompt, which other requests may
@@ -248,6 +249,7 @@ Flow Request::complete() {
         runtime_.solo_idle_wall = Clock::now();
     }
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary
+        if (gguard != nullptr) Runtime::log_grammar_counts(*gguard, grammar_resamples);
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
                           prompt_txt, (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");
