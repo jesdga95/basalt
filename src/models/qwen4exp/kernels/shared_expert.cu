@@ -147,12 +147,10 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     }
     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     const void* x_q8_1 = nw.q8_1;
-    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row && shared_tiles(n_tok)) {
-        native_i8row_mmvq_tiles(nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-        native_i8row_mmvq_tiles(nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    } else if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
+    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
+        if (shared_tiles(n_tok)) native_i8row_mmvq_tiles_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
+        else native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
     } else {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
@@ -187,12 +185,10 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         (stream2 != nullptr && join == nullptr))
         throw std::invalid_argument("shared_expert_multi_rows: needs tokens, native weights, rows and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
-    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row && shared_tiles(n_tok)) {
-        native_i8row_mmvq_tiles(nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-        native_i8row_mmvq_tiles(nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    } else if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
+    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
+        if (shared_tiles(n_tok)) native_i8row_mmvq_tiles_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
+        else native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
     } else {
     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     if (stream2 != nullptr) {
