@@ -962,6 +962,11 @@ private:
     float* ple_win_ = nullptr;   // 2 * T * hc_dim
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
+    struct PleAsync;
+    PleAsync* ple_async_ = nullptr;
+    void ple_async_start(basalt::kernels::PleTable* table, const uint32_t* rows, size_t T);
+    bool ple_async_join(std::string& err);
+    void ple_async_stop();
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
     // 2-GPU Tensor Parallelism state
     Verifier* tp_peer_ = nullptr;
