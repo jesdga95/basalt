@@ -92,9 +92,15 @@ void SessionRuntime::sched_note() {
             which += (which.empty() ? "" : ",") + std::to_string(b);
         }
     }
-    if (running == sched_running_ && swapped == sched_swapped_) return;
+    // a slot that resumes and another preempted in one round leave both counts as they were: the slots and the
+    // preemption count still moved, so the line goes out again
+    if (running == sched_running_ && swapped == sched_swapped_ && preempted_total_ == sched_preemptions_ &&
+        which == sched_which_)
+        return;
     sched_running_ = running;
     sched_swapped_ = swapped;
+    sched_preemptions_ = preempted_total_;
+    sched_which_ = which;
     std::printf("INFO running=%d preempted=%d preemptions=%lld preempted_slots=%s\n", running, swapped, (long long) preempted_total_,
                 which.empty() ? "-" : which.c_str());
     std::fflush(stdout);
@@ -292,6 +298,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         }
     }
     session().images_done();
+    // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
+    if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);

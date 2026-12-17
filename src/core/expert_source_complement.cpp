@@ -53,10 +53,12 @@ bool FileExpertSource::plan_cache_complement(
     LoadPlan& load_plan, const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
-    bool allow_empty) {
+    bool allow_empty, bool peer_start, const std::vector<int64_t>* victim_quota,
+    int64_t prompt_lend_from, int64_t prompt_lend_hi) {
     err.clear();
+    complement_reserved_.clear();   // a failed plan's marks must not leak into a quota-free retry
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
-    const bool budgeted = budget_bytes > 0;   // (a budget clamped to a room of 0 still ranks: it keeps none)
+    bool budgeted = budget_bytes > 0;   // (a budget clamped to a room of 0 still ranks: it keeps none)
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
@@ -115,11 +117,42 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t budget_physical = 0;   // the RAM reading a budget was sized from (0: no budget)
     uint64_t budget_room = 0;       // the room a forced budget was sized to reach (total RAM capped by a container)
     bool forced_budget = false;
+    bool synthesized_budget = false;   // a budget derived here, not supplied by the caller
+    // Under the Windows driver model (Windows, and WSL2, which reaches the GPU through the Windows driver) a
+    // page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not that
+    // bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at most 45% of
+    // total RAM there, under the page-lock ceiling.  A native Linux driver pins whatever RAM is free and charges no
+    // other limit, so there the pin is bounded by the free RAM above the reserve, as any RAM copy is.
+    const bool wddm_pin = platform::kBoundHostRegistration || platform::gpu_memory_pages();
+    if (wddm_pin && budget_bytes == 0 && pin && rank != nullptr && !rank->empty()) {
+        uint64_t physical = 0;
+        if (available_memory_bytes(physical, pin)) {
+            uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
+            const uint64_t total = basalt::platform::total_physical_memory();
+            room = detail::pinned_arena_roof(room, total);
+            if (total > 0)
+                basalt::log::info("basalt",
+                                  "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %llu%% of the "
+                                  "%.2f GiB total RAM, %.2f GiB pinnable",
+                                  (double) room / 1073741824.0,
+                                  (unsigned long long) detail::kPinnedArenaRoofPercent,
+                                  (double) total / 1073741824.0, (double) physical / 1073741824.0);
+            else
+                basalt::log::info("basalt",
+                                  "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
+                                  "(no total RAM reading, no roof)",
+                                  (double) room / 1073741824.0, (double) physical / 1073741824.0);
+            budget_bytes = room;
+            synthesized_budget = true;
+            budget_physical = physical;
+            budgeted = true;   // ranks and packs to that room, as a --resident-budget-gib start does
+        }
+    }
     if (budget_bytes > 0) {
         // CS-T: a RAM budget.  The complement's experts in `rank` order (the expert profile, hottest first) while
         // they fit, the rest left on the mapped files; clamped to what the RAM has room for.
-        uint64_t physical = 0;
-        if (!available_memory_bytes(physical, pin)) {
+        uint64_t physical = budget_physical;
+        if (physical == 0 && !available_memory_bytes(physical, pin)) {
             err = "FileExpertSource: cannot determine available RAM for --resident-budget-gib";
             return false;
         }
@@ -137,6 +170,7 @@ bool FileExpertSource::plan_cache_complement(
             room = std::max(room_avail, ram_tier_room(phys_total, headroom_bytes, pin));
         }
         budget_room = room;
+        if (synthesized_budget) budget_room = std::min(budget_room, budget_bytes);   // the derived roof caps the whole arena, swap places included
         if (budget_bytes > room) {
             if (what_fits || pin) {
                 basalt::log::info("basalt", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB %s "
@@ -174,7 +208,14 @@ bool FileExpertSource::plan_cache_complement(
     }
 
     uint64_t lend_cap = std::numeric_limits<uint64_t>::max();   // the RAM the lend region and the spares may fill up to
-    const uint64_t lend_room = what_fits ? 0 : detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
+    // The lend region stays in a page-locked arena too, while the complement, the swap places and the region fit the
+    // budget (the roof, on the derived path); a region that would pass it shrinks below (choose_resident_room).
+    // On a peer start the derived roof keeps the experts and the places alone (complement_lend_room).
+    const uint64_t lend_room =
+        what_fits ? 0 : detail::complement_lend_room(synthesized_budget, peer_start, budget_bytes, bytes + spare_bytes);
+    if (synthesized_budget && peer_start && lend_from_slot >= 0 && !what_fits)
+        basalt::log::info("basalt", "FileExpertSource: no lend region in the page-locked complement: the experts run on "
+                             "more than one card, so the complement and the swap places take the roof alone");
     if (lend_room > 0) {
         // the budget holds every expert of the complement and the free places for the adaptive swaps: none is left to
         // the files, and the prompt path's lend region is kept in what the budget has left (a budget that holds the
@@ -192,7 +233,7 @@ bool FileExpertSource::plan_cache_complement(
         // budget may reach into the total RAM, not only the free reading.
         uint64_t max_spare_blob = 0;
         for (const auto& [b, n] : spare_sizes) max_spare_blob = std::max(max_spare_blob, stride(b));
-        const uint64_t pack_room = forced_budget ? budget_room : ram_tier_room(budget_physical, headroom_bytes, pin);
+        const uint64_t pack_room = (forced_budget || synthesized_budget) ? budget_room : ram_tier_room(budget_physical, headroom_bytes, pin);
         const uint64_t pack_bytes = ram_tier_pack_bytes(budget_bytes, pack_room, spare_bytes, max_spare_blob);
         if (rank != nullptr)
             for (const auto& pr : *rank) {
@@ -205,7 +246,7 @@ bool FileExpertSource::plan_cache_complement(
                 at += b;
                 ++held;
             }
-        if (what_fits && held == 0) {
+        if ((what_fits || synthesized_budget) && held == 0) {
             if (!allow_empty) {   // nothing to keep - the caller's plain mmap fallback, not an empty copy
                 err = "FileExpertSource: the RAM has no room for any expert of the complement";
                 return false;
@@ -231,7 +272,7 @@ bool FileExpertSource::plan_cache_complement(
             err = "FileExpertSource: cannot determine available RAM for the resident-memory safety check";
             return false;
         }
-        budget = std::min(ram_tier_room(physical, headroom_bytes, pin), lend_cap);
+        budget = std::min(synthesized_budget ? budget_room : ram_tier_room(physical, headroom_bytes, pin), lend_cap);
         if (forced_budget) {
             // a forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free now
             basalt::platform::HostMemory hm;
@@ -247,7 +288,7 @@ bool FileExpertSource::plan_cache_complement(
                 budget = bytes;
             }
         }
-        const uint64_t required_spares = budget_bytes == 0 ? spare_bytes : 0;
+        const uint64_t required_spares = (budget_bytes == 0 || synthesized_budget) ? spare_bytes : 0;
         if (bytes > budget || required_spares > budget - bytes) {
             char message[320];
             std::snprintf(message, sizeof message,
@@ -265,15 +306,56 @@ bool FileExpertSource::plan_cache_complement(
     // their slots after it, so the ones that fit next to the free places are kept here too (from the last slot down:
     // a short prompt lends only the last few).  The rest keep the mapped-file fallback.
     int64_t keep_from = n_slots;
+    int64_t quota_reserved = 0;   // prompt-lend experts left unbacked as eligible promotion victims (victim_quota)
+    int64_t backed_suffix = -1;   // actual backed primaries in the suffix (quota path only; -1 = slot count)
+    int64_t quota_hi = 0;         // highest reserved slot + 1 (the reclaim floor when the quota is active)
     if (lend) {
+        const int64_t prompt_lo = prompt_lend_from >= 0 ? prompt_lend_from : lend_from_slot;
+        const int64_t prompt_hi = prompt_lend_hi >= 0 ? prompt_lend_hi : n_slots;
         bool spares_fit = false;
         keep_from = detail::choose_resident_room(slot_bytes, bytes, budget, lend_from_slot, spare_bytes, spares_fit);
         if (keep_from < 0) keep_from = n_slots;
+        std::vector<char> reserved(primary_gpu_pairs.size(), 0);
+        if (victim_quota != nullptr && keep_from < n_slots) {
+            // Reserve before charging: select from the first keep_from, drop the reserved slots from the
+            // charge and re-choose, so the freed bytes back more of the suffix; then select finally.
+            std::vector<char> pre(primary_gpu_pairs.size(), 0);
+            detail::select_victim_reserve(primary_gpu_pairs, pair_slot, *victim_quota,
+                                          std::max(keep_from, prompt_lo), prompt_hi, pre);
+            bool any_pre = false;
+            for (char r : pre) any_pre = any_pre || r;
+            if (any_pre) {
+                std::vector<uint64_t> charged = slot_bytes;
+                for (size_t i = 0; i < pre.size(); ++i)
+                    if (pre[i] && pair_slot[i] >= 0 && pair_slot[i] < (int64_t) charged.size())
+                        charged[(size_t) pair_slot[i]] = 0;
+                bool spares_fit2 = false;
+                const int64_t keep2 = detail::choose_resident_room(charged, bytes, budget, lend_from_slot,
+                                                                   spare_bytes, spares_fit2);
+                if (keep2 >= 0) keep_from = keep2;
+            }
+            quota_reserved = detail::select_victim_reserve(primary_gpu_pairs, pair_slot, *victim_quota,
+                                                           std::max(keep_from, prompt_lo), prompt_hi, reserved);
+            if (quota_reserved > 0)
+                basalt::log::info("basalt", "FileExpertSource: victim quota leaves %lld prompt-lend experts "
+                                             "unbacked as eligible promotion victims",
+                                  (long long) quota_reserved);
+        }
         if (keep_from < n_slots) {
             std::vector<std::pair<int32_t, int32_t>> core;
             core.reserve(primary_gpu_pairs.size());
-            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
-                if (pair_slot[i] < keep_from) core.push_back(primary_gpu_pairs[i]);
+            if (victim_quota != nullptr) backed_suffix = 0;
+            if (victim_quota != nullptr)
+                complement_reserved_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);
+            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i) {
+                if (reserved[i]) {
+                    quota_hi = std::max(quota_hi, (int64_t) pair_slot[i] + 1);
+                    complement_reserved_[(size_t) primary_gpu_pairs[i].first * (size_t) n_expert_ +
+                                         primary_gpu_pairs[i].second] = 1;
+                }
+                if (pair_slot[i] < keep_from || reserved[i]) core.push_back(primary_gpu_pairs[i]);
+                else if (backed_suffix >= 0) ++backed_suffix;
+            }
             if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_strides, core,
                                                     additional_gpu_pairs, offsets, bytes, err, plan_expert_strides)) return false;
         }
@@ -393,7 +475,10 @@ bool FileExpertSource::plan_cache_complement(
     complement_partial_ = false;
     complement_locked_ = 0;
     complement_lock_off_ = 0;
-    complement_lent_slots_ = lend ? n_slots - keep_from : 0;
+    complement_lent_slots_ = lend ? (backed_suffix >= 0 ? backed_suffix : n_slots - keep_from) : 0;
+    complement_quota_reserved_ = quota_reserved;
+    complement_quota_hi_ = quota_hi;
+    complement_backed_top_ = quota_reserved > 0 ? n_slots - quota_hi : complement_lent_slots_;
     spare_free_.clear();
     spare_cap_.clear();
     {
@@ -502,11 +587,17 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - pc.pin_t0).count(),
                  note.empty() ? "" : "; ", note.c_str());
-    if (lend)
+    if (lend) {
+        std::string why;
+        if (complement_lent_slots_ < n_slots - lend_from_slot)
+            why = complement_quota_reserved_ > 0
+                      ? " (the others are read from the file when lent; " +
+                            std::to_string(complement_quota_reserved_) + " left unbacked by the victim quota)"
+                      : " (the others are read from the file when lent: not enough RAM for them)";
         basalt::log::info("basalt", "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM "
                              "too%s", (long long) complement_lent_slots_, (long long) (n_slots - lend_from_slot),
-                     complement_lent_slots_ < n_slots - lend_from_slot
-                         ? " (the others are read from the file when lent: not enough RAM for them)" : "");
+                          why.c_str());
+    }
     if (pc.additional_gpu > 0) {
         basalt::log::info("basalt", "FileExpertSource: %zu experts held only by another GPU are not kept here (read from the "
                              "file when needed)",

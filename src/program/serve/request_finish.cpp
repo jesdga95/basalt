@@ -170,6 +170,7 @@ Flow Request::complete() {
             if (defer_read >= 0) {   // the slot reads the rest of the prompt in its windows, then takes the turn checkpoint
                 sl.pend.assign(ids32.begin() + defer_read + 1, ids32.begin() + n);
                 sl.pend_check = part_checkpoint(n - 1);
+                sl.pend_anchor = sl.pend_check && n - 1 == turn_at && turn_anchor;
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();
@@ -226,6 +227,7 @@ Flow Request::complete() {
             sb.imgs = runtime_.live_imgs;
             sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
             sb.idle_busy = runtime_.busy_now();
+            sb.idle_wall = Clock::now();
             if (sb.cached) sb.checks = std::move(runtime_.checks);
             if (sb.cached && !slot_draft_keep(slot_b)) {
                 runtime_.err.clear();
@@ -240,6 +242,7 @@ Flow Request::complete() {
         }
     } else {
         runtime_.solo_idle_busy = runtime_.busy_now();
+        runtime_.solo_idle_wall = Clock::now();
     }
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
