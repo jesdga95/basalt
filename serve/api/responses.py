@@ -456,6 +456,48 @@ def request_tools(req: dict):
             skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
             raise ResponsesError("a tool needs a type", param + ".type")
+    # Codex defers tools until tool_search finds them, but the request's tools array stays the
+    # live set: found tools are not re-advertised, and the engine can only call tools the template
+    # advertises. Re-advertise what earlier tool_search_output items in the history found. A
+    # namespaced tool keeps its namespace (advertised as the flat "ns.tool"): the client resolves a
+    # call to ToolName{namespace, name}, so a flattened plain name misses the registration (the goal
+    # tools live under the "goals" namespace) and is rejected as an unsupported call.
+    input_items = req.get("input")
+    if isinstance(input_items, list):
+        known = {t["name"] for t in tools}
+
+        def redeclare(entry, namespace=None):
+            if not isinstance(entry, dict):
+                return
+            if entry.get("type") == "namespace":
+                ns = entry.get("name")
+                if isinstance(ns, str) and ns:      # a namespace without a usable name is skipped
+                    for member in entry.get("tools") or []:
+                        redeclare(member, ns)
+                return
+            if entry.get("type") not in (None, "function"):
+                return
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                return
+            flat = f"{namespace}.{name}" if namespace else name
+            if flat in known:
+                return
+            params = entry.get("parameters")
+            desc = entry.get("description")
+            tools.append({"name": flat,
+                          "description": desc if isinstance(desc, str) else "",
+                          "parameters": params if isinstance(params, dict)
+                                        else {"type": "object", "properties": {}}})
+            names[flat] = (namespace, name, "function")
+            known.add(flat)
+
+        for item in input_items:
+            if isinstance(item, dict) and item.get("type") == "tool_search_output":
+                found = item.get("tools")
+                if isinstance(found, list):
+                    for entry in found:
+                        redeclare(entry)
     choice = req.get("tool_choice")
     if choice == "none":
         return None, names, skipped
