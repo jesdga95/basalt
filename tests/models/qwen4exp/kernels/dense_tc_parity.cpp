@@ -653,15 +653,27 @@ bool i8_wide_identity(const Case& a, const Case* b, cudaStream_t s) {
     if (b) cudaMemcpyAsync(one_b.data(), ob, one_b.size() * 4, cudaMemcpyDeviceToHost, s);
     long long diff = 0;
     std::vector<float> got_a(one_a.size()), got_b(one_b.size());
-    for (int T : widths) {
+    auto check_window = [&](const void* input, int T) {
         cudaMemsetAsync(ya, 0xff, (std::size_t) TM * a.n_out * 4, s);
         cudaMemsetAsync(yb, 0xff, (std::size_t) TM * (nb + 1) * 4, s);
-        run(xq, ya, yb, T);
+        run(input, ya, yb, T);
         cudaMemcpyAsync(got_a.data(), ya, (std::size_t) T * a.n_out * 4, cudaMemcpyDeviceToHost, s);
         if (b) cudaMemcpyAsync(got_b.data(), yb, (std::size_t) T * nb * 4, cudaMemcpyDeviceToHost, s);
         if (!ck(cudaStreamSynchronize(s), "run")) return false;
         diff += std::memcmp(got_a.data(), one_a.data(), (std::size_t) T * a.n_out * 4) != 0 ? 1 : 0;
         if (b) diff += std::memcmp(got_b.data(), one_b.data(), (std::size_t) T * nb * 4) != 0 ? 1 : 0;
+        return true;
+    };
+    for (int T : widths)
+        if (!check_window(xq, T)) return false;
+    if (a.type == 1001) {
+        // dense_sk accepts q8_1 inputs on a four-byte boundary. Reuse the second half of xq for shifted copies.
+        constexpr int cols = 41;
+        for (int offset : {4, 8, 12}) {
+            auto* shifted = static_cast<uint8_t*>(xq) + (TM / 2) * qcol + offset;
+            if (!ck(cudaMemcpyAsync(shifted, xq, cols * qcol, cudaMemcpyDeviceToDevice, s), "shift q8_1")) return false;
+            if (!check_window(shifted, cols)) return false;
+        }
     }
     std::printf("%-10s%s%-10s T=41..256 columns vs alone: %lld widths differ  %s\n", a.name, b ? " + " : "", b ? b->name : "",
                 diff, diff == 0 ? "PASS" : "FAIL");
