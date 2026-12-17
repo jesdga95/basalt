@@ -29,6 +29,10 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 
 ## Quick start
 
+> Prefer a desktop app? [Basalt Hub](https://github.com/Nero-Dark/basalt-hub) is an
+> unofficial Windows/Linux GUI for Basalt: engine install with GPU checks, model
+> downloads with resume, server control, chat and a benchmark. MIT, open source.
+
 Either unpack a prebuilt archive (Linux and Windows, x64 and Arm64) from a
 [release](https://github.com/jesdga95/basalt/releases) and make the server's Python environment in its folder with
 [uv](https://docs.astral.sh/uv/getting-started/installation/):
