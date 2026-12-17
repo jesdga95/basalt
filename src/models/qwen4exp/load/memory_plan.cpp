@@ -8,6 +8,8 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
@@ -20,6 +22,7 @@
 #include "basalt/program/flag_rules.hpp"
 #include "context.hpp"
 #include "late_bytes.hpp"
+#include "peer_keep.hpp"
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
 #include "window_rows.hpp"
@@ -27,6 +30,7 @@
 #include "models/qwen4exp/cli/options.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
+#include "models/qwen4exp/serve/runtime_figures.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp {
@@ -142,11 +146,52 @@ uint64_t tensor_bytes(const core::Json* tensors, const std::string& name) {
     return b ? b->u64() : 0;
 }
 
+// The GDN mixer split's rows a peer loads after its tier fills, as an upper bound: the split's shapes from the geometry,
+// the peer's key heads every unit but one (CUDA0 keeps one), and each weight at the widest element width the split's
+// native types take (BF16) - the plan does not read the pack's tensor types.  0 when the geometry takes no split, as
+// the rows load only with it.
+uint64_t gdn_split_bound(const core::ModelGeometry& g) {
+    const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, S = (int) g.ssm_state_size, HIST = (int) g.ssm_d_conv - 1;
+    const int64_t N = g.n_embd;
+    int unit = 1;
+    while (unit <= HK && (unit * S) % 256 != 0) ++unit;
+    if (HK <= 0 || HV % HK != 0 || unit > HK || HK % unit != 0 || N % 256 != 0 || HIST < 1 ||
+        g.ssm_conv_channels != (int64_t) (2 * HK + HV) * S || g.ssm_value_dim != (int64_t) HV * S)
+        return 0;
+    const core::GdnHeadSlice sl{HK, HV, S, unit, HK - unit};   // the peer's most: CUDA0 keeps one unit of key heads
+    const int64_t C1 = sl.c(), Z1 = sl.zv(), V1 = sl.nv();
+    int64_t b = 0, layers = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (core::is_qsa_layer(g, l)) continue;
+        b += 2 * (N * C1 + N * Z1 + Z1 * N + 48) + C1 * (HIST + 1) * 4 + V1 * N * 4 + V1 * 8 + (int64_t) S * 4 +
+             (int64_t) core::gdn_slice_state_floats(sl, HIST) * 4;
+        ++layers;
+    }
+    return (uint64_t) (b + layers * (2 << 20));   // the mixer's rows and per-allocation rounding
+}
+
+// The verify head's and the GDN mixer's rows the first peer loads after its tier fills (cache_fill's peer_split_bytes
+// at the start): the head's share from the pack's planned head form - the pack's int8 head has none, as at the start -
+// and the mixer's as an upper bound; 0 when the geometry takes no mixer split.
+uint64_t peer_split_bound(const Options& o, const core::ModelGeometry& g, const core::NativeHead::Form& head,
+                          int64_t n_vocab, int dev0, int dev1) {
+    if (dev1 < 0 || dev1 == dev0) return 0;
+    const uint64_t gs = gdn_split_bound(g);
+    if (gs == 0) return 0;
+    const int64_t hs = head.type >= 0
+                           ? core::Verifier::hs_peer_bytes(head.row_bytes(), head.type, n_vocab, g.n_embd, window_rows(o),
+                                                           dev0, dev1)
+                           : 0;
+    return (uint64_t) (hs + (int64_t) gs);
+}
+
 // gpu-mode peer (TierPeers): the experts the main card's `slots` leave out, then copies of its coldest unless
-// --peer-exclusive, dealt over the peers by model::deal_peers; each peer keeps its tier's buffers and the first one its
-// prompt buffers before the deal
-std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelGeometry& g, int64_t slots,
-                                          model::MemoryPlan& p) {
+// --peer-exclusive, dealt over the peers by model::deal_peers; each peer keeps what the deal's room leaves out of its
+// card - one sizing with the start's keep (peer_keep.hpp): the tier's own loads, which the plan's idle figure has not
+// paid, the mappings locked after the cache, and the first peer's split and prompt rows beside them
+std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelGeometry& g,
+                                          int64_t slots, uint64_t pinned, const core::NativeHead::Form& head,
+                                          int64_t n_vocab, model::MemoryPlan& p) {
     const int64_t n_experts = g.n_layers * g.n_expert;
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
@@ -155,9 +200,14 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
     const int64_t units = (n_experts - std::min(slots, n_experts)) + (o.peer_exclusive ? 0 : std::min(slots, n_experts));
     for (int64_t k = 0; k < units; ++k) s.unit.push_back(core::PeerExperts::slot_bytes(k % g.n_layers));
     std::vector<uint64_t> keep(ask.cards.size(), 0);
-    for (size_t i = 1; i < ask.cards.size(); ++i)
-        keep[i] = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) +
-                  (i == 1 && o.prefill_chunk > 0 ? prefill::Prefill::peer_bytes(o.prefill_chunk, ask.cards[i].device) : 0);
+    for (size_t i = 1; i < ask.cards.size(); ++i) {
+        engine_local::PeerKeep t;
+        t.tier = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) + serve::kStartRuntimeBytes;
+        t.pin_map = core::pin_mapping_bytes(pinned);
+        t.split = peer_split_bound(o, g, head, n_vocab, ask.cards[0].device, ask.cards[i].device);
+        t.prompt = o.prefill_chunk > 0 ? prefill::Prefill::peer_bytes(o.prefill_chunk, ask.cards[i].device) : 0;
+        keep[i] = engine_local::peer_keep_bytes(t, i == 1);
+    }
     const size_t first = p.cards.size();
     model::plan_peers(o.gpus, ask.cards, s, keep, p);
     return {p.cards.begin() + (std::ptrdiff_t) first, p.cards.end()};
@@ -567,7 +617,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         on_gpus_full = full;
         if (peer) {   // the peers hold the experts the main card lacks, then copies of its coldest (TierPeers)
             int64_t dealt = 0;
-            for (const model::CardMemory& q : peer_cards(ask, o, g, slots, p)) dealt += q.experts;
+            for (const model::CardMemory& q : peer_cards(ask, o, g, slots, la.pinned, head_form, n_vocab, p)) dealt += q.experts;
             on_gpus_full = std::min<int64_t>(n_experts, full + dealt);
         }
         // a token reads K experts in every layer: a cache that the full context's KV leaves fewer slots than that cannot run
