@@ -19,8 +19,8 @@ int Prefill::Run::Chunk::finish() {
         owner.stats_.experts_dma += iss_dma;
     }
     owner.stats_.tokens += T;
-    // the rows leave the chunk in FP32: to the next stage, to the chunk callback, or kept for the next run
-    if (owner.next_ != nullptr || owner.on_chunk) r_widen(m.Rb, T * D, m.cs);
+    // the rows leave the chunk in FP32: to the next stage, to a chunk callback that reads R, or kept for the next run
+    if (owner.next_ != nullptr || (owner.on_chunk && owner.on_chunk_needs_r)) r_widen(m.Rb, T * D, m.cs);
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
     if (owner.next_ != nullptr && owner.keep_last_ && c0 + T >= n) return 0;   // kept: its later layers run on this card next
     if (owner.next_ != nullptr && owner.keep_last_ && owner.keep_here && owner.keep_here(p0 + T)) return 1;   // kept, and the run ends with it

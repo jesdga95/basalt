@@ -303,6 +303,14 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         };
         if (!fold_write) fork_next_hidden();
         // ---- the final mixer and the main model's head
+        const bool sub = dvocab_ != nullptr;
+        // the argmax drafts over the base rows only on tier 0
+        const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
+        // Skip q8_1 quantization when the head runs directly on W8A8 (i8p) and no q8_1 screen/proxy/Q5 path can fire.
+        const bool use_screen = T == 1 && screen_ != nullptr && diag_ == nullptr;
+        const bool use_proxy = T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr;
+        const bool use_q5k_top1 = T == 1 && head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr;
+        const bool skip_q8 = head_->i8p() != nullptr && !use_screen && !use_proxy && !use_q5k_top1;
         bool mixer_q8 = false;
         if (par_ && dec_draft_hcf()) {
             pscope(false);   // after the combine
@@ -314,7 +322,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             fa[0].w_inject = nullptr; fa[0].eps = EPS; fa[0].lo = lo_; fa[0].rs = rs_; fa[0].mixed = sample_;
             if (T != 1) { err = "mtp: the one-kernel mixer read runs one row"; return false; }
             HcFusedArgs h = hcf_args(fa, 1, xn_, (int) g_->n_embd);
-            if (hc_fused_q8_rows_ok()) { h.xq = xq_; mixer_q8 = true; }
+            if (!skip_q8 && hc_fused_q8_rows_ok()) { h.xq = xq_; mixer_q8 = true; }
             h.next_early = head_pdl;   // the head's blocks start with the read
             hc_fused_read(h, cs);
             pscope_off();
@@ -326,17 +334,14 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                         sample_ + t * N, dummy_inj_, cs);
         }
         if (fold_write) fork_next_hidden();
-        if (mixer_q8 && head_pdl) {   // the head follows the read
+        if ((mixer_q8 || (skip_q8 && par_ && dec_draft_hcf())) && head_pdl) {   // the head (or its W8A8 quant) follows the read
             psc.reset();
             psc.reset(new PdlScope(true, false));
         }
         if (capture_h_ && draft_h_ != nullptr)   // the draft row's pre-head hidden: the block drafter's T1 conditioner input
             cudaMemcpyAsync(draft_h_, sample_, (size_t) g_->n_embd * 4, cudaMemcpyDeviceToDevice, cs);
-        if (!mixer_q8) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-        const bool sub = dvocab_ != nullptr;
-        // the argmax drafts over the base rows only on tier 0
-        const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
-        if (T == 1 && screen_ != nullptr && diag_ == nullptr) {   // the screened whole vocabulary
+        if (!mixer_q8 && !skip_q8) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+        if (use_screen) {   // the screened whole vocabulary
             basalt::kernels::q80_screen_top1(screen_, head_->weights(), xq_, (int) N, n_vocab_, screen_scr_, out_ids_, cs,
                                              nullptr, probs_, head_->planes());
             return true;

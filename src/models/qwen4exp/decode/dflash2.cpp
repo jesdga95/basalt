@@ -210,7 +210,10 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
             if (!dflash2_read_list(vocab_, n_vocab, c_.top_k, base, err)) return false;
             const int64_t n_base = (int64_t) base.size();
             if (n_base >= 256) {
-                const int64_t nb0 = (n_base / 2) & ~127LL;
+                // Rank 0 also scores Dflash2CtxRows::kRows context rows, so balance total scored rows across ranks.
+                const int64_t nb0 = n_base > Dflash2CtxRows::kRows + 256
+                                        ? (((n_base - Dflash2CtxRows::kRows) / 2) & ~127LL)
+                                        : ((n_base / 2) & ~127LL);
                 const int64_t nb1 = n_base - nb0;
                 const int64_t nb1_pad = ((nb1 + 127) / 128) * 128;
                 const int64_t nr0 = (nb0 + Dflash2CtxRows::kRows + 127) / 128 * 128;

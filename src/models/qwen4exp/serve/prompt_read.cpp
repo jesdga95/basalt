@@ -530,8 +530,11 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
     const auto on_chunk = [this, &head](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
         const float* R_rows = R_rows_in;
-        std::vector<int32_t> nxt((size_t) T);
-        for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
+        std::vector<int32_t> nxt;
+        if (rt_.mtp_on) {
+            nxt.resize((size_t) T);
+            for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
+        }
         // a layer split's rows sit on the last stage's card, maybe in its cache's elastic tail: VMM memory only that
         // card may read, and these cards have no peer access, so the drafter on CUDA0 gets them through pinned host
         // memory (the prompt path synchronised the stage's stream before this call).  The drafter reads only the rows
@@ -614,6 +617,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         return true;
     };
     head.on_chunk = on_chunk;
+    head.on_chunk_needs_r = rt_.mtp_on;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
     bool ran = true;
@@ -627,6 +631,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         }
     }
     head.on_chunk = nullptr;
+    head.on_chunk_needs_r = true;
     return ok;
 }
 
