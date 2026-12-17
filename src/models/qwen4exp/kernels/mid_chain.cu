@@ -461,8 +461,10 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         constexpr int RC = o_rc(TM);
         // a Q8_0 row that fits in smem is added as every other type's: dense_tc's one-tile order
         constexpr bool Q8_SPLIT2 = FO == 8 && O_NIN > 512 * O_Q8_SMEM_CH;
-        constexpr bool oxs_fixed = FO != 0 && TM <= RXT && make_geo(23, 23, FO, RC).ox + TM * (O_NIN / 32) * kQ81 <= OFF_PERM;
-        const bool oxs = FO != 0 && TM <= RXT ? oxs_fixed : P.geo.ox + T * nb32 * kQ81 <= OFF_PERM;   // x staged in smem (else read from L2 through L1)
+        // x staged in smem where it fits below the tail (else read from L2 through L1); fixed at compile time in an instance
+        // of fixed types (the staging offset depends only on the out type and the width)
+        constexpr bool oxs_fixed = FO != 0 && make_geo(23, 23, FO, RC).ox + TM * (O_NIN / 32) * kQ81 <= OFF_PERM;
+        const bool oxs = FO != 0 ? oxs_fixed : P.geo.ox + T * nb32 * kQ81 <= OFF_PERM;
         const uint8_t* xsm = oxs ? reinterpret_cast<const uint8_t*>(sm + P.geo.ox) : P.lyq;
         float* red = reinterpret_cast<float*>(sm + P.geo.ored);
         if (tid == 0) spin_ge(&c[C_REC], R_HV);
