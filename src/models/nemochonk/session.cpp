@@ -27,6 +27,12 @@ void check(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }
 
+// Closes the layer-dump file when the session ends. A functor, not decltype(&fclose), so the
+// FILE* attribute stays out of a template argument.
+struct FileCloser {
+    void operator()(std::FILE* f) const { if (f) std::fclose(f); }
+};
+
 struct Buffers {
     cudaStream_t stream = nullptr;
     std::vector<void*> owned;
@@ -66,7 +72,7 @@ class Session final : public CheckpointSession {
     core::HeadDraws draws_;
     kernels::SamplerParams sampling_{};
     std::map<std::pair<int,int>,core::CapturedGraph> graphs_;
-    std::unique_ptr<std::FILE,decltype(&std::fclose)> dump_{nullptr,&std::fclose};
+    std::unique_ptr<std::FILE,FileCloser> dump_;
     float* trace_ = nullptr;
     std::vector<float> host_trace_;
 
