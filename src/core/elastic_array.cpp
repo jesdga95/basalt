@@ -223,6 +223,88 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
     return true;
 }
 
+bool ElasticArray::detach_backing(VramArray& out, std::string& err) {
+    out = {};
+    if (!base_ || plain_ || unusable_) {
+        err = "the array's backing cannot be detached";
+        return false;
+    }
+    if (extents_.empty()) return true;
+    const OnDevice on_device(device_);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        unusable_ = true;
+        err = "the device could not be synchronised to detach the array";
+        return false;
+    }
+    out.device = device_;
+    out.backed = backed_;
+    out.reservoir = reservoir_ != nullptr;
+    out.extents.reserve(extents_.size());
+    for (const Extent& e : extents_) {
+        if (!vmm::unmap_only(base_ + e.off, e.bytes)) {
+            unusable_ = true;
+            err = "the array's pages could not be detached";
+            return false;
+        }
+        out.extents.push_back({e.off, e.bytes, e.handle});
+    }
+    extents_.clear();
+    backed_ = 0;
+    reservoir_ = nullptr;
+    return true;
+}
+
+bool ElasticArray::attach_backing(const VramArray& in, KvReservoir* reservoir, std::string& err) {
+    if (!base_ || plain_ || unusable_ || !extents_.empty() || backed_ != 0) {
+        err = "the array's range is not empty for attaching";
+        return false;
+    }
+    if (in.extents.empty()) return true;
+    if (in.reservoir && (reservoir == nullptr || !reservoir->active())) {
+        err = "the detached pages came from the reservoir, which is not active";
+        return false;
+    }
+    const OnDevice on_device(in.device >= 0 ? in.device : device_);
+    size_t mapped = 0;
+    for (; mapped < in.extents.size(); ++mapped) {
+        const VramExtent& e = in.extents[mapped];
+        if (!vmm::map_handle(base_ + e.off, e.bytes, e.handle)) {
+            err = "the detached pages could not be mapped";
+            break;
+        }
+        extents_.push_back({e.off, e.bytes, e.handle});
+    }
+    if (mapped != in.extents.size()) {
+        while (!extents_.empty()) {
+            const Extent& e = extents_.back();
+            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {
+                unusable_ = true;
+                break;
+            }
+            extents_.pop_back();
+        }
+        return false;
+    }
+    backed_ = in.backed;
+    reservoir_ = in.reservoir ? reservoir : nullptr;
+    return true;
+}
+
+bool ElasticArray::release_backing(VramArray& in, KvReservoir* reservoir) {
+    bool ok = true;
+    for (const VramExtent& e : in.extents) {
+        if (in.reservoir) {
+            if (reservoir == nullptr || !reservoir->active()) ok = false;
+            else reservoir->give(e.handle);
+        } else if (!vmm::release(e.handle)) {
+            ok = false;
+        }
+    }
+    in.extents.clear();
+    in.backed = 0;
+    return ok;
+}
+
 void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
     if (unusable_ || plain_ || !base_ || extents_.empty() || extents_.back().off < bytes) return;
     const OnDevice on_device(device_);

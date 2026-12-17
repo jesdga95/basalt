@@ -15,6 +15,7 @@
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/elastic_array.hpp"
+#include "basalt/core/vram_cells.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/adapter.hpp"
@@ -142,6 +143,9 @@ public:
     uint64_t grow_bytes(int64_t positions) const;
     bool ensure(int64_t positions, std::string& err);
     void trim(int64_t positions);
+    bool detach_cells(core::VramCells& out, std::string& err);
+    bool attach_cells(core::VramCells& in, size_t& at, int64_t positions, std::string& err);
+    uint64_t release_cells(core::VramCells& in, size_t& at);
     uint64_t backing_bytes() const;
     bool out_of_memory() const;
     bool usable() const;

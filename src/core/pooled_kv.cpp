@@ -136,7 +136,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
-    uint64_t grow = backed_ == 0 ? unmapped_ : 0;
+    uint64_t grow = backed_ == 0 && !unmapped_taken_ ? unmapped_ : 0;
     const uint64_t extra = grow;
     for (size_t i = 0; i < arrays_.size(); ++i) grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     if (!shared.pool.take(grow)) {
@@ -170,13 +170,15 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
         err = "the KV cells could not be mapped (" + err + ")";
         return false;
     }
+    if (extra > 0) unmapped_taken_ = true;
     backed_ = positions;
     return true;
 }
 
 void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
-    if (arrays_.empty() || positions >= backed_) return;
+    if (arrays_.empty()) return;
     if (positions < 0) positions = 0;
+    if (positions > 0 && positions >= backed_) return;
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
@@ -184,8 +186,136 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
         arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), &shared.reservoir);
         freed += before - arrays_[i]->backed();
     }
-    shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
+    if (positions == 0 && unmapped_taken_) {
+        freed += unmapped_;
+        unmapped_taken_ = false;
+    }
+    shared.pool.give(freed);
     backed_ = positions;
+}
+
+bool PooledKv::detach_cells(int64_t positions, VramCells& out, SharedKvPool& shared, std::string& err) {
+    (void) positions;
+    if (arrays_.empty()) return true;
+    if (unmapped_ != 0) {
+        err = "detaching cells with unmapped graph bytes is not supported";
+        return false;
+    }
+    const size_t first = out.arrays.size();
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        VramArray a;
+        if (!arrays_[i]->detach_backing(a, err)) {
+            // Put the earlier caches back so a failed detach leaves the session as it was.
+            size_t k = first;
+            for (size_t j = 0; j < i && k < out.arrays.size(); ++j) {
+                if (cell_[j] == 0) continue;
+                arrays_[j]->attach_backing(out.arrays[k], &shared.reservoir, err);
+                out.bytes -= out.arrays[k].backed;
+                ++k;
+            }
+            out.arrays.resize(first);
+            return false;
+        }
+        a.per_cell = cell_[i];
+        out.bytes += a.backed;
+        out.arrays.push_back(std::move(a));
+    }
+    backed_ = 0;
+    return true;
+}
+
+bool PooledKv::attach_cells(VramCells& in, size_t& at, int64_t positions, SharedKvPool& shared, void* stream,
+                            bool& refused, std::string& err, uint64_t keep_free, uint64_t* taken) {
+    refused = false;
+    if (taken) *taken = 0;
+    if (arrays_.empty()) return true;
+    // The fixed regions must be mapped before the ring state is restored into them.
+    uint64_t fixed_grow = 0;
+    {
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        if (!unmapped_taken_ && unmapped_ > 0) fixed_grow += unmapped_;
+        for (size_t i = 0; i < arrays_.size(); ++i)
+            if (cell_[i] == 0) fixed_grow += arrays_[i]->growth(fixed_[i]);
+        if (fixed_grow > 0 && !shared.pool.take(fixed_grow)) {
+            refused = true;
+            err = "the KV pool has no room for the fixed regions (" + std::to_string(shared.pool.free() >> 20) + " MiB free)";
+            return false;
+        }
+    }
+    if (fixed_grow > 0) {
+        std::vector<uint64_t> prev(arrays_.size(), 0);
+        bool ok = true;
+        for (size_t i = 0; i < arrays_.size() && ok; ++i) {
+            if (cell_[i] != 0) continue;
+            prev[i] = arrays_[i]->backed();
+            ok = arrays_[i]->ensure(fixed_[i], keep_free, err, stream, &shared.reservoir);
+        }
+        if (!ok) {
+            for (size_t i = 0; i < arrays_.size(); ++i)
+                if (cell_[i] == 0 && arrays_[i]->backed() > prev[i])
+                    arrays_[i]->trim(prev[i], &shared.reservoir);
+            const std::lock_guard<std::mutex> lk(shared.mu);
+            shared.pool.give(fixed_grow);
+            refused = true;
+            return false;
+        }
+        if (!unmapped_taken_ && unmapped_ > 0) unmapped_taken_ = true;
+        if (taken) *taken = fixed_grow;
+    }
+    size_t expect = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i) expect += cell_[i] > 0 ? 1 : 0;
+    const size_t start = at;
+    size_t attached = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        if (at >= in.arrays.size()) {
+            err = "the parked cells hold fewer caches than the session";
+            break;
+        }
+        VramArray& a = in.arrays[at];
+        if (a.per_cell != cell_[i]) {
+            err = "the parked cells have another cache layout";
+            break;
+        }
+        if (!arrays_[i]->attach_backing(a, &shared.reservoir, err)) break;
+        ++at;
+        ++attached;
+    }
+    if (attached != expect) {
+        // Roll the mapped caches back out to the record (they stay owned by it).
+        size_t k = 0;
+        for (size_t j = 0; j < arrays_.size() && k < attached; ++j) {
+            if (cell_[j] == 0) continue;
+            VramArray tmp;
+            std::string ignored;
+            if (arrays_[j]->detach_backing(tmp, ignored)) {
+                tmp.per_cell = cell_[j];
+                in.arrays[start + k] = std::move(tmp);
+            }
+            ++k;
+        }
+        at = start;
+        return false;
+    }
+    backed_ = positions;
+    return true;
+}
+
+uint64_t PooledKv::release_cells(VramCells& in, size_t& at, SharedKvPool& shared) {
+    uint64_t freed = 0;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        if (at >= in.arrays.size()) break;
+        VramArray& a = in.arrays[at];
+        const uint64_t bytes = a.backed;
+        arrays_[i]->release_backing(a, &shared.reservoir);
+        freed += bytes;
+        ++at;
+    }
+    shared.pool.give(freed);
+    return freed;
 }
 
 uint64_t PooledKv::backing() const {
