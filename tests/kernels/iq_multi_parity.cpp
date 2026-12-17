@@ -764,6 +764,7 @@ void check_mxfp4_cpasync_envelope(cudaStream_t s, std::mt19937& rng) {
             {"ng=0", {}, 8, 0, true},
             {"ng=1", {1}, 8, 0, true},
             {"ng=1_hot", {4}, 1, 0, true},
+            {"ng=1_hot_padded", {4}, 8, 0, true},
             {"ng=2_hot", {4, 4}, 2, 0, true},
             {"ng=3_hot", {4, 4, 4}, 3, 0, true},
             {"ng=4_hot", {4, 4, 4, 4}, 4, 0, true},
