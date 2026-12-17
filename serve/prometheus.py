@@ -334,6 +334,14 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         if engine.get("expert_total") is not None:
             b.add("basalt_experts", "gauge", "Total number of routed experts.",
                   ml, int(engine["expert_total"]))
+        resident_mib = engine.get("ram_experts_mib")
+        if type(resident_mib) is int and resident_mib >= 0:
+            b.add("basalt_ram_experts_bytes", "gauge", "Bytes of expert data the model holds in RAM, rounded down to MiB.",
+                  ml, resident_mib << 20)
+        requested = engine.get("resident_budget_requested_bytes")
+        if type(requested) is int and requested >= 0:
+            b.add("basalt_resident_budget_requested_bytes", "gauge", "Explicit expert RAM budget requested at engine startup, in bytes.",
+                  ml, requested)
 
         lookups = p.get("expert_lookups")
         if isinstance(lookups, dict):
@@ -369,6 +377,24 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
             b.add("basalt_conversation_parking_refused_total", "counter",
                   "Conversation-cache parkings refused by RAM admission since the engine started.",
                   ml, int(conv["refused"]))
+        # The park path's decisions in the CONV line's own words: `refused=` above stays the RAM-admission total, and
+        # these name the gate that decided each one - the two paths that never asked admission among them.
+        for decision in ("refused_no_telemetry", "refused_guard", "refused_short", "not_stored", "yield_short"):
+            if conv.get(decision) is not None:
+                b.add("basalt_conversation_parking_decisions_total", "counter",
+                      "Conversation-cache parks by the decision that ended them, in the engine's CONV words: which "
+                      "admission gate refused, or the path that never asked admission.",
+                      ml + [("decision", decision)], int(conv[decision]))
+        # The page-lock's own figures, in bytes from the line's MiB: a park whose lock was refused still parked, only
+        # slower to bring back, and without these two numbers the difference between the two is invisible.
+        if conv.get("locked_mib") is not None:
+            b.add("basalt_conversation_cache_locked_bytes", "gauge",
+                  "Bytes of parked K/V the conversation cache holds page-locked right now.", ml,
+                  int(conv["locked_mib"]) << 20)
+        if conv.get("lock_skipped_mib") is not None:
+            b.add("basalt_conversation_cache_lock_skipped_bytes_total", "counter",
+                  "Bytes of parked K/V the lock cap or the OS left unlocked since the engine started.", ml,
+                  int(conv["lock_skipped_mib"]) << 20)
         # The disk tier's own figures: a write or a read that went to disk is not the RAM tier's business, and a
         # counter that mixes the two cannot tell a tier that is working from one that is being refused.
         if conv.get("disk_files") is not None:

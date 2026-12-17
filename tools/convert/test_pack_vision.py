@@ -124,5 +124,107 @@ class Pack(unittest.TestCase):
                                 vocab_only_gguf(str(p))
 
 
+def _projector(path, tensors, projector="qwen4vl", file_type=None):
+    """A projector GGUF: `tensors` is [(name, shape, type_name, raw bytes)]."""
+    from gguf_writer import GGUFWriter
+    w = GGUFWriter()
+    w.add("general.architecture", "clip", "string")
+    if projector:
+        w.add("clip.projector_type", projector, "string")
+    if file_type is not None:
+        w.add("general.file_type", file_type, "u32")
+    for name, shape, type_name, data in tensors:
+        w.add_raw(name, shape, type_name, data)
+    w.write(path)
+
+
+class ProjectorTypes(unittest.TestCase):
+    def test_target_types(self):
+        t = pack_vision.projector_target_type
+        self.assertEqual(t("mm.0.weight", "qwen4vl"), "BF16")
+        self.assertEqual(t("mm.1.weight", "qwen4vl"), "BF16")
+        self.assertEqual(t("mm.2.weight", "qwen4vl"), "BF16")
+        self.assertEqual(t("mm.0.weight", "hy_v4_flash"), "F32")
+        self.assertEqual(t("v.blk.7.attn_qkv.weight", "qwen4vl"), "BF16")
+        self.assertEqual(t("v.blk.7.ffn_down.weight", "qwen4vl"), "BF16")
+        self.assertEqual(t("v.blk.7.ln1.weight", "qwen4vl"), "F32")
+        self.assertEqual(t("v.patch_embd.weight.1", "qwen4vl"), "F32")
+        self.assertEqual(t("v.position_embd.weight", "qwen4vl"), "F32")
+
+    def _rewrite(self, tensors, projector="qwen4vl", file_type=None):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "mm.gguf"
+            _projector(src, tensors, projector, file_type)
+            self.assertTrue(pack_vision.projector_needs_fix(src))
+            out = Path(d) / "out.gguf"
+            out.write_bytes(pack_vision.rewrite_projector_types(src))
+            got = {t.name: (t.type_name, t.shape) for t in GGUFFile(out).tensors}
+            self.assertEqual(GGUFFile(out).metadata["clip.projector_type"], projector)
+            return got, out.read_bytes(), GGUFFile(out).metadata
+
+    def test_the_file_type_stops_claiming_f16(self):
+        # unsloth's mmproj-BF16.gguf declares 32 (MOSTLY_BF16); a rewritten F16 projector must not keep saying 1
+        import numpy as np
+        _, _, meta = self._rewrite([("mm.0.weight", [4, 2], "F16", np.zeros(8, dtype=np.float16).tobytes())],
+                                   file_type=1)
+        self.assertEqual(meta["general.file_type"], 32)
+
+    def test_f16_becomes_the_read_types(self):
+        import numpy as np
+        f16 = lambda n: np.arange(n, dtype=np.float16).tobytes()
+        got, _, _ = self._rewrite([
+            ("mm.0.weight", [4, 2], "F16", f16(8)),
+            ("mm.2.weight", [4, 2], "F16", f16(8)),
+            ("v.blk.3.attn_qkv.weight", [2, 3], "F16", f16(6)),
+            ("v.blk.3.ln1.weight", [2], "F16", f16(2)),
+            # the two patch kernels are the F32 outliers among the matrices, and the ones that used to reach the
+            # engine as F16: a regression here is silent until an image is sent
+            ("v.patch_embd.weight", [2, 3], "F16", f16(6)),
+            ("v.patch_embd.weight.1", [2, 3], "F16", f16(6)),
+            ("v.patch_embd.bias", [2], "F32", np.zeros(2, dtype="<f4").tobytes()),
+        ])
+        self.assertEqual(got["mm.0.weight"], ("BF16", [4, 2]))
+        self.assertEqual(got["mm.2.weight"], ("BF16", [4, 2]))
+        self.assertEqual(got["v.blk.3.attn_qkv.weight"], ("BF16", [2, 3]))
+        self.assertEqual(got["v.blk.3.ln1.weight"], ("F32", [2]))
+        self.assertEqual(got["v.patch_embd.weight"], ("F32", [2, 3]))
+        self.assertEqual(got["v.patch_embd.weight.1"], ("F32", [2, 3]))
+        self.assertEqual(got["v.patch_embd.bias"], ("F32", [2]))
+
+    def test_an_already_correct_projector_is_not_rewritten(self):
+        import numpy as np
+        # unsloth also publishes mmproj-BF16.gguf, whose 334 tensor types already match the encoder: no F16, no
+        # rewrite, and the pack keeps that file's bytes exactly
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "mm.gguf"
+            _projector(src, [("mm.0.weight", [4, 2], "BF16", np.zeros(8, dtype="<u2").tobytes()),
+                             ("v.patch_embd.weight", [2, 3], "F32", np.zeros(6, dtype="<f4").tobytes())])
+            self.assertFalse(pack_vision.projector_needs_fix(src))
+
+    def test_hy4_merge_products_stay_f32(self):
+        import numpy as np
+        got, _, _ = self._rewrite([("mm.0.weight", [4, 2], "F16", np.zeros(8, dtype=np.float16).tobytes())],
+                               projector="hy_v4_flash")
+        self.assertEqual(got["mm.0.weight"], ("F32", [4, 2]))
+
+    def test_only_f16_is_touched(self):
+        import numpy as np
+        # a projector already in the read types is not rewritten at all
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "mm.gguf"
+            _projector(src, [("mm.0.weight", [4, 2], "BF16", np.zeros(8, dtype="<u2").tobytes())])
+            self.assertFalse(pack_vision.projector_needs_fix(src))
+
+    def test_f16_rounds_to_nearest_even(self):
+        import numpy as np
+        # 1.0 stays 1.0; exactly halfway goes to the even mantissa (0x3F80); past halfway rounds up
+        src = np.array([1.0, 1.0 + 2 ** -8, 1.0 + 2 ** -8 + 2 ** -10], dtype=np.float16).tobytes()
+        out = np.frombuffer(pack_vision._f16_to(src, "BF16"), dtype="<u2")
+        self.assertEqual(out[0], 0x3F80)
+        self.assertEqual(out[1], 0x3F80)                      # a tie, and 0x3F80 has the even mantissa
+        self.assertEqual(out[2], 0x3F81)                      # past the midpoint
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,7 @@ KV cache:
 
 | Metric | Type | What it is |
 | --- | --- | --- |
-| `basalt_kv_refused_total{reason}` | counter | Requests answered with an error because the KV pool had no room. `admit`: the prompt could not be backed while nothing running could give room back (a 400, worded as a prompt over the context). `grow`: a running request could not grow while every running request waited for room (an error; the conversation is kept, so asking again continues it). |
+| `basalt_kv_refused_total{reason}` | counter | Requests answered with an error because the KV pool had no room. `admit`: the prompt could not be backed while nothing running could give room back (a 400, worded as a prompt over the context; a streamed request has already sent its 200, so it gets an error event in the stream). `grow`: a running request could not grow while every running request waited for room (an error; the conversation is kept, so asking again continues it). |
 | `basalt_kv_cache_used_tokens` | gauge | Tokens of context the running requests hold on the GPUs: each one's prompt and answer so far. A preempted request's cells are in RAM and an idle slot's cached conversation gives way, so neither counts. |
 | `basalt_kv_cache_capacity_tokens` | gauge | Tokens all requests together can hold before one is refused, for a model with an elastic KV (Qwen4-35B-A3B, Flash-Next, ERNIE). It moves as the expert cache grows or gives room. Not reported by other models. |
 | `basalt_gpu_memory_part_bytes{part="kv"}` | gauge | The KV bytes each card holds now, as the engine reports them. An elastic KV grows with its conversations, so this rises and falls. |
@@ -34,6 +34,15 @@ its context running out. A KV refusal ends a request with `error` and counts in 
 
 GPU memory: `basalt_gpu_memory_used_bytes{gpu,name}` and `basalt_gpu_memory_total_bytes{gpu,name}` per card,
 sampled once a second.
+
+Expert RAM:
+
+| Metric | Type | What it is |
+| --- | --- | --- |
+| `basalt_resident_budget_requested_bytes` | gauge | Expert RAM budget requested at startup in bytes. Reported only when `--resident-budget-gib` was set explicitly. |
+| `basalt_ram_experts_bytes` | gauge | Observed expert RAM in bytes rounded down to whole MiB. Includes pageable memory when present. Reported when the engine supplies a value, including zero. |
+
+In a replica pool, both gauges sum the values reported by the replicas. Pageable bytes can overlap across replicas.
 
 ## High-water marks
 

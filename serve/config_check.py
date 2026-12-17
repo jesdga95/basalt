@@ -18,8 +18,8 @@ import json
 import re
 import sys
 
-from serve.config import (build_parser, check_engine_flags, engine_flags_of, engine_groups, load_config_file,
-                          model_settings)
+from serve.config import (build_parser, check_engine_flags, check_engine_values, engine_flags_of, engine_groups,
+                          load_config_file, model_settings)
 
 # a message that starts with the setting it is about: server.port, engine.kv, models[1].gpu, models[0]
 # or an option the command-line parser refused: argument --port: invalid int value: 'abc'
@@ -48,6 +48,7 @@ def problems(path: str, engine_bin: str | None = None) -> list[dict]:
         for where, group in [("engine", list(g)) for g in shared] + own:
             try:
                 check_engine_flags(group, known, where)
+                check_engine_values(group, where)
             except ValueError as e:
                 messages.append(str(e))
     except ValueError as e:

@@ -72,6 +72,16 @@ class Migration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Basalt requires v2 config"):
                 load_config_file(str(src), build_parser())
 
+    def test_utf8_bom_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "old-bom.json"
+            src.write_bytes(b"\xef\xbb\xbf// single model\n" + json.dumps(OLD).encode("utf-8"))
+            before = src.read_bytes()
+            code, printed, _ = self.run_it(str(src))
+            self.assertEqual(code, 0)
+            self.assertEqual(src.read_bytes(), before)
+            self.assertEqual(json.loads(printed)["version"], 2)
+
     def test_an_output_file_must_be_new(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "old.json"

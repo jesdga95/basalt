@@ -7,6 +7,7 @@
 #include "basalt/vision/ffmpeg_api.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 using namespace basalt::vision;
@@ -17,9 +18,51 @@ void check(bool ok, const std::string& what) {
     std::printf("ffmpeg %-62s -> %s\n", what.c_str(), ok ? "ok" : "FAILED   <-- WRONG");
     failures |= !ok;
 }
+
+void open_policy() {
+    struct Calls {
+        int fail_at = 0, set = 0, open = 0, free = 0;
+        bool format = false, protocol = false, freed = false;
+    };
+    static Calls calls;
+    static int dictionary;
+    Ffmpeg f;
+    f.av_dict_set = [](ff::AVDictionary** opts, const char* key, const char* value, int) {
+        ++calls.set;
+        if (calls.set == calls.fail_at) return -12;
+        *opts = reinterpret_cast<ff::AVDictionary*>(&dictionary);
+        calls.format |= std::strcmp(key, "format_whitelist") == 0 && std::strstr(value, "mov,") != nullptr;
+        calls.protocol |= std::strcmp(key, "protocol_whitelist") == 0 && std::strcmp(value, "file") == 0;
+        return 0;
+    };
+    f.avformat_open_input = [](ff::AVFormatContext**, const char*, const ff::AVInputFormat*, ff::AVDictionary**) {
+        ++calls.open;
+        return -7;   // distinctive error, so the caller's result can be checked
+    };
+    f.av_dict_free = [](ff::AVDictionary** opts) {
+        ++calls.free;
+        calls.freed = (*opts == reinterpret_cast<ff::AVDictionary*>(&dictionary));
+        *opts = nullptr;
+    };
+    for (int fail_at : {1, 2}) {
+        calls = {};
+        calls.fail_at = fail_at;
+        ff::AVFormatContext* fmt = nullptr;
+        const int r = f.open_video_input(&fmt, "clip.vid");
+        check(r == -12 && calls.set == fail_at && calls.open == 0 && calls.free == 1 &&
+              calls.freed == (fail_at == 2) && fmt == nullptr,
+              "failed option " + std::to_string(fail_at) + " prevents opening the video and releases the dictionary");
+    }
+    calls = {};
+    ff::AVFormatContext* fmt = nullptr;
+    const int r = f.open_video_input(&fmt, "clip.vid");
+    check(r == -7 && calls.set == 2 && calls.format && calls.protocol && calls.open == 1 && calls.free == 1 && calls.freed,
+          "both restrictions are required before opening; the open error is preserved");
+}
 }  // namespace
 
 int main() {
+    open_policy();
     const ff::AbiRow none{"99", 99, 99, 99, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     Ffmpeg f;
     std::string why;

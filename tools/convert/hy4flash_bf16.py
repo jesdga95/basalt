@@ -101,11 +101,12 @@ def _expert_job(args):
         tail = []
         for path, off, rows, cols in mats:
             nb = rows * cols * 2
-            x = bf16_values(pread(path, off + e * nb, nb)).reshape(rows, cols)
+            u = np.frombuffer(pread(path, off + e * nb, nb), dtype="<u2")
+            x = S._bf16_to_f32(u).reshape(rows, cols)
             if not np.isfinite(x).all():
                 return f"expert {e}: a non-finite value"
             gs = Q.fp4q_global(float(np.abs(x).max()))
-            codes, sc = Q.fp4q_rows(x, gs)
+            codes, sc = Q.fp4q_bf16(u, x, gs)
             out.append(C.nvfp4_rows(codes, sc).tobytes())
             tail.append(gs)
         out.append(np.array(tail + [0.0], dtype="<f4").tobytes())
@@ -493,18 +494,18 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
     model = S.SourceModel(paths, frozenset())
     plan = Plan(model, q["dense_variant"] == "Q6_K")
-    print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(model.where)} tensors")
+    print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(model.where)} tensors")
     for n in m.names():
         off, size = m.section(n)
         ok = m.verify(n)
         print(f"  {n:<24} {off:>16} {size:>16}  {'sha256 ok' if ok else 'sha256 MISMATCH'}")
         if not ok or off % SECTION_ALIGN:
             bad(f"section {n}: " + ("checksum differs" if not ok else "not 2 MiB aligned"))
-    file_map = np.memmap(pack, dtype=np.uint8, mode="r")
+    file_maps = {q: np.memmap(q, dtype=np.uint8, mode="r") for q in m.parts}
 
     def view(name):
-        off, size = m.section(name)
-        return file_map[off:off + size]
+        q, off, size = m.at(name)
+        return file_maps[q][off:off + size]
 
     # tensor table: every source tensor once, in its planned type; nothing else
     tens = meta["tensors"]

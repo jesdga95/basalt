@@ -43,7 +43,7 @@ def _reference_search(base: Path, query: str) -> list[dict]:
                              "words": len(s["body"].split()) + 1})
     n = len(sections)
     avg = sum(s["words"] for s in sections) / max(n, 1)
-    pats = {t: re.compile(r"(?<![\w-])" + re.escape(t)) for t in terms}
+    pats = {t: re.compile(r"(?<![\w-])" + re.escape(t) + r"(?!_)") for t in terms}
     idf = {t: math.log(1 + (n - df + 0.5) / (df + 0.5))
            for t in terms for df in [sum(bool(pats[t].search(s["hay"]) or pats[t].search(s["text"])
                                               or pats[t].search(s["file"])) for s in sections)]}
