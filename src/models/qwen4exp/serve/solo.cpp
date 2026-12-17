@@ -110,7 +110,8 @@ void Engine::solo_leave(std::string& e) {
     solo_b_ = -1;
 }
 
-Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
+Result Engine::solo_window(const Session& slot, const basalt::model::DecodeRequest& r) {
+    const int b = slot.slot();
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     const int owner = solo_b_ >= 0 ? solo_b_ : b;
     const int drawn_n = std::exchange(solo_drawn_n_, 0);
@@ -128,9 +129,7 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
     if (!finish_loan_return(!ver.loan_cpu_misses(), e)) return {Status::Error, e};
-    basalt::kernels::SamplerParams sp;
-    sp.greedy = true;
-    if (r.sampling != nullptr) sp = *r.sampling;
+    basalt::kernels::SamplerParams sp = slot.sampling(r);
     solo_sp_ = sp;
     sp.n_drawn = 0;
     sp.drafts = nullptr;
@@ -170,12 +169,6 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
             return {Status::Error, "the penalty histories could not be staged"};
     }
     ver.set_history(hn > 0 ? d_hist : nullptr, hn);
-    if (turns && bias_any_ && bias_bound_ != b) {   // the slots share the verifier: its bias is the window's slot's
-        static const std::vector<float> none;
-        const std::vector<float>& v = (size_t) b < slot_bias_.size() ? slot_bias_[(size_t) b] : none;
-        if (!ver.set_logit_bias(v, e)) return {Status::Error, e};
-        bias_bound_ = b;
-    }
     {   // the slot's rows of the image position table, as its batch windows read them; a solo request drafts on the
         // main sequence, which takes the same rows
         const int32_t ro = vis_rope_offset(b);
@@ -227,7 +220,8 @@ Result Engine::solo_kept(int keep) {
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
     // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
+    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e,
+                                                 multi_gpu ? df_tap_dev[0] : nullptr))
         return {Status::Error, e};
     if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
@@ -317,6 +311,14 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
+    // The commit has advanced the bound slot's history. Only the anchor is certain
+    // before the draft completes; verify checks the keys and appends the chosen tail.
+    auto* state = solo_bound_ ? solo_bound_ : &ss;
+    if (state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct) {
+        uint32_t rows[basalt::kernels::PLE_N_HEADS];
+        basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
+        state->ple.table->prefetch_batch(rows, 1);
+    }
     if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
         clear_solo_proposal();
         return {Status::Error, e};
@@ -379,34 +381,6 @@ Result Engine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
     n = std::min(solo_n_, max_n);
     std::copy(solo_draft_, solo_draft_ + n, ids);
     std::copy(solo_conf_, solo_conf_ + n, conf);
-    return {};
-}
-
-Result Engine::slot_bias(int b, const float* bias) {
-    if ((size_t) b >= slot_bias_.size()) slot_bias_.resize((size_t) b + 1);
-    std::vector<float>& v = slot_bias_[(size_t) b];
-    v.clear();
-    if (bias != nullptr) {
-        v.resize((size_t) n_vocab);
-        if (cudaMemcpy(v.data(), bias, v.size() * sizeof(float), cudaMemcpyDefault) != cudaSuccess) {
-            v.clear();
-            return {Status::Error, "the logit bias could not be read"};
-        }
-        bias_any_ = true;
-    }
-    bias_bound_ = -2;   // the next window sets its slot's
-    return {};
-}
-
-Result Engine::solo_bias(const float* bias) {
-    std::string e;
-    std::vector<float> b;
-    if (bias != nullptr) {
-        b.resize((size_t) n_vocab);
-        if (cudaMemcpy(b.data(), bias, b.size() * sizeof(float), cudaMemcpyDefault) != cudaSuccess)
-            return {Status::Error, "the logit bias could not be read"};
-    }
-    if (!ver.set_logit_bias(b, e)) return {Status::Error, e};
     return {};
 }
 
