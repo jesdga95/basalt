@@ -114,7 +114,11 @@ const BTBar = (function () {
   };
   const WORD = () => ({ loaded: t("ui.loaded"), unloaded: t("ui.load"), loading: t("ui.loading"), failed: t("ui.failed"), starting: t("ui.checking") });
   // the engine version beside the wordmark, from the streamed state's engine.version; empty until the state arrives
-  const verTag = () => { const v = M && M.engine && M.engine.version; return v ? `<span class="ver" title="Basalt engine v${esc(v)}">v${esc(v)}</span>` : ""; };
+  const versionOf = v => v ? (/^v/.test(String(v)) ? String(v) : `v${v}`) : "";
+  const verTag = () => {
+    const v = versionOf(M && M.engine && M.engine.version);
+    return v ? `<span class="ver" title="Basalt engine ${esc(v)}">${esc(v)}</span>` : "";
+  };
   const rowWord = m => m.asleep && m.status.value === "loaded" ? t("ui.asleep") : WORD()[m.status.value] || m.status.value;
   const kt = n => n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${Math.round(n / 1024)}k` : String(n);   // a context length: 32768 reads 32k, 1048576 1M
 
@@ -172,7 +176,7 @@ const BTBar = (function () {
 
   /* what the Bench panel and card show: the loaded model, the cards, the host and the engine build */
   // the engine build for the card: v0.7.2 · 4503d9a78a (the commit only when the engine knows it)
-  const buildOf = e => [e.version ? (/^v/.test(String(e.version)) ? String(e.version) : `v${e.version}`) : "",
+  const buildOf = e => [versionOf(e.version),
                         e.commit && e.commit !== "unknown" ? String(e.commit) : ""].filter(Boolean).join(" \u00b7 ");
   // the Share card's figures: the state's best decode and best prefill since the server started
   function shareData() {
