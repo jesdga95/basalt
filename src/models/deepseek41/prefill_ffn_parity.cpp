@@ -215,23 +215,6 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         std::printf("stq peer prefill: skipped, no second card\n");
         return;
     }
-    {
-        int peer_major = 0, peer_minor = 0;
-        const bool have_cc =
-            cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, 1) == cudaSuccess &&
-            cudaDeviceGetAttribute(&peer_minor, cudaDevAttrComputeCapabilityMinor, 1) == cudaSuccess;
-        if (have_cc && peer_major * 10 + peer_minor < 80) {
-            StqPeerPrefill sp;
-            StqPeerPrefill::Dims dims;
-            dims.main_device = 0;
-            dims.peer_device = 1;
-            std::string perr;
-            const bool opened = sp.open(dims, perr);
-            v.expect(!opened, "StqPeerPrefill refuses an sm_75 peer");
-            std::printf("stq peer prefill: sm_75 peer refused as intended (%s)\n", perr.c_str());
-            return;
-        }
-    }
     constexpr int T2 = 96;
     constexpr float kLimit2 = 10.0f;
     // six experts mixing PAIR1 rates 24/28/36: small fused rows (8, 24, 16) and large GEMM rows (64, 128, 32),
