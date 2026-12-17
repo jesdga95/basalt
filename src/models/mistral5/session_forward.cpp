@@ -199,13 +199,15 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 
-// A window's experts: the card's from the tier's table, those off it rung through the doorbell (merged by moe_finish).
+// A window's experts: the card's from the tier's table, those off it rung through the doorbell (merged by moe_finish);
+// without `ring` those off it add nothing (the drafter's: a draft only has to be likely, and the window verifies it).
 void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring) {
     const int LT = g_.n_latent, k = g_.n_used;
     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     if (off) ex.ring(mw.layer, rows, w.lat, w.ids, stream_);
+    else if (ex.off_card()) cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);   // the card's alone
     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
