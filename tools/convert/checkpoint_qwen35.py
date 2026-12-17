@@ -40,6 +40,7 @@ import numpy as np
 import checkpoint as C
 import fp4q_cuda
 import model_sections as S
+from checkpoint_file import nvfp4_scale_tiles, weight_scale
 from fp8_fp4_codecs import FP4Q_STEPS, e2m1_round, e4m3_round, fp4q_rows, ue4m3_round  # noqa: F401
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -278,10 +279,7 @@ class Plan:
         if self.tensors[name].form == "F8Q":
             return self.row_scale[name].astype("<f4")
         src, reciprocal = self.scales[name]
-        v = self.ck.values(src).astype(np.float64).reshape(1)
-        if not (np.isfinite(v).all() and v[0] > 0):
-            raise S.ConvertError(f"{src} is not finite and positive")
-        return (1 / v if reciprocal else v).astype("<f4")
+        return weight_scale(self.ck, src, reciprocal)
 
     def nvfp4_values(self, name, reorder=False) -> np.ndarray:
         """An NVFP4 tensor's values (code x group scale x tensor scale, exact in float64), [rows, K]; with `reorder`
@@ -482,13 +480,6 @@ def _job(args):
     if not np.isfinite(x).all():
         return "a non-finite value"
     return S.q8_0(x)
-
-
-def nvfp4_scale_tiles(sc: np.ndarray) -> np.ndarray:
-    """UE4M3 scales [rows, K/16] (rows in 128s) -> the NVFP4_PLANES scale tiles: per 128 rows and 4 groups a 512-byte tile
-    (tiles row-block major), byte (r % 32) * 16 + ((r % 128) // 32) * 4 + g % 4 (include/basalt/kernels/nvfp4_planes.hpp)."""
-    rows, groups = sc.shape
-    return np.ascontiguousarray(sc.reshape(rows // 128, 4, 32, groups // 4, 4).transpose(0, 3, 2, 1, 4)).reshape(-1)
 
 
 # ------------------------------------------------------------------ metadata
