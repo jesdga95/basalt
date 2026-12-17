@@ -36,8 +36,8 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
     check(cudaStreamSynchronize(m.stream));
     kv.clear();
     kv.resize(m.cache_layers());
-    const size_t bytes = (size_t) positions * KV * sizeof(uint16_t);
-    auto save = [&](core::ConversationBuffer& b, const void* src) {
+    const size_t bytes = m.data_bytes(positions), scales = m.scale_bytes(positions);
+    auto save = [&](core::ConversationBuffer& b, const void* src, size_t bytes) {
         b.resize_for_overwrite(bytes);
         return b.visit(0, bytes, [&](uint8_t* dst, size_t n, size_t off) {
             return core::device_copy(dst, (const uint8_t*) src + off, n, cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -45,33 +45,42 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
     };
     for (size_t i = 0; i < kv.size(); ++i) {
         auto& l = kv[i];
-        l.format = 1;
+        l.format = m.int8_kv ? 2 : 1;
         l.cells = positions;
         l.heads = KvHeads;
         l.head_dim = D;
         l.page_size = 1;
-        if (!save(l.k, m.layer(i).keys) || !save(l.v, m.layer(i).values)) return error("saving KV failed");
+        const auto& src = m.layer(i);
+        if (!save(l.k, src.key_data(), bytes) || !save(l.v, src.value_data(), bytes) ||
+            (scales && (!save(l.k_scale, src.q8.ks, scales) || !save(l.v_scale, src.q8.vs, scales))))
+            return error("saving KV failed");
     }
     return {};
 } catch (const std::exception& e) { return error(e.what()); }
 
 Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) try {
     if (positions < 0 || positions > m.capacity || kv.size() != (size_t) m.cache_layers()) return error("invalid saved KV dimensions");
-    const size_t bytes = (size_t) positions * KV * sizeof(uint16_t);
+    const size_t bytes = m.data_bytes(positions), scales = m.scale_bytes(positions);
     for (const auto& l : kv)
-        if (l.format != 1 || l.cells < positions || l.heads != KvHeads || l.head_dim != D || l.page_size != 1 ||
-            l.k.size() < bytes || l.v.size() < bytes || l.k_scale.size() || l.v_scale.size() || l.pooled.size())
+        if (l.format != (m.int8_kv ? 2 : 1) || l.cells < positions || l.heads != KvHeads || l.head_dim != D || l.page_size != 1 ||
+            l.k.size() < bytes || l.v.size() < bytes || l.k_scale.size() < scales || l.v_scale.size() < scales ||
+            (!m.int8_kv && (l.k_scale.size() || l.v_scale.size())) || l.pooled.size())
             return error("incompatible saved KV layer");
     check(cudaStreamSynchronize(m.stream));
     valid = 0;
     rows = {};
-    auto restore = [&](const core::ConversationBuffer& b, void* dst) {
+    auto restore = [&](const core::ConversationBuffer& b, void* dst, size_t bytes) {
         return b.visit(0, bytes, [&](const uint8_t* src, size_t n, size_t off) {
             return core::device_copy((uint8_t*) dst + off, src, n, cudaMemcpyHostToDevice) == cudaSuccess;
         });
     };
-    for (size_t i = 0; i < kv.size(); ++i)
-        if (!restore(kv[i].k, m.layer(i).keys) || !restore(kv[i].v, m.layer(i).values)) return error("restoring KV failed");
+    for (size_t i = 0; i < kv.size(); ++i) {
+        const auto& dst = m.layer(i);
+        const auto& l = kv[i];
+        if (!restore(l.k, dst.key_data(), bytes) || !restore(l.v, dst.value_data(), bytes) ||
+            (scales && (!restore(l.k_scale, dst.q8.ks, scales) || !restore(l.v_scale, dst.q8.vs, scales))))
+            return error("restoring KV failed");
+    }
     valid = (int) positions;
     return {};
 } catch (const std::exception& e) { return error(e.what()); }

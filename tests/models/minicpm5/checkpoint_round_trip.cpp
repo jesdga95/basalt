@@ -17,14 +17,11 @@ static void require(model::Result result) {
     }
 }
 
-int main(int argc, char** argv) {
-    const char* pack = argc > 1 ? argv[1] : std::getenv("BASALT_MINICPM5_PACK");
-    int devices = 0;
-    if (!pack || !*pack || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
-
+static int run(const char* pack, bool int8) {
     model::LoadRequest req;
     req.paths = {pack};
-    req.max_context = 8192;
+    req.max_context = int8 ? 4096 : 8192;
+    if (int8) req.kv = "int8";
     req.spec = models::minicpm5::VerifyRows;
     req.draft = true;
     req.diag_tier_frozen = true;  // Keep each expert on the same backend across replays.
@@ -41,6 +38,22 @@ int main(int argc, char** argv) {
     std::vector<core::ConversationKv> kv;
     require(session.running_state(n, true, state));
     require(session.save_cells(kv, n));
+    const size_t stride = kv.size() * (int8 ? 528 : 1024);
+    const auto cards = session.kv_by_card();
+    if (cards.size() != 1 || cards[0].bytes != stride * req.max_context || session.cells_bytes(n) != stride * n ||
+        session.info_words().find(int8 ? "kv=int8" : "kv=fp16") == std::string::npos) return 1;
+    for (const auto& layer : kv)
+        if (layer.k.size() != n * (int8 ? 256 : 512) || layer.v.size() != layer.k.size() ||
+            layer.k_scale.size() != (int8 ? n * 8 : 0) || layer.v_scale.size() != layer.k_scale.size()) return 1;
+    kv.back().format = int8 ? 1 : 2;
+    if (session.restore_cells(kv, n).ok()) return 1;
+    kv.back().format = int8 ? 2 : 1;
+    if (int8) {
+        core::ConversationBuffer missing;
+        std::swap(missing, kv.back().v_scale);
+        if (session.restore_cells(kv, n).ok()) return 1;
+        std::swap(missing, kv.back().v_scale);
+    }
     auto decode = [&] {
         std::vector<float> logits(started.model->desc().n_vocab);
         model::DecodeRequest row;
@@ -150,4 +163,13 @@ int main(int argc, char** argv) {
     pre.n_tokens = (int) req.max_context;
     if (session.prefill_chunk(pre).ok()) return 1;
     return 0;
+}
+
+int main(int argc, char** argv) {
+    const char* pack = argc > 1 ? argv[1] : std::getenv("BASALT_MINICPM5_PACK");
+    int devices = 0;
+    if (!pack || !*pack || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+
+    if (run(pack, false)) return 1;
+    return run(pack, true);
 }

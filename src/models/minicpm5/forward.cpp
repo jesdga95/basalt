@@ -155,11 +155,11 @@ void Model::forward(const int32_t* tokens, int n, int pos, bool with_head) {
         wg::norm_pack(residual, l.attn_norm, Eps, H, n, act, nullptr, stream);
         wg::gemm(l.qkv, act, n, workspace, stream);
         kernels::attn_qk_prepare(qgate, k, v, nullptr, nullptr, Eps, rope, pos3, n, Heads, KvHeads, query,
-                                 l.keys, l.values, pos, stream, D, true, capacity);
+                                 l.keys, l.values, pos, stream, D, true, capacity, nullptr, l.q8);
         // Bound attention scratch independently of the MoE window.
         for (int t = 0; t < n; t += attention_rows) {
             const int rows = std::min(attention_rows, n - t);
-            kernels::GqaWindowSeg segment{l.keys, l.values, pos + t, rows, pos + t + rows, capacity, capacity};
+            kernels::GqaWindowSeg segment{l.keys, l.values, pos + t, rows, pos + t + rows, capacity, capacity, false, l.q8};
             segment.causal = true;
             kernels::gqa_window_attn_segs(query + t * Q, Heads, KvHeads, D, &segment, 1, workspace.partial, cells,
                                           nullptr, stream, false, (uint16_t*) intermediate + t * Q, qgate + 2 * t * Q);
@@ -187,7 +187,7 @@ void Model::forward(const int32_t* tokens, int n, int pos, bool with_head) {
         for (const auto& l : draft->layers) {
             wg::gemm(l.context, act, n, workspace, stream);
             kernels::attn_qk_prepare(nullptr, k, v, nullptr, l.k_norm, Eps, rope, pos3, n, 0, KvHeads, nullptr,
-                                     l.keys, l.values, pos, stream, D, false, capacity);
+                                     l.keys, l.values, pos, stream, D, false, capacity, nullptr, l.q8);
         }
     }
     if (with_head) {
@@ -218,8 +218,8 @@ void Model::propose(int anchor, int pos, int n) {
         wg::norm_pack(residual, l.attn_norm, Eps, H, count, act, nullptr, stream);
         wg::gemm(l.qkv, act, count, workspace, stream);
         kernels::attn_qk_prepare(qgate, k, v, l.q_norm, l.k_norm, Eps, rope, pos3, count, Heads, KvHeads, query,
-                                 l.keys, l.values, pos, stream, D, false, capacity);
-        kernels::GqaWindowSeg segment{l.keys, l.values, pos, count, pos + count, capacity, capacity, true};
+                                 l.keys, l.values, pos, stream, D, false, capacity, nullptr, l.q8);
+        kernels::GqaWindowSeg segment{l.keys, l.values, pos, count, pos + count, capacity, capacity, true, l.q8};
         kernels::gqa_window_attn_segs(query, Heads, KvHeads, D, &segment, 1, workspace.partial, pos + count,
                                       nullptr, stream, false, (uint16_t*) intermediate);
         wg::gemm(l.output, intermediate, count, workspace, stream);
