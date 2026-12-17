@@ -34,6 +34,10 @@ struct Options : CommonOptions {
     std::string dump_routing;
     bool no_capture = false;          // run the layers directly instead of replaying graphs
     bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor
+    /// --indexer-fp8: the QSA indexer's pooled keys as plain E4M3 codes, one byte per value and no scale -
+    /// the official engines' indexer cache (vLLM's indexer_kv_dtype fp8, SGLang's fp8_e4m3).  The raw tail
+    /// and spare key stay FP32; the scores decode and run the FP32 arithmetic unchanged.
+    bool indexer_fp8 = false;
     /// Per-stage CUDA-event timings inside the layer halves.  `--no-capture` only: an event recorded inside a
     /// stream capture is silently dropped, so the captured path cannot carry this.
     bool stage_timing = false;
@@ -123,6 +127,11 @@ struct Options : CommonOptions {
     /// missed experts read over PCIe, no CPU share), a window's on the CPU pool (the windows see no expert in VRAM), so
     /// placements that differ (a split and its reference on one card) compute the same rows
     bool diag_fixed_experts = false;
+    /// --diag-qsa-watch N: watch block N in the QSA indexer's selection (every decode window's rows and the prompt
+    /// path's last row, per QSA layer); -1 (default) keeps it off. --diag-qsa-watch-scores logs every window row,
+    /// not just each layer's last one
+    int64_t diag_qsa_watch_block = model::flag_default::diag_qsa_watch;
+    bool diag_qsa_watch_scores = false;
     /// gpu-mode peer: the expert tier's cards after the main one (the first is `peer_device`; -1 and empty: none), from
     /// the run's cards (CommonOptions::gpus)
     int peer_device = -1;
