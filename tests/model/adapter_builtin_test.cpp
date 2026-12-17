@@ -232,6 +232,16 @@ int main(int argc, char** argv) {
             takes = s.accept(R"(<function name="search"><param name="query"><![CDATA[x]]]]><![CDATA[> </param> </function>]]></param></function>)") && s.accepting();
         }
         check(takes, "minicpm5 accepts the template's function and param tags");
+        if (g) {
+            auto accepts = [&](const std::string& payload) {
+                gr::GrammarState state(g);
+                return state.accept(R"(<function name="search"><param name="query"><![CDATA[)" + payload +
+                                    "]]></param></function>") && state.accepting();
+            };
+            check(accepts("]]]]><![CDATA[>]]]]><![CDATA[>"), "consecutive escaped text delimiters");
+            check(!accepts("x]]><![CDATA[y"), "reject arbitrary adjacent text sections");
+            check(!accepts("x]]]]><![CDATA[y"), "require the final character after reopening");
+        }
         gr::set_tool_form(saved);
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
