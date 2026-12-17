@@ -318,6 +318,7 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
     }
     {
         // a large checkpoint buffer returns to the pool and comes back at the same size, with its contents intact
+        (void) CheckpointBytes::allocator_type::release_pooled();
         const size_t big = (size_t(3) << 20) + 5;
         const uint8_t* first = nullptr;
         {
