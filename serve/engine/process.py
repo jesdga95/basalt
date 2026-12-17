@@ -6,7 +6,8 @@ Protocol (one line each):
     <target> (`cuda<N>`) can still take beyond what the load's `basalt load: kv` lines backed there, and the tokens its
     sessions hold together then (the ceiling of the start's `kv` line).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
-    `RESUME <n> [<prompt> <max_new>]`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
+    `RESUME <n> [<prompt> <max_new>]`, then `DONE ...` (its last fields: the run's decode windows, then its net
+    prompt-read ms); `STOP` ends it early. With `logprobs=K` each `T` line follows its
     `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
@@ -71,7 +72,7 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
-from serve.engine.flags import flag_value
+from serve.engine.flags import flag_int, flag_value
 from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import CLIP_KEY, REPLY_KEY
@@ -81,7 +82,7 @@ from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_f
                                         info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
                                         stamped_writer)
 from serve.engine.process_lines import request_err  # noqa: F401
-from serve.engine.process_control import EngineControl
+from serve.engine.process_control import EngineControl, slot_progress
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
 from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
@@ -168,6 +169,20 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         if self.batch:
             self.__dict__.setdefault("_tl", threading.local()).read_ms = value
 
+    # Net read milliseconds and tokens across the request's reporting runs. None means no run reported them.
+    @property
+    def net_read(self) -> tuple[float, int] | None:
+        if self.batch:
+            return getattr(self.__dict__.setdefault("_tl", threading.local()), "net_read", None)
+        return self.__dict__.get("_net_read")
+
+    @net_read.setter
+    def net_read(self, value: tuple[float, int] | None):
+        if self.batch:
+            self.__dict__.setdefault("_tl", threading.local()).net_read = value
+        else:
+            self.__dict__["_net_read"] = value
+
     # The prompt read of the request in progress on this thread (`progress` is the last line of any request):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
     def prompt_progress(self) -> dict:
@@ -238,10 +253,12 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
         self.parked = None               # the VRAM that state held on each card ({gpu: MiB}) from NVML at the sleep; None: unknown
         self.restore_s = 0.0             # the driver's part of the last wake
-        self.max_context = int(flag_value(args, "--max-context") or 0)   # the engine's own at READY
+        self.max_context = flag_int(args, "--max-context") or 0   # the engine's own at READY
         self.configured_ctx = self.max_context          # configured --max-context, kept across start() before first READY
         self.can_stop = False            # READY <ctx> stop
         self.last = {}
+        if "_slot_drafts_lock" not in self.__dict__:  # restart() keeps the lock: never swap it under holders
+            self._slot_drafts_lock = threading.Lock()
         self.slot_drafts = {}
         self.info = {}                   # INFO key=value facts
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
@@ -392,7 +409,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
-        asked = int(flag_value(args, "--max-running") or 0)
+        asked = flag_int(args, "--max-running") or 0
         self.batch = int(self.info.get("batch_slots") or 0)
         # A solo engine has no batch_slots word but can still serve one request.
         if asked:
@@ -516,7 +533,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
                     prompt_q.put(line)
                     continue
-                if slot_q and self.proc is proc:
+                if slot_q and self.proc is proc and slot_progress(line):
+                    # only a real slot window (BT with tokens) or a completion (BDONE) is shared progress; BP and an
+                    # empty BT are not, so a waiting request cannot be kept alive by them
                     self.batch_progress = time.monotonic()
                 if line.startswith(("BT ", "BP ", "BDONE ")) and slot_q:   # a batch slot's own lines (BT <slot> <id> [<id> ..])
                     try:
@@ -733,6 +752,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.last.update(offloaded=int(f[15]))
         if len(f) >= 17:                                  # decode windows of this run
             self.last.update(windows=int(f[16]))
+        if len(f) >= 18:                                  # the run's net prompt read: RESUME to the read's end
+            read_ms, read_n = float(f[17]), self.last["prompt_read"]
+            self.last.update(read_ms=read_ms, read_n=read_n)
+            prior_ms, prior_n = self.net_read or (0.0, 0)
+            self.net_read = prior_ms + read_ms, prior_n + read_n
         if REQUEST_LINES:
             self._echo_request()
 
@@ -866,6 +890,15 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         if getattr(self, "proc", None) is not None and not self.alive():
             self._reaped = self.proc                     # its returncode survives the close
             self.close()   # EngineStuck here means it is genuinely still exiting: the honest answer
+
+    def get_slot_drafts(self) -> dict:
+        """A thread-safe flat snapshot of the slot drafts ({slot: (accepted, offered, time)}) for telemetry readers.
+        Under `_slot_drafts_lock` when this instance has one; instances built via `__new__` copy unlocked."""
+        lock = getattr(self, "_slot_drafts_lock", None)
+        if lock is not None:
+            with lock:
+                return dict(self.slot_drafts)
+        return dict(self.slot_drafts)
 
     def close(self):
         """End the engine: QUIT, then terminate, then kill, 20 s each; EngineStuck if it still runs."""
