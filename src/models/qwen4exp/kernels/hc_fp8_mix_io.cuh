@@ -149,12 +149,6 @@ __device__ __forceinline__ Bf16x8Pack normalize8(const float (&v)[8], const floa
     return r;
 }
 
-__device__ __forceinline__ Bf16x8Pack normalize8(const float (&v)[8], const float* gain, float inverse) {
-    float w[8];
-    gain8(gain, w);
-    return normalize8(v, w, inverse);
-}
-
 // ---- outputs (mix/fp8/kernel/output.cuh) ----------------------------------------------------------------------------
 
 struct UpOutput {
