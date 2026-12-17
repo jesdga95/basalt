@@ -16,7 +16,7 @@ struct Options {
     std::vector<std::string> decode;     // -t: conv, struct, prose
     std::vector<long long> depths;       // -p: prefill depths in tokens
     bool sel_decode = false, sel_prefill = false;
-    int reps = 1;
+    int reps = 1, concurrency = 1;
     bool kld = false, quality = false, smoke = false, no_windows = false, print_command = false;
     bool community = false, hardware = false;
     std::string submitter;
