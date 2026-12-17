@@ -522,6 +522,14 @@ private:
             DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
             return true;
         }
+        // BASALT_EXP_ENGRAM_GPU: an MXFP8 table crosses as its own bytes too and is expanded on the card
+        if (nr > 0 && engram_gpu_env() && en.type == kEngramMxfp8 && en.row_values == 256 &&
+            en.row_bytes == engram_row_bytes(en.type, en.row_values) && raw_bytes <= cd.stage_raw_bytes) {
+            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            engram_mxfp8_f32(cd.stage_raw, (int64_t) (raw_bytes / 33), cd.rows_all, cd.stage_st);
+            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+            return true;
+        }
         for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
             const size_t np = std::min(piece, nr - p0);
             float* const rows_f = base + (q & 1) * piece * 256;
@@ -964,6 +972,14 @@ private:
         }
         rollback.commit = true;
         return true;
+    }
+
+    static bool engram_gpu_env() {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_EXP_ENGRAM_GPU");
+            return e && e[0] == '1';
+        }();
+        return on;
     }
 
     static bool pipe_env() {
