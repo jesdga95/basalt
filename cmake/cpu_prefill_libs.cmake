@@ -34,7 +34,7 @@ if(BUILD_TESTING)
     tests/program/batch_plan_test.cpp
     tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
-  target_link_libraries(program_header_tests PRIVATE warnings)
+  target_link_libraries(program_header_tests PRIVATE platform warnings)
   basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)
   # header-only kernel bit/rule tests (CPU)
   add_executable(kernels_header_tests
@@ -68,6 +68,11 @@ target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform)
 add_library(ggml_quants STATIC src/kernels/cpu/ggml/ggml_quants.c)
 target_include_directories(ggml_quants PUBLIC include PRIVATE src/kernels/cpu/ggml)
 set_target_properties(ggml_quants PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
+# The reference quantizers round with nearest_int(), a float add of 1.5 * 2^23 to the scaled value. GNU C contracts
+# that product and add into one FMA (-ffp-contract=fast) wherever the compile flags carry FMA (-march=native, x86-64-v3),
+# and the single rounding gives other ties than the build without it: the Q8_K reference then differs from the AVX2
+# quantizer it is the parity reference for (native_expert_parity_q8k_quant). Keep the rounding of the baseline build.
+target_compile_options(ggml_quants PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
 # The CPU dot products are built for AVX2 and for AVX-512, each with its own name for the table lookup;
 # ggml_cpu_dispatch.cpp picks one at run time (cpu_avx512_ok / cpu_avx2_ok).
 set(_ggml_dots_avx2_flags ${_isa_avx2_flags})
