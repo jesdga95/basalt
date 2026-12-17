@@ -273,15 +273,6 @@ class ConfigFile(unittest.TestCase):
             self.assertEqual(flag_value(first, "--" + key), None if value is None else str(value).lower())
             self.assertEqual(flag_value(second, "--" + key), "false")
 
-    def test_peer_host_join_preserves_explicit_false(self):
-        key = "diag-peer-host-join"
-        for value in (True, False, None):
-            p = conf({"version": 2, "engine": {} if value is None else {key: value},
-                      "models": [{"model": "a.basalt"}, {"model": "b.basalt", key: False}]})
-            (_, _, first, _), (_, _, second, _) = model_settings(build_parser(), ["--config", p])
-            self.assertEqual(flag_value(first, "--" + key), None if value is None else str(value).lower())
-            self.assertEqual(flag_value(second, "--" + key), "false")
-
     def test_model_entry_boolean_false_overrides_engine_true(self):
         p = conf({
             "version": 2,

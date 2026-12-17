@@ -1,6 +1,6 @@
 // src/models/ernie55/session_moe.cpp - ERNIE-5.5-Flash session: the expert matmuls, the decode MoE with its readers and joiner, and the row staging.
 #include "models/ernie55/session_internal.hpp"
-#include "basalt/core/diag.hpp"
+#include "basalt/platform/system.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -203,7 +203,7 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
         core::PeerExperts* peer = tier->peer_for(moe_l);
         while (offset < (int) uniq.size()) {
             const int batch = std::min((int) uniq.size() - offset, core::ExpertTier::kMaxK);
-            if (peer && !peer->arm(L, st.h_x, tw, K, 8, err, core::diagnostics().peer_host_join)) return false;
+            if (peer && !peer->arm(L, st.h_x, tw, K, 8, err, platform::kPreferPeerHostJoin)) return false;
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(moe_l, uniq.data() + offset, batch, lk, err)) return false;
             tier->fetch(moe_l, lk, uses.data() + offset);
@@ -402,7 +402,7 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
     pend_.tier = tier;
     pend_.stream = stream_;
     core::PeerExperts* peer = tier->peer_for(moe_l);
-    pend_.host_join = peer && core::diagnostics().peer_host_join;
+    pend_.host_join = peer && platform::kPreferPeerHostJoin;
     if (peer) {
         if (!peer->prepare_for_copy_pump(err)) return false;
         tier->pump(moe_l, 2 + T);

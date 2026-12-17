@@ -20,7 +20,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/progress.hpp"
-#include "basalt/core/diag.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/file_reads.hpp"
@@ -615,7 +615,7 @@ private:
     uint32_t* ra_mark_ = nullptr;
     std::vector<L2Ranges> ra_;
     // the joiner thread (moe_group hands it a group's CPU and second-card share; join_moe waits for its result)
-    const bool peer_host_join_ = core::diagnostics().peer_host_join &&
+    const bool peer_host_join_ = platform::kPreferPeerHostJoin &&
                                  m_.flags().gpus.mode == program::GpuMode::Peer && m_.flags().gpus.cards.size() > 1;
     bool use_graphs_ = true;
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier

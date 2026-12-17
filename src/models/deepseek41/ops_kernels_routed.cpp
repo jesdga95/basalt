@@ -1,6 +1,6 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
-#include "basalt/core/diag.hpp"
+#include "basalt/platform/system.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -27,7 +27,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     cudaStream_t st = (cudaStream_t) stream;
     // Submit pending copies before arming the next share.
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
-    const bool host_join = peer && core::diagnostics().peer_host_join;
+    const bool host_join = peer && platform::kPreferPeerHostJoin;
     PeerArm armed;
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
     tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
@@ -340,7 +340,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     cudaStream_t st = (cudaStream_t) stream;
     // Submit pending copies before arming the next share.
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
-    const bool host_join = peer && core::diagnostics().peer_host_join;
+    const bool host_join = peer && platform::kPreferPeerHostJoin;
     PeerArm armed;
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
     tier_->pump(tl, 0);
