@@ -24,6 +24,8 @@ SLOT = "context_overflow prompt=5000 max_new=20 context=4096 slot=1: prompt (500
 KV_WHY = ("elastic KV: 700416 cells of KV (+8017 MiB) would take the expert cache below the 452 slots the next prompt "
           "chunk needs (9734 now, 112 MiB free above the reserve)")
 KV_ROOM = f"context_kv_room prompt=700000: prompt (700000 tokens) exceeds the context the KV pool has room for ({KV_WHY})"
+COMMIT = ("commit_reserve free_mib=0 reserve_mib=8192: commit headroom is below --commit-reserve-mib "
+          "(0 MiB free, 8192 MiB reserved); close applications or lower the reserve")
 
 
 class CodedErr(unittest.TestCase):
@@ -63,6 +65,13 @@ class CodedErr(unittest.TestCase):
         self.assertEqual(p.n, 700000)
         self.assertEqual(str(request_err(KV_ROOM, p.explain(KV_ROOM))), str(e))
         self.assertIs(type(request_err(KV_ROOM, p.explain(KV_ROOM))), KvRoomRefused)
+
+    def test_a_commit_refusal_is_a_503_with_its_figures(self):
+        self.assertEqual(split_err(COMMIT)[:2], ("commit_reserve", {"free_mib": 0, "reserve_mib": 8192}))
+        e = request_err(COMMIT)
+        self.assertIsInstance(e, EngineError)
+        self.assertEqual(e.status, 503)
+        self.assertIn("0 MiB free, 8192 MiB reserved", str(e))
 
     def test_a_refusal_without_the_code_is_the_engines_failure(self):
         """The pool's sentence alone (no code) is not a request error: only the coded line is the protocol."""

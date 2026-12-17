@@ -73,7 +73,8 @@ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logpro
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_int, flag_value
-from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
+from serve.engine.errors import (RESOURCE_UNAVAILABLE_EXIT, SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent,
+                                 EngineStartError, EngineStuck, GpuBusy)
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
@@ -397,6 +398,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 reason = "; ".join(dict.fromkeys(errors))
             else:
                 reason = start_last_line(log, log_start) or "the engine exited before it was ready"
+            if self.proc.returncode == RESOURCE_UNAVAILABLE_EXIT:
+                transient = GpuBusy(reason)
+                transient.transient = True     # a temporary resource shortage: a later start may succeed
+                raise transient
             raise EngineStartError(reason + start_failure_hint(log, log_start), log)
         self.known_ctx = self.max_context   # survives a failed restart
         # an engine's own version (INFO engine=) beats the BUILD.json fallback

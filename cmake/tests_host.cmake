@@ -8,6 +8,13 @@ add_executable(platform_memory_test
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
 basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
+# the --commit-reserve-mib budget arithmetic and its newline-terminated protocol line (CPU only)
+add_executable(commit_budget_test tests/platform/commit_budget_test.cpp src/model/flag_table.cpp)
+target_compile_definitions(commit_budget_test PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
+target_link_libraries(commit_budget_test PRIVATE platform)
+basalt_embed_manifest(commit_budget_test)
+basalt_cpu_test(NAME commit_budget_test COMMAND commit_budget_test)
+set_tests_properties(commit_budget_test PROPERTIES TIMEOUT 30)
 # an integrated GPU's free memory from the host's available memory (CPU only).
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
 target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})
