@@ -5,7 +5,6 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
-#include "basalt/platform/compiler.hpp"
 #include "tp_sync.cuh"
 
 #include <cuda_bf16.h>
@@ -165,11 +164,9 @@ struct TpDmaBarrier {
 bool rendezvous(TpDmaBarrier& bar, std::atomic<uint64_t> TpDmaBarrier::Rank::*field, int rank, uint64_t ep,
                 const uint32_t* h_abort) {
     (bar.r[rank].*field).store(ep, std::memory_order_release);
-    uint32_t spins = 0;
     while ((bar.r[1 - rank].*field).load(std::memory_order_acquire) < ep) {
         if (h_abort != nullptr && *reinterpret_cast<const volatile uint32_t*>(h_abort) != 0u) return false;
-        if (++spins < 256u) basalt::platform::cpu_relax();
-        else std::this_thread::yield();
+        std::this_thread::yield();
     }
     return true;
 }

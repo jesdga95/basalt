@@ -61,7 +61,7 @@ struct TpSync {
 
     // the sliced prompt all-reduce (tp_sliced_*): a reduce-scatter of FP32 halves, then an all-gather of the BF16
     // sums.  This rank's FP32 sends run on their own copy stream, so the caller's per-slice work overlaps the copies
-    // still in flight; the receive areas are flat [rows][row_elems], apart from the all-reduce inboxes so a peer
+    // still in flight; the receive areas are packed [rows][h], apart from the all-reduce inboxes so a peer
     // ahead by an all-reduce never writes into a slice still being read
     float* my_recv_sl = nullptr;            ///< [sl_elems / 2] FP32: the peer's partial of this rank's columns (packed [rows][h])
     float* peer_recv_sl = nullptr;          ///< the peer's my_recv_sl

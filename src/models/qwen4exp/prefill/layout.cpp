@@ -134,7 +134,7 @@ bool qsa_bf16_layout(const core::SessionState& ss, const basalt::kernels::QsaSha
                          (q.k_q4 && q.v_q4 && (((uintptr_t) q.k_q4 | (uintptr_t) q.v_q4) & 15) == 0));
     const bool kv_ok = (!q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5) || fp4_ok;
     return kv_ok && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
-           s.n_head_kv >= 1 && s.n_head_kv <= 8 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
+           s.n_head_kv >= 1 && s.n_head_kv <= 2 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
 }
 // The bytes of `attn`: the attention's FP32 rows, or on the BF16 path (`bf`) the union tiles; in both the partitioned
 // select's candidates, of at least kSelectSlice queries at the capacity's depth.  A short chunk at a long context

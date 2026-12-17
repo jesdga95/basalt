@@ -213,10 +213,13 @@ int Engine::init_prompt() {
     }
     if (tp.active && !tp.sync_ready) {
         const int dec_max_elems = std::max(basalt::models::qwen4exp::window_rows(o), 64) * (int) g.n_embd;
-        // the sliced prompt all-reduce's receive area: one chunk's FP32 rows (at most 16384)
-        const int64_t pf_sliced_elems = std::min<int64_t>(16384, o.prefill_chunk) * (int64_t) g.n_embd;
+        // the sliced prompt all-reduce's receive area: one chunk's FP32 rows (at most 16384); the f32 inbox carries
+        // the per-row amax exchanges (at most 3 * chunk * K + 4 floats; larger calls chunk automatically)
+        const int64_t pf_rows = std::min<int64_t>(16384, o.prefill_chunk);
+        const int64_t pf_sliced_elems = pf_rows * (int64_t) g.n_embd;
+        const int pf_f32_elems = (int) ((std::max<int64_t>(16384, 3 * pf_rows * g.n_expert_used + 4) + 3) & ~3ll);
         if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, tp.link, err) ||
-            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, 1 << 20, pf_sliced_elems, tp.link, err)) {
+            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, pf_f32_elems, pf_sliced_elems, tp.link, err)) {
             basalt::log::error("basalt serve", "TP=2 sync init failed: %s", err.c_str());
             return 1;
         }
