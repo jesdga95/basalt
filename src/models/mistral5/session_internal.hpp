@@ -13,6 +13,7 @@
 #include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
 
@@ -73,7 +74,26 @@ struct Drafts {
     int pending = 0;
 };
 
-class Session final : public model::ModelSession {
+/// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kRows rows),
+/// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
+/// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
+struct BatchScratch {
+    Work solo;
+    Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
+    float* lp = nullptr;          // row_logprobs' scratch of kRows rows
+    Work w;
+    float* logits = nullptr;      // [rows][V]
+    int32_t* io_h = nullptr;      // pinned [kStage][2][rows]
+    cudaEvent_t stage_ev[kStage] = {};
+    uint64_t stage_n = 0;
+    std::vector<void*> bufs;
+    model::BatchShared shared;
+    ~BatchScratch();
+};
+/// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err);
+
+class Session final : public model::BatchSession {
 public:
     explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override;
@@ -94,6 +114,7 @@ public:
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
+    int batch_rows() const override { return m_.batch_rows(); }
 
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
@@ -105,14 +126,35 @@ public:
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
 
+protected:
+    // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
+    const char* batch_name() const override { return "mistral5"; }
+    int64_t batch_context() const override { return m_.context(); }
+    model::BatchShared& batch_shared() override;
+    cudaStream_t batch_stream() const override { return stream_; }
+    bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
+    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
+    bool batch_forward(const model::BatchView& v, std::string& err) override;
+    void batch_take(const model::BatchView& v, int i) override;
+    const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
+
 private:
     friend class PromptPath;
+    /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
+    struct Seg {
+        Session* s;
+        int row0, rows;
+        int64_t pos, keys;
+    };
+    /// Whether `rows` rows run the prompt path's products: a prompt chunk's, never a window's (a batch window's rows run
+    /// the window kernels at any count, each row bitwise what it is alone).
+    bool prompt_rows(int rows) const { return rows > kRows && segs_.empty(); }
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
-    bool work_init(Work& w, int R, std::string& err);
     bool settle(int64_t pos, std::string& err);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
@@ -126,9 +168,9 @@ private:
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out, bool xq = false);
+              float* out, bool xq = false, int state = -1);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   bool keys_only, bool xq = false);
+                   bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out);
@@ -139,7 +181,7 @@ private:
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
-    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
+    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n);
@@ -153,7 +195,7 @@ private:
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
-    Work w_;                                  // a window's
+    Work w_;                                  // a window's (the shared BatchScratch::solo)
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
@@ -185,6 +227,8 @@ private:
     int head_rows_ = 0;
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
+    std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
+    bool any_head_ = false;
 };
 
 }  // namespace basalt::models::mistral5

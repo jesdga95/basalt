@@ -4,6 +4,8 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt.hpp"
+#include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -12,6 +14,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/batch_rows.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -37,6 +40,13 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
+    if (stream_) cudaStreamSynchronize(stream_);
+    batch_.reset();
+    prompt_.reset();
+    for (cudaEvent_t e : {fork_ev_, join_ev_})
+        if (e) cudaEventDestroy(e);
+    if (side_) cudaStreamDestroy(side_);
+    if (stream_) cudaStreamDestroy(stream_);
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
@@ -283,7 +293,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
-    const uint64_t need = session_bytes(g, want, kv_, mtp_) + vision_room;
+    slots_ = std::max(1, req.sessions);
+    batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
+    const uint64_t need = session_bytes(g, want, kv_, mtp_) * (uint64_t) slots_ + batch_bytes(g, batch_rows_, want) + vision_room;
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
@@ -347,7 +359,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
-    if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_latent * sizeof(float),
+    if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         tier_rows_ = nullptr;
@@ -367,9 +379,12 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
     (void) req;
-    auto s = make_session(*this, err);
-    if (!s) return {model::Status::Error, "mistral5: " + err};
-    sessions.push_back(std::move(s));
+    if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
+    for (int i = 0; i < slots_; ++i) {
+        auto s = make_session(*this, err);
+        if (!s) return {model::Status::Error, "mistral5: " + err};
+        sessions.push_back(std::move(s));
+    }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
     return {};

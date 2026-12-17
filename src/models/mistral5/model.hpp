@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
@@ -72,6 +73,7 @@ struct MtpWeights {
 
 class TierExperts;
 class PromptPath;
+struct BatchScratch;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -105,7 +107,23 @@ public:
     bool experts_off() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
-    void set_prompt(PromptPath* p) const { prompt_ = p; }
+    /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
+    int slots() const { return slots_; }
+    /// The rows of a batch window (every running slot's draft window side by side, at least a session window's kRows, at
+    /// most kBatchCap); 0 with one slot. The experts' hand-off (TierExperts) and the peer's take this many rows.
+    int batch_rows() const { return batch_rows_; }
+    /// The rows a window of any kind holds at most: the hand-off's size.
+    int window_rows() const { return batch_rows_ > kRows ? batch_rows_ : kRows; }
+    /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
+    /// prompt path, the batch window's scratch and graphs. Made with the first session.
+    cudaStream_t stream() const { return stream_; }
+    /// A window's routed experts run beside its mixer on side() (forked and joined with these events, one window at a time).
+    cudaStream_t side() const { return side_; }
+    cudaEvent_t fork_ev() const { return fork_ev_; }
+    cudaEvent_t join_ev() const { return join_ev_; }
+    PromptPath& prompt() const { return *prompt_; }
+    BatchScratch& batch() const { return *batch_; }
+    bool shared_init(std::string& err);
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -140,12 +158,18 @@ private:
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
-    mutable PromptPath* prompt_ = nullptr;
+    int slots_ = 1, batch_rows_ = 0;
+    cudaStream_t stream_ = nullptr, side_ = nullptr;
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
+    std::unique_ptr<PromptPath> prompt_;
+    std::unique_ptr<BatchScratch> batch_;
 };
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes a session takes for `context` positions beside the weights: its caches, its states and its scratch.
 uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
+/// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
+uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
 
 }  // namespace basalt::models::mistral5

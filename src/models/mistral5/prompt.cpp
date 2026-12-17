@@ -31,7 +31,7 @@ constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the p
 
 }  // namespace
 
-PromptPath::PromptPath(Mistral5Model& m, Session& s) : m_(m), s_(s), w_(std::make_unique<Work>()) {}
+PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);

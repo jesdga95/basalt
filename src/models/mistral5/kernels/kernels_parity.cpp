@@ -518,6 +518,28 @@ void test_sdsa(KvFmt fmt) {
             ok = ok && std::equal(k.begin(), k.end(), isel.begin() + (size_t) r * itop);
         }
         expect(ok, "idx_topk");
+        {   // the caches in one range, a position's cells side by side (SdsaCache::cs): the same bits as packed rows
+            const int64_t kvb = ((int64_t) kv_row_bytes(fmt) + 15) / 16 * 16, cs = kvb + ((int64_t) kIdxRowBytes + 15) / 16 * 16 + 48;
+            uint8_t* range = zeros<uint8_t>((size_t) P * cs);
+            SdsaCache c2;
+            c2.fmt = fmt, c2.kv = range, c2.idx = range + kvb, c2.cs = cs;
+            kv_store(d_kv, d_kv + D, ld, d_pos, P, c2, nullptr);
+            idx_prepare(d_iq, d_kw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, P, ih, 0.125f, c2, d_qf, d_qw, nullptr);
+            float *d_o3 = zeros<float>((size_t) R * heads * D), *d_o4 = zeros<float>((size_t) R * heads * D);
+            float* d_sc2 = zeros<float>((size_t) P * lds);
+            sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c2, P, scr, d_o3, nullptr);
+            sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c2, d_o4, nullptr);
+            idx_scores(d_qf, d_qw, d_pos, P, ih, itop, c2, P, d_sc2, lds, nullptr);
+            sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, P, scr, d_o, nullptr);   // packed again
+            const auto o3 = host(d_o3, (size_t) R * heads * D), o4 = host(d_o4, (size_t) R * heads * D), op = host(d_o, (size_t) R * heads * D);
+            float* d_o5 = zeros<float>((size_t) R * heads * D);
+            sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o5, nullptr);
+            const auto o5 = host(d_o5, (size_t) R * heads * D), sc2 = host(d_sc2, (size_t) P * lds);
+            const bool same = o3 == op && o4 == o5 && sc2 == sc;
+            std::printf("sdsa cells %lld bytes apart in one range: %s\n", (long long) cs, same ? "the same bits" : "DIFFER");
+            expect(same, "sdsa caches in one range");
+            for (void* q : {(void*) range, (void*) d_o3, (void*) d_o4, (void*) d_o5, (void*) d_sc2}) cudaFree(q);
+        }
         // microbench: 2,048 rows at the end of 16,384 keys
         const int64_t BK = 16384;
         const int BR = 2048;

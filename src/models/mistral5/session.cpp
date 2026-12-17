@@ -26,8 +26,10 @@ int64_t proj_width(const Geometry& g) {
 }
 
 // The forward's scratch of `R` rows through `a` (bytes -> pointer). `context`: the keys an attention row reads at most.
+// `batch`: a batch window's (every row on the window kernels, the attention a segment of at most kRows rows at a time);
+// otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
 template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
@@ -41,7 +43,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.qf = f((int64_t) R * g.idx_heads * g.idx_dim), w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = f((int64_t) R * g.n_head * g.head_dim);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
-    const int64_t RW = std::min(R, kRows);   // windows only: a prompt chunk's products have their own planes (prompt.hpp)
+    const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
     w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
@@ -55,12 +57,13 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     {
         bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
         bk::native_expert_gateless(L, g.clamp);
-        w.ex_scr = a(bk::native_expert_scratch_bytes(L, (int64_t) std::min(R, kRows) * g.n_used));   // windows only
+        w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
     w.ex_rows = f(P * g.n_latent);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
-    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, R > kRows ? (int64_t) 1 << 24 : 0);
-    w.pass = (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
+    const bool chunk = R > kRows && !batch;
+    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
+    w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     w.scores = f(w.score_cap);
     w.sel = (int32_t*) a((size_t) w.pass * g.top_k * 4);
     w.attn_scr = a(attn_scratch_bytes(std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
@@ -72,7 +75,7 @@ struct Own {
     std::vector<SdsaCache> caches;
     SdsaCache mtp;
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
-    float *logits = nullptr, *lp = nullptr, *tap = nullptr, *h_last = nullptr;
+    float *logits = nullptr, *tap = nullptr, *h_last = nullptr;
     int32_t* pick = nullptr;
 };
 
@@ -96,20 +99,27 @@ void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&&
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
     o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
     o.logits = f((int64_t) kRows * g.n_vocab);
-    o.lp = f((int64_t) bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (int64_t) kRows * bk::kLogprobStride);
     o.tap = f(kRows * E), o.h_last = f(E);
     o.pick = (int32_t*) a(4 * 32);
 }
 
-// The MTP chain's own scratch (one row).
+// The MTP chain's scratch (one row), shared by the sessions.
 template <class A>
 void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
     lay_work(d.w, g, 1, context, a);
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t E = g.n_embd;
     d.hin = f(E), d.cat = f(2 * E), d.x = f(E), d.res = f(E), d.logits = f(g.n_vocab);
-    d.lp = f((int64_t) kMaxDrafts * bk::kLogprobStride), d.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab));
+    d.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab));
+}
+// ... and each session's own: its chain's positions and tokens, its picks' log probabilities.
+template <class A>
+void lay_draft_own(Drafts& d, A&& a) {
+    d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
+}
+size_t lp_floats(const Geometry& g) {
+    return bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride;
 }
 
 }  // namespace
@@ -137,46 +147,74 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
         sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
         return mark;
     };
-    Work w;
-    lay_work(w, g, kRows, context, count);
     Own o;
     lay_own(o, g, context, kv, mtp, count);
     if (mtp) {
         Drafts d;
-        lay_drafts(d, g, context, count);
+        lay_draft_own(d, count);
     }
-    return sum + PromptPath::bytes(g, context) + (128ull << 20);   // and the graphs
+    return sum + (64ull << 20);   // and its windows' graphs
 }
 
-Session::~Session() {
-    if (stream_) cudaStreamSynchronize(stream_);
-    delete prompt_;
-    m_.set_prompt(nullptr);
-    for (cudaEvent_t& e : stage_ev_)
-        if (e) cudaEventDestroy(e);
-    graphs_.clear();
-    ds_.graphs.clear();
-    for (void* p : bufs_) cudaFree(p);
-    for (void* p : pinned_) cudaFreeHost(p);
-    for (cudaEvent_t e : {fork_ev_, join_ev_})
-        if (e) cudaEventDestroy(e);
-    if (side_) cudaStreamDestroy(side_);
-    if (stream_) cudaStreamDestroy(stream_);
+uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    Work w;
+    lay_work(w, g, kRows, context, count);   // a session window's
+    Drafts d;
+    lay_drafts(d, g, context, count);
+    count(lp_floats(g) * 4);
+    if (rows > 0) {
+        lay_work(w, g, rows, context, count, true);
+        count((size_t) rows * g.n_vocab * 4);
+    }
+    return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
 }
 
-void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
+BatchScratch::~BatchScratch() {
+    for (cudaEvent_t& e : stage_ev)
+        if (e) cudaEventDestroy(e);
+    shared.graphs.clear();
+    for (void* p : bufs) cudaFree(p);
+    if (io_h) cudaFreeHost(io_h);
+}
 
-bool Session::work_init(Work& w, int R, std::string& err) {
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err) {
+    b.shared.set_slots(slots);
     bool ok = true;
-    lay_work(w, g_, R, m_.context(), [&](size_t b) { return alloc(b, ok); });
+    const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
+    lay_work(b.solo, g, kRows, context, a);
+    if (mtp) lay_drafts(b.draft, g, context, a);
+    b.lp = (float*) a(lp_floats(g) * 4);
+    if (ok && rows > 0) {
+        lay_work(b.w, g, rows, context, a, true);
+        b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
+    }
     if (!ok) {
         cudaGetLastError();
-        err = "out of device memory for the forward's scratch";
+        err = "out of device memory for the sessions' shared scratch";
+        return false;
     }
-    return ok;
+    if (rows <= 0) return true;
+    for (cudaEvent_t& e : b.stage_ev)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create an event";
+            return false;
+        }
+    if (cudaHostAlloc((void**) &b.io_h, (size_t) kStage * 2 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+        b.io_h = nullptr;
+        err = "cannot pin the batch window's staging";
+        return false;
+    }
+    return true;
 }
 
-bool Session::init(std::string& err) {
+// The sessions' one stream, the prompt path and the batch window's scratch.
+bool Mistral5Model::shared_init(std::string& err) {
     if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create a stream";
@@ -187,17 +225,42 @@ bool Session::init(std::string& err) {
         err = "cannot create an event";
         return false;
     }
+    prompt_ = std::make_unique<PromptPath>(*this);
+    if (!prompt_->init(err)) return false;
+    batch_ = std::make_unique<BatchScratch>();
+    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err);
+}
+
+Session::~Session() {
+    if (stream_) cudaStreamSynchronize(stream_);
+    for (cudaEvent_t& e : stage_ev_)
+        if (e) cudaEventDestroy(e);
+    graphs_.clear();
+    ds_.graphs.clear();
+    for (void* p : bufs_) cudaFree(p);
+    for (void* p : pinned_) cudaFreeHost(p);
+}
+
+void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
+
+bool Session::init(std::string& err) {
+    stream_ = m_.stream();   // every session's: a slot's work never runs beside another's on the shared buffers
+    side_ = m_.side(), fork_ev_ = m_.fork_ev(), join_ev_ = m_.join_ev();
     for (cudaEvent_t& e : stage_ev_)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create an event";
             return false;
         }
-    if (!work_init(w_, kRows, err)) return false;
+    w_ = m_.batch().solo;
     bool ok = true;
     const auto a = [&](size_t b) { return alloc(b, ok); };
     Own o;
     lay_own(o, g_, m_.context(), m_.kv_fmt(), m_.mtp() != nullptr, a);
-    if (m_.mtp()) lay_drafts(ds_, g_, m_.context(), a);
+    if (m_.mtp()) {
+        const Drafts& d = m_.batch().draft;
+        ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr;
+        lay_draft_own(ds_, a);
+    }
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session's caches";
@@ -207,7 +270,7 @@ bool Session::init(std::string& err) {
     mtp_cache_ = o.mtp;
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
-    logits_ = o.logits, lp_ = o.lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
+    logits_ = o.logits, lp_ = m_.batch().lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
     // every cache zeroed once: a key the indexer scores is always written before it is read, the zeros keep a stray read
     // finite
     for (const SdsaCache& c : caches_) {
@@ -241,9 +304,7 @@ bool Session::init(std::string& err) {
         bool k = true;
         return alloc(bytes, k);
     });
-    prompt_ = new PromptPath(m_, *this);
-    if (!prompt_->init(err)) return false;
-    m_.set_prompt(prompt_);
+    prompt_ = &m_.prompt();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session's setup failed";
         return false;

@@ -29,7 +29,7 @@ class Mistral5Model;
 class TierExperts {
 public:
     ~TierExperts();
-    /// `rows`: mapped host rows [kMoePairs][n_embd] the host's pairs land in.
+    /// `rows`: mapped host rows [m.window_rows() * n_used][n_latent] the host's pairs land in.
     static std::unique_ptr<TierExperts> make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, std::string& err);
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.

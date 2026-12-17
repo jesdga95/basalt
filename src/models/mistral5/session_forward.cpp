@@ -89,7 +89,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
 }
 
 void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
-    if (rows > kRows) {   // a prompt chunk: the tensor cores
+    if (prompt_rows(rows)) {   // a prompt chunk: the tensor cores
         prompt_->mx8(m, x, rows, y, stream_);
         return;
     }
@@ -98,7 +98,7 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
 }
 
 void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
-    if (rows > kRows) {
+    if (prompt_rows(rows)) {
         prompt_->bf16(w, n_out, K, x, rows, y, ld_y, stream_);
         return;
     }
@@ -106,71 +106,96 @@ void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, 
 }
 
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
-// rows; a prompt slice's rows are kept as they go.
+// rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
+// segment's rows on its session's state and records.
 void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
-    float* ab = window ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
+    const bool batch = !segs_.empty();
+    float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
-        float* in = rec_in_ + (size_t) b.state * kRows * cc;
-        float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
-        // the records keep the inputs and the prepared rows
-        gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
+        const Seg one{this, 0, rows, 0, 0};
+        for (const Seg& sg : batch ? segs_ : std::vector<Seg>{one}) {
+            Session& t = *sg.s;
+            float* tab = t.rec_ab_ + (size_t) b.state * kRows * abw;
+            if (batch)
+                cudaMemcpyAsync(tab, w.ab + (size_t) sg.row0 * abw, (size_t) sg.rows * abw * 4, cudaMemcpyDeviceToDevice, stream_);
+            float* in = t.rec_in_ + (size_t) b.state * kRows * cc;
+            float* conv = t.rec_conv_ + (size_t) b.state * kRows * cc;
+            // the records keep the inputs and the prepared rows
+            gdp_conv_prep(w.proj + (size_t) sg.row0 * P, P, b.gdp.conv, t.gconv_ + (size_t) b.state * (s.conv - 1) * cc, sg.rows, s,
+                          conv, in, tab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
+            gdp_scan(conv, tab, abw, t.gs_ + (size_t) b.state * sf, t.gs_win_ + (size_t) b.state * sf, sg.rows, s,
+                     w.go + (size_t) sg.row0 * s.out_cols(), stream_);
+        }
     } else {
         gdp_conv(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
         gdp_prep(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
         gdp_scan(w.conv, ab, abw, st, st, rows, s, w.go, stream_);
     }
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, rows > kRows ? nullptr : w.xq, stream_);
-    mx8(w, b.gdp.out, w.gn, rows, w.upd, rows > kRows);
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
+    mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
 }
 
 // The keys, values and indexer keys of the rows' attention inputs `x` into the cache; the indexer's query codes and head
-// weights into w.qf and w.qw unless `keys_only`.
+// weights into w.qf and w.qw unless `keys_only`. In a batch window (`state` the layer's cache index) each segment's rows go
+// to its session's cache; the products run over every row.
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                        bool keys_only, bool xq) {
+                        bool keys_only, bool xq, int state) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
+    const int H = keys_only ? 0 : g_.idx_heads;
     mx8(w, s.qkv, x, rows, w.proj, !xq);
-    kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, stream_);
     bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
-    idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, keys_only ? 0 : g_.idx_heads, head_scale, c, w.qf,
-                w.qw, stream_);
+    const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
+        kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, n, sc, stream_);
+        idx_prepare(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
+                    g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
+                    w.qw + (size_t) r0 * g_.idx_heads, stream_);
+    };
+    if (segs_.empty() || state < 0) keys_of_rows(c, 0, rows);
+    else
+        for (const Seg& sg : segs_) keys_of_rows(sg.s->caches_[(size_t) state], sg.row0, sg.rows);
 }
 
-// The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`.
+// The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
+// segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   int64_t keys, float* out, bool xq) {
-    sdsa_keys(w, s, c, x, rows, pos, false, xq);
+                   int64_t keys, float* out, bool xq, int state) {
+    sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
-    const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(keys, 1)));
-    for (int r0 = 0; r0 < rows; r0 += pass) {   // the scores' scratch holds a pass
-        const int n = std::min(pass, rows - r0);
-        idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, c, keys, w.scores, keys,
-                   stream_);
-        idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, stream_);
-        if (rows > kRows)   // a prompt chunk: a block per row, no chunk scratch
-            sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c,
-                             w.att + (size_t) r0 * qd, stream_);
-        else
-            sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys, w.attn_scr,
-                        w.att + (size_t) r0 * qd, stream_);
-    }
+    const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
+        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
+        for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
+            const int n = std::min(pass, row0 + nrows - r0);
+            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
+                       kb, stream_);
+            idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, stream_);
+            if (prompt_rows(rows))   // a prompt chunk: a block per row, no chunk scratch
+                sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc,
+                                 w.att + (size_t) r0 * qd, stream_);
+            else
+                sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr,
+                            w.att + (size_t) r0 * qd, stream_);
+        }
+    };
+    if (segs_.empty() || state < 0) attend(c, 0, rows, keys);
+    else
+        for (const Seg& sg : segs_) attend(sg.s->caches_[(size_t) state], sg.row0, sg.rows, sg.keys);
     mx8(w, s.out, w.att, rows, out);
 }
 
@@ -187,7 +212,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    if (rows > kRows) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
+    if (prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         prompt_->latent(w.lat, rows, stream_);
         prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
@@ -200,7 +225,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    if (rows <= kRows && ring && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
+    if (!prompt_rows(rows) && ring && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
@@ -228,7 +253,7 @@ void Session::glu(Work& w, float* h, int64_t n) {
 }
 
 void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq) {
-    if (rows > kRows) {
+    if (prompt_rows(rows)) {
         prompt_->mlp(mw.sh_up, mw.sh_down, x, rows, out, stream_);
         return;
     }
@@ -245,8 +270,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
-    void* xq = rows <= kRows ? w.xq : nullptr;
-    const bool fork = rows <= kRows && &w == &w_;
+    void* xq = prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
+    const bool fork = !prompt_rows(rows);
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
@@ -258,7 +283,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
     for (const BlockWeights& b : m_.blocks()) {
         if (b.b.kind == Kind::Mlp) {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
-            if (rows > kRows) {
+            if (prompt_rows(rows)) {
                 prompt_->mlp(b.up, b.down, w.xf, rows, w.upd, stream_);
             } else {
                 mx8(w, b.up, w.xf, rows, w.ffh, !xq);
@@ -287,7 +312,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
-        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr);
+        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
@@ -297,11 +322,18 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
+    if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
+        for (const Seg& sg : segs_)
+            cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+        if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
+        return;
+    }
+    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
 }
 
-const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
+const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;
@@ -322,11 +354,11 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
             d_hist_len_ = n;
         }
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice,
-                        stream_);
+                        st);
     }
     sampling_ = sp;
-    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, stream_);
-    if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;
     }

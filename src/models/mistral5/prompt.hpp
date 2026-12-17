@@ -1,4 +1,4 @@
-// src/models/mistral5/prompt.hpp - a Mistral 5 session's prompt path: a read of more rows than a window runs in chunks of
+// src/models/mistral5/prompt.hpp - the Mistral 5 prompt path (one for every session; one read at a time): a read of more rows than a window runs in chunks of
 // up to kMaxChunk rows (fewer for a shorter read: the buffers are sized to it), each one forward of the session's blocks
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
@@ -53,7 +53,7 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
 
-    PromptPath(Mistral5Model& m, Session& s);
+    explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
@@ -103,7 +103,6 @@ private:
     uint64_t work_bytes(int R) const;
 
     Mistral5Model& m_;
-    Session& s_;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;

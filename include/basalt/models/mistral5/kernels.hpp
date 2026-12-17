@@ -15,6 +15,7 @@
 namespace basalt::models::mistral5 {
 
 constexpr int kRows = 16;            ///< rows of a decode window
+constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
 constexpr int kSdsaMaxHeads = 16;    ///< its query heads
@@ -75,8 +76,8 @@ struct MoeBell {
     alignas(64) uint32_t done;
     uint32_t abort;
 };
-constexpr int kMoePairs = kRows * 16;   ///< a window's (row, slot) pairs at most
-/// When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
+constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
+/// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream);
@@ -142,10 +143,15 @@ constexpr size_t kIdxRowBytes = kIdxDim + 4;
 
 /// One SDSA layer's caches: rows by position.
 struct SdsaCache {
-    uint8_t* kv = nullptr;       ///< [positions][kv_row_bytes]
-    uint8_t* idx = nullptr;      ///< [positions][kIdxRowBytes]
+    uint8_t* kv = nullptr;       ///< position p's row at kv + p * kv_stride()
+    uint8_t* idx = nullptr;      ///< position p's indexer key at idx + p * idx_stride()
     KvFmt fmt = KvFmt::Fp8;
+    /// The cell stride: a position's cells of every cache side by side in one range (core::PooledKv::add_cells), each
+    /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
+    int64_t cs = 0;
 };
+constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
+constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
