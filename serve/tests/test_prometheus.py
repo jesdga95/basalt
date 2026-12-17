@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from serve.engine.mock import MockEngine  # noqa: E402
+from serve.engine.process_lines import conversation_facts  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.prometheus import CONTENT_TYPE, Histogram, PromStats, render_prometheus, wants_prometheus  # noqa: E402
@@ -108,6 +109,30 @@ class UnitPrometheus(unittest.TestCase):
         self.assertIn('basalt_conversation_parking_refused_total{model_name="M"} 942', text)
         del m["conversation"]
         self.assertNotIn("parking_refused", render_prometheus([(m, p)]))
+
+    def test_the_lock_figures_and_park_decisions(self):
+        # the keys are the engine's own: parse the CONV line protocol.cpp emits and export what it carries
+        conv = conversation_facts("CONV parked=1 bytes=2 evictions=3 refused=3 locked_mib=4 lock_skipped_mib=3"
+                                  " refused_no_telemetry=0 refused_guard=0 refused_short=2 not_stored=1 yield_short=0")
+        p = PromStats().snapshot()
+        m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},
+             "conversation": dict(conv)}
+        text = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_conversation_cache_locked_bytes{model_name="M"} 4194304', text)
+        self.assertIn('basalt_conversation_cache_lock_skipped_bytes_total{model_name="M"} 3145728', text)
+        self.assertIn('basalt_conversation_parking_decisions_total{model_name="M",decision="refused_short"} 2', text)
+        self.assertIn('basalt_conversation_parking_decisions_total{model_name="M",decision="not_stored"} 1', text)
+        self.assertIn('basalt_conversation_parking_decisions_total{model_name="M",decision="yield_short"} 0', text)
+        self.assertEqual(len(re.findall(r"^basalt_conversation_parking_decisions_total\{", text, re.M)), 5)
+        # an engine that says nothing about the lock or the gates: none of these lines
+        quiet = {k: v for k, v in conv.items() if not k.endswith("_mib")
+                 and not k.startswith(("refused_no", "refused_guard", "refused_short", "not_stored", "yield_short"))}
+        m["conversation"] = quiet
+        text = render_prometheus([(m, p)])
+        self.assertNotIn("conversation_cache_locked", text)
+        self.assertNotIn("lock_skipped", text)
+        self.assertNotIn("parking_decisions", text)
 
     def test_the_disk_tier_figures(self):
         p = PromStats().snapshot()

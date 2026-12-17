@@ -108,6 +108,12 @@ void refusals() {
           "a v6 NVFP4 layout loads" + (err.empty() ? "" : ": " + err));
     check(!load(layout(6, (int64_t) nv.bytes - 16, "", 2, "40 40"), 2, 512, err),
           "an NVFP4 blob without its tail is refused");
+    // Each order has a different payload size and exactly one scale tail.
+    check(load(layout(6, 3584016, "", 2, "40 8"), 2, 512, err), "NVFP4 gate/up and Q8_0 down");
+    check(load(layout(6, 4403216, "", 2, "8 40"), 2, 512, err), "Q8_0 gate/up and NVFP4 down");
+    check(!load(layout(6, 3584000, "", 2, "40 8"), 2, 512, err), "missing NVFP4 gate/up tail");
+    check(!load(layout(6, 4403200, "", 2, "8 40"), 2, 512, err), "missing NVFP4 down tail");
+    check(!basalt::kernels::cpu::native_fmt(40, 8, 2560, 640, nv, err, 0.f, 8), "mixed NVFP4 gate and up are refused");
     check(!basalt::kernels::cpu::native_fmt(40, 7, 2560, 640, nv, err), "NVFP4 gate/up with a Q5_1 down is refused");
     check(!load(std::string(), 2, 512, err), "an empty layout is refused");
     check(!load(layout(5, blob, "").substr(0, layout(5, blob, "").rfind("1 12 7")), 2, 512, err),

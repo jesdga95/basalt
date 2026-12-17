@@ -7,19 +7,20 @@ namespace basalt::core {
 
 using namespace mtp_detail;
 
+// Every hyper-connection read of the round and chain graphs (and the MLP read's router) as the one-kernel read, whose
+// bits are fused_gr_read_multi's.
+bool mtp_detail::dec_draft_hcf() {
+    // the fused read is built for Flash-Next's widths
+    static const bool on = basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
+    return on;
+}
+
 namespace {
 
 // The round and chain graphs run independent branches on a second stream (the embedding beside the hidden input,
 // K/V beside Q, the shared expert beside the routed ones, the next step's hidden input beside the head); the same
 // kernels on the same inputs, so the same bits.
 constexpr bool dec_draft_par() { return true; }
-// Every hyper-connection read of those graphs (and the MLP read's router) as the one-kernel read, whose bits are
-// fused_gr_read_multi's.
-bool dec_draft_hcf() {
-    // the fused read is built for Flash-Next's widths
-    static const bool on = basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
-    return on;
-}
 
 // The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
 basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, int T, float* xn, int n_embd) {

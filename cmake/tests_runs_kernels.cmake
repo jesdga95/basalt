@@ -555,6 +555,9 @@ endif()
 add_executable(quantize_act_parity tests/kernels/quantize_act_parity.cpp)
 target_include_directories(quantize_act_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(quantize_act_parity PRIVATE kernels ${_gpu_runtime_target})
+# its host transcription of ggml's Q8_K reference rounds through nearest_int as ggml does: no FMA contraction (see
+# ggml_quants in cpu_prefill_libs.cmake), which C++ applies by default whenever the flags carry FMA
+target_compile_options(quantize_act_parity PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
 basalt_gpu_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
 
 if(BASALT_MODEL_QWEN4EXP)
@@ -768,4 +771,10 @@ add_executable(s2_expert_grouped_parity tests/models/qwen4exp/kernels/s2_expert_
 target_include_directories(s2_expert_grouped_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(s2_expert_grouped_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME s2_expert_grouped_parity COMMAND s2_expert_grouped_parity --selftest)
+# The MTP draft layer's shared-weight kernels give a row in a several-row pass its bits alone (GPU, synthetic).
+add_executable(mtp_rows_parity tests/models/qwen4exp/kernels/mtp_rows_parity.cpp)
+target_include_directories(mtp_rows_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mtp_rows_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME mtp_rows_parity COMMAND mtp_rows_parity)
+set_tests_properties(mtp_rows_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()

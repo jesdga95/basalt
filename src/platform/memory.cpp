@@ -1,6 +1,9 @@
 // src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
 // This file: locking memory resident and the host regions.
 #include "memory_internal.hpp"
+#if defined(_WIN32)
+#include <psapi.h>
+#endif
 
 namespace basalt::platform {
 
@@ -32,6 +35,7 @@ struct WorkingSetQuota {
     bool usable = false;     // and the read succeeded
     std::string read_note;
     SIZE_T max0 = 0;
+    SIZE_T last_max = 0;
     DWORD flags0 = 0;
     WorkingSetLedger ledger;
 };
@@ -40,18 +44,41 @@ WorkingSetQuota& working_set_quota() {
     return *q;
 }
 
-/// Sets the process minimum the ledger says is due. The minimum goes in as the hard limit while any region is held:
-/// only a hard minimum keeps locked pages from being trimmed back out. Once none is held the process's own flags
-/// return. The maximum stays soft, so the process can still grow past it. Returns what went wrong, else empty.
-/// The caller holds `q.mu`.
+/// Keep the minimum hard while a region is held. Restore the original flags on the last release.
+/// Both changes can trim the working set, so size a soft maximum from the live resident bytes
+/// on the way down as well as up. Never relax an existing hard maximum. The caller holds q.mu.
 std::string apply_working_set(WorkingSetQuota& q, uint64_t previous) {
-    const uint64_t min = q.ledger.minimum();
-    const SIZE_T max = (std::max)(q.max0, (SIZE_T) (min + WorkingSetLedger::kSlack));
-    const DWORD flags = q.ledger.held() == 0 ? q.flags0 : (QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
-    if (SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T) min, max, flags)) return {};
+    const SIZE_T min = (SIZE_T) q.ledger.minimum();
+    const bool hard = (q.flags0 & QUOTA_LIMITS_HARDWS_MAX_ENABLE) != 0;
+    const DWORD flags = q.ledger.held() == 0 ? q.flags0 : QUOTA_LIMITS_HARDWS_MIN_ENABLE |
+                        (hard ? QUOTA_LIMITS_HARDWS_MAX_ENABLE : QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    const HANDLE process = GetCurrentProcess();
+    SIZE_T max = q.max0;
+    if (hard && min > max) {
+        q.ledger.refused(previous);
+        return "working-set minimum exceeds the process's hard maximum";
+    }
+    if (!hard) {
+        PROCESS_MEMORY_COUNTERS pm{};
+        if (K32GetProcessMemoryInfo(process, &pm, sizeof pm)) {
+            max = (SIZE_T) q.ledger.soft_maximum(q.max0, pm.WorkingSetSize);
+        } else if (min > previous) {
+            const DWORD error = GetLastError();
+            q.ledger.refused(previous);
+            return "K32GetProcessMemoryInfo failed (error " + std::to_string(error) + ")";
+        } else {
+            // Still unwind the minimum and flags if the query fails on release.
+            max = (std::max)(q.max0, q.last_max);
+        }
+    }
+    if (SetProcessWorkingSetSizeEx(process, min, max, flags)) {
+        q.last_max = max;
+        return {};
+    }
+    const DWORD error = GetLastError();
     q.ledger.refused(previous);
     return "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (min >> 20)) + " MiB) failed (error " +
-           std::to_string(GetLastError()) + ")";
+           std::to_string(error) + ")";
 }
 
 /// Makes room in the minimum for `bytes` about to be locked. A quota that cannot be raised is reported and the lock

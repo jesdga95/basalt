@@ -1,6 +1,55 @@
 #include "dec_moe_parity.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 
 namespace dec_moe_parity_test {
+
+// A mixed plan may write only its local pairs. Compare them with the same pairs in an all-local plan.
+static void tile_destinations(LayerCase& c, int rows, int blobs) {
+    namespace moe = basalt::kernels::moe;
+    const int pairs = rows * (int) KK;
+    const size_t elements = (size_t) pairs * H;
+    const auto s = c.s0;
+    const moe::Experts ex{nullptr, c.L.bytes, (int) NE, (int) H, (int) FF, c.L.gu_type};
+    const auto p = c.d_plan;
+    const moe::TilePlan plan{p->ptr, p->start, p->counts, p->dst, p->tok, pairs};
+    auto* xh = dmal<uint16_t>((size_t) rows * H);
+    auto* h = dmal<uint16_t>((size_t) pairs * FF);
+    auto* resident = dmal<int32_t>(NE);
+    auto* ids = dmal<int32_t>(pairs);
+    std::vector<int32_t> chosen(pairs), slots(NE);
+    // Expert zero occurs once. Other experts repeat across rows and change their destination column.
+    for (int i = 0; i < pairs; ++i) chosen[i] = i == 0 ? 0 : 1 + (i + i / (int) KK) % 31;
+    ck(cudaMemcpyAsync(ids, chosen.data(), pairs * sizeof(int32_t), cudaMemcpyHostToDevice, s), "tile ids");
+    K::DmRouteArgs route;
+    route.ids = ids; route.x = c.dv[0].x; route.n_tok = rows; route.k = (int) KK; route.n_embd = (int) H;
+    route.n_expert = (int) NE; route.res0 = resident; route.cache_base = c.dv[0].blob; route.blob = (long long) c.L.bytes;
+    route.plan = p; route.mode = 1;
+    std::vector<uint32_t> reference;
+    for (int hits : {32, 0, 1, 13}) {
+        for (int e = 0; e < NE; ++e) slots[e] = e < hits ? e % blobs : -1;
+        ck(cudaMemcpyAsync(resident, slots.data(), NE * sizeof(int32_t), cudaMemcpyHostToDevice, s), "tile residency");
+        // Put the canary on the launch stream too, so a late host copy cannot overwrite the kernel's output.
+        ck(cudaMemsetAsync(c.d_parts, 0xff, elements * sizeof(float), s), "tile canary");
+        K::dec_moe_route(route, s);
+        moe::gate_up_tile(ex, plan, c.dv[0].x, rows, xh, h, s);
+        moe::down_tile(ex, plan, h, c.d_parts, s);
+        ck(cudaStreamSynchronize(s), "tile destinations");
+        const auto output = down(reinterpret_cast<const uint32_t*>(c.d_parts), elements);
+        if (hits == 32) reference = output;
+        size_t bad = 0;
+        for (size_t i = 0; i < elements; ++i) {
+            const bool local = chosen[i / H] < hits;
+            bad += local ? output[i] != reference[i] || output[i] == 0xffffffffu : output[i] != 0xffffffffu;
+        }
+        char what[64];
+        std::snprintf(what, sizeof what, "tile destinations T=%d local ids<%d", rows, hits);
+        report(what, c.l, bad, elements);
+    }
+    cudaFree(ids);
+    cudaFree(resident);
+    cudaFree(h);
+    cudaFree(xh);
+}
 
 void window_checks(LayerCase& c, int T) {
     auto& bench = c.bench;
@@ -40,6 +89,7 @@ void window_checks(LayerCase& c, int T) {
     auto& xq_stride = c.xq_stride;
 
     constexpr int NX = 48;
+    if (a3b && L.gu_type == 40 && L.d_type == 40) tile_destinations(c, T, NX);
             const int n = T * (int) KK;
             std::vector<int32_t> ids(n);
             for (int t = 0; t < T; ++t) {
