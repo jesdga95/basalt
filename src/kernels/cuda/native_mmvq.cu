@@ -465,10 +465,10 @@ void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int
     validate_pointer(y);
     validate_stream(stream);
     const auto* codes = static_cast<const int8_t*>(planes);
-    const auto* scales = reinterpret_cast<const half*>(codes + std::size_t(n_out) * n_in);
+    const Q8Planes w{codes, reinterpret_cast<const half*>(codes + std::size_t(n_out) * n_in), nullptr};
     const int row0 = 0;
     const Q81Block* xs = static_cast<const Q81Block*>(x_q8_1);
-    launch_q8p_chain({codes, scales, nullptr}, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), softcap);
+    launch_q8p_chain(&w, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), softcap);
     launch_check();
 }
 
@@ -479,8 +479,8 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
     validate_pointer(planes);
     validate_stream(stream);
     const auto* codes = static_cast<const int8_t*>(planes);
-    const auto* scales = reinterpret_cast<const half*>(codes + std::size_t(total_rows) * n_in);
-    const Q8Planes w{codes, scales, nullptr};
+    const Q8Planes w1{codes, reinterpret_cast<const half*>(codes + std::size_t(total_rows) * n_in), nullptr};
+    const Q8Planes w[3] = {w1, w1, w1};
     const Q81Block* xs[3];
     for (int i = 0; i < seg.n; ++i) {
         validate_pointer(seg.x[i]);
@@ -565,31 +565,45 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     validate_pointer(y);
     validate_stream(stream);
     const auto* codes = static_cast<const int8_t*>(weights);
-    const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
     if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
         const I8RowMat m{weights, y, n_out};
         native_i8row_mmvq_multi(&m, 1, x_q8_1, n_in, ncols, stream);
         return;
     }
+    const Q8Planes w{codes, nullptr, reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in)};
     const int row0 = 0;
     const Q81Block* xs = static_cast<const Q81Block*>(x_q8_1);
-    launch_q8p_chain({codes, nullptr, rs}, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
+    launch_q8p_chain(&w, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
     launch_check();
 }
 
 void native_i8row_mmvq_tiles(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const I8RowMat m{weights, y, n_out};
+    native_i8row_mmvq_tiles_multi(&m, 1, x_q8_1, n_in, ncols, stream);
+}
+
+void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream) {
+    if (n < 1 || n > 3) throw std::invalid_argument("native_i8row_mmvq_tiles_multi takes 1 to 3 matrices");
     validate_planes_shape(n_in, ncols, 32);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
     validate_pointer(x_q8_1);
-    validate_pointer(y);
     validate_stream(stream);
-    if (((uintptr_t) weights & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
-    const auto* codes = static_cast<const int8_t*>(weights);
-    const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
-    const int row0 = 0;
-    const Q81Block* xs = static_cast<const Q81Block*>(x_q8_1);
-    launch_q8p_chain({codes, nullptr, rs}, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f, true);
+    Q8Planes w[3] = {};
+    int row0[3] = {}, n_out[3] = {};
+    const Q81Block* xs[3] = {};
+    float* y[3] = {};
+    for (int i = 0; i < n; ++i) {
+        validate_pointer(mats[i].w);
+        validate_pointer(mats[i].y);
+        if (mats[i].n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        if (((uintptr_t) mats[i].w & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
+        const auto* codes = static_cast<const int8_t*>(mats[i].w);
+        w[i] = {codes, nullptr, reinterpret_cast<const float*>(codes + std::size_t(mats[i].n_out) * n_in)};
+        row0[i] = 0;
+        n_out[i] = mats[i].n_out;
+        xs[i] = static_cast<const Q81Block*>(x_q8_1);
+        y[i] = mats[i].y;
+    }
+    launch_q8p_chain(w, row0, n_out, xs, y, n, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f, true);
     launch_check();
 }
 
@@ -600,7 +614,8 @@ void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Se
     validate_pointer(weights);
     validate_stream(stream);
     const auto* codes = static_cast<const int8_t*>(weights);
-    const Q8Planes w{codes, nullptr, reinterpret_cast<const float*>(codes + std::size_t(total_rows) * n_in)};
+    const Q8Planes w1{codes, nullptr, reinterpret_cast<const float*>(codes + std::size_t(total_rows) * n_in)};
+    const Q8Planes w[3] = {w1, w1, w1};
     const Q81Block* xs[3];
     for (int i = 0; i < seg.n; ++i) {
         validate_pointer(seg.x[i]);
