@@ -431,7 +431,7 @@ int main() {
         float ms;
         cudaEventElapsedTime(&ms, a, b);
         const double us = 1000.0 * ms / it;
-        std::printf("  %-10s %2d rows  %8.1f us   %s%7.1f GB/s of expert weights read\n", name, rows, us, bytes > 0 ? "" : "(not weight bound) ", bytes > 0 ? bytes / us * 1e-3 : 0.0);
+        std::printf("  %-10s %2d rows  %8.1f us   %s%7.1f GB/s\n", name, rows, us, bytes > 0 ? "" : "(not weight bound) ", bytes > 0 ? bytes / us * 1e-3 : 0.0);
     };
     for (int rows : {1, 8, 32}) {
         float* l2; int32_t* i2; float* w2;
@@ -440,6 +440,49 @@ int main() {
         bench("router", rows, [&] { moe::router(dx, dw, rows, H, RR, l2, RR, nullptr); }, 0);
         bench("top_k", rows, [&] { moe::top_k(l2, RR, rows, E, K, i2, w2, nullptr); }, 0);
         cudaFree(l2); cudaFree(i2); cudaFree(w2);
+    }
+    // An always-on shared expert is equivalent to a saturated positive gate.
+    {
+        constexpr int rows = 8, used = 16;
+        std::vector<float> routed(rows * used * H), weights(rows * used), gates(rows, 100.0f);
+        for (auto& v : routed) v = nd(rng);
+        for (auto& v : weights) v = std::abs(nd(rng));
+        for (int t = 0; t < rows; ++t) {
+            auto begin = weights.begin() + t * used;
+            const float sum = std::accumulate(begin, begin + used, 0.0f);
+            for (int j = 0; j < used; ++j) begin[j] *= 3.66f / sum;
+        }
+        auto *dr = up(routed), *dwgt = up(weights), *dg = up(gates);
+        auto* dst = up(res);
+        auto run = [&](int t, int n, const float* gate) {
+            moe::combine(dst + t * H, dr + t * used * H, dwgt + t * used, gate, 1, dsh + t * H, n, used, H, nullptr);
+        };
+        run(0, rows, nullptr);
+        const auto result = down_(dst, rows * H);
+        Stat err;
+        double peak = 0;
+        for (int i = 0; i < rows * H; ++i) {
+            const int t = i / H;
+            double ref = (double) bf16_to_f(res[i]) + shared[i];
+            for (int j = 0; j < used; ++j)
+                ref += (double) weights[t * used + j] * routed[(t * used + j) * H + i % H];
+            const double got = bf16_to_f(result[i]);
+            err.add(got, ref);
+            peak = std::max(peak, std::abs(ref));
+            fails += !std::isfinite(got) || std::abs(got - ref) > std::abs(ref) * 0.00392 + 1e-5;
+        }
+        report("combine top-16 ungated", "double, rounded once to BF16", err, 2.0 / 256, peak);
+        CK(cudaMemcpy(dst, res.data(), rows * H * 2, cudaMemcpyHostToDevice));
+        run(0, rows, dg);
+        fails += result != down_(dst, rows * H);
+        for (int n = 1; n <= rows; ++n) for (int t = 0; t + n <= rows; ++t) {
+            CK(cudaMemcpy(dst + t * H, res.data() + t * H, n * H * 2, cudaMemcpyHostToDevice));
+            run(t, n, nullptr);
+            const auto part = down_(dst + t * H, n * H);
+            fails += !std::equal(part.begin(), part.end(), result.begin() + t * H);
+        }
+        bench("combine16", 1, [&] { run(0, 1, nullptr); }, H * (used * 4 + 8) + used * 4);
+        cudaFree(dst); cudaFree(dr); cudaFree(dwgt); cudaFree(dg);
     }
     std::printf("%s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;

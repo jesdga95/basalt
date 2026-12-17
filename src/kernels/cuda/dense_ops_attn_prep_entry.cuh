@@ -53,6 +53,10 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
         basalt::log::error("basalt", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
         std::exit(1);
     }
+    if ((q_norm == nullptr) != (k_norm == nullptr) || (!q_norm && hd != 128)) {
+        basalt::log::error("basalt", "attn_qk_prepare: expected both norms or neither for 128-wide heads");
+        std::exit(1);
+    }
     const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
     const int qs = gated ? 2 * hd : hd;
     const RopeSpec r = rope_tables(rope);
@@ -60,10 +64,12 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
         launch_pdl(attn_qk_prepare_kernel<256>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
                    pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
                    NoPrepSegs{});
-    else
-        launch_pdl(attn_qk_prepare_kernel<128>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
+    else {
+        auto kernel = q_norm ? attn_qk_prepare_kernel<128> : attn_qk_prepare_kernel<128, float, float, NoPrepSegs, false>;
+        launch_pdl(kernel, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
                    pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
                    NoPrepSegs{});
+    }
     check("attn_qk_prepare");
 }
 

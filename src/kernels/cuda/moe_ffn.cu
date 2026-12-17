@@ -149,11 +149,11 @@ __global__ void __launch_bounds__(256) router_kernel(const float* __restrict__ x
 __device__ __forceinline__ float load_y(const float* y, size_t i) { return y[i]; }
 __device__ __forceinline__ float load_y(const __half* y, size_t i) { return __half2float(y[i]); }
 
-template <typename Y>
+template <typename Y, bool Gated = true>
 __global__ void combine_kernel(uint16_t* __restrict__ resid, const Y* __restrict__ y, const float* __restrict__ wgt,
                                const float* __restrict__ sgate, int ld, const float* __restrict__ shared, int n_used, int hidden) {
     const int t = blockIdx.x;
-    const float sg = 1.0f / (1.0f + __expf(-sgate[(size_t) t * ld]));
+    const float sg = Gated ? 1.0f / (1.0f + __expf(-sgate[(size_t) t * ld])) : 1.0f;
     for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
         float routed = 0.0f;
         for (int k = 0; k < n_used; ++k) routed += wgt[(size_t) t * n_used + k] * load_y(y, ((size_t) t * n_used + k) * hidden + c);
@@ -214,7 +214,10 @@ void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds,
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,
              int hidden, void* stream) {
     if (T <= 0) return;
-    combine_kernel<float><<<T, 256, 0, (cudaStream_t) stream>>>(resid, y, wgt, sgate, ld, shared, n_used, hidden);
+    if (sgate)
+        combine_kernel<float><<<T, 256, 0, (cudaStream_t) stream>>>(resid, y, wgt, sgate, ld, shared, n_used, hidden);
+    else
+        combine_kernel<float, false><<<T, 256, 0, (cudaStream_t) stream>>>(resid, y, wgt, nullptr, 0, shared, n_used, hidden);
     check("moe combine");
 }
 
