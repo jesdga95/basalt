@@ -11,7 +11,8 @@ namespace basalt::models::qwen4exp::cli {
 
 // --control-vector-scaled: the files read into tables (cvec_tables.hpp), uploaded for `cvec_apply`.  `summary` is what
 // INFO reports ("0" when nothing is applied).
-bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g, std::string& summary, std::string& err) {
+bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g, const std::string& model,
+                          std::string& summary, std::string& err) {
     CvecRequest q;
     q.files = o.cvec_files;
     q.first = o.cvec_first;
@@ -21,6 +22,7 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
     q.n_layers = g.n_layers;
     q.n_embd = g.n_embd;
     q.hc = g.hc;
+    q.model = model;
     CvecTables t;
     const bool ok = build_cvec_tables(q, t, err);
     for (const std::string& w : t.warnings) basalt::log::warn("basalt generate", "%s", w.c_str());

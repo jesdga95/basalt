@@ -39,7 +39,7 @@ struct Run {
 };
 // the files `files` (keys, directions, scale) under mode `mode` on a kLayers x kEmbd model with `hc` streams
 Run load(const std::vector<std::pair<std::vector<Kv>, std::vector<Dir>>>& files, const std::vector<float>& scales, int mode,
-         int first = -1, int last = -1, int64_t hc = 1, int64_t embd = kEmbd) {
+         int first = -1, int last = -1, int64_t hc = 1, int64_t embd = kEmbd, int single = -1, const std::string& model = "") {
     CvecRequest q;
     std::vector<std::filesystem::path> paths;
     for (size_t i = 0; i < files.size(); ++i) {
@@ -52,6 +52,8 @@ Run load(const std::vector<std::pair<std::vector<Kv>, std::vector<Dir>>>& files,
     q.n_layers = kLayers;
     q.n_embd = embd;
     q.hc = hc;
+    q.single = single;
+    q.model = model;
     Run r;
     r.ok = build_cvec_tables(q, r.t, r.err);
     for (const auto& p : paths) std::filesystem::remove(p);
@@ -125,6 +127,21 @@ int main(int argc, char** argv) {
         check(!r.ok && r.err.find("finite") != std::string::npos, "an infinite scale: refused");
         r = load({{glp_keys(d, 0.5f), d}}, {kNone}, 1);
         check(!r.ok && r.err.find("--cvec-mode project") != std::string::npos, "a project file under --cvec-mode add: refused");
+    }
+
+    std::printf("the model a file names\n");
+    {
+        auto keys = glp_keys(d, 1.0f);
+        keys.push_back(kv_s("controlvector.model_hint", "qwen4-35b-a3b"));
+        Run r = load({{keys, d}}, {kNone}, 0, -1, -1, 1, kEmbd, -1, "Qwen4-35B-A3B");
+        check(r.ok && r.t.warnings.empty(), "a hint naming the pack's model (any letter case): no warning");
+        keys.back() = kv_s("controlvector.model_hint", "qwen4exp");
+        r = load({{keys, d}}, {kNone}, 0, -1, -1, 1, kEmbd, -1, "Qwen4-35B-A3B");
+        check(r.ok && r.t.warnings.empty(), "a hint naming the architecture: no warning");
+        keys.back() = kv_s("controlvector.model_hint", "gemma-4-26b-a4b");
+        r = load({{keys, d}}, {kNone}, 0, -1, -1, 1, kEmbd, -1, "Qwen4-35B-A3B");
+        check(r.ok && r.t.warnings.size() == 1 && r.t.warnings[0].find("made for 'gemma-4-26b-a4b', not Qwen4-35B-A3B") != std::string::npos,
+              "a hint naming another model: one warning that names both");
     }
 
     std::printf("GLP add\n");

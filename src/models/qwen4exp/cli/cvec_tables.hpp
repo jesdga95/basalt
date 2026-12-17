@@ -10,6 +10,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -27,6 +28,7 @@ struct CvecRequest {
     int mode = 1;                                       ///< 0 = project, 1 = add
     int single = -1;                                    ///< --cvec-dir single:L (project mode), else -1
     int64_t n_layers = 0, n_embd = 0, hc = 1;
+    std::string model;                                  ///< the pack's model name (empty: unnamed)
 };
 
 /// The tables, and what the loader reports.
@@ -59,8 +61,14 @@ inline bool build_cvec_tables(const CvecRequest& q, CvecTables& out, std::string
                 err = path + ": not a control vector GGUF (general.architecture is not 'controlvector')";
                 return false;
             }
+            // the file names the model it was made for: this architecture, or the pack's model (any letter case)
             const basalt::MetaValue* hint = f.get("controlvector.model_hint");
-            if (hint != nullptr && hint->s != "qwen4exp") out.warnings.push_back(path + " was made for '" + hint->s + "', not qwen4exp");
+            const auto lower = [](std::string s) {
+                for (char& c : s) c = (char) std::tolower((unsigned char) c);
+                return s;
+            };
+            if (hint != nullptr && hint->s != "qwen4exp" && (q.model.empty() || lower(hint->s) != lower(q.model)))
+                out.warnings.push_back(path + " was made for '" + hint->s + "', not " + (q.model.empty() ? "qwen4exp" : q.model));
             basalt::GlpInfo glp;
             if (!basalt::glp_check(f, q.mode == 0 ? "project" : "add", glp, err)) { err = path + ": " + err; return false; }
             if (glp.glp && glp.mode == "project" && q.files.size() > 1) {
