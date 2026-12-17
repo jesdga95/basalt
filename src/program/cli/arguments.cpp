@@ -54,6 +54,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_tier_ram: o.diag_tier_ram = (int) v.number; break;
     case Flag::diag_tier_vram: o.diag_tier_vram = (int) v.number; break;
     case Flag::diag_tier_frozen: o.diag_tier_frozen = true; break;
+    case Flag::diag_tier_homes: o.diag_tier_homes = (int) v.number; break;
     case Flag::diag_tier_trace: o.diag_tier_trace = text; break;
     case Flag::diag_tier_trace_stride: o.diag_tier_trace_stride = std::max(1, (int) v.number); break;
     case Flag::diag_tier_trace_events: o.diag_tier_trace_events = std::max(1, (int) v.number); break;

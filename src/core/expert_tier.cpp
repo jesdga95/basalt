@@ -159,6 +159,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // buffers; a card that would hold nothing is refused there, not left idle.
     layer_card_.assign((size_t) n_layers_, 0);
     peer_rows_ = h_rows;
+    if (s_.diag_tier_homes >= 0) {
+        if (s_.diag_tier_homes > main_homes) {
+            err = s_.name + ": --diag-tier-homes " + std::to_string(s_.diag_tier_homes) +
+                  " does not fit above the fixed VRAM reserve and cache cap";
+            return false;
+        }
+        main_homes = s_.diag_tier_homes;
+    }
     main_homes_ = main_homes;
     peer_compact_ = false;
     peer_init_room_.clear();

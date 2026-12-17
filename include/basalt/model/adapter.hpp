@@ -96,6 +96,7 @@ struct LoadRequest {
     std::string diag_dump;            ///< diagnostic: directory for per-layer tensor dumps (empty = off)
     int diag_tier_ram = -1;           ///< diagnostic: fixed RAM-tier experts per layer (-1 = sized from free memory)
     int diag_tier_vram = -1;          ///< diagnostic: fixed VRAM-tier experts per layer (-1 = sized from free memory)
+    int diag_tier_homes = -1;         ///< diagnostic: exact permanent main-card homes per layer
     std::string diag_tier_trace;      ///< diagnostic: bounded routing and file-read trace
     int diag_tier_trace_stride = 1;
     int diag_tier_trace_events = 65536;

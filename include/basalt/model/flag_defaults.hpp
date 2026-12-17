@@ -64,6 +64,7 @@ inline constexpr int diag_gpu_cut = 0;
 inline constexpr int diag_rows = 0;
 inline constexpr int diag_tier_ram = -1;
 inline constexpr int diag_tier_vram = -1;
+inline constexpr int diag_tier_homes = -1;
 inline constexpr int diag_tier_trace_stride = 1;
 inline constexpr int diag_tier_trace_events = 65536;
 inline constexpr int diag_router_trace_limit = 65536;

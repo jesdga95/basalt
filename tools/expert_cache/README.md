@@ -24,7 +24,7 @@ PYTHONPATH=tools/expert_cache python3 tools/expert_cache/capture_sessions.py \
   --trace-events 204800 --router-scores --router-trace-limit 65536
 ```
 
-For a package arm add `--policy package --policy-model PACKAGE_DIR`; omit both for LRU. Keep the engine, placement, session, and generation limits fixed when comparing them. `--force` recaptures an explicit selected task; otherwise exact commands resume. Do not silently move tasks between splits after looking at results.
+Keep the engine, placement, session, and generation limits fixed when comparing captures. `--force` recaptures an explicit selected task; otherwise exact commands resume. Do not silently move tasks between splits after looking at results.
 
 `capture.py` captures a JSONL task plan. `--multi-turn` keeps one engine conversation, while the session helper uses independent turns. A continuation must have the exact previous prompt plus generated token ids; a mismatch is rejected, never repaired into a different prompt. `--router-context 16` or `32` records a bounded current router-input projection. The package supplies its own required projection during runtime even when raw router tracing is off.
 
@@ -37,7 +37,5 @@ Use [the package training driver](../expert_policy/train.py) rather than an arch
 `recurrent_replay.py` evaluates LRU, the frozen context model, and a candidate residual against recorded placements and read timings. Disk estimates and assumed inference overhead are not end-to-end speed. Select a frozen checkpoint on whole-request validation reads and measured cost before inspecting test tasks. Preserve per-source and per-task results, not only an aggregate average.
 
 `recurrent_parity.py` exports a real fixture for `expert_policy_parity_test PACKAGE_DIR PARITY.bin`. Its residual parity format includes the expert profile and initial VRAM placement. C++ score parity must stay within `1e-5`; token identity and raw-router equality are separate exact checks.
-
-`live_eval.py --model MODEL.basalt --prompt PROMPT.ids --engine BIN/basalt --package PACKAGE_DIR --profile MODEL.prof --out ABBA --guard` runs the same fixed-placement cold-process A1/B1/B2/A2 comparison. It records the engine and complete package hashes, exact token/placement identity, timed policy work, per-process swap, and raw commands. Existing arms must match those hashes and commands to resume.
 
 Before enabling a new package on real workloads, compare cold processes in A1/B1/B2/A2 order at a stated GPU power limit. Report tokens/s, decode-window timing, reads, model and projection overhead, run spread, process swap, and fixed RAM/VRAM placement. Keep the package opt-in until independent multi-turn and workload-switching tests support a stronger claim. Runtime prefetch and online weight updates are not part of this pipeline.

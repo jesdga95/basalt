@@ -401,6 +401,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.diag_dump = o.diag_dump;
     lreq.diag_tier_ram = o.diag_tier_ram;
     lreq.diag_tier_vram = o.diag_tier_vram;
+    lreq.diag_tier_homes = o.diag_tier_homes;
     lreq.diag_tier_trace = o.diag_tier_trace;
     lreq.diag_tier_trace_stride = o.diag_tier_trace_stride;
     lreq.diag_tier_trace_events = o.diag_tier_trace_events;

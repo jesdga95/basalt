@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 baed098c90f445b783acc933787dffb03341ebfc9693ef837f08f0d98834aae3
+// table sha256 ef135ba87cb3919298f129bc4b93c37d9138ca5a69ffb8d990d567b0ff60a803
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -49,6 +49,7 @@ BASALT_FLAG(diag_serial_prompt, "--diag-serial-prompt", Switch, true, false, 0x0
 BASALT_FLAG(diag_sleep_refuse, "--diag-sleep-refuse", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_teacher, "--diag-teacher", Switch, false, false, 0x112, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_frozen, "--diag-tier-frozen", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_tier_homes, "--diag-tier-homes", Int, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_ram, "--diag-tier-ram", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_trace, "--diag-tier-trace", String, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_trace_events, "--diag-tier-trace-events", Int, false, false, 0x2, 0x0, 0, "", "", "basalt")

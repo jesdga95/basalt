@@ -69,18 +69,12 @@ def main():
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--swap-guard', action='store_true')
     ap.add_argument('--session', help='capture only this deterministic session id')
-    ap.add_argument('--policy', choices=('lru', 'package'), default='lru')
-    ap.add_argument('--policy-model', help='policy package directory for --policy package')
     args = ap.parse_args()
     args.spec = 0
     if args.main_homes < -1 or args.router_trace_limit < 1:
         ap.error('--main-homes must be nonnegative or -1; router trace limit must be positive')
-    if args.policy == 'package' and not args.policy_model:
-        ap.error('--policy package needs --policy-model')
     for name in ('corpus', 'model', 'engine', 'profile', 'out'):
         setattr(args, name, str(Path(getattr(args, name)).resolve()))
-    if args.policy_model:
-        args.policy_model = str(Path(args.policy_model).resolve())
     source_path = Path(args.corpus) / 'manifest.json'
     source_raw = source_path.read_bytes()
     source = json.loads(source_raw)
@@ -112,7 +106,7 @@ def main():
                                       'main_homes': args.main_homes, 'multi_turn': True, 'independent_turns': True,
                                       'router_scores': args.router_scores, 'router_trace_limit': args.router_trace_limit,
                                       'router_context': args.router_context,
-                                      'policy': args.policy, 'policy_model': args.policy_model, 'swap_guard': args.swap_guard}})
+                                      'swap_guard': args.swap_guard}})
     for index, task in enumerate(sessions, 1):
         slug = task['id']
         record = {**task, 'slug': slug, 'status': 'pending', 'profile': args.profile,

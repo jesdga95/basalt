@@ -70,6 +70,7 @@ struct ExpertTierSpec {
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
+    int diag_tier_homes = -1;
     std::string diag_tier_trace;
     int diag_tier_trace_stride = 1, diag_tier_trace_events = 65536;
     bool diag_tier_frozen = false;

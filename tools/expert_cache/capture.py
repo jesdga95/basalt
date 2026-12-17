@@ -187,21 +187,6 @@ def fixed_homes_flags(args):
     main_homes = getattr(args, 'main_homes', -1)
     if main_homes >= 0:
         flags += ['--diag-tier-homes', str(main_homes)]
-    vram = getattr(args, 'diag_tier_vram', -1)
-    if vram >= 0:
-        flags += ['--diag-tier-vram', str(vram)]
-    return flags
-
-
-def policy_flags(args):
-    policy = getattr(args, 'policy', 'lru')
-    if policy == 'lru':
-        return []
-    flags = []
-    if policy == 'package':
-        flags = ['--diag-tier-package', args.policy_model]
-    if getattr(args, 'guard', False):
-        flags += ['--diag-tier-guard']
     return flags
 
 
@@ -266,7 +251,6 @@ def capture_multi_turn(args, task, record, tk, template, previous, previous_engi
                '--max-context', str(args.max_context), '--ple-io', 'direct', '--diag-tier-trace', str(trace_path),
                '--diag-tier-trace-stride', str(args.trace_stride), '--diag-tier-trace-events', str(event_cap)]
     command += fixed_homes_flags(args)
-    command += policy_flags(args)
     if args.router_scores:
         command += ['--diag-router-trace', record['router_trace'], '--diag-router-trace-limit', str(args.router_trace_limit)]
         if args.router_context:
@@ -275,12 +259,6 @@ def capture_multi_turn(args, task, record, tk, template, previous, previous_engi
     guarded = use_swap_guard(args, previous)
     if guarded:
         command = swap_guard_command(command, slug)
-    package_sha256 = None
-    if getattr(args, 'policy', 'lru') == 'package':
-        from live_eval import package_hash
-        package_sha256 = package_hash(args.policy_model)
-        if previous and previous.get('policy_package_sha256') != package_sha256:
-            previous = None
     if previous and previous.get('independent_turns', False) == independent_turns and \
             reusable_record(previous, command, previous_engine_hash, args.force) and \
             log_path.exists() and trace_path.exists() and output_path.exists() and \
@@ -291,8 +269,7 @@ def capture_multi_turn(args, task, record, tk, template, previous, previous_engi
                    'independent_turns': independent_turns,
                    'history_mode': 'source_fixed' if task.get('turn_messages') is not None else 'independent' if independent_turns
                    else 'grouped' if task.get('turn_groups') is not None else 'generated',
-                   'swap_guard': guarded, 'engine_executable': args.engine,
-                   'policy_package_sha256': package_sha256})
+                   'swap_guard': guarded, 'engine_executable': args.engine})
     before = vmstat()
     started = time.time()
     proc = None
@@ -429,9 +406,6 @@ def main():
     ap.add_argument('--limit', type=int)
     ap.add_argument('--per-source', type=int, help='select a stable source-balanced prefix after assigning frozen task splits')
     ap.add_argument('--multi-turn', action='store_true', help='capture exact multi-turn continuations in one persistent engine per task')
-    ap.add_argument('--policy', choices=('lru', 'package'), default='lru')
-    ap.add_argument('--policy-model', help='policy package directory')
-    ap.add_argument('--guard', action='store_true')
     ap.add_argument('--force', action='store_true', help='rerun selected completed tasks instead of using exact-command resume')
     ap.add_argument('--swap-guard', action='store_true', help='run new/failed captures in a user scope with MemorySwapMax=0')
     ap.add_argument('--main-homes', type=int, default=-1, help='fixed permanent main-card experts per layer; -1 is automatic')
@@ -441,10 +415,6 @@ def main():
         ap.error('max-new/context and memory/trace limits must be positive (RAM reserve may be zero only for diagnosis)')
     if args.main_homes < -1:
         ap.error('--main-homes must be nonnegative or -1 for automatic placement')
-    if args.policy == 'package' and not args.policy_model:
-        ap.error('--policy package needs --policy-model')
-    if args.guard and args.policy != 'package':
-        ap.error('--guard needs --policy package')
     if args.limit is not None and args.per_source is not None:
         ap.error('--limit and --per-source are mutually exclusive')
     if args.limit is not None and args.limit < 1 or args.per_source is not None and args.per_source < 1:
@@ -454,8 +424,6 @@ def main():
     args.profile = str(Path(args.profile).resolve())
     args.engine = str(Path(args.engine).resolve())
     args.out = str(Path(args.out).resolve())
-    if args.policy_model:
-        args.policy_model = str(Path(args.policy_model).resolve())
     tasks = [json.loads(line) for line in Path(args.tasks).read_text().splitlines() if line.strip()]
     tasks = assign_splits(tasks, args.keep_task_splits)
     tasks = select_per_source(tasks, args.per_source)
@@ -486,8 +454,7 @@ def main():
                                       'main_homes': args.main_homes, 'keep_task_splits': args.keep_task_splits,
                                       'multi_turn': args.multi_turn, 'router_scores': args.router_scores,
                                       'router_trace_limit': args.router_trace_limit, 'router_context': args.router_context,
-                                      'swap_guard': args.swap_guard, 'policy': args.policy,
-                                      'policy_model': args.policy_model, 'guard': args.guard}})
+                                      'swap_guard': args.swap_guard}})
 
     for index, task in enumerate(tasks, 1):
         slug = task['id']
@@ -534,7 +501,6 @@ def main():
                    '--ple-io', 'direct', '--diag-tier-trace', str(trace_path),
                    '--diag-tier-trace-stride', str(args.trace_stride)]
         command += fixed_homes_flags(args)
-        command += policy_flags(args)
         if args.trace_events != 65536:
             command += ['--diag-tier-trace-events', str(args.trace_events)]
         if args.router_scores:

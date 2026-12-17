@@ -251,6 +251,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     }
     s.diag_tier_ram = diag_tier_ram_;
     s.diag_tier_vram = diag_tier_vram_;
+    s.diag_tier_homes = tiers_.diag_tier_homes;
     s.diag_tier_trace = tiers_.diag_tier_trace;
     if (cards() > 1 && !s.diag_tier_trace.empty()) s.diag_tier_trace += ".card" + std::to_string(card);
     s.diag_tier_trace_stride = tiers_.diag_tier_trace_stride;
