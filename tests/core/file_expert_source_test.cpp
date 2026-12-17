@@ -304,6 +304,10 @@ void test_resident_lend_region() {
         const int64_t shrunk = choose_resident_room(lent, cx, 1500, 0, sp, fit2);   // roof 1500: 870 left for slots
         require(fit2 && shrunk == 100 - 43, "a lend region past the roof must shrink to what the roof holds");
         require(budget_lend_room(500, cx + sp) == 0, "a complement past the roof keeps no lend region");
+        require(complement_lend_room(true, false, roof, cx + sp) == roof, "a single card under the roof must keep the lend region");
+        require(complement_lend_room(true, true, roof, cx + sp) == 0, "a peer start's derived roof kept a lend region");
+        require(complement_lend_room(false, true, roof, cx + sp) == roof, "an explicit budget must not change on a peer start");
+        require(complement_lend_room(true, false, 500, cx + sp) == 0, "a single card past the roof keeps no lend region");
     }
 }
 
@@ -836,7 +840,7 @@ void test_resident_retreat() {
     const std::vector<uint8_t> expected(mapped, mapped+bytes);
     LoadPlan plan;
     Loader loader;
-    require(src.plan_cache_complement(plan,cache,err,true,{},-1,0,2*bytes,&rank,true,true),err);
+    require(src.plan_cache_complement(plan,cache,err,true,{},-1,0,2*bytes,&rank,true,false,nullptr,-1,-1,true),err);
     require(loader.run(plan,err) && src.finish_complement(loader.unbuffered(),err),err);
     const auto held = src.elastic_top_up_bytes();
     require(held && src.resident_bytes()==held && src.device_alias(0,1) && src.pinned(0,1), "startup pin");
