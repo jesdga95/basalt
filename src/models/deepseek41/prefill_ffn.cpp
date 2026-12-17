@@ -11,6 +11,10 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (copy_) cudaStreamSynchronize(copy_);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
+    if (cpu_hrows_pending_ && cpu_hrows_done_ev_) {
+        cudaEventSynchronize(cpu_hrows_done_ev_);
+        cpu_hrows_pending_ = false;
+    }
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
     for (int i = 0; i < 2; ++i) {
@@ -31,6 +35,8 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     }
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventDestroy(h_done_[i]);
+    if (cpu_x_ev_) cudaEventDestroy(cpu_x_ev_);
+    if (cpu_hrows_done_ev_) cudaEventDestroy(cpu_hrows_done_ev_);
     if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
     if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
     if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
@@ -126,7 +132,9 @@ bool PrefillFfnImpl::init(std::string& err) {
          cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess &&
-         cudaEventCreateWithFlags(&x_f16_ev_, cudaEventDisableTiming) == cudaSuccess;
+         cudaEventCreateWithFlags(&x_f16_ev_, cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&cpu_x_ev_, cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&cpu_hrows_done_ev_, cudaEventDisableTiming) == cudaSuccess;
     if (!ok) {
         err = "out of memory for the prefill expert buffers";
         return false;
@@ -258,6 +266,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     if (layer_is_exl3(el)) {
         ahead_primed_ = false;
+        if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && cpu_hrows_pending_) {
+            cudaEventSynchronize(cpu_hrows_done_ev_);
+            cpu_hrows_pending_ = false;
+        }
         return routed_stq(il, T, x, ids, w, out, st, err);
     }
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
@@ -268,7 +280,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
         stop_prefetch();
         ahead_ = false;
-        if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+        if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
     if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
@@ -426,6 +438,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1)   // the pinned staging is shared: the card's DMA out
         cudaStreamSynchronize(copy_);                         // of it must end before the other card stages into it
     if (!finish_share(share, stream, err)) return false;
+    if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && cpu_hrows_pending_) {
+        cudaEventSynchronize(cpu_hrows_done_ev_);
+        cpu_hrows_pending_ = false;
+    }
     cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(h_done_[buf], st);
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_acc);

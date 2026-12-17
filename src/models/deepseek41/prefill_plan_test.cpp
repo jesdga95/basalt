@@ -252,6 +252,62 @@ int main() {
         CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
     }
 
+    // Deterministic physics-based CPU+GPU prefill pricing (cpu_prefill_take)
+    {
+        CpuPrefillRates r;
+        r.link0 = 56e9;
+        r.rows0 = 2.5e6;
+        r.batch_base_s = 60e-6;
+        r.batch_row_s = 12e-6;
+        r.quant_tok_s = 0.2e-6;
+        r.max_t = 8;
+
+        const double blob = 8.0e6;
+        const double row_b = 6144.0 * 4.0;
+
+        // 1. PCIe-bound routed chunk (T=1024, 159 RAM experts sorted ascending by row count): CPU takes a meaningful share.
+        std::vector<int64_t> ram_short(159);
+        for (int i = 0; i < 159; ++i) ram_short[(size_t) i] = 4 + i / 6;
+        const int take_short = cpu_prefill_take(r, ram_short, /*main_rows=*/4000, /*main_bytes=*/0.0, blob, 1024,
+                                                row_b, row_b, /*max_cpu_rows=*/12288, false);
+        CHECK(take_short >= 30 && take_short <= 100);
+
+        // 2. Larger routed chunk (T=4096, more rows per expert): CPU takes fewer experts than T=1024.
+        std::vector<int64_t> ram_4k(159);
+        for (int i = 0; i < 159; ++i) ram_4k[(size_t) i] = 20 + i / 2;
+        const int take_4k = cpu_prefill_take(r, ram_4k, /*main_rows=*/15000, /*main_bytes=*/0.0, blob, 4096,
+                                             row_b, row_b, /*max_cpu_rows=*/12288, false);
+        CHECK(take_4k >= 10 && take_4k < take_short);
+
+        // 3. Very slow CPU yields 0 (never stalls GPU).
+        CpuPrefillRates slow = r;
+        slow.batch_base_s = 50e-3;
+        CHECK(cpu_prefill_take(slow, ram_short, 4000, 0.0, blob, 1024, row_b, row_b, 12288) == 0);
+
+        // 4. Hard max_cpu_rows cap is strictly respected.
+        const int take_cap = cpu_prefill_take(r, ram_short, 4000, 0.0, blob, 1024, row_b, row_b, /*max_cpu_rows=*/30);
+        int64_t sum_cap = 0;
+        for (int i = 0; i < take_cap; ++i) sum_cap += ram_short[(size_t) i];
+        CHECK(sum_cap <= 30 && take_cap > 0);
+
+        // 5. keep_one_gpu prevents taking all experts when every used expert is in RAM.
+        std::vector<int64_t> all_ram(4, 1);
+        CHECK(cpu_prefill_take(r, all_ram, 0, 0.0, blob, 128, row_b, row_b, 12288, /*keep_one_gpu=*/true) <= 3);
+        std::vector<int64_t> single_ram(1, 1);
+        CHECK(cpu_prefill_take(r, single_ram, 0, 0.0, blob, 128, row_b, row_b, 12288, /*keep_one_gpu=*/true) == 0);
+
+        // 6. Serialized return H2D prevents offloading when GPU is compute-bound and return bytes exceed saved GPU compute.
+        CpuPrefillRates fast_gpu = r;
+        fast_gpu.rows0 = 1.0e7;
+        std::vector<int64_t> ram_heavy(10, 500);
+        CHECK(cpu_prefill_take(fast_gpu, ram_heavy, /*main_rows=*/200000, /*main_bytes=*/0.0, blob, 4096,
+                               row_b, row_b * 16.0, 12288) == 0);
+
+        // 7. Invalid rates return 0 cleanly.
+        CpuPrefillRates bad{};
+        CHECK(cpu_prefill_take(bad, ram_short, 4000, 0.0, blob, 1024, row_b, row_b, 12288) == 0);
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;

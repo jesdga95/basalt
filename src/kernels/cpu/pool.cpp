@@ -500,6 +500,8 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode_ == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
+        } else if (mode_ == 10) {
+            par_fn_(par_ctx_, (int) i);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
@@ -954,6 +956,33 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
+}
+
+void ExpertPool::parallel_for(int n_tasks, ParallelFn fn, void* ctx) {
+    if (n_tasks <= 0 || fn == nullptr) return;
+    if (n_ <= 1 || active_.load(std::memory_order_relaxed) <= 1 || n_tasks == 1) {
+        for (int i = 0; i < n_tasks; ++i) fn(ctx, i);
+        return;
+    }
+    batch_gate_.acquire();
+    if (n_tasks <= 0xfff0) {
+        par_fn_ = fn;
+        par_ctx_ = ctx;
+        run_phase(10, n_tasks);
+    } else {
+        for (int base = 0; base < n_tasks;) {
+            const int chunk = (std::min)(0xfff0, n_tasks - base);
+            struct Slice { ParallelFn fn; void* ctx; int base; } sl{fn, ctx, base};
+            par_fn_ = [](void* p, int i) { auto* s = (Slice*) p; s->fn(s->ctx, s->base + i); };
+            par_ctx_ = &sl;
+            run_phase(10, chunk);
+            base += chunk;
+        }
+    }
+    par_fn_ = nullptr;
+    par_ctx_ = nullptr;
+    mode_ = 0;
+    batch_gate_.release();
 }
 
 }  // namespace basalt::kernels::cpu

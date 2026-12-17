@@ -4,11 +4,12 @@
 // Routed: the (token, slot) pairs of the chunk are grouped by expert; each expert's blob is staged once (copied from the
 // VRAM tier or the pinned RAM tier, else read from the file) and runs over all its tokens on the MMQ products (gate/up,
 // clamped SwiGLU, down). Staging of one launch overlaps the products of the previous one. A second card computes its own
-// experts and a share of the RAM ones, read over its own link, beside the main card (prefill::PeerShare); in a short chunk
-// the CPU also takes RAM experts with few rows. Their rows join the main card's before the weighted sum. Shared: the dense
-// matvec over columns of up to eight tokens.
+// experts and a share of the RAM ones, read over its own link, beside the main card (prefill::PeerShare); on a single
+// discrete card the CPU pool computes a hardware-priced share of pinned RAM experts beside the GPU. Their rows join the
+// main card's before the weighted sum. Shared: the dense matvec over columns of up to eight tokens.
 #pragma once
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
@@ -36,6 +37,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -49,12 +51,14 @@ namespace basalt::models::deepseek41 {
 namespace prefill_ffn_detail {
 
 using prefillp::kStageExperts;
-constexpr int kReadThreads = 8;     // concurrent blob reads
-constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
-constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
-constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
-constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
-constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
+constexpr int kReadThreads = 8;              // concurrent blob reads
+constexpr int kSharedRows = 1024;            // tokens per shared-expert sub-chunk
+constexpr int kCpuRows = 8;                  // max rows per CPU RAM expert when T < kAdaptiveCpuMinTokens
+constexpr int kAdaptiveCpuMinTokens = 128;   // chunk length from which hardware-priced heterogeneous CPU+GPU prefill runs
+constexpr int kParallelQuantMinTokens = 128; // minimum active tokens before parallelizing native_quant_act across the pool
+constexpr int kNvfp4 = 40;                   // ggml's NVFP4: its blob ends in the FP32 scale tail
+constexpr int kStqChunkRows = 2048;          // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
+constexpr int kStqFusedRows = 24;            // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
 
 struct alignas(32) StqFusedPlan {
     unsigned long long ptr;
@@ -112,9 +116,10 @@ private:
 
     struct Share {
         std::vector<kernels::cpu::ExpertJobMulti> jobs;
-        std::vector<int32_t> act_tokens, pair;   // tokens whose activations the CPU needs; each CPU row's (token, slot) pair
-        int cpu_rows = 0;
+        std::vector<int32_t> act_tokens;         // tokens whose activations the CPU needs
+        int cpu_rows = 0;                        // total (token, slot) rows computed by CPU
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
+        bool cpu_err = false;
         bool peer = false;                       // the second card took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
         int layer = -1;                          // whose (the tier's layer): the share of that card joins it
@@ -176,6 +181,10 @@ private:
                       std::string& err);
     void stop_prefetch();
     void prefetch_loop(int nl);
+    // prefill_ffn_cpu.cpp
+    bool ensure_cpu_rates(int il, prefillp::CpuPrefillRates& out);
+    bool launch_cpu_share(int tl, int T, const float* x, const std::vector<std::vector<int32_t>>& by,
+                          const std::vector<int>& experts, int64_t at, int32_t* map_h, Share& s, std::string& err);
     // prefill_ffn.cpp
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
 
@@ -250,6 +259,8 @@ private:
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
     float *hx_ = nullptr, *hrows_ = nullptr;
+    cudaEvent_t cpu_x_ev_ = nullptr, cpu_hrows_done_ev_ = nullptr;
+    bool cpu_hrows_pending_ = false;
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
