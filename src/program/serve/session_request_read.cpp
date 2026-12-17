@@ -306,7 +306,10 @@ Flow SessionRequest::read_to(int64_t to) {
                 at = end;
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
-                if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
+                // A lone grid can be withdrawn after its part (for example, if a room check succeeded but the
+                // prompt had to borrow expert slots). In that case finish the read without giving way.
+                if (r.ok() && grid > 0 && at < text_end &&
+                    (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
