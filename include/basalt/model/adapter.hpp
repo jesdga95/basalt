@@ -353,12 +353,9 @@ public:
     /// are verified the same way, so only speed changes. Sessions returning false receive grammar draft pruning only
     /// by design, never forced appends.
     virtual bool copy_drafts() const { return false; }
-    /// The proposals a window's prompt lookup may carry to replace a drafter's launch (SuffixDrafter::fill_tokens):
-    /// LONG_ORDER for a model without a per-token side table; a model with one (PLE or Engram) raises it to its
-    /// window's rows, so its lookup fills the whole window.
     virtual bool owns_side_table() const { return false; }
     /// The proposals a window's prompt lookup may carry to replace a drafter's launch.
-    /// A model that owns a per-token side table (PLE or Engram) has a drafter worth filling the
+    /// A model that owns a per-token side table has a drafter worth filling the
     /// whole window for, so its lookup asks for the window's own room; every other model keeps
     /// LONG_ORDER, which is what it asked for before.
     virtual int lookup_fill_cap() const { return owns_side_table() ? max_window() : spec::SuffixDrafter::LONG_ORDER; }
