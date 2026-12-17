@@ -25,6 +25,8 @@ int main(int argc, char** argv) {
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 8192;
+    req.spec = models::minicpm5::VerifyRows;
+    req.draft = true;
     req.diag_tier_frozen = true;  // Keep each expert on the same backend across replays.
     model::Started started;
     require(models::minicpm5::make_adapter()->start(req, started));
@@ -53,6 +55,48 @@ int main(int argc, char** argv) {
             pick != std::max_element(logits.begin(), logits.end()) - logits.begin()) std::exit(1);
         return logits;
     };
+    constexpr int width = models::minicpm5::VerifyRows;
+    if (session.max_window() != width) return 1;
+    const bool neural = kv.size() > models::minicpm5::Layers;
+    auto propose = [&] {
+        std::array<int32_t, width> block{};
+        block[0] = prompt[n];
+        if (neural) {
+            float conf[width - 1];
+            int count = 0;
+            require(session.draft_begin(block[0], n, width - 1));
+            require(session.draft_end(block.data() + 1, conf, width - 1, count, {}));
+            if (count != width - 1) std::exit(1);
+            for (float c : conf)
+                if (!(c >= 0 && c <= 1)) std::exit(1);
+        } else std::copy_n(prompt, width - 1, block.data() + 1);
+        return block;
+    };
+    const auto block = propose();
+    model::DecodeRequest window;
+    window.tokens = block.data();
+    window.pos = n;
+    window.n_tokens = width;
+    int32_t picks[width];
+    window.row_tokens = picks;
+    require(session.decode_window(window));
+    std::vector<std::vector<float>> expected(width, std::vector<float>(started.model->desc().n_vocab));
+    for (int i = 0; i < width; ++i) require(session.copy_logits(i, expected[i].data()));
+    for (int i = 0; i < width; ++i) {
+        std::vector<float> actual(expected[i].size());
+        int32_t token;
+        model::DecodeRequest row;
+        row.tokens = block.data() + i;
+        row.pos = n + i;
+        row.n_tokens = 1;
+        row.next_token = &token;
+        row.logits = actual.data();
+        require(session.decode_window(row));
+        if (token != picks[i] || actual != expected[i]) {
+            std::fprintf(stderr, "MiniCPM5 verify mismatch at row %d\n", i);
+            return 1;
+        }
+    }
     const auto before = decode();
     int32_t pick = (int32_t) (std::max_element(before.begin(), before.end()) - before.begin());
     float lp[kernels::kLogprobStride];
@@ -75,6 +119,7 @@ int main(int argc, char** argv) {
     if (session.running_restored(n + 1, state.head.data()).ok() || session.restore_cells(kv, n + 1).ok()) return 1;
     require(session.restore_cells(kv, n));
     require(session.running_restored(n, state.head.data()));
+    if (propose() != block) return 1;
     if (decode() != before) {
         std::fprintf(stderr, "MiniCPM5 logits changed after KV restore\n");
         return 1;

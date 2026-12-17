@@ -212,6 +212,35 @@ def sha256(path):
     return h.hexdigest()
 
 
+def add_dspark(plan, draft):
+    require(draft.config, dict(architectures=["Qwen3DSparkModel"], hidden_size=HIDDEN, num_hidden_layers=5,
+                               intermediate_size=8192, num_attention_heads=32, num_key_value_heads=2, head_dim=128,
+                               block_size=7, mask_token_id=5, num_target_layers=LAYERS, target_layer_ids=[1, 7, 13, 19, 25],
+                               markov_rank=256, markov_head_type="vanilla", vocab_size=130560, draft_vocab_size=130560,
+                               rope_parameters=dict(rope_theta=5000000, rope_type="default"), rms_norm_eps=1e-6,
+                               hidden_act="silu", attention_mode="gqa", confidence_head_with_markov=True), "DSpark.")
+    shapes = {"fc.weight": [HIDDEN, 5 * HIDDEN], "hidden_norm.weight": [HIDDEN], "norm.weight": [HIDDEN],
+              "confidence_head.proj.weight": [1, HIDDEN + 256], "confidence_head.proj.bias": [1],
+              "markov_head.markov_w1.weight": [130560, 256], "markov_head.markov_w2.weight": [130560, 256]}
+    for i in range(5):
+        for key, shape in {
+            "input_layernorm": [HIDDEN], "post_attention_layernorm": [HIDDEN],
+            "self_attn.q_norm": [128], "self_attn.k_norm": [128],
+            "self_attn.q_proj": [4096, HIDDEN], "self_attn.o_proj": [HIDDEN, 4096],
+            "self_attn.k_proj": [256, HIDDEN], "self_attn.v_proj": [256, HIDDEN],
+            "mlp.gate_proj": [8192, HIDDEN], "mlp.up_proj": [8192, HIDDEN], "mlp.down_proj": [HIDDEN, 8192],
+        }.items():
+            shapes[f"layers.{i}.{key}.weight"] = shape
+    for key, shape in shapes.items():
+        draft.need(key, "BF16", shape)
+        path, off, _, _, size = draft.t[key]
+        if size != math.prod(shape) * 2 or off + size > path.stat().st_size:
+            raise S.ConvertError(f"invalid DSpark tensor range for {key}")
+        plan.add("dspark." + key, "BF16", shape, size, (path, off, size))
+    if draft.t.keys() != shapes.keys():
+        raise S.ConvertError("unexpected DSpark tensors")
+
+
 def build(a, Job, die):
     import tokenizer
     out = pathlib.Path(a.out)
@@ -224,6 +253,10 @@ def build(a, Job, die):
         plan = Plan(ck)
         name = a.name or MODEL + " NVFP4"
         kv = model_kv(ck, name)
+        draft = C.Checkpoint(a.drafter, single=True) if a.drafter else None
+        if draft:
+            add_dspark(plan, draft)
+            kv["minicpm5.dspark.block_size"] = 7
         partial, writer = S.stage_pack(out)
         try:
             job = Job(writer)
@@ -240,9 +273,9 @@ def build(a, Job, die):
             for t, off in zip(plan.tensors.values(), offsets):
                 t["offset"] = off
             sources = []
-            for p in ck.files:
+            for p in ck.files + (draft.files if draft else []):
                 source = dict(path=p.name, size=p.stat().st_size, sha256=sha256(p))
-                metadata = ck.dir / ".cache/huggingface/download" / (p.name + ".metadata")
+                metadata = p.parent / ".cache/huggingface/download" / (p.name + ".metadata")
                 if metadata.is_file():
                     lines = metadata.read_text(encoding="utf-8").splitlines()
                     if len(lines) >= 2 and lines[1] == source["sha256"]:

@@ -1,6 +1,6 @@
 # MiniCPM5-15B-A2.5B
 
-The native adapter runs text inference on one Blackwell GPU with one session and an FP16 KV cache. It uses Basalt's expert tier to share work between GPU and CPU. Prefill processes up to 64 tokens at a time and groups rows by routed expert. Decode processes one token at a time. Start with an 8192-token context on an 8 GiB card.
+The native adapter runs text inference on one Blackwell GPU with one session and an FP16 KV cache. It uses Basalt's expert tier to share work between GPU and CPU. Prefill processes up to 64 tokens at a time and groups rows by routed expert. Decode defaults to one token per pass. Start with an 8192-token context on an 8 GiB card.
 
 ## Convert a compressed-tensors NVFP4 checkpoint
 
@@ -11,6 +11,18 @@ python3 tools/convert/convert.py --checkpoint MiniCPM5-NVFP4 --out MiniCPM5.basa
 ```
 
 Layer 0 has a dense SwiGLU. Layers 1 through 27 each have 160 routed experts and one shared expert. The pack preserves the per-head query and gate order. Routed experts retain their FP4 codes and group scales, with a reciprocal FP32 multiplier per projection. Input activation scales are validated and excluded from the weights.
+
+## Optional DSpark drafter
+
+To include the OpenBMB MiniCPM5-15B-A2.5B-DSpark checkpoint, point `--drafter` at the directory containing its `config.json` and BF16 `model.safetensors`.
+
+```sh
+python3 tools/convert/convert.py --checkpoint MiniCPM5-NVFP4 --drafter MiniCPM5-DSpark --out MiniCPM5-DSpark.basalt
+```
+
+Use the resulting pack and pass `--spec 8` to the engine or server. DSpark shares the target embeddings and output head and proposes up to seven tokens. The target verifies those tokens in one causal pass. The server chooses how many proposals to verify from the predicted acceptance probabilities. Set `--suffix-draft 0` to disable prompt lookup for a drafter-only measurement.
+
+With `--spec 0` or `--spec 1` the engine skips the drafter weights and its five FP16 KV layers. A pack without DSpark can still verify prompt lookup proposals with `--spec 2` through `--spec 8`.
 
 ## Run text chat
 
@@ -29,7 +41,7 @@ curl -sS http://127.0.0.1:18957/v1/chat/completions \
     -d '{"model":"minicpm5","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"enable_thinking":false,"max_tokens":32}'
 ```
 
-Set `enable_thinking` to `true` and allow more output tokens for reasoning. The server uses the chat template in the pack. Tool calling, vision and speculative decoding are unsupported.
+Set `enable_thinking` to `true` and allow more output tokens for reasoning. The server uses the chat template in the pack. Tool calling and vision are unsupported.
 
 ## Check session replay
 
@@ -39,7 +51,7 @@ With testing enabled, build the `minicpm5_checkpoint_round_trip` target and supp
 BASALT_MINICPM5_PACK="$PWD/MiniCPM5.basalt" ctest --test-dir build -R '^minicpm5_checkpoint_round_trip$' --output-on-failure
 ```
 
-The test freezes expert placement and checks exact logit equality across split prompts and KV save, overwrite and restore. It also checks greedy selection, log probabilities, token masks, logit bias and invalid positions. It skips without a pack or GPU. Replay checks consistency within Basalt.
+The test freezes expert placement and checks exact logit equality across split prompts and KV save, overwrite and restore. It also checks greedy selection, log probabilities, token masks, logit bias and invalid positions. It compares every row of an eight-token window with individual decode calls. With a DSpark pack it also checks that the proposed tokens repeat after a cache restore. It skips without a pack or GPU. Replay checks consistency within Basalt.
 
 ## Compare against the original NVFP4 checkpoint
 
