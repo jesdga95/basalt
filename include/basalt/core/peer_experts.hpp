@@ -87,7 +87,11 @@ public:
     /// where kind says so (kind null: nothing to do), then the word.  An armed share is raised before the card is
     /// waited for (finish, close).
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-             std::string& err);
+             std::string& err, float* direct_rows = nullptr);
+    /// Whether this card can scatter hits directly into the caller's cudaMalloc rows.
+    bool can_scatter_to_current();
+    /// After raise, order a hit-only direct scatter before main's sum without polling on the host.
+    bool join_direct(cudaStream_t main, std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
@@ -275,6 +279,9 @@ private:
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
+    int scatter_device_ = -1;
+    bool scatter_enabled_ = false;
+    cudaEvent_t scatter_done_ = nullptr;
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
     int64_t armed_tok_ = 0, armed_k_ = 0;
     kernels::NativeExpertLayout armed_L_{};           ///< the armed share's kernels, which its fetched entries run too

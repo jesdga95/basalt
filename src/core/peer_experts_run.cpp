@@ -276,7 +276,7 @@ bool PeerExperts::preload_kernels(std::string& err) {
 }
 
 bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-                      std::string& err) {
+                      std::string& err, float* direct_rows) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
     scratch_used_ = 0;
@@ -339,7 +339,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
                                                d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
         basalt::kernels::native_grouped_set_dependents(dep_prev);
     }
-    basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, cap, n_embd_, s, dm->count + 1);
+    basalt::kernels::scatter_rows_f32(d_out_, direct_rows ? direct_rows : rows_map_, dm->out_row, cap, n_embd_, s, dm->count + 1);
     armed_ = queued_ = true;
     armed_tok_ = n_tok;
     armed_k_ = k;

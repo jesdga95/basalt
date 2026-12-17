@@ -117,6 +117,11 @@ modes it runs.
   refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
   `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
   three to five cards.
+- **Decode with every expert in VRAM:** when the main card and one peer hold every expert of every layer and no copy or exchange is
+  pending, a decode window plans its routing on the device inside the layer's graph (`device routes GPU 0: ...`), with no host
+  lookup. Where the second card can write into the main card's memory, its decode rows land in the main card's rows directly and
+  the main card waits on the second card's stream instead of a host-written word. In a one-token window without split, the first
+  Engram layer's projection runs inside that layer's graph, its row read issued before the embeddings.
 - **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..39`
   with the output head and sampling; each card runs its own expert tier over one shared CPU expert pool, and the DSpark drafter is
   placed dynamically on whichever card balances memory better (streaming target features asynchronously across the cut). The cut is
