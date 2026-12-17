@@ -12,8 +12,8 @@ using namespace mtp_detail;
 namespace {
 
 // The KV format the draft layer's state is laid out in, for its life: K8V4 never applies to it, K8V5 neither (its own
-// attention paths handle whole formats only: plain INT8 under either), and with a store per batch slot its K/V is not
-// elastic (the stores copy whole pools). The flags go back on the way out.
+// attention paths handle whole formats only: plain INT8 under either). With a store per batch slot, the working
+// K/V stays fully backed for fallback. The flags go back on the way out.
 struct DraftKvFormat {
     bool hybrid, int8, k8v5, external;
     int64_t elastic;
