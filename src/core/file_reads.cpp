@@ -37,7 +37,7 @@ FileReads::~FileReads() {
 bool FileReads::open(const std::string& path, int fd, std::string& err) {
     fd_ = fd;
     std::string why;
-    if (direct_.open(path, why, kReaders, /*mapped_elsewhere=*/true)) {
+    if (direct_.open(path, why, kReaders)) {
         stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
         if (stage_ == nullptr) {
             err = "cannot allocate the file read buffers";
