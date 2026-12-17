@@ -28,8 +28,9 @@ constexpr int kAStage = kACodeBytes + kAScaleBytes;
 constexpr int kBStage = kBR * kBRowStride;       // 18432 B
 constexpr int kSmemBytes = kNS * (kAStage + kBStage);   // 70656 B (< 99 KiB)
 // MXFP4 weights (ggml block_mxfp4: a UE8M0 scale, then 16 bytes of E2M1 pairs, value j low nibble of byte j and value
-// j + 16 its high nibble): a stage's 4 blocks a row land raw, and each fragment widens in registers to E4M3 codes (exact):
-// the k32 step's b0 (values 4t..4t+3) and b1 (values 16+4t..16+4t+3) are the low and high nibbles of the same 4 bytes.
+// j + 16 its high nibble): a stage's 4 blocks a row land raw, and the MMA takes them as E2M1 (kind::mxf8f6f4 with B
+// in E2M1, a code in bits 5..2 of its byte): the k32 step's b0 (values 4t..4t+3) and b1 (values 16+4t..16+4t+3) are the
+// low and high nibbles of the same 4 bytes, each moved into place by a shift and a mask.
 constexpr int kB4Block = 17;
 constexpr int kB4Row = 4 * kB4Block;                      // 68 B a row a stage
 constexpr int kB4Stage = kBR * kB4Row;                    // 8704 B
@@ -61,16 +62,24 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
-template <int KS>
+// B's type: E4M3, or E2M1 (a code in bits 5..2 of each byte, the rest zero).
+template <int KS, bool BF4 = false>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
-    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
-                   "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+    if constexpr (BF4)
+        asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+                       "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+    else
+        asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+                       "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -198,13 +207,6 @@ __global__ void swiglu_clamped_mxfp8_kernel(const float* __restrict__ gate, cons
 }
 
 // ---------------------------------------------------------------------------------------- GEMM
-
-// Four E2M1 codes (one a byte, low nibble) as four E4M3 codes: the same values.
-__device__ __forceinline__ uint32_t e2m1_e4m3x4(uint32_t x) {
-    const uint32_t m = x & 0x07070707u;
-    const uint32_t sel = (m & 0x7u) | ((m >> 4) & 0x70u) | ((m >> 8) & 0x700u) | ((m >> 12) & 0x7000u);
-    return __byte_perm(0x3C383000u, 0x4C484440u, sel) | ((x & 0x08080808u) << 4);
-}
 
 struct GemmArgs {
     const uint8_t* base;
@@ -376,15 +378,15 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                         constexpr int kOff = (KS * kB4Block + 1) & 3;
                         const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + KS * kB4Block + 1 - kOff + 4 * tig);
                         const uint32_t x = kOff ? __funnelshift_r(w[0], w[1], 8 * kOff) : w[0];
-                        b0 = e2m1_e4m3x4(x & 0x0F0F0F0Fu);
-                        b1 = e2m1_e4m3x4((x >> 4) & 0x0F0F0F0Fu);
+                        b0 = (x & 0x0F0F0F0Fu) << 2;   // E2M1 codes where the MMA reads them: bits 5..2
+                        b1 = (x >> 2) & 0x3C3C3C3Cu;
                     } else {
                         const uint8_t* q = bp[r] + KS * 32;
                         b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
                         b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
                     }
 #pragma unroll
-                    for (int mt = 0; mt < 4; ++mt) mma_mxfp8<KS>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
+                    for (int mt = 0; mt < 4; ++mt) mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
                 }
             };
             step.template operator()<0>();
