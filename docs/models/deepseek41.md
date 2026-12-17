@@ -138,6 +138,10 @@ modes it runs.
   clock. Each peer card's prompt buffers come out of its own memory before its slots are sized. Where both cards can reach each
   other's memory (peer access both ways), a share's activations, router weights and result rows move card to card; otherwise they
   go through page-locked host memory (`peer share 0->1: card to card` or `through host memory` at the first long read).
+- On a peer pair, a long chunk runs the layers before the skip layer (all of them with `--no-prompt-skip`) as two interleaved
+  sub-chunks of whole 1,024-row attention blocks: the second card computes one sub-chunk's experts while the main card reads the
+  other's attention, and each staged group of the main card's experts serves both. The drafter's features come from the second
+  sub-chunk; the layers past the skip layer run the chunk whole.
 - Under `--gpu A,B --gpu-mode split`, prompts of at least 128 tokens automatically open temporary split-mode `PeerShare` helpers
   borrowing the idle partner GPU (`2048`-row / 3-buf, falling back to `1024`-row / 2-buf or off when free VRAM is tight) and close
   them at prompt end so decode retains full VRAM. No extra flag is required. Prefill gains scale with host DRAM and PCIe

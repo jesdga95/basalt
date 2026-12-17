@@ -81,7 +81,8 @@ bool PrefillFfnImpl::init(std::string& err) {
     const size_t gu_bytes = R * 2 * ff * 4;
     ok = ok && dev(gu_, gu_bytes);
     ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
-         dev(bnd_all_, bnd_cap * 4);
+         dev(bnd_all_, 2 * bnd_cap * 4);   // a pipelined chunk's two sub-chunks take one half each
+    bnd_cap_ = bnd_cap;
     if (has_stq_) {
         stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
         // Largest batched row count whose exl3_expert_grouped_v8 scratch fits in `gu_` (zero extra VRAM).

@@ -127,6 +127,25 @@ public:
         return true;
     }
 
+    bool run_part(int il, int64_t pos0, int T, int r0, int n, const float* x, float* out, void* stream,
+                  std::string& err) override {
+        cudaStream_t st = (cudaStream_t) stream;
+        if (pos0 + T > max_pos_ || T > cap_ || r0 < 0 || r0 + n > T) {
+            err = "deepseek41: the chunk exceeds the compressed cache capacity";
+            return false;
+        }
+        if ((il == 0 && r0 == 0) || chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, st);
+        for (int s0 = r0; s0 < r0 + n; s0 += kSub) {
+            const int S = std::min(kSub, r0 + n - s0);
+            const float* xs = x + (size_t) (s0 - r0) * kAttnEmbd;
+            select_fixed(S, stream);
+            if (!dense_in(il, s0, S, xs, stream, err)) return false;
+            if (!sub(il, pos0, s0, S, xs, stream, err)) return false;
+            if (!dense_out(il, S, out + (size_t) (s0 - r0) * kAttnEmbd, stream, err)) return false;
+        }
+        return true;
+    }
+
     bool compress_only(int il, int64_t pos0, int T, const float* x, void* stream, std::string& err) override {
         if (pos0 + T > max_pos_ || T > cap_) {
             err = "deepseek41: the chunk exceeds the compressed cache capacity";

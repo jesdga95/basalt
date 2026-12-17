@@ -76,6 +76,10 @@ rounding on either card. The last prompt row's KL, two cards, 400 W + 180 W, RAM
 The halved launches' smaller buffers also moved four experts a layer into the main card's homes. Greedy text parts after 3 to 24
 tokens either way. A fixed prompt on a fixed placement repeats exactly.
 
+A long chunk on a peer pair runs its first layers as two sub-chunks (prefill pipeline): every expert launch there, on either card,
+covers one sub-chunk's rows, so the chunk takes the halved-launch rounding above. With the tier frozen on the 15,400-token prompt,
+greedy text matched one whole chunk for 36 tokens.
+
 Against BF16 (100 chunks, the same placement: homes main card 34, second card 45, RAM 305), the split moves the score within
 noise:
 

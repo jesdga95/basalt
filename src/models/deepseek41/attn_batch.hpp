@@ -31,6 +31,11 @@ public:
     /// Attention of `layer` over T tokens at pos0.. (x: normed input [T][n_embd]; out: [T][n_embd]). Layers run in order
     /// 0..n-1 for one chunk; the layer-0 call starts a chunk.
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
+    /// Rows [r0, r0 + n) of a chunk of `chunk_n` tokens at chunk_pos0 (x, out: those rows only). The rows before r0
+    /// ran this layer already; the positions stay uploaded for the whole chunk, so the parts of one chunk interleave
+    /// with each other's layers. Parts cut at multiples of 1024 rows give the sub-chunks of `run` over the whole chunk.
+    virtual bool run_part(int layer, int64_t chunk_pos0, int chunk_n, int r0, int n, const float* x, float* out,
+                          void* stream, std::string& err) = 0;
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
 };
