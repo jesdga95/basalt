@@ -361,10 +361,14 @@ class ServicePrompt:
                 elif ev.kind == "content":
                     s["phase"] = "answering"
                 elif ev.kind == "tool_start":
-                    s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
+                    if self.private:                    # the tool's name is the client's text
+                        s["phase"] = "writing a tool call"
+                    else:
+                        s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
                 elif ev.kind == "tool_call":
                     s["phase"] = "tool call complete"
-                s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
+                if not self.private:
+                    s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
 
     def _slot_of(self, st) -> int | None:
         """The slot a running request holds, as the slot table shows it (the lowest free one, kept to its end).

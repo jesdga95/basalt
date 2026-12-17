@@ -94,7 +94,7 @@ function loadLoader({ stored, language } = {}) {
   ctx.localStorage = { getItem: k => (k === "basalt-lang" && stored) || null, setItem(k, v) { ctx.saved[k] = v; } };
   ctx.navigator = { language };
   ctx.document = {
-    documentElement: {},
+    documentElement: { dataset: {} },
     getElementById: () => null,
     readyState: "complete",
     addEventListener() {},

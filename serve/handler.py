@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -92,6 +93,7 @@ DRAIN_BODY_S = 2.0
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
+PRIVATE_MONITOR = "the request monitor is off: the server runs with --private"
 # The page and its own data: with --web-port split from --port, these routes live on the web listener and the API
 # listener answers 404 for them (a client with the key through a tunnel must not open the monitor), while the web
 # listener answers 404 for the client APIs. The model controls (/load, /v1/load, /sleep, /wake, ...) belong to the
@@ -432,6 +434,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if path in ("/api-monitor", "/api/monitor") and shared.private:
+                return self._json(404, {"error": {"message": PRIVATE_MONITOR}})
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
                 shown = router.shown() if router.services else None
                 version = (getattr(shown.engine, "info", {}) or {}).get("version") if shown else None
@@ -440,6 +444,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
+                if shared.private:                          # the top bar leaves out Requests from its first draw
+                    body = body.replace(b"<html ", b'<html data-requests="off" ', 1)
                 if api_script:                              # split ports: before any script, where the client APIs are
                     body = body.replace(b"<script", api_script + b"<script", 1)
                 return self._html(body)
@@ -589,6 +595,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
             if path == "/api/monitor/clear":
+                if shared.private:
+                    return self._json(404, {"error": {"message": PRIVATE_MONITOR}})
                 return self._json(200, clear_monitor(router.services))
             if path == "/unload":                            # unload between requests
                 try:
@@ -771,7 +779,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
-                with document_sources(self._image_access()):   # a document by URL or path follows the image rules
+                # a document by URL or path follows the image rules
+                with document_sources(self._image_access(), private=shared.private):
                     if path == "/v1/responses":
                         self._responses(req)
                     elif path == "/v1/chat/completions":
@@ -891,8 +900,16 @@ class Server(ThreadingHTTPServer):
             self.router.stop_telemetry()           # serve() started the sampler, so closing the server ends it
 
     def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], ConnectionError):   # a hang-up needs no stack trace
+        exc = sys.exc_info()[1]
+        if isinstance(exc, ConnectionError):            # a hang-up needs no stack trace
+            return
+        if self.router is None or not self.router.shared.private:
             super().handle_error(request, client_address)
+            return
+        # --private: the stack and the exception's type, not its text, which can quote the request
+        stack = "".join(traceback.format_list(traceback.extract_tb(exc.__traceback__)))
+        print(f"{'-' * 40}\nException occurred during processing of request from {client_address}\n"
+              f"Traceback (most recent call last):\n{stack}{type(exc).__name__}\n{'-' * 40}", file=sys.stderr, flush=True)
 
 
 def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None) -> ThreadingHTTPServer:

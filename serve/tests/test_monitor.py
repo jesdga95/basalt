@@ -8,13 +8,14 @@ from serve.monitor import CHARS, Monitor, clear, gather
 
 
 class _Svc:
-    """The minimum the monitor touches: a lock, a name, a loaded flag, live requests."""
+    """The minimum the monitor touches: a lock, a name, a loaded flag, live requests, the private switch."""
 
     def __init__(self):
         import threading
         self.status_lock = threading.Lock()
         self.model = "test-model"
         self.live_reqs = {}
+        self.private = False
 
     def loaded(self):
         return True

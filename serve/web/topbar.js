@@ -2,7 +2,8 @@
 /* The top bar, one copy for the Console and the Requests page: wordmark, the model control, Console / Requests with the count
    of running requests, Share (a menu: Best this session, Bench) and the "..." menu. Both menus are one popover style (.pp).
    The bar reads the state object streamed from api/state/stream: BTBar.follow opens the one stream for the whole shell. Each row of the model menu loads (POST v1/load) or unloads
-   (POST v1/unload) its model and puts it to sleep or wakes it (POST sleep / wake naming it); the language list is BTI18N's switcher, and Share opens the best-since-start card or Bench (bench.js, the rig fixtures) over share.js's card. */
+   (POST v1/unload) its model and puts it to sleep or wakes it (POST sleep / wake naming it); the language list is BTI18N's switcher, and Share opens the best-since-start card or Bench (bench.js, the rig fixtures) over share.js's card.
+   A server that keeps no request monitor (--private) sends the page with data-requests="off" on <html>: the bar then has no Requests link, from its first draw. */
 
 /* ---- helpers the console and the bench card both read ---- */
 const shortGpu = s => String(s || "").replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, "");
@@ -79,7 +80,7 @@ const BTBar = (function () {
     dots: `<svg width="16" height="4" viewBox="0 0 16 4" aria-hidden="true"><circle cx="2" cy="2" r="1.5" fill="currentColor"/><circle cx="8" cy="2" r="1.5" fill="currentColor"/><circle cx="14" cy="2" r="1.5" fill="currentColor"/></svg>`,
   };
 
-  let top = null, page = "console", M = null, locked = false, seen = false, lastName = "", last = "";
+  let top = null, page = "console", M = null, locked = false, seen = false, lastName = "", last = "", requests = true;
   let open = null, copied = false, copiedModel = null, copyTimer = 0, modelCopyTimer = 0;
   // a load or unload in flight: one post per click, the control says so until the models list shows it took (the model loading
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
@@ -245,7 +246,8 @@ const BTBar = (function () {
     const cur = p => p === page ? ' aria-current="page"' : "";
     return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span>`
       + `<div class="dd"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="grow"></span>`
-      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>`
+      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a>`
+      + (requests ? `<a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>` : "")
       + `<button type="button" class="chatnav" data-act="chat" aria-expanded="${typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen()}" aria-controls="chat">${esc(t("topbar.chat"))}</button></nav>`
       + `<span class="sep"></span><div class="dd"${open === "share" ? " data-open" : ""}><button type="button" class="btn" data-k="share" data-dd="share" aria-haspopup="menu" aria-expanded="${open === "share"}">${esc(t("topbar.share"))}</button>${open === "share" ? sharePop(v) : ""}</div>`
       + `<div class="dd"${open === "more" ? " data-open" : ""}><button type="button" class="t dots btn q" data-k="more" data-dd="more" aria-haspopup="menu" aria-expanded="${open === "more"}" aria-label="${esc(t("topbar.menu"))}">${ICO.dots}</button>${open === "more" ? morePop(v) : ""}</div>`;
@@ -310,6 +312,7 @@ const BTBar = (function () {
 
   function init(el, which) {
     top = el; page = which;
+    requests = document.documentElement.dataset.requests !== "off";     // set by the server before any script runs
     el.addEventListener("click", onClick);
   // the path was taken at dispatch: a click on a row the bar then redrew still counts as inside
     document.addEventListener("click", e => { if (!e.composedPath().includes(top)) closeAll(); });

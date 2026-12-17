@@ -292,6 +292,11 @@ class ServiceLoad:
             why = f"{e}: {note}" if note else str(e)
         print(f"[server] warning: {why} (the next request restarts it{', log ' + log if log else ''})", flush=True)
 
+    def _say_refused(self, e: ValueError) -> None:
+        """Print the line for a request the engine refused. Its reason can quote the request (a tool or grammar
+        name), so with --private only the client gets it."""
+        print(f"[server] error: {'engine refused the request' if self.private else f'engine reported {e}'}", flush=True)
+
     def require_more_samplers(self, req: dict) -> None:
         """A sampler --more-samplers did not turn on is refused rather than served without it."""
         on = more_samplers_on(req)

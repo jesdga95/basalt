@@ -346,6 +346,7 @@ class ServiceCore:
         # DNS-rebinding guard: extra Host names ("*" = any) and all names answered, set by serve()
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
+        self.private = False                            # --private: no request text in the API's views or the log
         self.status = {"busy": False, "queued": 0}      # what the model is doing now
         self.rate = collections.deque(maxlen=RATE_SAMPLES)   # (time, generated) samples
         # parallel mode: each running request's own status and rate window; self.status shows the newest

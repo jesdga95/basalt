@@ -171,7 +171,7 @@ class ServiceRaw:
                             finish = "error"
                             if isinstance(e, KvRoomRefused):
                                 kv_refused = "admit"
-                            print(f"[server] error: engine reported {e}", flush=True)
+                            self._say_refused(e)
                             raise
                         except GeneratorExit:
                             finish = "disconnect"
@@ -249,7 +249,9 @@ class ServiceRaw:
         """The raw path's per-piece status note (run() notes parsed events; there are none here)."""
         now = time.time()
         with self.status_lock:
-            st.update(generated=n, phase="answering", tail=(st.get("tail", "") + piece)[-40:])
+            st.update(generated=n, phase="answering")
+            if not self.private:
+                st["tail"] = (st.get("tail", "") + piece)[-40:]
             if st.get("first_token") is None:
                 st["first_token"] = now
             if par:
