@@ -29,7 +29,8 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
-#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(__NR_io_uring_register) && \
+    defined(IO_URING_OP_SUPPORTED)
 #define BASALT_HAS_IO_URING 1
 #endif
 #endif
@@ -402,14 +403,12 @@ struct DirectFile::Impl {
 
 #if defined(BASALT_HAS_IO_URING)
     struct Uring {
-        static constexpr uint64_t kWakeUserData = ~0ull;
         struct Req {
             uint64_t offset = 0;
             void* buffer = nullptr;
             uint32_t length = 0;
             uint32_t done = 0;
             uint64_t tag = 0;
-            bool active = false;
         };
 
         bool active = false;
@@ -432,7 +431,7 @@ struct DirectFile::Impl {
         uint32_t sq_tail_local = 0;
         uint32_t sq_pending = 0;
         size_t inflight_io = 0;
-        bool poll_armed = false;
+        int submit_error = 0;
         std::vector<Req> reqs;
         std::vector<uint32_t> free_ids;
         std::deque<uint32_t> overflow;
@@ -446,6 +445,17 @@ struct DirectFile::Impl {
             struct io_uring_params p{};
             ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
             if (ring_fd < 0 || p.sq_entries < 4 || p.cq_entries < p.sq_entries) {
+                cleanup_resources();
+                return false;
+            }
+            // Old kernels can create a ring without supporting non-vectored READ. Also check
+            // submission access: a sandbox may allow setup but block enter.
+            alignas(io_uring_probe) uint8_t storage[sizeof(io_uring_probe) + 255 * sizeof(io_uring_probe_op)]{};
+            auto* probe = reinterpret_cast<io_uring_probe*>(storage);
+            if (::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_PROBE, probe, 255) < 0 ||
+                probe->ops_len <= IORING_OP_READ ||
+                (probe->ops[IORING_OP_READ].flags & IO_URING_OP_SUPPORTED) == 0 ||
+                ::syscall(__NR_io_uring_enter, ring_fd, 0, 0, 0, nullptr, 0) < 0) {
                 cleanup_resources();
                 return false;
             }
@@ -486,7 +496,7 @@ struct DirectFile::Impl {
             sq_tail_local = *sq_tail;
             sq_pending = 0;
             inflight_io = 0;
-            poll_armed = false;
+            submit_error = 0;
             active = true;
             return true;
         }
@@ -513,43 +523,52 @@ struct DirectFile::Impl {
             ++inflight_io;
         }
 
-        void arm_wake_poll() {
-            if (poll_armed || evfd < 0 || sq_space() == 0) return;
-            const uint32_t idx = sq_tail_local & *sq_mask;
-            struct io_uring_sqe& sqe = sqes[idx];
-            std::memset(&sqe, 0, sizeof sqe);
-            sqe.opcode = IORING_OP_POLL_ADD;
-            sqe.fd = evfd;
-            sqe.poll32_events = POLLIN;
-            sqe.user_data = kWakeUserData;
-            sq_array[idx] = idx;
-            ++sq_tail_local;
-            ++sq_pending;
-            poll_armed = true;
+        void fail(uint32_t id) {
+            Req& req = reqs[id];
+            ready.push_back(Completion{req.tag, 0, false, (uint32_t) submit_error});
+            free_ids.push_back(id);
         }
 
-        int enter(uint32_t min_complete, uint32_t flags) {
-            if (sq_pending > 0) __atomic_store_n(sq_tail, sq_tail_local, __ATOMIC_RELEASE);
-            for (;;) {
-                const uint32_t to_submit = sq_pending;
-                if (to_submit == 0 && (flags & IORING_ENTER_GETEVENTS) == 0) return 0;
-                const long r = ::syscall(__NR_io_uring_enter, ring_fd, to_submit, min_complete, flags, nullptr, 0);
-                if (r >= 0) {
-                    const uint32_t consumed = (uint32_t) std::min<long>(r, (long) sq_pending);
-                    sq_pending -= consumed;
-                    if (sq_pending == 0) return 0;
-                    if (r == 0) return -EAGAIN;
-                    continue;
-                }
-                if (errno == EINTR) continue;
-                return -errno;
+        // No SQPOLL thread consumes this ring's SQ. When enter returns, we can withdraw
+        // the unconsumed tail without cancelling or losing any previously submitted reads.
+        void withdraw_pending(bool closing = false) {
+            const uint32_t head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+            for (uint32_t at = head; at != sq_tail_local; ++at) {
+                const uint32_t idx = sq_array[at & *sq_mask];
+                if (!closing) fail((uint32_t) sqes[idx].user_data);
+                --inflight_io;
+            }
+            sq_tail_local = head;
+            sq_pending = 0;
+            __atomic_store_n(sq_tail, head, __ATOMIC_RELEASE);
+            if (!closing)
+                for (uint32_t id : overflow) fail(id);
+            overflow.clear();
+        }
+
+        void submit_pending() {
+            if (sq_pending == 0) return;
+            __atomic_store_n(sq_tail, sq_tail_local, __ATOMIC_RELEASE);
+            while (sq_pending > 0) {
+                const long r = ::syscall(__NR_io_uring_enter, ring_fd, sq_pending, 0, 0, nullptr, 0);
+                const int e = r < 0 ? errno : EAGAIN;
+                sq_pending = sq_tail_local - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+                if (sq_pending == 0) return;
+                if (r > 0 || e == EINTR) continue;
+                // Reap already-submitted reads on a busy ring. If there are none, waiting would
+                // deadlock, so report the outstanding requests as failures.
+                if ((e == EAGAIN || e == EBUSY) && inflight_io > sq_pending) return;
+                submit_error = e;
+                withdraw_pending();
+                return;
             }
         }
 
         void drain_evfd() {
             if (evfd < 0) return;
             uint64_t cnt = 0;
-            const ssize_t r = ::read(evfd, &cnt, sizeof cnt);
+            ssize_t r;
+            do { r = ::read(evfd, &cnt, sizeof cnt); } while (r < 0 && errno == EINTR);
             if (r == (ssize_t) sizeof cnt && cnt > 0) {
                 for (uint64_t i = 0; i < cnt; ++i)
                     ready.push_back(Completion{DirectFile::WAKE_TAG, 0, true, 0});
@@ -557,8 +576,8 @@ struct DirectFile::Impl {
         }
 
         void pump_overflow(int fd) {
-            // Keep one SQ slot and one in-flight slot reserved for the wake POLL_ADD so CQ cannot overflow.
-            while (!overflow.empty() && sq_space() > 1 && inflight_io + 1 < sq_cap) {
+            // Limit outstanding reads to SQ capacity, which is no larger than CQ capacity.
+            while (!overflow.empty() && sq_space() > 0 && inflight_io < sq_cap) {
                 const uint32_t id = overflow.front();
                 overflow.pop_front();
                 push_read_sqe(fd, id);
@@ -574,38 +593,28 @@ struct DirectFile::Impl {
                 const uint64_t ud = cqe.user_data;
                 const int32_t res = cqe.res;
                 ++head;
-                if (ud == kWakeUserData) {
-                    poll_armed = false;
-                    if (!closing) drain_evfd();
-                    continue;
-                }
                 const uint32_t id = (uint32_t) ud;
                 if (inflight_io > 0) --inflight_io;
                 Req& req = reqs[id];
-                if (closing) {
-                    req.active = false;
-                    free_ids.push_back(id);
-                    continue;
-                }
+                if (closing) continue;
                 if (res < 0) {
                     const int err_no = -res;
-                    if (err_no == EINTR || err_no == EAGAIN) {
+                    if (err_no == EINTR && submit_error == 0) {
                         overflow.push_back(id);
                     } else {
                         ready.push_back(Completion{req.tag, 0, false, (uint32_t) err_no});
-                        req.active = false;
                         free_ids.push_back(id);
                     }
                 } else if (res == 0) {
                     ready.push_back(Completion{req.tag, req.done, true, 0});
-                    req.active = false;
                     free_ids.push_back(id);
                 } else {
                     req.done += (uint32_t) res;
                     if (req.done >= req.length || (no_buffering && (req.done % DirectFile::alignment()) != 0)) {
                         ready.push_back(Completion{req.tag, req.done, true, 0});
-                        req.active = false;
                         free_ids.push_back(id);
+                    } else if (submit_error != 0) {
+                        fail(id);
                     } else {
                         overflow.push_back(id);
                     }
@@ -616,13 +625,14 @@ struct DirectFile::Impl {
 
         void close_ring(bool no_buffering) {
             if (!active) return;
-            overflow.clear();
-            if (sq_pending > 0) (void) enter(0, 0);
+            withdraw_pending(/*closing=*/true);
             while (inflight_io > 0) {
                 reap_cqes(no_buffering, /*closing=*/true);
                 if (inflight_io > 0) {
-                    const int r = enter(1, IORING_ENTER_GETEVENTS);
-                    if (r < 0 && r != -EAGAIN && r != -EBUSY) break;
+                    // Drain every kernel-submitted read, even if a later enter failed, before
+                    // returning the buffers to the caller.
+                    struct pollfd pfd{ring_fd, POLLIN, 0};
+                    (void) ::poll(&pfd, 1, -1);
                 }
             }
             cleanup_resources();
@@ -645,7 +655,7 @@ struct DirectFile::Impl {
             cqes = nullptr;
             sq_cap = sq_tail_local = sq_pending = 0;
             inflight_io = 0;
-            poll_armed = false;
+            submit_error = 0;
             reqs.clear();
             free_ids.clear();
             overflow.clear();
@@ -777,6 +787,10 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
 #if defined(BASALT_HAS_IO_URING)
     if (impl_->uring.active) {
         auto& u = impl_->uring;
+        if (u.submit_error != 0) {
+            err = "DirectFile: io_uring submission failed (" + os_error_text((uint32_t) u.submit_error) + ")";
+            return 0;
+        }
         for (size_t i = 0; i < accepted; ++i) {
             uint32_t id = 0;
             if (!u.free_ids.empty()) {
@@ -786,18 +800,11 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
                 id = (uint32_t) u.reqs.size();
                 u.reqs.emplace_back();
             }
-            u.reqs[id] = Impl::Uring::Req{reqs[i].offset, reqs[i].buffer, reqs[i].length, 0, reqs[i].tag, true};
+            u.reqs[id] = Impl::Uring::Req{reqs[i].offset, reqs[i].buffer, reqs[i].length, 0, reqs[i].tag};
             u.overflow.push_back(id);
         }
         u.pump_overflow(impl_->fd);
-        if (u.sq_pending > 0) {
-            const int r = u.enter(0, 0);
-            if (r == -EAGAIN || r == -EBUSY) {
-                u.reap_cqes(impl_->no_buffering, false);
-                u.pump_overflow(impl_->fd);
-                if (u.sq_pending > 0) (void) u.enter(0, 0);
-            }
-        }
+        u.submit_pending();
         return accepted;
     }
 #endif
@@ -813,14 +820,14 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
 
 void DirectFile::wake() {
 #if defined(BASALT_HAS_IO_URING)
-    if (impl_->uring.active) {
+    {
         std::lock_guard<std::mutex> lk(impl_->uring.wake_mu);
         if (impl_->uring.evfd >= 0) {
             const uint64_t one = 1;
             ssize_t r;
             do { r = ::write(impl_->uring.evfd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+            return;
         }
-        return;
     }
 #endif
     std::lock_guard<std::mutex> lk(impl_->mu);
@@ -834,14 +841,13 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
     if (impl_->uring.active) {
         auto& u = impl_->uring;
         using clock = std::chrono::steady_clock;
-        const bool timed = timeout_ms > 0;
-        const auto deadline = clock::now() + std::chrono::milliseconds(timed ? timeout_ms : 0);
+        const auto deadline = clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
         for (;;) {
             u.reap_cqes(impl_->no_buffering, false);
             u.pump_overflow(impl_->fd);
+            u.submit_pending();
             if (u.ready.empty()) u.drain_evfd();
             if (!u.ready.empty()) {
-                if (u.sq_pending > 0) (void) u.enter(0, 0);
                 int n = 0;
                 while (n < max && !u.ready.empty()) {
                     out[n++] = u.ready.front();
@@ -849,52 +855,18 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                 }
                 return n;
             }
-            if (timeout_ms == 0) {
-                if (u.sq_pending > 0) {
-                    (void) u.enter(0, 0);
-                    u.reap_cqes(impl_->no_buffering, false);
-                    if (u.ready.empty()) u.drain_evfd();
-                    int n = 0;
-                    while (n < max && !u.ready.empty()) {
-                        out[n++] = u.ready.front();
-                        u.ready.pop_front();
-                    }
-                    return n;
-                }
-                return 0;
-            }
-            u.arm_wake_poll();
-            if (timeout_ms < 0) {
-                const int r = u.enter(1, IORING_ENTER_GETEVENTS);
-                if (r < 0 && r != -EAGAIN && r != -EBUSY) return 0;
-                continue;
-            }
-            if (u.sq_pending > 0) (void) u.enter(0, 0);
             if (*u.cq_head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) continue;
-            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now()).count();
-            if (left <= 0) {
-                u.reap_cqes(impl_->no_buffering, false);
-                if (u.ready.empty()) u.drain_evfd();
-                int n = 0;
-                while (n < max && !u.ready.empty()) {
-                    out[n++] = u.ready.front();
-                    u.ready.pop_front();
-                }
-                return n;
+            if (timeout_ms == 0) return 0;
+            int timeout = -1;
+            if (timeout_ms > 0) {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now()).count();
+                if (left <= 0) return 0;
+                timeout = (int) std::min<int64_t>(left, INT_MAX);
             }
-            struct pollfd pfd{u.ring_fd, POLLIN, 0};
-            const int pr = ::poll(&pfd, 1, (int) std::min<int64_t>(left, INT_MAX));
-            if (pr < 0 && errno != EINTR) return 0;
-            if (pr == 0) {
-                u.reap_cqes(impl_->no_buffering, false);
-                if (u.ready.empty()) u.drain_evfd();
-                int n = 0;
-                while (n < max && !u.ready.empty()) {
-                    out[n++] = u.ready.front();
-                    u.ready.pop_front();
-                }
-                return n;
-            }
+            struct pollfd pfds[2]{{u.ring_fd, POLLIN, 0}, {u.evfd, POLLIN, 0}};
+            const int r = ::poll(pfds, 2, timeout);
+            if (r < 0 && errno != EINTR && errno != ENOMEM) return 0;
+            if (r == 0) return 0;
         }
     }
 #endif
