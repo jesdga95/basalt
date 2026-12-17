@@ -215,7 +215,7 @@ static int a3b_bench(int ty) {
                            "mid_chain, output projection in it", "mid_chain without it, then dense_tc", "dense_tc_pair, dec_gdn_rec, dense_tc"};
     std::printf("  T   %-40s us/layer   GB/s of the pair's bytes\n", "");
     const bool dense_ok = K::dense_tc_supported(ty, N, NQ + NZ, ls[0].wcat);
-    for (const int T : {1, 2, 3, 4, 8}) {
+    for (const int T : {1, 2, 3, 4, 5, 6, 7, 8}) {
         for (int m = 0; m < kModes; ++m) {
             if (m == kDense && !dense_ok) { std::printf("  %d   %-40s (dense_tc does not take this shape)\n", T, names[m]); continue; }
             if ((m == kChainOut || m == kChainThenDense) && ty != K::kNativeI8Row) continue;
