@@ -140,7 +140,7 @@ void Model::forward(const int32_t* tokens, int n, int pos, bool with_head) {
     }
     check(cudaMemcpyAsync(input, tokens, n * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     check(cudaMemcpyAsync(pos3, positions, n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    kernels::iq_embed_rows(30, embedding, H * 2, input, n, H, x, stream);
+    kernels::iq_embed_rows(30, embedding.dev, H * 2, input, n, H, x, stream);
     kernels::to_bf16(x, residual, n * H, stream);
     // Only live KV chunks need splits. Below the split limit each chunk
     // still gets its own block, so the merge order stays the same.
@@ -209,7 +209,7 @@ void Model::propose(int anchor, int pos, int n) {
     }
     check(cudaMemcpyAsync(input, tokens, count * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     check(cudaMemcpyAsync(pos3, positions, 3 * count * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    kernels::iq_embed_rows(30, embedding, H * 2, input, count, H, x, stream);
+    kernels::iq_embed_rows(30, embedding.dev, H * 2, input, count, H, x, stream);
     kernels::to_bf16(x, residual, count * H, stream);
     kernels::RopeSpec rope;
     rope.rot = D;
@@ -257,15 +257,20 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
     greedy.greedy = true;
     for (; n < std::min(max_n, count); ++n) {
         // Confidence depends on the previous token, before the vocabulary projection.
-        const auto* row = ds.w1 + size_t(n ? ids[n - 1] : ds.anchor) * Rank * 2;
+        constexpr size_t row_bytes = Rank * sizeof(uint16_t);
+        const size_t offset = size_t(n ? ids[n - 1] : ds.anchor) * row_bytes;
+        const bool in_vram = ds.w1.in_vram();
+        const auto* row = static_cast<const uint8_t*>(in_vram ? ds.w1.dev : ds.w1.host) + offset;
+        uint8_t host_row[row_bytes];
+        if (in_vram) check(cudaMemcpy(host_row, row, row_bytes, cudaMemcpyDeviceToHost));
         float prev[Rank];
-        dequantize_bf16(row, prev, Rank);
+        dequantize_bf16(in_vram ? host_row : row, prev, Rank);
         float score = ds.intercept;
         for (int j = 0; j < H; ++j) score += m.host->x[n * H + j] * ds.projection[j];
         for (int j = 0; j < Rank; ++j) score += prev[j] * ds.projection[H + j];
         conf[n] = 1.f / (1.f + std::exp(-score));
         if (need && !need(conf, n, count)) break;
-        check(cudaMemcpyAsync(m.act, row, Rank * 2, cudaMemcpyHostToDevice, m.stream));
+        check(cudaMemcpyAsync(m.act, row, row_bytes, in_vram ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, m.stream));
         ds.markov.m[0].y = ds.base + n * Vocab;
         wg::gemm(ds.markov, m.act, 1, m.workspace, m.stream);
         kernels::sample_tokens(ds.markov.m[0].y, 1, Vocab, nullptr, 0, greedy, m.input, m.stream);
