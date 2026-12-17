@@ -2,6 +2,7 @@
 one, instead of binding its own."""
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
@@ -13,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve import doctor
 from serve.config import build_parser, load_config_file
@@ -23,6 +25,7 @@ from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
+linux_only = unittest.skipUnless(sys.platform == "linux", "a listening socket on a descriptor is a Linux thing")
 
 
 def listener(kind=socket.SOCK_STREAM, listen=True) -> socket.socket:
@@ -36,16 +39,6 @@ def listener(kind=socket.SOCK_STREAM, listen=True) -> socket.socket:
 def free_port() -> int:
     with listener(listen=False) as s:
         return s.getsockname()[1]
-
-
-def listening_is_readable() -> bool:
-    """Whether this system reports a socket's listening state; where it does not, any TCP socket passes."""
-    with listener() as s:
-        try:
-            s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
-            return True
-        except OSError:
-            return False
 
 
 def status(port: int, path: str) -> int:
@@ -77,7 +70,7 @@ class Settings(unittest.TestCase):
         self.assertIn(("port", True, "--listen-fd 3: the socket is passed in, no port is bound"), checks)
 
 
-@unittest.skipIf(os.name == "nt", "a descriptor is not a socket handle on Windows")
+@linux_only
 class ListenSocket(unittest.TestCase):
     def test_a_listening_tcp_socket_is_taken(self):
         with listener() as s:
@@ -102,10 +95,7 @@ class ListenSocket(unittest.TestCase):
                 got.close()
 
     def test_anything_else_is_refused(self):
-        refused = [listener(socket.SOCK_DGRAM, listen=False)]
-        if listening_is_readable():
-            refused.append(listener(listen=False))
-        for sock in refused:
+        for sock in (listener(socket.SOCK_DGRAM, listen=False), listener(listen=False)):
             with sock:
                 fd = os.dup(sock.fileno())
                 try:
@@ -123,8 +113,19 @@ class ListenSocket(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--listen-fd -1: not a socket"):
             listen_socket(-1)
 
+    def test_a_socket_whose_state_cannot_be_read_is_refused(self):
+        unreadable = OSError(errno.ENOPROTOOPT, "Protocol not available")
+        with listener() as s:
+            fd = os.dup(s.fileno())
+            try:
+                with mock.patch.object(socket.socket, "getsockopt", side_effect=unreadable):
+                    with self.assertRaisesRegex(ValueError, f"--listen-fd {fd}: not a listening TCP socket .Protocol not"):
+                        listen_socket(fd)
+            finally:
+                os.close(fd)                            # the refusal leaves the caller's descriptor open
 
-@unittest.skipIf(os.name == "nt", "a descriptor is not a socket handle on Windows")
+
+@linux_only
 class SplitListeners(unittest.TestCase):
     def test_the_socket_serves_the_apis_and_the_page_binds_its_own_port(self):
         tok = ByteTokenizer()
@@ -143,7 +144,7 @@ class SplitListeners(unittest.TestCase):
                 httpd.server_close()
 
 
-@unittest.skipIf(os.name == "nt", "the test passes a descriptor to the server process")
+@linux_only
 class ServerOnAPassedSocket(unittest.TestCase):
     def serve_on(self, sock, *args):
         """Start a mock-engine server on `sock`; returns it and the lines it printed up to its ready line."""

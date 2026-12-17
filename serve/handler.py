@@ -895,13 +895,6 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def _listening(sock: socket.socket) -> bool:
-    try:
-        return bool(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
-    except OSError:                     # not readable on every system: trust the socket there
-        return True
-
-
 def listen_socket(fd: int) -> socket.socket:
     """The listening TCP socket already open on descriptor `fd` (--listen-fd), as systemd socket activation passes
     one. ValueError when the descriptor holds something else."""
@@ -911,9 +904,15 @@ def listen_socket(fd: int) -> socket.socket:
         sock = socket.socket(fileno=fd)
     except OSError as e:
         raise ValueError(f"--listen-fd {fd}: not a socket ({e.strerror or e})") from None
-    if sock.family not in (socket.AF_INET, socket.AF_INET6) or sock.type != socket.SOCK_STREAM or not _listening(sock):
+    why = ""
+    try:
+        listening = (sock.family in (socket.AF_INET, socket.AF_INET6) and sock.type == socket.SOCK_STREAM
+                     and sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+    except OSError as e:                # a state that can't be read is refused, never assumed
+        listening, why = False, f" ({e.strerror or e})"
+    if not listening:
         sock.detach()
-        raise ValueError(f"--listen-fd {fd}: not a listening TCP socket")
+        raise ValueError(f"--listen-fd {fd}: not a listening TCP socket{why}")
     sock.set_inheritable(False)     # systemd passes it inheritable; no process the server starts may hold the API's socket
     return sock
 
