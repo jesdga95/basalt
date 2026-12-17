@@ -703,6 +703,8 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     d.max_tokens = s_.share_max_tokens;
     d.max_rows = (int64_t) s_.share_max_tokens * s_.top_k;
     d.n_expert = n_expert_;
+    // BASALT_EXP_PEER_STAGE=N (1 to 3): groups the second card stages at once, so its link runs further ahead (experiment)
+    if (const char* e = std::getenv("BASALT_EXP_PEER_STAGE")) d.stage_bufs = std::clamp(std::atoi(e), 1, 3);
     int main_dev = 0;
     cudaGetDevice(&main_dev);
     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots
