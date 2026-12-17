@@ -300,13 +300,12 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             const float v = __uint_as_float(ldca32(p.abv + head * 2 * XT + lane));
             ((lane & 1) ? RS_.b[rank] : RS_.g[rank])[lane >> 1] = v;
         }
-        float xq[TM], xk[TM], xv[TM], zz[TM];
+        float xq[TM], xk[TM], xv[TM];
 #pragma unroll
         for (int t = 0; t < TM; ++t) {
             xq[t] = t < T ? a.qkv[(size_t) t * Cc + cq] : 0.0f;
             xk[t] = t < T ? a.qkv[(size_t) t * Cc + ck] : 0.0f;
             xv[t] = t < T && rg == 1 ? a.qkv[(size_t) t * Cc + cv] : 0.0f;
-            zz[t] = 0.0f;
         }
         // the state tile: after the hop and the qkv loads (an in-flight 64 KB copy delays this SM's loads and polls)
         if (tid == 0) { pfence(); mbar_expect_tx(&P.rbar, S * S * 4); tma_2d(sm, reinterpret_cast<const CUtensorMap*>(&p.stm), head * S, 0, &P.rbar); }
@@ -398,15 +397,18 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         if (tid == 0) spin_ge(&c[C_PZ], (unsigned) (2 * G));
         cbar();
         STP(tid == 0, ST_R_PZ);
-        if (rg == 0)
+        {   // the gated norm + q8_1, token t on row-group t % RG of the rank: each token's arithmetic as one warp's, the head's
+            // tokens side by side
+            static_assert(XT <= 2 * RG, "two tokens a row-group");
+            float zr[2];
 #pragma unroll
-            for (int t = 0; t < TM; ++t) zz[t] = t < T ? a.z[(size_t) t * value_dim + head * S + col] : 0.0f;
-        if (rg == 0) {
+            for (int i = 0; i < 2; ++i) { const int t = rg + RG * i; zr[i] = t < T ? a.z[(size_t) t * value_dim + head * S + col] : 0.0f; }
 #pragma unroll
-            for (int t = 0; t < TM; ++t) {
+            for (int i = 0; i < 2; ++i) {
+                const int t = rg + RG * i;
                 if (t >= T) break;
                 const float ss = RS_.wsum[t][0] + RS_.wsum[t][1] + RS_.wsum[t][2] + RS_.wsum[t][3];
-                norm_q8(a, t, head, a.h_v, rank, lane, RS_.oc[rank][t][lane], ss, gam, zz[t]);
+                norm_q8(a, t, head, a.h_v, rank, lane, RS_.oc[rank][t][lane], ss, gam, zr[i]);
             }
         }
         cbar();
