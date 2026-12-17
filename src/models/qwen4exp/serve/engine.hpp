@@ -557,7 +557,8 @@ private:
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
-    bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
+    bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr,
+                      const std::function<bool(std::string&)>& before_reclaim = {});
     int64_t min_loan_chunk() const;   // the smallest chunk a prompt loan is planned for
     int64_t cache_floor_slots();
     int64_t lend_floor_slots(const PfPart& p, int64_t chunk, const basalt::core::ExpertCache& cache);
