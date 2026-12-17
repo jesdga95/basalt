@@ -3,17 +3,21 @@
 // package (its `02-cvec-projection-mode.patch`, and `01-qwen4exp-cvec-hooks.patch` for WHERE it applies).
 //
 // After layer l's FFN write - llama.cpp's `build_cvec(res_hc, il)` right after the layer's second
-// `build_hc_combine` - every one of the hc residual streams h of every token becomes
+// `build_hc_combine` - for l in [first, last], every one of the hc residual streams h of every token becomes
 //
-//   project:  h <- h - s_l (h . v_l) v_l        v_l = d / |d|, s_l = |d|, d = the scaled direction
+//   project:  h <- h - s_l (h . v_l) v_l        v_l = d / |d|, s_l = |d|
 //   add:      h <- h + d                        llama.cpp's stock additive control vector
 //
-// for l in [first, last].  `d` is the GGUF's `direction.<src>` times the file's scale (summed over files), with
-// src = l (per-layer) or one fixed layer (single:L, project mode only), exactly as llama.cpp's loader places it;
-// layer 0 has no direction.  Off unless a vector is loaded (--control-vector-scaled); a loaded one is switched
-// per request through a device flag, so the captured graphs are the same either way.  With the flag off the
-// result is bit-identical to the engine without a vector: the kernel then only applies the pending residual
-// write, with the fused read's own arithmetic.
+// `d` is the GGUF's `direction.<src>` times the file's scale (summed over files), with src = l (per-layer) or one
+// fixed layer (single:L, project mode only), as llama.cpp's loader places it; layer 0 has no direction.  A GLP
+// project file never folds its alpha into the direction: v_l is its stored unit direction and s_l its alpha, sign
+// included.  A joint vector (n_embd * hc wide) takes h as a token's hc streams together, stream-major (a GLP file's
+// residual_stream_post_layer direction): one dot product over all of them, then the same update.
+//
+// A layer of zero strength has s_l = 0 and is not steered (`covers` is false, so no kernel runs there); when no layer
+// is, no vector is loaded.  A loaded vector is switched per request through a device flag, so the captured graphs are
+// the same either way.  With the flag off the result is bit-identical to the engine without a vector: the kernel then
+// only applies the pending residual write, with the fused read's own arithmetic.
 #pragma once
 
 #include <cstdint>
@@ -23,12 +27,14 @@
 namespace basalt::kernels {
 
 struct Cvec {
-    const float* dir = nullptr;   ///< device, n_layers * n_embd: project = the unit v_l, add = d_l; zero rows elsewhere
+    const float* dir = nullptr;   ///< device, n_layers * width: project = the unit v_l, add = d_l; zero rows elsewhere
     const float* s = nullptr;     ///< device, n_layers: project = s_l, add = 1; 0 = the layer is not steered
     const int* on = nullptr;      ///< device int: 0 = this request runs the stock model
     int mode = 0;                 ///< 0 = project, 1 = add
     int first = 0, last = -1;     ///< the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
+    bool joint = false;           ///< width n_embd * hc (all streams as one vector), else n_embd (each stream)
+    uint64_t identity = 0;        ///< a hash of the tables, the mode, the layers and the width: what the vector computes
     bool loaded() const { return dir != nullptr; }
     /// Layer l's FFN write is followed by the vector (with a real direction there).  Decided at load time, never
     /// per request: it changes where the residual write happens, so the graphs depend on it.
@@ -39,9 +45,10 @@ struct Cvec {
 /// The loaded vector (empty until `cvec_upload`).
 const Cvec& cvec();
 
-/// Upload a vector built by the loader: `dir` is n_layers * n_embd, `s` n_layers (see `Cvec`).  Starts ON.
+/// Upload a vector built by the loader: `dir` is n_layers * width (n_embd, or n_embd * hc when `joint`), `s` n_layers
+/// (see `Cvec`).  Starts ON.
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
-                 int64_t n_embd, int64_t hc, std::string& err);
+                 int64_t n_embd, int64_t hc, bool joint, std::string& err);
 
 /// A split: put the loaded vector's tables on the CURRENT device too (cvec_apply uses the tables of the device it
 /// runs on, and every stage of a layer split or a prompt split applies the vector on its own card).  No-op without a
@@ -58,5 +65,9 @@ bool cvec_enabled();
 /// whose writes are folded into the next layer's read; without it, R must already hold the layer's output.
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream);
+
+/// The same on T tokens' BF16 rows (a prompt chunk's), with no pending write: bitwise what widening them to FP32,
+/// cvec_apply and narrowing back (round to nearest even) give, in one pass.
+void cvec_apply_bf16(uint16_t* R, int64_t layer, int64_t T, int64_t r_ld, void* stream);
 
 }  // namespace basalt::kernels

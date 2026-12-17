@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -81,7 +82,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
-    case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
+    case Flag::control_vector: o.cvec_files.push_back({text, std::nanf("")}); break;   // no scale: 1, or a GLP file's alpha
     case Flag::control_vector_scaled: {
         // FILE:SCALE, comma-separated; the LAST colon splits
         std::stringstream list(args.next(row.name));
@@ -90,8 +91,9 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             const size_t colon = item.rfind(':');
             char* end = nullptr;
             const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
-            if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
-                basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
+            if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0' ||
+                !std::isfinite(sc)) {
+                basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE (a finite SCALE), got '%s'", item.c_str());
                 { code = 2; return true; }
             }
             o.cvec_files.push_back({item.substr(0, colon), sc});
