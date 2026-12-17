@@ -16,6 +16,7 @@
     python3 tools/convert/convert.py --checkpoint QWEN4_MOE_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint MINICPM5_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
@@ -857,6 +858,12 @@ def main():
             ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
         if a.trunk:
             ap.error("--trunk goes with an inkling2 checkpoint")
+        if checkpoint_model_type(Path(a.checkpoint)) == "minicpm5_moe":
+            if a.drafter or a.head:
+                ap.error("--drafter and --head do not apply to minicpm5")
+            import checkpoint_minicpm5
+            checkpoint_minicpm5.build(a, Job, die)
+            return
         if checkpoint_model_type(Path(a.checkpoint)) == "ernie5_5_moe":
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
