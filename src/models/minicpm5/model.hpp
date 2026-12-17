@@ -96,6 +96,7 @@ public:
     Result attach(const model::LoadRequest&, Sessions&) override;
     const Layer& layer(size_t i) const { return i < Layers ? layers[i] : draft->layers[i - Layers]; }
     int cache_layers() const { return Layers + (draft ? Stages : 0); }
+    size_t cache_bytes(size_t n) const { return 2 * cache_layers() * (data_bytes(n) + scale_bytes(n)); }
     std::unique_ptr<DSpark> draft;
     void propose(int anchor, int pos, int n);
     void forward(const int32_t* tokens, int n, int pos, bool head);
@@ -151,7 +152,7 @@ public:
     Result running_state(int64_t, bool, core::RunningState&) override;
     Result running_restored(int64_t, const uint8_t*) override;
     size_t cells_bytes(int64_t positions) const override {
-        return 2 * m.cache_layers() * (m.data_bytes(positions) + m.scale_bytes(positions));
+        return m.cache_bytes(positions);
     }
     std::vector<CardKv> kv_by_card() const override { return {{m.device, cells_bytes(m.capacity)}}; }
     Result save_cells(std::vector<core::ConversationKv>&, int64_t) override;

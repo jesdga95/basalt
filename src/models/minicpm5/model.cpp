@@ -4,6 +4,7 @@
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/load_progress.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -87,6 +88,7 @@ StartPlan Model::measure(const model::LoadRequest& r, const core::ModelFile& fil
     spec.pool_affinity = r.pool_affinity;
     spec.pool_affinity_given = r.pool_affinity_given;
     spec.expert_profile = r.expert_profile;
+    spec.keep_homes = true;  // The full KV and prompt workspace are allocated before the tier opens.
     spec.claims_per_row = 128;
     spec.victim_half_life = 256;
     spec.admit_margin = 2;
@@ -354,6 +356,7 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
         if (auto why = plan.refusal(capacity, int8_kv, free); !why.empty()) return {Status::Refused, why};
     }
     allocate_context(plan.size);
+    core::LoadProgress::kv(core::LoadProgress::cuda(device), cache_bytes(capacity), capacity);
     plan.spec.fd = fd;
     tier = std::make_unique<core::ExpertTier>(std::move(plan.spec));
     // The tier reads free memory after the mapped tables and any VRAM fallback are allocated.

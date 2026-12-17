@@ -77,6 +77,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
     t.n_expert = spec.n_expert;
     t.top_k = spec.top_k;
     t.copies = plan.reserve.copies;
+    t.keep_homes = spec.keep_homes;
     t.homes = plan.reserve.homes;
     t.modules = plan.reserve.modules;
     t.vram_floor = c.reserve;

@@ -44,6 +44,8 @@ void check_plan(const core::ModelFile& file, bool draft) {
         require(card.weights && card.workspace && full.verdict == "fits", "large card placement " + full.why);
         constexpr uint64_t slots = (Layers - 1) * Used * ((Blob + 255) / 256 * 256);
         const uint64_t room = card.used() - card.expert_bytes + card.reserve + (256ull << 20) + slots;
+        require(at(8192, room).host.expert_bytes <= uint64_t(Experts - Used) * (Layers - 1) * Blob,
+                "GPU expert homes must not be duplicated in RAM");
         require(at(8192, room).verdict == "ram", "minimum tier should fit");
         const auto over = at(8193, room);
         require(over.verdict == "no" && over.why.find("maximum 8192") != std::string::npos, "context boundary " + over.why);
