@@ -170,7 +170,7 @@ void synthetic() {
     // qwen35 pre-tokenizer edge cases: contractions, numbers, punctuation + CRLF, whitespace lookahead, Unicode, invalid UTF-8
     auto pieces = [](std::string_view s) {
         std::vector<size_t> ends;
-        kQwen35(s.data(), s.size(), ends);
+        basalt::program::tokenizer::pretok_qwen35(s.data(), s.size(), ends);
         std::vector<std::string> out;
         size_t start = 0;
         for (size_t e : ends) { out.emplace_back(s.substr(start, e - start)); start = e; }
