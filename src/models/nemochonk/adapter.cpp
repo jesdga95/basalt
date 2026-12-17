@@ -1,4 +1,7 @@
 #include "experts.hpp"
+#include "attention.hpp"
+#include "mtp.hpp"
+#include "vision.hpp"
 #include "session.hpp"
 #include "placement.hpp"
 #include "tokenizer.hpp"
@@ -90,6 +93,9 @@ struct Tier {
 class Loaded final : public model::LoadedModel {
     model::ModelDesc desc_ = description();
     Network net_{};
+    Mtp mtp_{};
+    std::unique_ptr<Vision> vision_;
+    std::vector<const uint8_t*> draft_table_;
     std::array<Tier,moe_layers> tiers_{};
     std::vector<void*> owned_;
     Placement place_;
@@ -106,8 +112,10 @@ public:
     int64_t context() const override { return context_; }
 
     Result plan(const model::LoadRequest& req, core::LoadPlan& reads, Sessions& sessions) override try {
-        if (req.paths.size() != 1 || req.sessions != 1 || req.draft || req.vision || req.spec > 1)
-            return {Status::Refused, "nemochonk: use one text session with speculation disabled"};
+        if (req.paths.size() != 1 || req.sessions < 1 || req.sessions > 4 || req.spec < 0 || req.spec > 4)
+            return {Status::Refused, "nemochonk: use 1 to 4 sessions and --spec 0 to 4"};
+        if (req.sessions > 1 && !req.diag_dump.empty())
+            return {Status::Refused, "nemochonk: --diag-dump requires a single session"};
         if (req.max_context < 1 || req.max_context > max_context)
             return {Status::Refused, "nemochonk: --max-context must be between 1 and 1048576"};
         context_ = static_cast<int>(req.max_context);
@@ -116,19 +124,46 @@ public:
         if (!pack.open(req.paths.front(),err,true)) return {Status::Error,err};
         const auto* dense = pack.find("gguf");
         const auto* routed = pack.find("experts");
+        const auto* draft = pack.find("mtp/experts");
+        if (req.draft && (!draft || draft->bytes != layer_bytes))
+            return {Status::Refused,"nemochonk: --spec requires a pack with the Nano MTP weights"};
+        if (req.vision) {
+            if (!pack.find("vision/mmproj"))
+                return {Status::Refused,"nemochonk: --vision requires a pack with the Pixtral encoder"};
+            vision_ = std::make_unique<Vision>();
+            if (!vision_->stage(pack.range("vision/mmproj"),err)) return {Status::Error,err};
+        }
         if (!dense || !routed || routed->bytes != layer_bytes*moe_layers)
             return {Status::Error, "nemochonk: missing trunk or invalid MXFP4 section"};
         const GgufFile gg(req.paths.front());
         DenseSource src{gg,*dense,reads,reads.file(dense->path),nullptr};
         bind_network(src);
+        if (req.draft) bind_mtp(src);
         size_t free = 0, total = 0;
-        const uint64_t reserve = uint64_t(req.vram_reserve_given ? std::max(0,req.vram_reserve_mib) : 1024)<<20;
+        const int base = req.vram_reserve_given ? std::max(0,req.vram_reserve_mib) : 1024;
+        const uint64_t reserve = uint64_t(base + (req.vision ? 1024 : 0))<<20;
+        const bool fp8 = req.kv == "fp8";
+        const uint64_t cache_bytes = uint64_t(context_)*(kv_layers*(fp8 ? fp8_row_bytes : 1280)+int(req.draft)*1280);
+        const uint64_t draft_bytes = req.draft ? layer_bytes : 0;
+        const uint64_t per_slot = cache_bytes + std::max(req.spec,1)*sizeof(Recurrent) + sizeof(Work);
         if (core::gpu_mem_info(&free,&total) != cudaSuccess ||
-            free < src.cursor + reserve + uint64_t(context_)*kv_layers*640*2 + sizeof(Recurrent))
+            free < src.cursor + reserve + draft_bytes + per_slot*req.sessions)
             return {Status::Refused, "nemochonk: insufficient free VRAM for BF16 trunk, cache and reserve"};
         src.arena = static_cast<uint8_t*>(take(src.cursor));
         src.cursor = 0;
         net_ = bind_network(src);
+        if (req.draft) {
+            mtp_ = bind_mtp(src);
+            core::LoadItem item;
+            item.file = reads.file(draft->path);
+            item.off = draft->offset;
+            item.bytes = layer_bytes;
+            item.dev = take(layer_bytes);
+            reads.add(item);
+            for (int e = 0; e < expert_count; ++e)
+                draft_table_.push_back(static_cast<uint8_t*>(item.dev)+size_t(e)*kExpertBytes);
+            mtp_.block.table = static_cast<const uint8_t* const*>(take(expert_count*sizeof(uint8_t*)));
+        }
         place_.table = static_cast<const uint8_t**>(take(Placement::total*sizeof(uint8_t*)));
         place_.counts = static_cast<uint32_t*>(take(2*Placement::total*sizeof(uint32_t)));
         place_.changes = static_cast<Exchange*>(take(Placement::limit*sizeof(Exchange)));
@@ -141,7 +176,9 @@ public:
             ++j;
         }
         if (j != moe_layers) return {Status::Error,"nemochonk: incorrect MoE layer count"};
-        sessions.push_back(make_session(net_,context_,place_,req.diag_dump));
+        for (int i = 0; i < req.sessions; ++i)
+            sessions.push_back(make_session(net_,context_,place_,req.diag_dump,vision_.get(),
+                                            req.draft ? &mtp_ : nullptr,std::max(1,req.spec),fp8));
         if (core::gpu_mem_info(&free,&total) != cudaSuccess)
             return {Status::Error,"nemochonk: cannot query device memory"};
         const uint64_t leave = reserve + core::pin_mapping_bytes(layer_bytes*moe_layers);
@@ -187,6 +224,9 @@ public:
     } catch (const std::exception& e) { return {Status::Error,std::string("nemochonk: ")+e.what()}; }
 
     Result attach(const model::LoadRequest&, Sessions&) override {
+        if (!draft_table_.empty() && cudaMemcpy(const_cast<const uint8_t**>(mtp_.block.table),draft_table_.data(),
+                draft_table_.size()*sizeof(uint8_t*),cudaMemcpyHostToDevice) != cudaSuccess)
+            return {Status::Error,"nemochonk: cannot upload MTP expert addresses"};
         int id = 0;
         for (auto& t : tiers_) {
             const uint8_t* alias = nullptr;
@@ -207,6 +247,11 @@ public:
 };
 
 class Adapter final : public model::ModelAdapter {
+    static bool has_drafter(const std::string& path) {
+        core::ModelFile file;
+        std::string err;
+        return !path.empty() && file.open(path,err,true) && file.find("mtp/experts") != nullptr;
+    }
 public:
     const char* arch() const override { return "nemochonk"; }
     std::string validate(const GgufFile& g) const override {
@@ -235,10 +280,24 @@ public:
         f.json_args = true;
         return f;
     }
-    int max_slots() const override { return 1; }
+    int max_slots() const override { return 4; }
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {}; }
-    model::KvFormats kv_formats() const override { return {{"bf16"}}; }
+    model::KvFormats kv_formats() const override { return {{"bf16"},{"fp8",true}}; }
+    int planned_spec(const program::CommonOptions& o) const override {
+        if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
+        return has_drafter(o.model) ? 4 : 0;
+    }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (o.spec < 0 || o.spec > 4) {
+            log::error("basalt nemochonk", "--spec accepts 0 to 4 (up to three drafts)");
+            return 2;
+        }
+        if (!o.spec_given) o.spec = planned_spec(o);
+        else if (o.spec >= 2 && !has_drafter(o.model)) {
+            log::warn("basalt nemochonk", "--spec %d off: the pack has no MTP layer",o.spec);
+            o.spec = 0;
+        }
         return model::check_kv(kv_formats(),o.kv,"basalt nemochonk");
     }
 };

@@ -16,7 +16,7 @@ namespace {
 using namespace basalt;
 using namespace basalt::models::nemochonk;
 constexpr int turn = 4099, kLive = turn + 7, capacity = kLive + 32;
-constexpr size_t row = 640, budget = size_t(256) << 20;
+constexpr size_t budget = size_t(256) << 20;
 
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -30,12 +30,14 @@ void check_cuda(cudaError_t e) {
 
 class Fixture final : public CheckpointSession {
 public:
-    Fixture() : CheckpointSession(capacity) {
+    Fixture(bool fp8, bool mtp) : CheckpointSession(capacity,fp8) {
         check_cuda(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
         check_cuda(cudaMalloc(&states_, sizeof(Recurrent)));
+        if (mtp) check_cuda(cudaMalloc(&mtp_hidden_,width*sizeof(float)));
         check_cuda(cudaMalloc(&kv_, cells_bytes(capacity)));
     }
     ~Fixture() override {
+        if (mtp_hidden_) cudaFree(mtp_hidden_);
         cudaFree(kv_);
         cudaFree(states_);
         cudaStreamDestroy(st_);
@@ -45,17 +47,20 @@ public:
 
     void set_position(int pos, int tag) {
         check_cuda(cudaMemsetAsync(states_, tag, sizeof(Recurrent), st_));
+        if (mtp_hidden_) check_cuda(cudaMemsetAsync(mtp_hidden_,tag,width*sizeof(float),st_));
         next_ = pos;
         has_logits_ = true;
     }
     void fill_cache(bool clear) {
-        std::vector<uint16_t> data(capacity * row);
-        for (int l = 0; l < kv_layers; ++l) {
+        auto* current = kv_;
+        for (int l = 0; l < cache_layers(); ++l) {
+            std::vector<uint16_t> data(size_t(capacity)*cache_words(l));
             if (!clear)
                 for (size_t i = 0; i < data.size(); ++i) data[i] = uint16_t(101 * i + 257 * l);
-            check_cuda(cudaMemcpyAsync(kv_ + l * data.size(), data.data(), data.size() * sizeof(uint16_t),
+            check_cuda(cudaMemcpyAsync(current, data.data(), data.size() * sizeof(uint16_t),
                                        cudaMemcpyHostToDevice, st_));
             check_cuda(cudaStreamSynchronize(st_));
+            current += data.size();
         }
     }
     void verify(int pos, int tag) {
@@ -64,19 +69,26 @@ public:
         check_cuda(cudaMemcpyAsync(state.data(), states_, state.size(), cudaMemcpyDeviceToHost, st_));
         check_cuda(cudaStreamSynchronize(st_));
         require(std::all_of(state.begin(), state.end(), [tag](uint8_t b) { return b == tag; }), "bad GDP or conv");
-        std::vector<uint16_t> data(size_t(pos) * row);
-        for (int l = 0; l < kv_layers; ++l) {
-            check_cuda(cudaMemcpyAsync(data.data(), kv_ + l * capacity * row, data.size() * sizeof(uint16_t),
+        if (mtp_hidden_) {
+            std::vector<uint8_t> hidden(width*sizeof(float));
+            check_cuda(cudaMemcpy(hidden.data(),mtp_hidden_,hidden.size(),cudaMemcpyDeviceToHost));
+            require(std::all_of(hidden.begin(),hidden.end(),[tag](uint8_t b) { return b == tag; }),"bad MTP hidden");
+        }
+        auto* current = kv_;
+        for (int l = 0; l < cache_layers(); ++l) {
+            std::vector<uint16_t> data(size_t(pos-int(l==kv_layers))*cache_words(l));
+            check_cuda(cudaMemcpyAsync(data.data(), current, data.size() * sizeof(uint16_t),
                                        cudaMemcpyDeviceToHost, st_));
             check_cuda(cudaStreamSynchronize(st_));
+            current += size_t(capacity)*cache_words(l);
             for (size_t i = 0; i < data.size(); ++i)
                 require(data[i] == uint16_t(101 * i + 257 * l), "bad key, value, or index key");
         }
     }
 };
 
-void run() {
-    Fixture session;
+void run(bool fp8, bool mtp) {
+    Fixture session(fp8,mtp);
     core::SavedConversation image;
     std::vector<int64_t> prompt(turn + 1, 1500);
     prompt[0] = 1;
@@ -84,7 +96,7 @@ void run() {
     prompt.back() = 4;
     require(program::serve::turn_boundary(prompt, prompt.size(), 0, 3, -1, true) == turn, "turn boundary");
     require(program::serve::root_boundary(prompt, turn, 3, -1, 2048) == 2048, "system root");
-    require(session.cells_bytes(kLive) == size_t(kLive) * 10240, "KV estimate");
+    require(session.cells_bytes(kLive) == size_t(kLive) * ((fp8 ? 5280 : 10240)+(mtp ? 1280 : 0)), "KV estimate");
     std::vector<int32_t> ids;
     for (auto id : prompt) ids.push_back(static_cast<int32_t>(id));
     image.live.ids = ids;
@@ -120,7 +132,12 @@ void run() {
     check(session.save_cells(image.kv, kLive));
     size_t total = 0;
     for (const auto& layer : image.kv) total += layer.k.size();
-    require(image.kv.size() == kv_layers && total == session.cells_bytes(kLive), "saved cell count");
+    require(image.kv.size() == size_t(kv_layers+int(mtp)) && total == session.cells_bytes(kLive), "saved cell count");
+    if (mtp) {
+        require(image.kv.back().k.visit(size_t(kLive-1)*1280,1280,[](const uint8_t* src, size_t n, size_t) {
+            return std::all_of(src,src+n,[](uint8_t x) { return x==0; });
+        }),"unverified MTP position persisted");
+    }
     auto restore = [&](const core::ConversationCheckpoint& cp) {
         const auto pos = static_cast<int64_t>(cp.ids.size());
         check(session.running_state(pos, false, rs));
@@ -202,7 +219,10 @@ void run() {
 int main() try {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count) return 77;
-    run();
+    run(false,false);
+    run(true,true);
+    run(false,true);
+    run(true,false);
     return 0;
 } catch (const std::exception& e) {
     std::printf("FAIL: %s\n", e.what());

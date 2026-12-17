@@ -7,7 +7,7 @@
 namespace basalt::models::nemochonk {
 
 constexpr int width = 3072;
-constexpr int prompt_rows = 256;
+constexpr int prompt_rows = 1024;
 constexpr int vocab = 262144;
 constexpr int max_context = 1 << 20;
 constexpr int expert_count = 512;
@@ -62,6 +62,12 @@ struct DeltaState {
 struct Recurrent {
     DeltaState layers[n_blocks-kv_layers];
 };
+// Verify a draft in one forward pass. Prefix r+1 can be committed by
+// restoring snapshots[r]; the full window already lives in the active state.
+struct Verification {
+    Recurrent* snapshots;
+    int layer;
+};
 // Each projection has contiguous token-major rows. The block never changes
 // the shape of the recurrent state or the layout of a cached KV row.
 struct DeltaWork {
@@ -92,15 +98,16 @@ struct Work {
 static_assert(offsetof(Work, latent)%16 == 0 && offsetof(Work, mid)%16 == 0 && offsetof(Work, mqa)%16 == 0);
 static_assert(offsetof(Input, tokens) == 2*sizeof(int));
 
-void embed(Matrix embedding, Work* w, int n, cudaStream_t stream);
+void embed(Matrix embedding, Work* w, int n, cudaStream_t stream, const float* image = nullptr);
 void read_wide(const float* streams, Read read, float* x, int n, cudaStream_t stream);
 void write_wide(float* streams, Write write, const float* y, const float* extra, int n, cudaStream_t stream);
-void delta_product(Delta d, DeltaWork* w, DeltaState* state, int n, cudaStream_t stream);
+void delta_product(Delta d, DeltaWork* w, DeltaState* state, int n, cudaStream_t stream, Verification save);
 void route(const float* logits, Vector bias, int* ids, float* weights, uint32_t* counts,
            const int* decode, int n, cudaStream_t stream);
 void clamped_relu2(float* x, int n, cudaStream_t stream);
 
 void mixer(const Block& b, Work* w, DeltaState* state, uint16_t* kv, void* scratch, int capacity,
-           int bucket, int n, cudaStream_t stream);
+           int bucket, int n, cudaStream_t stream, Verification save, bool fp8);
+void feed_forward_parts(const Block& b, Work* w, void* scratch, int n, cudaStream_t stream);
 void feed_forward(const Block& b, Work* w, void* scratch, int n, cudaStream_t stream);
 }  // namespace basalt::models::nemochonk

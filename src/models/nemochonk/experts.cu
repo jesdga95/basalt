@@ -1,5 +1,6 @@
 // MXFP4 routed experts. The router and the pointer table stay on device.
 #include "experts.hpp"
+#include "nano.hpp"
 
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/fp8_tma/common.cuh"
@@ -199,7 +200,7 @@ void experts(const uint8_t* const* table, const int* ids, const float* weights, 
 }
 
 size_t experts_scratch_bytes(int n) {
-    if (n < 0 || n > 256) throw std::invalid_argument("nemochonk: unsupported expert batch size");
+    if (n < 0 || n > prompt_rows) throw std::invalid_argument("nemochonk: unsupported expert batch size");
     const int pairs = n * kExpertTopK;
     return (kExperts + 1 + 3 * pairs) * sizeof(int) + bk::moe_sort_scratch(pairs, kExperts);
 }
@@ -208,7 +209,7 @@ void experts_batch(const uint8_t* const* table, const int* ids, const float* wei
                    float* mid, float* partial, float* out, int n, void* scratch, cudaStream_t stream) {
     if (n == 0) return;
     if (n == 1) return experts(table, ids, weights, x, mid, partial, out, stream);
-    if (n < 0 || n > 256 || !scratch) throw std::invalid_argument("nemochonk: invalid expert batch");
+    if (n < 0 || n > prompt_rows || !scratch) throw std::invalid_argument("nemochonk: invalid expert batch");
     const int pairs = n * kExpertTopK;
     auto* bounds = static_cast<int*>(scratch);
     auto* tok = bounds + kExperts + 1;

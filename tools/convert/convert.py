@@ -804,7 +804,7 @@ def main():
     if a.checkpoint and (Path(a.checkpoint) / "params.json").is_file() and (Path(a.checkpoint) / "tekken.json").is_file():
         if a.gguf or a.sections_from or a.mmproj or a.mtp_source or a.drafter or a.trunk or a.head or a.dry_run \
                 or a.dense_q8_0 or a.dflash2 or a.experts_mxfp8 or a.nvfp4 or a.head_i8 or a.dense_i8 or a.mlp_nvfp4:
-            ap.error("NemoChonk takes --checkpoint, --out, --name and --force")
+            ap.error("NemoChonk takes --checkpoint, --out, --name, --no-vision and --force")
         import checkpoint_nemochonk
         checkpoint_nemochonk.build(a)
         return

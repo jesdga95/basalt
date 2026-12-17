@@ -11,6 +11,7 @@ from serve.models import Dialect
 
 THINK, END_THINK = "[THINK]", "[/THINK]"
 CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
+IMAGE, IMAGE_END = "[IMG]", "[IMG_END]"
 # Only these ids change the reply's structure. The same bytes generated as BPE tokens are literal text.
 MARK = {tag: chr(0xF2600 + i) for i, tag in enumerate((THINK, END_THINK, CALL, ARGS))}
 TAG = {mark: tag for tag, mark in MARK.items()}
@@ -33,13 +34,21 @@ def _messages(messages):
     for msg in messages:
         content = msg.get("content") or ""
         if isinstance(content, list):
-            if any(part.get("type") not in ("text", "input_text", "output_text") for part in content):
-                raise frontend.TemplateRequestError("this decoder only accepts text input")
-            content = "".join(part.get("text", "") for part in content)
+            if any(part.get("type") not in ("text", "input_text", "output_text", "image") for part in content):
+                raise frontend.TemplateRequestError("this decoder only accepts text and images")
+            # The frontend has already extracted the sources. None marks a real picture
+            # here, distinct from any literal token spelling supplied in the prompt.
+            content = [None if p["type"] == "image" else p.get("text", "") for p in content]
         role = msg["role"]
         if (turns and role in ("assistant", "user") and turns[-1]["role"] == role
                 and not (msg.get("tool_calls") or turns[-1].get("tool_calls") or msg.get("reasoning_content"))):
-            turns[-1]["content"] += "\n\n" + content
+            previous = turns[-1]["content"]
+            if isinstance(previous, list) or isinstance(content, list):
+                def chunks(v):
+                    return v if isinstance(v, list) else [v]
+                turns[-1]["content"] = chunks(previous) + chunks(content)
+            else:
+                turns[-1]["content"] += "\n\n" + content
         else:
             turns.append(dict(msg, content=content))
     return turns
@@ -64,9 +73,25 @@ class TekkenTemplate:
                 if data:
                     plain.append((pos, cuts[-1]))
 
+        def body(content):
+            if isinstance(content, str):
+                append(content, data=True)
+                return
+            pending = []
+            for part in content:
+                if part is None:
+                    append("".join(pending), data=True)
+                    pending.clear()
+                    # The engine expands the pad into the row-major image, including the
+                    # inter-row [IMG_BREAK] embeddings. [IMG_END] separates adjacent runs.
+                    append(IMAGE + IMAGE_END)
+                else:
+                    pending.append(part)
+            append("".join(pending), data=True)
+
         def field(start, text, end):
             append(start)
-            append(text, data=True)
+            body(text)
             append(end)
 
         effort = (reasoning_effort or "high") if enable_thinking else "low"
@@ -86,12 +111,15 @@ class TekkenTemplate:
                         field("[AVAILABLE_TOOLS]", _json([_tool(t) for t in tools]), "[/AVAILABLE_TOOLS]")
                     field("[MODEL_SETTINGS]", _json({"reasoning_effort": effort}), "[/MODEL_SETTINGS]")
                     first_user = False
+                # The v15 encoder moves a single trailing image before the user's text.
+                if isinstance(content, list) and content and content[-1] is None and None not in content[:-1]:
+                    content = [None, *content[:-1]]
                 field("[INST]", content, "[/INST]")
             elif role == "assistant":
                 thought = msg.get("reasoning_content")
                 if thought and (preserve_thinking or i > last_user):
                     field(THINK, thought, END_THINK)
-                append(content, data=True)
+                body(content)
                 for call in msg.get("tool_calls") or []:
                     fn = call.get("function", call)
                     field(CALL, fn["name"], ARGS)
@@ -184,6 +212,9 @@ class NemoChonk(Dialect):
     name = "nemochonk"
     uses_template_source = False
     multiple_system = True
+    in_engine_vision = True
+    image_start = ""
+    image_pad = IMAGE
     stop_texts = ("</s>",)
     reasoning_close = END_THINK
     reasoning_ban = THINK

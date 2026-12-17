@@ -272,6 +272,7 @@ void run() {
     grouped(52, 40, 5, blob, mapped, stream, rng);
     grouped(256, 10, K, blob, mapped, stream, rng);
     grouped(256, 512, K, blob, mapped, stream, rng);
+    grouped(1024, 512, K, blob, mapped, stream, rng);
     check(cudaStreamDestroy(stream));
     for (auto* p : {gate, input, a, b, y}) check(cudaFree(p));
     check(cudaFree(id));

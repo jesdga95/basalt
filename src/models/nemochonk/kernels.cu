@@ -14,14 +14,14 @@ __device__ float warp_sum(float x) {
     return x;
 }
 
-__global__ void embedding_kernel(Matrix embedding, Work* w) {
+__global__ void embedding_kernel(Matrix embedding, Work* w, const float* image) {
     const int r = blockIdx.y;
     if (!blockIdx.x && !threadIdx.x) w->pos[r] = w->input.pos + r;
     const int token = w->input.tokens[r];
     float* streams = w->streams[r];
     const int i = blockIdx.x * 256 + threadIdx.x;
     const auto* row = reinterpret_cast<const __nv_bfloat16*>(embedding) + size_t(token)*width;
-    const float x = __bfloat162float(row[i]);
+    const float x = image ? image[r*width+i] : __bfloat162float(row[i]);
     streams[i] = streams[width+i] = streams[2*width+i] = x;
 }
 
@@ -87,7 +87,17 @@ __device__ void convolve(int head, int lane, float* input, float (*hist)[N], con
         input[head*D+lane+j*32] = x[j]*norm;
 }
 
-__global__ void conv_kernel(Delta d, DeltaWork* w, DeltaState* state, int n) {
+template<int N, int D>
+__device__ void save_history(int head, int lane, const float (&src)[3][N], float (&dst)[3][N]) {
+    #pragma unroll
+    for (int j = 0; j < D; j += 32) {
+        const int i = head*D + lane + j;
+        #pragma unroll
+        for (int t = 0; t < 3; ++t) dst[t][i] = src[t][i];
+    }
+}
+
+__global__ void conv_kernel(Delta d, DeltaWork* w, DeltaState* state, int n, Verification save) {
     const int head = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x & 31;
     // The warp owns these history channels for the whole prompt block.
     for (int r = 0; r < n; ++r) {
@@ -106,12 +116,18 @@ __global__ void conv_kernel(Delta d, DeltaWork* w, DeltaState* state, int n) {
         } else {
             convolve<4608,64>(head-96, lane, w->v+r*4608, state->v, d.conv_v);
         }
+        if (save.snapshots && r+1 < n) {
+            auto& dst = save.snapshots[r].layers[save.layer];
+            if (head < 24) save_history<3072,128>(head,lane,state->q,dst.q);
+            else if (head < 96) save_history<9216,128>(head-24,lane,state->k,dst.k);
+            else save_history<4608,64>(head-96,lane,state->v,dst.v);
+        }
     }
 }
 
 // One warp owns a value channel of S. Decay once per token, apply the
 // three Householder updates in order, then query the updated state.
-__device__ void update_channel(int h, int v, int lane, DeltaWork* w, DeltaState* state, int n) {
+__device__ void update_channel(int h, int v, int lane, DeltaWork* w, DeltaState* state, int n, Verification save) {
     float s[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) s[i] = state->s[h][v][lane+32*i];
@@ -140,12 +156,17 @@ __device__ void update_channel(int h, int v, int lane, DeltaWork* w, DeltaState*
             const float gate = w->gate[head*64+v];
             w->y[head*64+v] = y*gate*sigmoid(gate);
         }
+        if (save.snapshots && r+1 < n) {
+            auto& dst = save.snapshots[r].layers[save.layer];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) dst.s[h][v][lane+32*i] = s[i];
+        }
     }
     #pragma unroll
     for (int i = 0; i < 4; ++i) state->s[h][v][lane+32*i] = s[i];
 }
-__global__ void update_kernel(DeltaWork* w, DeltaState* state, int n) {
-    update_channel(blockIdx.y, blockIdx.x*4+threadIdx.x/32, threadIdx.x&31, w, state, n);
+__global__ void update_kernel(DeltaWork* w, DeltaState* state, int n, Verification save) {
+    update_channel(blockIdx.y, blockIdx.x*4+threadIdx.x/32, threadIdx.x&31, w, state, n, save);
 }
 __global__ void gated_norm_kernel(DeltaWork* w, const float* norm) {
     const int j = blockIdx.x*64 + threadIdx.x;
@@ -190,7 +211,7 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
                              const int* decode) {
     const int r = blockIdx.x;
     select_ten(threadIdx.x, logits+r*512, bias, ids+r*10, weights+r*10);
-    if (threadIdx.x < 10) {
+    if (counts && threadIdx.x < 10) {
         const int e = ids[r*10+threadIdx.x];
         atomicAdd(counts+e,1u);
         if (*decode) atomicAdd(counts+Placement::total+e,1u);
@@ -218,8 +239,8 @@ __global__ void exchange_kernel(const Exchange* pairs) {
 void exchange_experts(const Exchange* pairs, int n, cudaStream_t stream) {
     exchange_kernel<<<dim3(128,n),256,0,stream>>>(pairs);
 }
-void embed(Matrix embedding, Work* w, int n, cudaStream_t stream) {
-    embedding_kernel<<<dim3(width/256,n),256,0,stream>>>(embedding,w);
+void embed(Matrix embedding, Work* w, int n, cudaStream_t stream, const float* image) {
+    embedding_kernel<<<dim3(width/256,n),256,0,stream>>>(embedding,w,image);
 }
 void read_wide(const float* streams, Read read, float* x, int n, cudaStream_t stream) {
     read_kernel<<<n,256,0,stream>>>(streams, read, x);
@@ -227,9 +248,9 @@ void read_wide(const float* streams, Read read, float* x, int n, cudaStream_t st
 void write_wide(float* streams, Write write, const float* y, const float* extra, int n, cudaStream_t stream) {
     write_kernel<<<dim3(width/256,n),256,0,stream>>>(streams, write, y, extra);
 }
-void delta_product(Delta d, DeltaWork* w, DeltaState* state, int n, cudaStream_t stream) {
-    conv_kernel<<<42,128,0,stream>>>(d,w,state,n);
-    update_kernel<<<dim3(16,24),128,0,stream>>>(w,state,n);
+void delta_product(Delta d, DeltaWork* w, DeltaState* state, int n, cudaStream_t stream, Verification save) {
+    conv_kernel<<<42,128,0,stream>>>(d,w,state,n,save);
+    update_kernel<<<dim3(16,24),128,0,stream>>>(w,state,n,save);
     gated_norm_kernel<<<dim3(24,n),32,0,stream>>>(w,d.o_norm);
 }
 void route(const float* logits, Vector bias, int* ids, float* weights, uint32_t* counts,

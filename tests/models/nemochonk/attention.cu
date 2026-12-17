@@ -1,5 +1,5 @@
 // Verify dense and sparse Nano MQA with an independent, double-precision
-// implementation of the ML5 indexer and softmax on the BF16 cache.
+// implementation of the ML5 indexer and softmax on BF16 and E4M3 caches.
 #include "models/nemochonk/attention.hpp"
 
 #include <cuda_runtime.h>
@@ -47,6 +47,48 @@ struct Projections {
     float q[channels], k[256], v[256], iq[512], ik[128], iw[4];
 };
 
+struct Encoded {
+    uint8_t kv[512];
+    float scales[4];
+    uint8_t ik[128];
+    float index_scale;
+};
+static_assert(sizeof(Encoded) == 660 && sizeof(Encoded) == fp8_row_bytes);
+
+// Independently round to the nearest representable E4M3 value, including
+// subnormals and exponent transitions. No CUDA conversion in the reference.
+uint8_t code(float x) {
+    const float a = std::abs(x);
+    const int e = a == 0 ? -6 : std::max(-6,std::ilogb(a));
+    const int magnitude = (e+6)*8 + int(std::nearbyint(std::ldexp(a,3-e)));
+    return uint8_t(std::min(magnitude,126) | (std::signbit(x) ? 128 : 0));
+}
+
+float decode(uint8_t bits) {
+    const int e = (bits >> 3) & 15, mantissa = (bits & 7) + (e ? 8 : 0);
+    const float v = std::ldexp(float(mantissa),std::max(e,1)-10);
+    return bits & 128 ? -v : v;
+}
+
+float encode_group(const float* x, uint8_t* dst) {
+    double m = 0.;
+    for (int i = 0; i < 128; ++i) m = std::max(m,std::abs(double(x[i])));
+    const float s = m == 0. ? 0.f : float(std::exp2(std::ceil(std::log2(m/448.))));
+    for (int i = 0; i < 128; ++i) dst[i] = code(s == 0.f ? x[i] : x[i]/s);
+    return s;
+}
+
+void encode_row(const float* values, Encoded& row, uint16_t* expanded) {
+    // The test range's power-of-two scaled E4M3 values fit exactly in BF16.
+    for (int g = 0; g < 5; ++g) {
+        uint8_t* bytes = g == 4 ? row.ik : row.kv + 128*g;
+        const float scale = encode_group(values + 128*g,bytes);
+        if (g == 4) row.index_scale = scale;
+        else row.scales[g] = scale;
+        for (int i = 0; i < 128; ++i) expanded[128*g+i] = pack(scale*decode(bytes[i]));
+    }
+}
+
 std::vector<double> reference(const Projections& x, const uint16_t* kv, int n) {
     std::vector<int> selected(n);
     std::iota(selected.begin(), selected.end(), 0);
@@ -84,22 +126,35 @@ std::vector<double> reference(const Projections& x, const uint16_t* kv, int n) {
     return ref;
 }
 
-void run() {
+void run(bool fp8) {
+    std::printf("cache: %s\n",fp8 ? "FP8" : "BF16");
     std::mt19937 rng(1731);
     std::normal_distribution<float> normal;
     std::vector<uint16_t> kv(size_t(capacity) * width);
-    for (auto& b : kv) b = pack(normal(rng));
-    auto* cache = allocate<uint16_t>(kv.size());
+    std::vector<Encoded> encoded(fp8 ? capacity : 0);
+    if (fp8) {
+        for (int r = 0; r < capacity; ++r) {
+            std::array<float,width> data{};
+            for (float& x : data) x = normal(rng);
+            encode_row(data.data(),encoded[r],kv.data()+r*width);
+        }
+    } else {
+        for (auto& b : kv) b = pack(normal(rng));
+    }
+    const size_t stride = fp8 ? fp8_row_bytes : 2*width;
+    const auto* initial = fp8 ? reinterpret_cast<const uint8_t*>(encoded.data()) :
+                                reinterpret_cast<const uint8_t*>(kv.data());
+    auto* cache = allocate<uint16_t>(capacity*stride/2);
     auto* scratch = allocate<uint8_t>(attention_scratch_bytes(capacity));
     auto* x = allocate<Projections>(1);
     auto* pos = allocate<int>(1);
     auto* y = allocate<float>(channels);
     cudaStream_t stream{};
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    check(cudaMemcpy(cache, kv.data(), kv.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(cache,initial,capacity*stride,cudaMemcpyHostToDevice));
     auto launch = [&](int bucket) {
         attention(pos, capacity, bucket, x->q, x->k, x->v, bucket > 2048 ? x->iq : nullptr, x->ik,
-                  bucket > 2048 ? x->iw : nullptr, cache, scratch, y, stream);
+                  bucket > 2048 ? x->iw : nullptr, cache, scratch, y, stream, 1, fp8);
     };
     for (int bucket : {2048, 4096, capacity}) {
         cudaGraph_t graph{};
@@ -125,17 +180,39 @@ void run() {
             h.iw[1] = -0.5f;
             h.iw[2] = 0.3f;
             h.iw[3] = 1.05f;
-            auto* expected = kv.data() + p * width;
+            if (fp8 && n == 1) {
+                // Zero scale, subnormal tie, even/odd ties and scale transitions.
+                std::fill_n(h.k,128,0.f);
+                std::fill_n(h.ik,128,0.f);
+                h.k[128] = 448.f;
+                h.k[129] = 0x1p-10f;
+                h.k[130] = 1.0625f;
+                h.k[131] = -1.1875f;
+                h.v[0] = std::nextafter(448.f,449.f);
+                h.v[128] = 7.f;
+            }
+            auto projected = h;
+            float values[width];
             for (int i = 0; i < width; ++i)
-                expected[i] = pack(i < 256 ? h.k[i] : i < 512 ? h.v[i - 256] : h.ik[i - 512]);
-            const auto ref = reference(h, kv.data(), n);
+                values[i] = i < 256 ? h.k[i] : i < 512 ? h.v[i - 256] : h.ik[i - 512];
+            if (fp8) {
+                encode_row(values,encoded[p],kv.data()+p*width);
+                for (int head = 0; head < 4; ++head) {
+                    uint8_t bytes[128];
+                    float s = encode_group(h.iq+head*128,bytes);
+                    for (int i = 0; i < 128; ++i) projected.iq[head*128+i] = s*decode(bytes[i]);
+                }
+            } else {
+                for (int i = 0; i < width; ++i) kv[p*width+i] = pack(values[i]);
+            }
+            const auto ref = reference(projected,kv.data(),n);
             check(cudaMemcpy(x, &h, sizeof(h), cudaMemcpyHostToDevice));
             check(cudaMemcpy(pos, &p, sizeof(p), cudaMemcpyHostToDevice));
             check(cudaGraphLaunch(exec, stream));
             check(cudaStreamSynchronize(stream));
             std::array<uint16_t, width> row{};
-            check(cudaMemcpy(row.data(), cache + p * width, sizeof(row), cudaMemcpyDeviceToHost));
-            if (std::memcmp(row.data(), expected, sizeof(row))) throw std::runtime_error("cache row mismatch");
+            check(cudaMemcpy(row.data(),cache + p*stride/2,stride,cudaMemcpyDeviceToHost));
+            if (std::memcmp(row.data(),initial + p*stride,stride)) throw std::runtime_error("cache row mismatch");
             std::array<float, channels> actual{}, replay{};
             check(cudaMemcpy(actual.data(), y, sizeof(actual), cudaMemcpyDeviceToHost));
             double peak = 0., error = 0.;
@@ -193,17 +270,17 @@ void run() {
         std::iota(positions,positions+batch,first);
         const int bucket = first == 0 ? 2048 : first == 2040 ? 4096 : 8192;
         check(cudaMemcpy(bp,positions,sizeof(positions),cudaMemcpyHostToDevice));
-        attention(bp,capacity,bucket,q,k,v,iq,ik,iw,cache,scratch,result,stream,batch);
+        attention(bp,capacity,bucket,q,k,v,iq,ik,iw,cache,scratch,result,stream,batch,fp8);
         std::vector<float> batched(batch*channels), single(batch*channels);
         check(cudaMemcpyAsync(batched.data(),result,batched.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
-        check(cudaMemcpyAsync(cache,kv.data(),kv.size()*sizeof(uint16_t),cudaMemcpyHostToDevice,stream));
+        check(cudaMemcpyAsync(cache,initial,capacity*stride,cudaMemcpyHostToDevice,stream));
         for (int i = 0; i < batch; ++i)
             attention(bp+i,capacity,bucket,q+i*channels,k+i*256,v+i*256,iq+i*512,ik+i*128,iw+i*4,
-                      cache,scratch,result+i*channels,stream);
+                      cache,scratch,result+i*channels,stream,1,fp8);
         check(cudaMemcpyAsync(single.data(),result,single.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
         check(cudaStreamSynchronize(stream));
         if (single != batched) throw std::runtime_error("batched attention differs from serial");
-        check(cudaMemcpy(cache,kv.data(),kv.size()*sizeof(uint16_t),cudaMemcpyHostToDevice));
+        check(cudaMemcpy(cache,initial,capacity*stride,cudaMemcpyHostToDevice));
     }
     check(cudaFree(q));
     check(cudaFree(bp));
@@ -220,7 +297,8 @@ void run() {
 
 int main() {
     try {
-        run();
+        run(false);
+        run(true);
         std::puts("PASS");
         return 0;
     } catch (const std::exception& e) {

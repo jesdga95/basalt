@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nano.hpp"
+#include "attention.hpp"
 #include "basalt/model/adapter.hpp"
 
 namespace basalt::models::nemochonk {
@@ -9,11 +10,16 @@ namespace basalt::models::nemochonk {
 // The eight positional caches stay resident until a conversation is parked.
 class CheckpointSession : public model::ModelSession {
 protected:
-    explicit CheckpointSession(int context) : context_(context) {}
+    explicit CheckpointSession(int context, bool fp8 = false) : context_(context), fp8_(fp8) {}
     const int context_;
+    const bool fp8_;
     cudaStream_t st_ = nullptr;
     Recurrent* states_ = nullptr;
     uint16_t* kv_ = nullptr;
+    float* mtp_hidden_ = nullptr;
+    int cache_layers() const { return kv_layers + (mtp_hidden_ ? 1 : 0); }
+    // The drafter uses its own BF16 cache independently of the target KV type.
+    int cache_words(int layer) const { return fp8_ && layer < kv_layers ? fp8_row_bytes/2 : 640; }
     int next_ = 0;
     bool has_logits_ = false;
 

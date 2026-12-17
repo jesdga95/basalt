@@ -18,7 +18,7 @@ struct Linear {
 }  // namespace
 
 void mixer(const Block& b, Work* w, DeltaState* state, uint16_t* kv, void* scratch, int capacity,
-           int bucket, int n, cudaStream_t stream) {
+           int bucket, int n, cudaStream_t stream, Verification save, bool fp8) {
     const Linear project_rows{n,stream};
     using kernels::layernorm_affine_rows;
     auto* streams = &w->streams[0][0];
@@ -36,7 +36,7 @@ void mixer(const Block& b, Work* w, DeltaState* state, uint16_t* kv, void* scrat
         project(b.delta.gate, d->gate, 1536);
         project(b.delta.beta, d->beta, 72);
         project(b.delta.decay, d->decay, 24);
-        delta_product(b.delta, d, state, n, stream);
+        delta_product(b.delta, d, state, n, stream,save);
         project_rows(d->y, b.o, w->update, 1536, width);
     } else {
         AttentionWork* a = &w->mqa;
@@ -51,16 +51,14 @@ void mixer(const Block& b, Work* w, DeltaState* state, uint16_t* kv, void* scrat
             project_rows(a->tmp, b.index.q, a->iq, width, 512);
             project(b.index.weights, a->iw, 4);
         }
-        attention(w->pos, capacity, bucket, a->q, a->k, a->v, a->iq, a->ik, a->iw, kv, scratch, a->y, stream, n);
+        attention(w->pos, capacity, bucket, a->q, a->k, a->v, a->iq, a->ik, a->iw, kv, scratch, a->y, stream, n, fp8);
         project_rows(a->y, b.o, w->update, 4096, width);
     }
     write_wide(streams, b.mixer_write, w->update, nullptr, n, stream);
 }
 
-void feed_forward(const Block& b, Work* w, void* scratch, int n, cudaStream_t stream) {
+void feed_forward_parts(const Block& b, Work* w, void* scratch, int n, cudaStream_t stream) {
     const Linear project_rows{n,stream};
-    auto* streams = &w->streams[0][0];
-    read_wide(streams, b.ffn, w->x, n, stream);
     const int hidden = b.router ? 4096 : 12288;
     project_rows(w->x, b.w1, w->hidden, width, hidden);
     clamped_relu2(w->hidden, hidden*n, stream);
@@ -74,6 +72,12 @@ void feed_forward(const Block& b, Work* w, void* scratch, int n, cudaStream_t st
         kernels::rms_norm_rows(w->mixture, b.latent_norm, n, 768, 1.e-5f, w->normed, stream);
         project_rows(w->normed, b.up, w->routed, 768, width);
     }
+}
+
+void feed_forward(const Block& b, Work* w, void* scratch, int n, cudaStream_t stream) {
+    auto* streams = &w->streams[0][0];
+    read_wide(streams, b.ffn, w->x, n, stream);
+    feed_forward_parts(b,w,scratch,n,stream);
     write_wide(streams, b.ffn_write, w->update, b.router ? w->routed : nullptr, n, stream);
 }
 }  // namespace basalt::models::nemochonk

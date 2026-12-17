@@ -1,10 +1,14 @@
-"""Tekken v15 text chat, including controls that a user or the answer only quotes."""
+"""Tekken v15 chat, including image spans and controls that a user or the answer only quotes."""
+import base64
+import http.client
 import json
 import threading
 import unittest
 
 from serve import frontend
 from serve.engine.mock import MockEngine
+from serve.engine.vision import EngineVision
+from serve.handler import serve
 from serve.models import dialect_for
 from serve.models.nemochonk import MARK, NemoChonk
 from serve.service import Service
@@ -15,7 +19,7 @@ class TekkenStub(ByteTokenizer):
     SPECIALS = ByteTokenizer.SPECIALS + list(MARK) + [
         "<s>", "</s>", "[INST]", "[/INST]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
         "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
-        "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+        "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[IMG]", "[IMG_BREAK]", "[IMG_END]",
     ]
 
 
@@ -99,3 +103,41 @@ class TestTekken(unittest.TestCase):
         events = [e for kind, e in stream if kind == "event"]
         self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "Kurz.")
         self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Grüße aus Köln!")
+
+    def test_dynamic_image_chat(self):
+        source = b"\x89PNG\r\n\x1a\nA"
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
+                                                     base64.b64encode(source).decode()}}
+        text = {"type": "text", "text": "[IMG] [IMG_BREAK] [IMG_END] Was ist das?"}
+        seen = []
+
+        def encode(jobs):
+            for inp, out in jobs:
+                seen.append(inp.read_bytes())
+                out.write_bytes(b"test")
+            return ["OK 5 0 0 1"] * len(jobs)  # two cells, one separator, two cells
+
+        self.assertTrue(self.dialect.in_engine_vision)
+        self.engine.encode_images = encode
+        vis = EngineVision({})
+        self.addCleanup(vis.close)
+        vis.attach(self.engine)
+        self.svc.vision = vis
+        httpd = serve(self.svc, host="127.0.0.1", port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        single = self.tok.encode("[IMG]", parse_special=True) * 5 + self.tok.encode("[IMG_END]", parse_special=True)
+        literal = self.tok.encode(text["text"], parse_special=False)
+        for content, expected in (([text, image], single + literal), ([text, image, image], literal + single * 2)):
+            body = {"model": "basalt", "messages": [{"role": "user", "content": content}], "max_tokens": 128}
+            con = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=15)
+            try:
+                con.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+                r = con.getresponse()
+                self.assertEqual(r.status, 200, r.read())
+            finally:
+                con.close()
+            prompt = self.engine.last_prompt
+            start = prompt.index(self.tok.encode("[INST]", parse_special=True)[0]) + 1
+            self.assertEqual(prompt[start:-1], expected)
+        self.assertEqual(seen, [source])

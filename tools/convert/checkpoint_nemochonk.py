@@ -1,4 +1,4 @@
-"""Package the Nano preview's text decoder without requantizing its routed experts."""
+"""Pack the Nano preview decoder, three-step MTP drafter and optional Pixtral tower."""
 import base64
 import json
 import math
@@ -51,15 +51,15 @@ def tensors(folder):
     return entries
 
 
-def expert_chunks(entries):
+def expert_chunks(entries, layers):
     with ExitStack() as stack:
         files = {p: stack.enter_context(p.open("rb")) for p in {v[0] for v in entries.values()}}
-        for i in ROUTED:
-            print(f"Packing layer {i} (512 MXFP4 experts)", flush=True)
+        for prefix in layers:
+            print(f"Packing {prefix} (512 MXFP4 experts)", flush=True)
             for e in range(512):
                 for mat, rows, cols in (("w1",4096,768), ("w2",768,4096)):
                     for suffix, divisor in (("weight",2), ("weight_scale",32)):
-                        key = f"layers.{i}.experts.{e}.{mat}.{suffix}"
+                        key = f"{prefix}.experts.{e}.{mat}.{suffix}"
                         path, off, size, dtype, shape = entries[key]
                         check(shape == [rows, cols//divisor] and dtype == "U8" and size == rows*cols//divisor, key)
                         f = files[path]
@@ -77,10 +77,14 @@ def build(args):
           and cfg["moe"]["num_experts"] == 512 and cfg["gdp"]["num_householder"] == 3,
           "expected the NemoChonk Nano 95B MXFP4 preview")
     entries = tensors(folder)
+    mtp = cfg.get("mtp") or {}
+    check(mtp.get("n_layers") == 1 and mtp.get("depth") == 3 and mtp.get("norm_strategy") == "megatron"
+          and mtp.get("is_moe") and mtp.get("shortcut_moe") and mtp.get("dsa", {}).get("topk") == 2048,
+          "expected Nano preview MTP geometry")
     name = args.name or "NemoChonk-Nano-95B-A7B"
     kv = {"general.architecture":"nemochonk", "general.name":name, "nemochonk.block_count":72,
           "nemochonk.embedding_length":3072, "nemochonk.expert_count":512, "nemochonk.expert_used_count":10,
-          "nemochonk.context_length":1048576, "nemochonk.pattern":PATTERN,
+          "nemochonk.context_length":1048576, "nemochonk.pattern":PATTERN, "nemochonk.mtp_depth":3,
           "general.sampling.temp":1.0, "general.sampling.top_p":1.0, "general.sampling.min_p":0.005,
           "nemochonk.expert_layout":"e2m1-paired-e8m0-v1", **vocabulary(folder)}
     partial, w = sections.stage_pack(out)
@@ -91,7 +95,7 @@ def build(args):
                 w.add_file("tokenizer/" + p.name, str(p))
         dense = {k:v for k,v in entries.items() if k in ("tok_embeddings.weight", "norm.weight",
                  "wide_residual_readout.read_logit", "output.weight") or
-                 (k.startswith("layers.") and ".experts." not in k and not k.endswith("qscale_weight"))}
+                 (k.startswith(("layers.", "mtp_")) and ".experts." not in k and not k.endswith("qscale_weight"))}
         print("Packing the BF16 trunk and FP32 router biases", flush=True)
         offsets = w.add_parts("gguf", [v[:3] for v in dense.values()])
         meta = {}
@@ -99,13 +103,21 @@ def build(args):
             check(size == math.prod(shape) * {"BF16":2, "F32":4}[dtype], k)
             meta[k] = {"shape":shape[::-1], "type":dtype, "type_id":{"BF16":30,"F32":0}[dtype],
                        "bytes":size, "offset":off}
-        total = w.add_chunks("experts", expert_chunks(entries))
+        total = w.add_chunks("experts", expert_chunks(entries, [f"layers.{i}" for i in ROUTED]))
         check(total == len(ROUTED)*512*EXPERT_BYTES, "invalid expert length")
         layout = "".join(f"{i} 39 39 {j*512*EXPERT_BYTES} {EXPERT_BYTES}\n" for j,i in enumerate(ROUTED))
         w.add_bytes("experts.layout", layout.encode())
+        total = w.add_chunks("mtp/experts", expert_chunks(entries, ["mtp_layers.0"]))
+        check(total == 512*EXPERT_BYTES, "invalid MTP expert length")
+        if not args.no_vision:
+            from nemochonk_vision import add_vision
+            print("Packing the BF16 Pixtral encoder and projector", flush=True)
+            add_vision(w, entries)
         pack = {"format":"basalt", "version":2, "name":name, "arch":"nemochonk", "gguf_kv":kv,
                 "tensors":meta, "hf_config":cfg,
                 "license":{"name":"Mistral 5 Ecosystem Open-Weight License"}}
+        if not args.no_vision:
+            pack["vision"] = {"projector":"pixtral", "encoder":"nemochonk"}
         w.add_bytes("meta", json.dumps(pack, ensure_ascii=False, separators=(",",":")).encode())
         w.close()
         sections.publish_pack(partial, out, args.force)
