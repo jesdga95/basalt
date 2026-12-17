@@ -22,6 +22,8 @@ python3 tools/convert/convert.py --checkpoint MiniCPM5-NVFP4 --drafter MiniCPM5-
 
 Use the resulting pack and pass `--spec 8` to the engine or server. DSpark shares the target embeddings and output head and proposes up to seven tokens. The target verifies those tokens in one causal pass. The server chooses how many proposals to verify from the predicted acceptance probabilities. Set `--suffix-draft 0` to disable prompt lookup for a drafter-only measurement.
 
+The server stops the Markov chain once its window policy rules out the next proposal. Direct CLI generation uses a fixed window and computes all proposals. With DSpark active, the embedding and Markov input tables use about 574 MiB of page-locked host memory to leave VRAM for experts.
+
 With `--spec 0` or `--spec 1` the engine skips the drafter weights and its five FP16 KV layers. A pack without DSpark can still verify prompt lookup proposals with `--spec 2` through `--spec 8`.
 
 ## Run text chat
@@ -45,13 +47,15 @@ Set `enable_thinking` to `true` and allow more output tokens for reasoning. The 
 
 ## Check session replay
 
+A seed fixes the sampler draws. Adaptive expert placement can still change which experts run on the CPU or GPU, where rounding differs. For identity checks, pin the same expert counts and freeze placement across runs.
+
 With testing enabled, build the `minicpm5_checkpoint_round_trip` target and supply the pack to CTest. Replace `build` with your CMake build directory.
 
 ```sh
 BASALT_MINICPM5_PACK="$PWD/MiniCPM5.basalt" ctest --test-dir build -R '^minicpm5_checkpoint_round_trip$' --output-on-failure
 ```
 
-The test freezes expert placement and checks exact logit equality across split prompts and KV save, overwrite and restore. It also checks greedy selection, log probabilities, token masks, logit bias and invalid positions. It compares every row of an eight-token window with individual decode calls. With a DSpark pack it also checks that the proposed tokens repeat after a cache restore. It skips without a pack or GPU. Replay checks consistency within Basalt.
+The test freezes expert placement and checks exact logit equality across split prompts and KV save, overwrite and restore. It also checks greedy selection, log probabilities, token masks, logit bias and invalid positions. It compares every row of an eight-token window with individual decode calls. With a DSpark pack it also checks early stopping against the full proposal and repeats the proposal after a cache restore. It skips without a pack or GPU. Replay checks consistency within Basalt.
 
 ## Compare against the original NVFP4 checkpoint
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -170,6 +171,7 @@ void Model::forward(const int32_t* tokens, int n, int pos, bool with_head) {
             wg::gemm(l.down, intermediate, n, workspace, stream);
         } else {
             if (n == 1) routed(i, n, host->single);
+            else if (n <= VerifyRows) routed(i, n, host->verify);
             else routed(i, n, host->batch);
         }
         // The projector reads the outputs of layers 1, 7, 13, 19 and 25.
@@ -228,16 +230,8 @@ void Model::propose(int anchor, int pos, int n) {
     }
     wg::norm_pack(residual, ds.norm, Eps, H, n, act, ds.features, stream);
     wg::gemm(ds.head, act, n, workspace, stream);
-    kernels::SamplerParams greedy{};
-    greedy.greedy = true;
-    for (int i = 0; i < n; ++i) {
-        float* prev = ds.features + n * H + i * Rank;
-        kernels::iq_embed_rows(30, ds.w1, Rank * 2, input + i, 1, Rank, prev, stream);
-        kernels::to_bf16(prev, (uint16_t*) act, Rank, stream);
-        ds.markov.m[0].y = ds.base + i * Vocab;
-        wg::gemm(ds.markov, act, 1, workspace, stream);
-        kernels::sample_tokens(ds.markov.m[0].y, 1, Vocab, nullptr, 0, greedy, input + i + 1, stream);
-    }
+    check(cudaMemcpyAsync(host->x, ds.features, n * H * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    ds.anchor = anchor;
     ds.pending = n;
 }
 
@@ -258,16 +252,25 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
     auto& ds = *m.draft;
     const int count = ds.pending;
     ds.pending = 0;
-    float features[Block * (H + Rank)];
-    check(cudaMemcpyAsync(features, ds.features, count * (H + Rank) * sizeof(float), cudaMemcpyDeviceToHost, m.stream));
-    check(cudaMemcpyAsync(ids, m.input + 1, std::min(max_n, count) * sizeof(int32_t), cudaMemcpyDeviceToHost, m.stream));
     check(cudaStreamSynchronize(m.stream));
+    kernels::SamplerParams greedy{};
+    greedy.greedy = true;
     for (; n < std::min(max_n, count); ++n) {
+        // Confidence depends on the previous token, before the vocabulary projection.
+        const auto* row = ds.w1 + size_t(n ? ids[n - 1] : ds.anchor) * Rank * 2;
+        float prev[Rank];
+        dequantize_bf16(row, prev, Rank);
         float score = ds.intercept;
-        for (int j = 0; j < H; ++j) score += features[n * H + j] * ds.projection[j];
-        for (int j = 0; j < Rank; ++j) score += features[count * H + n * Rank + j] * ds.projection[H + j];
+        for (int j = 0; j < H; ++j) score += m.host->x[n * H + j] * ds.projection[j];
+        for (int j = 0; j < Rank; ++j) score += prev[j] * ds.projection[H + j];
         conf[n] = 1.f / (1.f + std::exp(-score));
         if (need && !need(conf, n, count)) break;
+        check(cudaMemcpyAsync(m.act, row, Rank * 2, cudaMemcpyHostToDevice, m.stream));
+        ds.markov.m[0].y = ds.base + n * Vocab;
+        wg::gemm(ds.markov, m.act, 1, m.workspace, m.stream);
+        kernels::sample_tokens(ds.markov.m[0].y, 1, Vocab, nullptr, 0, greedy, m.input, m.stream);
+        check(cudaMemcpyAsync(ids + n, m.input, sizeof(int32_t), cudaMemcpyDeviceToHost, m.stream));
+        check(cudaStreamSynchronize(m.stream));
     }
     return {};
 } catch (const std::exception& e) { return error(e.what()); }

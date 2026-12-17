@@ -44,6 +44,8 @@ Model::~Model() {
     tier.reset();
     if (routes_ready) cudaEventDestroy(routes_ready);
     if (host) cudaFreeHost(host);
+    if (host_embedding) cudaFreeHost(host_embedding);
+    if (draft && draft->w1) cudaFreeHost(draft->w1);
     for (void* p : owned) cudaFree(p);
     if (stream) cudaStreamDestroy(stream);
     if (fd >= 0) platform::close_fd(fd);
@@ -78,7 +80,8 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     check(cudaGetDevice(&device));
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     std::vector<std::pair<uint64_t,uint64_t>> spans;
-    auto load = [&](const std::string& name, int type, int cols, int rows = 0, bool widen = false) -> void* {
+    auto load = [&](const std::string& name, int type, int cols, int rows = 0, bool widen = false,
+                    uint8_t** lookup = nullptr) -> void* {
         const auto* t = tensors->get(name);
         if (!t || number(*t, "type_id") != (uint64_t) type) throw std::runtime_error("missing or mistyped " + name);
         const auto* shape = t->get("shape");
@@ -94,6 +97,14 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
         item.file = source;
         item.off = dense.offset + off;
         item.bytes = bytes;
+        if (lookup) {
+            check(cudaHostAlloc(lookup, bytes, cudaHostAllocMapped));
+            item.host = *lookup;
+            reads.add(item);
+            void* mapped_table;
+            check(cudaHostGetDevicePointer(&mapped_table, *lookup, 0));
+            return mapped_table;
+        }
         item.device = device;
         item.dev = take(widen ? bytes * 2 : bytes);
         item.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
@@ -149,14 +160,15 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     check(cudaHostAlloc(&host, sizeof(Staging), cudaHostAllocMapped));
     check(cudaHostGetDevicePointer(&mapped, host, 0));
 
-    embedding = load("token_embd.weight", 30, H, Vocab);
+    const bool has_draft = tensors->get("dspark.fc.weight") != nullptr;
+    const bool active = has_draft && r.draft && verify_rows > 1;
+    // Sparse lookups touch one row per token. Leave room for routed weights.
+    embedding = load("token_embd.weight", 30, H, Vocab, false, active ? &host_embedding : nullptr);
     final_norm = norm("output_norm");
     product(head, H, 30, wg::Epilogue::Store);
     matrix(head, "output", Vocab, logits);
     budget(head);
     const int shared_type = tensors->get("blk.1.ffn_gate_shexp.scale") ? 45 : 30;
-    const bool has_draft = tensors->get("dspark.fc.weight") != nullptr;
-    const bool active = has_draft && r.draft && verify_rows > 1;
     const int glu_size = std::max(shared_type == 30 ? Window * FF : 0, active ? Block * Dense : 0);
     if (glu_size) {
         gate = alloc<float>(glu_size);
@@ -196,13 +208,13 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
         if (active) {
             ds.taps = alloc<uint16_t>(Window * Stages * H);
             ds.base = alloc<float>(Block * Vocab);
-            ds.features = alloc<float>(Block * (H + Rank));
+            ds.features = alloc<float>(Block * H);
         }
         ds.hidden_norm = norm("dspark.hidden_norm");
         ds.norm = norm("dspark.norm");
         ds.confidence = (float*) load("dspark.confidence_head.proj.weight", 30, H + Rank, 1, true);
         ds.bias = (float*) load("dspark.confidence_head.proj.bias", 30, 1, 0, true);
-        ds.w1 = load("dspark.markov_head.markov_w1.weight", 30, Rank, Vocab);
+        load("dspark.markov_head.markov_w1.weight", 30, Rank, Vocab, false, &ds.w1);
         product(ds.markov, Rank, 30, wg::Epilogue::Add);
         matrix(ds.markov, "dspark.markov_head.markov_w2", Vocab, ds.base);
         product(ds.fc, Stages * H, 30, wg::Epilogue::Store);
