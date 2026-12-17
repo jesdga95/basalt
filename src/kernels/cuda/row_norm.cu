@@ -1,6 +1,6 @@
-// Row norms: a weighted RMSNorm over one fp32 row per block, and the same norm fused behind the
-// hyper-connection collapse (hc_pre), so the collapsed row never makes a round trip through memory before it is
-// normalised.
+// Row norms: a weighted RMSNorm over one fp32 row per block, the same norm fused behind the hyper-connection collapse
+// (hc_pre), so the collapsed row never makes a round trip through memory before it is normalised, and an affine
+// LayerNorm a block a row (beside the host-exact one, a thread a row in double).
 #include "basalt/kernels/row_norm.hpp"
 
 #include "basalt/kernels/mhc.hpp"
@@ -123,6 +123,57 @@ __global__ void layernorm_affine_rows_kernel(const float* __restrict__ x, const 
     for (int i = 0; i < n; ++i) d[i] = (float) (((double) r[i] - mean) * inv * (double) w[i] + (double) b[i]);
 }
 
+// The block's sum of a value from every thread (each gets it): warp sums, then the warps' in order.
+__device__ __forceinline__ float block_total(float v, float* red) {
+    v = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float t = 0.f;
+#pragma unroll
+    for (int i = 0; i < kThreads / 32; ++i) t += red[i];
+    __syncthreads();   // red is free for the next sum
+    return t;
+}
+
+__global__ void __launch_bounds__(kThreads)
+layernorm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, int n,
+                      float eps, float* __restrict__ out) {
+    __shared__ float red[kThreads / 32];
+    const int n4 = n >> 2;
+    const float4* xr = reinterpret_cast<const float4*>(x + (size_t) blockIdx.x * n);
+    float4 v[kMaxVec];
+    float s = 0.f;
+#pragma unroll
+    for (int c = 0; c < kMaxVec; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        if (i < n4) {
+            v[c] = xr[i];
+            s += (v[c].x + v[c].y) + (v[c].z + v[c].w);
+        }
+    }
+    const float mean = block_total(s, red) / (float) n;
+    float q = 0.f;
+#pragma unroll
+    for (int c = 0; c < kMaxVec; ++c) {
+        if (threadIdx.x + c * kThreads < n4) {
+            v[c].x -= mean, v[c].y -= mean, v[c].z -= mean, v[c].w -= mean;
+            q = fmaf(v[c].x, v[c].x, q);
+            q = fmaf(v[c].y, v[c].y, q);
+            q = fmaf(v[c].z, v[c].z, q);
+            q = fmaf(v[c].w, v[c].w, q);
+        }
+    }
+    const float inv = rsqrtf(block_total(q, red) / (float) n + eps);
+    float4* o = reinterpret_cast<float4*>(out + (size_t) blockIdx.x * n);
+#pragma unroll
+    for (int c = 0; c < kMaxVec; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        if (i < n4)
+            o[i] = make_float4(fmaf(v[c].x * inv, w[4 * i], b[4 * i]), fmaf(v[c].y * inv, w[4 * i + 1], b[4 * i + 1]),
+                               fmaf(v[c].z * inv, w[4 * i + 2], b[4 * i + 2]), fmaf(v[c].w * inv, w[4 * i + 3], b[4 * i + 3]));
+    }
+}
+
 void check_geometry(int n) {
     if (n % 4 || n > 4 * kMaxVec * kThreads) throw std::invalid_argument("row norm: unsupported width");
 }
@@ -139,6 +190,14 @@ void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const flo
                      float* cur, float* out, void* stream) {
     check_geometry(n);
     hc_pre_rms_norm_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void layernorm_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
+                    void* stream) {
+    check_geometry(n);
+    if (n_tokens <= 0) return;
+    layernorm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, b, n, eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
