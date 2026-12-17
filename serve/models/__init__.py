@@ -92,6 +92,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one. Qwen4's
     and Qwen3.5's are both architecture qwen4exp: the pack's chat `protocol` (its metadata, CHAT_PROTOCOL_KEY)
     says Qwen4's, else the model's own chat `template` does by what it writes."""
+    if arch == "minicpm5":
+        from serve.models.minicpm5 import MiniCPM5
+        return MiniCPM5()
     if arch == "deepseek41":
         from serve.models.deepseek41 import DeepSeek41
         return DeepSeek41()
