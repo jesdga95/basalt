@@ -106,7 +106,7 @@ def build(a, Job, source_record) -> None:
     if not idx_path.is_file():
         raise SystemExit(f"convert: {idx_path} not found")
 
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     base_meta = json.loads(base.read("meta"))
     if base_meta.get("arch") != "glm5next":
         raise SystemExit(f"convert: {src} has arch {base_meta.get('arch')!r}, expected 'glm5next'")

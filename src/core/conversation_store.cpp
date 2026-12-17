@@ -183,6 +183,13 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
 
 // ------------------------------------------------------------------------------------------------ matching
 
+void ConversationStore::each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const {
+    if (!open_) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_)
+        if (e->mine && e->cvec == cvec && e->imgs.empty() && !e->ids.empty()) f(e->ids);
+}
+
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
                                                  const std::vector<ConversationImageKey>& images, bool cvec) const {
     Match best;
@@ -353,6 +360,23 @@ void ConversationStore::evict_locked() {
         ++stats_.evicted;
         have = total();
     }
+}
+
+ConversationStore::Cleared ConversationStore::clear() {
+    Cleared out;
+    if (!open_) return out;
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t before = counted_bytes_locked();
+    for (size_t i = entries_.size(); i-- > 0;) {
+        if (!entries_[i]->mine) continue;
+        drop_locked(i);
+        ++out.conversations;
+    }
+    gc_locked(0);
+    unlink_unread_locked();
+    const uint64_t after = counted_bytes_locked();
+    out.bytes = before > after ? before - after : 0;
+    return out;
 }
 
 void ConversationStore::flush(const std::function<void()>& waiting) {

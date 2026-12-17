@@ -36,7 +36,7 @@ def api_key_from_file(path: str) -> str:
     """The key in the first line of `path`. A file that cannot be read, or whose first line holds no key, raises
     ValueError: it never means "no key"."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             line = f.readline()
     except (OSError, UnicodeDecodeError) as e:
         raise ValueError(f"--api-key-file {path}: {e}") from None
@@ -77,20 +77,37 @@ def lan_addresses() -> list[str]:
     return ([first] if ok(first) else []) + sorted(ip for ip in ips if ok(ip) and ip != first)
 
 
-def host_name(value) -> str:
-    """The lowercase name of a Host header or origin host[:port] ("[::1]:8095" -> "::1"); "" when malformed."""
+def _ascii_digits(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isdigit()
+
+
+def _split_host_port(value) -> tuple[str, str | None]:
+    """Parse host[:port] into (lowercase host, explicit port or None); ("", None) when malformed."""
     v = (value or "").strip().lower()
     if v.startswith("["):
         name, sep, rest = v[1:].partition("]")
-        return name if sep and (not rest or (rest[:1] == ":" and rest[1:].isdigit())) else ""
+        if not sep or not name:
+            return "", None
+        if not rest:
+            return name, None
+        if rest[:1] == ":" and _ascii_digits(rest[1:]):
+            return name, rest[1:]
+        return "", None
+    port = None
     if v.count(":") == 1:
-        v, port = v.split(":")
-        if not port.isdigit():
-            return ""
+        v, port_s = v.split(":")
+        if not _ascii_digits(port_s):
+            return "", None
+        port = port_s
     elif ":" in v:                                       # a bare IPv6 address
-        return v
+        return v, None
     v = v.rstrip(".")
-    return v if v and all(c.isalnum() or c in "-._" for c in v) else ""
+    return (v, port) if v and all(c.isalnum() or c in "-._" for c in v) else ("", None)
+
+
+def host_name(value) -> str:
+    """The lowercase name of a Host header or origin host[:port] ("[::1]:8095" -> "::1"); "" when malformed."""
+    return _split_host_port(value)[0]
 
 
 def is_ip(name: str) -> bool:
@@ -183,12 +200,27 @@ def origin_allowed(origin: str, host, names, origins=()) -> bool:
     return bool(name) and (name in LOOPBACK_NAMES or name.endswith(".localhost") or _name_in(name, names))
 
 
+def frame_ancestors(trusted_origins=()) -> str:
+    """The CSP that lets only this server's own origin, pages on this PC and the trusted origins frame a page of it;
+    any other site's page is refused, so its visitor cannot be made to click the page's controls (clickjacking)."""
+    local = [f"{scheme}://{name}:*" for scheme in ("http", "https") for name in ("localhost", "127.0.0.1")]
+    return "frame-ancestors " + " ".join(["'self'", *local, *(o.strip().rstrip("/") for o in trusted_origins)])
+
+
 def page_origin(origin, host, names, port) -> bool:
-    """Whether `origin` is this server's page on its own listener at `port` (split ports): http(s), that port, and the
-    name the request came to (`host`, its Host header), a loopback name or a name this server answers to."""
+    """Whether `origin` is this server's page on its own listener at `port` (split ports): http(s), that port
+    (80/443 may be omitted), and the name the request came to (`host`, its Host header), a loopback name or a name
+    this server answers to."""
     scheme, sep, rest = (origin or "").strip().rstrip("/").lower().partition("://")
-    name = host_name(rest)
-    if scheme not in ("http", "https") or not sep or not name or not rest.endswith(f":{port}"):
+    if scheme not in ("http", "https") or not sep:
+        return False
+    name, origin_port = _split_host_port(rest)
+    # An IPv6 literal in an Origin URL must be bracketed.
+    if not name or (":" in name and not rest.startswith("[")):
+        return False
+    if origin_port is None:
+        origin_port = "443" if scheme == "https" else "80"
+    if origin_port != str(port):
         return False
     return (name == host_name(host) or name in LOOPBACK_NAMES or name.endswith(".localhost")
             or _name_in(name, names))
