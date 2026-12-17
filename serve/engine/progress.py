@@ -505,14 +505,6 @@ def load_warm(line: str) -> bool:
     return line.split() == ["basalt", "load:", "warm"]
 
 
-def load_copy(line: str):
-    """(bytes) from an engine `basalt load: copy <bytes>` line, else None: a tail the bar does not count, read in
-    the same pass past the total."""
-    parts = line.split()
-    if len(parts) == 4 and parts[:3] == ["basalt", "load:", "copy"] and parts[3].isdigit():
-        return int(parts[3])
-
-
 # a part of the start's total, as the engine names it: a destination (`cuda0`, `ram`) or words (`n-gram table`)
 _PART = r"[A-Za-z][A-Za-z0-9_-]*(?: [A-Za-z][A-Za-z0-9_-]*)*"
 _STAGES = re.compile(rf"basalt load: stages ({_PART}(?:, {_PART})*)")
@@ -606,9 +598,6 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
                     last = time.time()
                 elif load_warm(line):
                     bars.tail_line("[server] warming the prompt path")
-                    last = time.time()
-                elif (c := load_copy(line)) is not None:
-                    bars.tail_line(tagged("copy", f"{c / 1e9:.2f} GB more from the file, past the weights' total"))
                     last = time.time()
                 elif (stages := load_stages(line)) is not None:
                     bars.set_stages(stages)
