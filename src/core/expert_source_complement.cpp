@@ -664,6 +664,12 @@ bool FileExpertSource::unpin_complement(std::string& err) {
 
 void FileExpertSource::repin_start(int threads) {
     if (!unpinned_ || !pin_threads_.empty() || complement_arena_ == nullptr || complement_bytes_ == 0) return;
+    // A failed wake may still have had outstanding peer copies. A later retry runs after those copies are done.
+    if (pin_state_) {
+        unregister_complement();
+        pin_state_.reset();
+        pin_units_.clear();
+    }
     if (pin_units_.empty()) {
         // the ranges end where a blob starts on a page boundary, about 1 GiB apart (a blob never spans two ranges,
         // so every copy from one stays a copy from registered memory); the last one ends where the load registered
@@ -700,10 +706,11 @@ void FileExpertSource::repin_start(int threads) {
 }
 
 bool FileExpertSource::repin_wait(const void* p, uint64_t n) const {
-    if (!unpinned_ || !pin_state_ || pin_units_.size() < 2) return true;
+    if (!unpinned_) return true;
     const uint8_t* base = (const uint8_t*) complement_arena_;
     const uint8_t* q = (const uint8_t*) p;
-    if (q < base || q >= base + pin_units_.back()) return true;   // not in the copy (a RAM home)
+    if (q < base || q >= base + complement_bytes_) return true;   // not in the copy (a RAM home)
+    if (!pin_state_ || pin_units_.size() < 2) return false;
     const uint64_t lo = (uint64_t) (q - base), hi = std::min<uint64_t>(lo + n, pin_units_.back());
     size_t i = (size_t) (std::upper_bound(pin_units_.begin(), pin_units_.end(), lo) - pin_units_.begin()) - 1;
     for (; i + 1 < pin_units_.size() && pin_units_[i] < hi; ++i) {
@@ -718,22 +725,12 @@ bool FileExpertSource::repin_finish(std::string& err) {
     if (!unpinned_) return true;
     repin_join();
     if (!pin_state_ || pin_units_.size() < 2) { err = "the RAM copy was not registered again"; return false; }
-    bool all_ok = true;
     for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
         if (pin_state_[i].load(std::memory_order_acquire) != 1) {
-            all_ok = false;
-            break;
+            // Other cards may still be copying registered ranges. Retain them for unpin, close or a later retry.
+            err = "the driver refused to register the RAM copy again";
+            return false;
         }
-    if (!all_ok) {
-        for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
-            if (pin_state_[i].load(std::memory_order_acquire) == 1)
-                (void) cudaHostUnregister((uint8_t*) complement_arena_ + pin_units_[i]);
-        (void) cudaGetLastError();
-        pin_state_.reset();
-        pin_units_.clear();
-        err = "the driver refused to register the RAM copy again";
-        return false;
-    }
     unpinned_ = false;
     return true;
 }

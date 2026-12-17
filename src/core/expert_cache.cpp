@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <utility>
 #include <cstring>
 
@@ -54,13 +55,13 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
         err = "read_expert_profile: the header claims more ranked pairs than experts";
         return false;
     }
+    if (n_ranked > (raw_file.size() - at) / (2 * sizeof(uint16_t))) {
+        err = "read_expert_profile: the ranked list is truncated";
+        return false;
+    }
     std::vector<std::pair<int32_t, int32_t>> parsed(n_ranked, {0, 0});
     std::vector<uint16_t> raw((size_t) n_ranked * 2);
     if (n_ranked > 0) {
-        if (raw_file.size() - at < raw.size() * 2) {
-            err = "read_expert_profile: the ranked list is truncated";
-            return false;
-        }
         std::memcpy(raw.data(), raw_file.data() + at, raw.size() * 2);
     }
     std::vector<uint8_t> seen((size_t) max_pairs, 0);
@@ -133,7 +134,12 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
             err = "write_expert_profile: a ranked pair is out of range";
             return false;
         }
-        table[(size_t) (l * n_expert + e)] = (int32_t) r;
+        const size_t index = (size_t) (l * n_expert + e);
+        if (table[index] >= 0) {
+            err = "write_expert_profile: duplicate ranked pair";
+            return false;
+        }
+        table[index] = (int32_t) r;
         pairs.push_back((uint16_t) l);
         pairs.push_back((uint16_t) e);
     }

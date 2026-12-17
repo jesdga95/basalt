@@ -215,7 +215,7 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
 // ================================ THE FILE-BACKED SOURCE ================================
 
 FileExpertSource::FileExpertSource() = default;
-FileExpertSource::~FileExpertSource() { advise_worker_.reset(); close(); }
+FileExpertSource::~FileExpertSource() { close(); }
 
 bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
@@ -353,12 +353,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 }
 
 void FileExpertSource::close() {
-    std::unique_ptr<AdviseWorker> worker;
-    {
-        std::lock_guard<std::mutex> g(advise_mu_);
-        worker = std::move(advise_worker_);
-    }
-    worker.reset();   // stop and join before clearing the source buffers
+    // Keep a concurrent advice request from starting another worker until the source is closed.
+    std::lock_guard<std::mutex> g(advise_mu_);
+    advise_worker_.reset();   // stop and join before clearing the source buffers
     repin_join();
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
@@ -657,8 +654,9 @@ struct FileExpertSource::AdviseWorker {
 };
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
-    if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
+    if (ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
     std::lock_guard<std::mutex> wg(advise_mu_);
+    if (base_ == nullptr) return;
     if (!advise_worker_) advise_worker_.reset(new AdviseWorker(this));
     AdviseWorker& w = *advise_worker_;
     {
