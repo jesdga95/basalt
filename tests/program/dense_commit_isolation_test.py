@@ -15,11 +15,21 @@ from pathlib import Path
 from batch_spec_identity_test import Engine, default_fixtures, fixture_ids, run_slots
 
 
+class ReuseEngine(Engine):
+    reused = 0
+
+    def read(self) -> str:
+        line = super().read()
+        if line.startswith("REUSED "):
+            self.reused = int(line.split()[1])
+        return line
+
+
 def two_turns(args, extra, root: Path, name: str, beside: bool) -> tuple[list[int], list[int]]:
     fixtures = Path(args.fixtures) if args.fixtures else default_fixtures(args.model)
     prompt = fixture_ids(fixtures, "conv")
     neighbour = fixture_ids(fixtures, "prose")
-    eng = Engine(
+    eng = ReuseEngine(
         [args.engine, "--model", args.model, "--serve", "--max-running", "2", "--prompt-cache", "1",
          "--temperature", "0", "--spec", "8", *extra], root / f"{name}.log",
     )
@@ -29,7 +39,10 @@ def two_turns(args, extra, root: Path, name: str, beside: bool) -> tuple[list[in
             # Slot 0 is idle. Slot 1 now overwrites the model's shared window scratch.
             run_slots(eng, [(1, neighbour)], 128)
         continued = ",".join([prompt, *map(str, first), fixture_ids(fixtures, "struct")])
+        eng.reused = 0
         second = run_slots(eng, [(0, continued)], 128)[0]
+        if eng.reused <= len(prompt.split(",")):
+            raise RuntimeError(f"{name}: the continuation did not reuse its first-turn tokens ({eng.reused} reused)")
         return first, second
     finally:
         eng.stop()
