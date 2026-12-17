@@ -664,6 +664,40 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
     return {};
 }
 
+int64_t Session::idle_copy_limit() const {
+    if (!copies_cells() || e_.multi_gpu || !e_.stages.empty() || e_.df_on || e_.dm_on || e_.peer.valid() ||
+        !e_.xpeers.empty() || !e_.batch_spec || !e_.mtp_on || e_.o.kv != "int8") return 0;
+    return e_.o.short_read;
+}
+
+Result Session::copy_idle_end(basalt::model::ModelSession& from, int64_t positions) {
+    if (idle_copy_limit() <= 0 || !can_copy_cells_from(from, positions))
+        return {Status::Error, "cannot copy this idle slot"};
+    if (auto r = copy_cells_from(from, positions); !r.ok()) return r;
+    // Reuse the checkpoint layout on both sides. Only the small state header passes through host memory.
+    basalt::core::RunningState src, dst;
+    if (auto r = from.running_state(positions, true, src); !r.ok()) return r;
+    if (auto r = running_state(positions, false, dst); !r.ok()) return r;
+    if (src.head.size() != dst.head.size() || src.regions.size() != dst.regions.size())
+        return {Status::Error, "idle slot state layout mismatch"};
+    for (size_t i = 0; i < src.regions.size(); ++i) {
+        const auto& a = src.regions[i];
+        const auto& b = dst.regions[i];
+        if (a.bytes != b.bytes || (a.bytes && (!a.dev || !b.dev))) return {Status::Error, "idle slot region mismatch"};
+    }
+    for (size_t i = 0; i < src.regions.size(); ++i) {
+        const auto& a = src.regions[i];
+        if (a.bytes && cudaMemcpyAsync(dst.regions[i].dev, a.dev, a.bytes, cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
+            (void) cudaStreamSynchronize(nullptr);
+            return {Status::Error, "copying idle slot state failed"};
+        }
+    }
+    const auto r = running_restored(positions, src.head.data());
+    // A failed restore can fall back to reading the prompt while the copies are still queued.
+    if (!r.ok()) (void) cudaStreamSynchronize(nullptr);
+    return r;
+}
+
 // a layer split's later stages hold cells these do not reach
 bool Session::streams_cells() const { return e_.n_stages <= 1; }
 
@@ -703,6 +737,17 @@ int Session::prefill_window_rows() const {
     if (e_.o.batch <= 1 || !e_.stages.empty() || e_.turns) return 0;
     if (!e_.peer.valid()) return kBetweenRows;
     return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
+}
+
+int Session::prefill_alone_rows() const {
+    if (prefill_window_rows() <= 0 || e_.peer.valid() || !e_.xpeers.empty() || !e_.ver.zero_doorbell()) return 0;
+    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
+    // A forced zero-doorbell verifier or a transient loan is not a guarantee that every expert is resident.
+    if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
+    // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
+    const int64_t chunk = e_.read_cap();
+    if (chunk <= 0 || e_.own_chunk_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
+    return kAloneRows;
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
