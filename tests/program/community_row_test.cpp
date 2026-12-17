@@ -136,6 +136,16 @@ int main(int argc, char** argv) {
         "  \"engine_args\": \"--gpu 0,1 --max-context 8192 --kv int8\"\n}";
     std::string out, err;
     check(community_row_text(plain_row()) == one, "the row text", community_row_text(plain_row()));
+    {
+        CommunityRow r = plain_row();
+        r.gpus[0].sm_mhz = 0;
+        r.gpus[1].mem_mhz = -1;
+        const std::string row = community_row_text(r);
+        check(row.find("\"sm_mhz\"") == row.rfind("\"sm_mhz\"") && row.find("\"mem_mhz\"") == row.rfind("\"mem_mhz\"") &&
+                  row.find("\"mem_mhz\": 14001") != std::string::npos && row.find("\"sm_mhz\": 2572") != std::string::npos,
+              "unobserved GPU clocks omitted independently", row);
+        check(community_run_id(r) == community_run_id(plain_row()), "the id ignores clock figures");
+    }
 
     check(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" &&
               sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&

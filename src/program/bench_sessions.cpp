@@ -248,19 +248,21 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         const std::vector<std::string> eng_buses = basalt::program::split_gpu_ids(eng.info.count("gpus") ? eng.info["gpus"] : "");
         const std::string eng_primary_bus = eng_buses.empty() ? std::string() : eng_buses[0];
         auto snap_clocks = [&](Result& r) {
-            Nvml::Snap s;
-            if (!eng_primary_bus.empty() && nvml.snap_bus(eng_primary_bus, s)) {
-                r.sm_mhz = s.sm_mhz;
-                r.mem_mhz = s.mem_mhz;
-            } else {
+            bool primary_sampled = false;
+            for (const std::string& id : eng_buses) {
+                Nvml::Snap g;
+                if (!nvml.snap_bus(id, g)) continue;
+                r.gpu_clocks.push_back({basalt::program::normalize_bus_id(id), g.sm_mhz, g.mem_mhz});
+                if (id == eng_primary_bus) {
+                    r.sm_mhz = g.sm_mhz;
+                    r.mem_mhz = g.mem_mhz;
+                    primary_sampled = true;
+                }
+            }
+            if (!primary_sampled) {
                 const Nvml::Snap d = nvml.snap(0);
                 r.sm_mhz = d.sm_mhz;
                 r.mem_mhz = d.mem_mhz;
-            }
-            for (const std::string& id : eng_buses) {
-                Nvml::Snap g;
-                if (nvml.snap_bus(id, g))
-                    r.gpu_clocks.push_back({basalt::program::normalize_bus_id(id), g.sm_mhz, g.mem_mhz});
             }
         };
         for (int run = 1; run <= o.reps && !failed; ++run) {

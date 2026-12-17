@@ -251,8 +251,6 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
                     }
                 }
             }
-            if (peak_sm <= 0) peak_sm = g.sm_mhz > 0 ? g.sm_mhz : std::max(0, g.max_sm_mhz);
-            if (peak_mem <= 0) peak_mem = g.mem_mhz > 0 ? g.mem_mhz : std::max(0, g.max_mem_mhz);
             crow.gpus.push_back({g.name, g.vram_gib, g.power_enforced_w, pcie_text(g), h2d_of(hw, id), peak_sm, peak_mem});
             cards.emplace_back(id, g);
         }
