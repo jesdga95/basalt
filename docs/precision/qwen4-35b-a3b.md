@@ -16,10 +16,13 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   pack's E4M3 `hc_fp8` rows through the drafter's own FP8 read, which gives each token the same bits at any window
   width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
   every draft, so the output is unchanged.
+- **Idle slot reuse:** with single-card INT8 KV and MTP batch drafting, a matching checkpoint can also supply the
+  committed text that follows it from its idle slot. This requires the same next pick and a valid draft window. When
+  the original suffix exceeds `--short-read`, the restore still starts at the checkpoint: replaying those rows in a
+  batched prompt can round differently from the decode windows that produced the reply.
 - **Prompt attention:** eight adjacent queries walk the union of their selected blocks once (FP16 MMAs, FP32
-  accumulation) when that union holds at most 2,048 blocks and the tile's last query reads at most 32,768 cells; any
-  other tile takes split-D per query, which sums in another order. A query's bits depend on its tile alone;
-  `qsa_prompt_union_parity` bounds both kernels against FP64.
+  accumulation) when that union holds at most 2,048 blocks; any other tile takes split-D per query, which sums in
+  another order. A query's bits depend on its tile alone; `qsa_prompt_union_parity` bounds both kernels against FP64.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
@@ -29,6 +32,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
+| Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
@@ -207,3 +211,16 @@ STQ packs are opt-in and cost KLD and top-1 accuracy against the published NVFP4
 | `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 2.999 | 11.39 GiB | 0.1330 ± 0.0065 | 0.0009 | 2.120 | 91.22 ± 0.33% | 1.1190 ± 0.0064 |
 | `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.750 | 10.46 GiB | 0.1707 ± 0.0084 | 0.0014 | 2.668 | 90.00 ± 0.38% | 1.1656 ± 0.0088 |
 | `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.500 | 9.52 GiB | 0.2118 ± 0.0103 | 0.0018 | 3.202 | 88.78 ± 0.42% | 1.2210 ± 0.0119 |
+
+### Native GGUF `UD-IQ4_XS` (fused int8 v2 prefill and `Q4_K` decode tail)
+
+Scored over the full [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, `--max-context 36864`, all experts resident, `2,000` conversation-bootstrap resamples) against `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), comparing the fused int8 v2 prompt path and `Q4_K` device-planned decode tail against the MMQ prompt path and host-planned tail on the same `UD-IQ4_XS` pack (`IQ4_XS` gate/up, `Q4_K` down across all 40 layers):
+
+| Path | Scope | KLD mean | Top-1 | PPL ratio |
+| --- | --- | ---: | ---: | ---: |
+| MMQ prefill + grouped decode | all 417 convs (205,459 rows) | 0.06702 ± 0.00357 | 93.85 ± 0.25% | 1.04326 ± 0.00253 |
+| Fused int8 v2 prefill + `Q4_K` tail | all 417 convs (205,459 rows) | 0.06706 ± 0.00357 | 93.85 ± 0.25% | 1.04337 ± 0.00253 |
+| MMQ prefill (prompts >= 2,048) | 7 long convs (4,011 rows) | 0.05056 ± 0.00426 | 94.71 ± 0.28% | 1.02763 ± 0.00416 |
+| Fused int8 v2 prefill (prompts >= 2,048) | 7 long convs (4,011 rows) | 0.05258 ± 0.00403 | 94.47 ± 0.24% | — |
+
+Paired on the same rows, fused int8 v2 against MMQ is `dKLD +0.000039 ± 0.000032` and `dtop-1 -0.005 ± 0.004` points over all 417 conversations (`+0.0020 ± 0.0013` KLD and `-0.25 ± 0.18` points on the 7 long-prompt conversations, 3 lower and 4 higher, within 95% CI); the 410 shorter conversations match identically.

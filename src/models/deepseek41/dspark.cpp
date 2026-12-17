@@ -52,6 +52,52 @@ std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int de
 }
 
 int DsparkDrafter::feature_floats() const { return kN * (int) p_->target_layers.size(); }
+
+void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
+    Impl& d = *p_;
+    core::OnDevice g(d.device);
+    const size_t wsb = kernels::q6k_vhead_scratch_bytes();
+    if (d.head_on_main) {
+        if (!d.main.vhead_proxy() || d.vhead_ws) return;
+        if (cudaMalloc(&d.vhead_ws, wsb) != cudaSuccess || cudaMemset(d.vhead_ws, 0, wsb) != cudaSuccess) {
+            if (d.vhead_ws) {
+                cudaFree(d.vhead_ws);
+                d.vhead_ws = nullptr;
+            }
+            cudaGetLastError();
+        }
+        return;
+    }
+    if (!allow_owned || d.owned_vproxy || !d.head.p || d.head.type != 14) return;
+    const int V = d.main.geo().n_vocab;
+    if (!kernels::q6k_vhead_supported(kN, V, 1)) return;
+    const size_t pb = kernels::q6k_vproxy_bytes(kN, (int64_t) V);
+    if (cudaMalloc(&d.owned_vproxy, pb) != cudaSuccess || cudaMalloc(&d.vhead_ws, wsb) != cudaSuccess ||
+        cudaMemset(d.vhead_ws, 0, wsb) != cudaSuccess) {
+        if (d.vhead_ws) {
+            cudaFree(d.vhead_ws);
+            d.vhead_ws = nullptr;
+        }
+        if (d.owned_vproxy) {
+            cudaFree(d.owned_vproxy);
+            d.owned_vproxy = nullptr;
+        }
+        cudaGetLastError();
+        return;
+    }
+    kernels::q6k_vproxy_pack(d.head.p, kN, V, d.owned_vproxy, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        cudaFree(d.vhead_ws);
+        cudaFree(d.owned_vproxy);
+        d.vhead_ws = nullptr;
+        d.owned_vproxy = nullptr;
+        cudaGetLastError();
+        return;
+    }
+    basalt::log::info("basalt deepseek41", "dspark q6k_vhead proxy: %.0f MiB on GPU %d",
+                      (double) pb / (1024.0 * 1024.0), d.device);
+}
+
 int DsparkDrafter::feature_slot(int il) const {
     for (size_t k = 0; k < p_->target_layers.size(); ++k)
         if (p_->target_layers[k] == il) return (int) k;

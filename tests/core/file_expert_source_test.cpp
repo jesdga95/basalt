@@ -140,6 +140,8 @@ void test_native_variable_layout() {
             "native bounds check accepted an invalid layer or expert");
     require(source.reads() == 4, "invalid native lookups changed the read count");
 
+    const int32_t advised[] = {0, 1, 2};
+    source.advise_cpu(0, advised, 3);
     check_file_size_rejection(source, dir.path, layers, experts, total);
     create_experts(dir.path, total, {{layer0_bytes, 'c'}});
     err.clear();
@@ -147,6 +149,7 @@ void test_native_variable_layout() {
     require(opened, "source failed to reopen after size errors: " + err);
     const uint8_t* reopened = source.blob(1, 0);
     require(reopened && source.reads() == 1 && reopened[0] == 'c', "reopened native source kept stale state");
+    source.advise_cpu(1, advised, 3);
     source.close();
 }
 
@@ -302,6 +305,10 @@ void test_resident_lend_region() {
         const int64_t shrunk = choose_resident_room(lent, cx, 1500, 0, sp, fit2);   // roof 1500: 870 left for slots
         require(fit2 && shrunk == 100 - 43, "a lend region past the roof must shrink to what the roof holds");
         require(budget_lend_room(500, cx + sp) == 0, "a complement past the roof keeps no lend region");
+        require(complement_lend_room(true, false, roof, cx + sp) == roof, "a single card under the roof must keep the lend region");
+        require(complement_lend_room(true, true, roof, cx + sp) == 0, "a peer start's derived roof kept a lend region");
+        require(complement_lend_room(false, true, roof, cx + sp) == roof, "an explicit budget must not change on a peer start");
+        require(complement_lend_room(true, false, 500, cx + sp) == 0, "a single card past the roof keeps no lend region");
     }
 }
 
