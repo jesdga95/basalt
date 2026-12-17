@@ -64,8 +64,9 @@ void DsparkDrafter::Impl::run_body() {
         after(st, br_st, ev_br[0]);
         // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
         const int32_t* live = l == kStages - 1 ? dlive : nullptr;
-        dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, kT, kUsed, 10.f, live, moe_hq, st);
-        dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, kT, kUsed, live, moe_d, st);
+        dspark_moe_group(ids, kT, kUsed, live, 0, moe_gws, st);
+        dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, moe_gws, kT * kUsed, 10.f, moe_hq, st);
+        dspark_moe_down_grouped(s.down_exps.p, kFF, kN, moe_hq, moe_gws, kT * kUsed, live != nullptr, moe_d, st);
         if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
             kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, kT, br_st);
         } else {
@@ -88,6 +89,10 @@ void DsparkDrafter::Impl::run_body() {
 // it), their tokens and confidences (and proposal distributions when drawing stochastically) to the host.
 void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
+    if (n > 0) {
+        after(st, br_st, ev_br[0]);
+        dspark_conf_h(conf_w, hcout, kT, n, kN, 1, kT, conf_hp, br_st);
+    }
     kernels::native_quantize_q8_1(normed, xq, kN, n, st);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
     if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, n)) {
@@ -95,21 +100,20 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     } else {
         kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
     }
+    if (n > 0) after(br_st, st, ev_br[1]);
     const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
     for (int i = 0; i < n; ++i) {
-        float* wi = w1p + (size_t) i * kMarkovR;
-        dspark_markov_gather(w1, tok0 + i, wi, st);
-        after(st, br_st, ev_br[0]);
-        dspark_conf(conf_w, hcout + (size_t) i * kN, wi, kN, dconf + i, br_st);
-        dspark_markov_bias(w2, wi, logits + (size_t) i * V, (int) V, col, st);
+        const float* chp = conf_hp + (size_t) i * kMarkovR;
         if (draw_stochastic) {
+            dspark_markov_bias_conf(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V, col,
+                                    dconf + i, st);
             dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
                               d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
         } else {
-            argmax_index(col, (int) V, dtok + i + 1, am_ws, st);
+            dspark_markov_step_greedy(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V,
+                                      dtok + i + 1, dconf + i, markov_ws, st);
         }
     }
-    if (n > 0) after(br_st, st, ev_br[1]);
     cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(h_conf, dconf, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
     if (draw_stochastic) {
@@ -169,9 +173,9 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     after(st, br_st, ev_br[0]);
     const int32_t* live_ptr = l == kStages - 1 ? dlive_b : nullptr;
     const int live_stride = l == kStages - 1 ? kT : 0;
-    dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, rows, kUsed, 10.f, live_ptr, moe_hq, st,
-                       live_stride);
-    dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, rows, kUsed, live_ptr, moe_d, st, live_stride);
+    dspark_moe_group(ids, rows, kUsed, live_ptr, live_stride, moe_gws, st);
+    dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, moe_gws, rows * kUsed, 10.f, moe_hq, st);
+    dspark_moe_down_grouped(s.down_exps.p, kFF, kN, moe_hq, moe_gws, rows * kUsed, live_ptr != nullptr, moe_d, st);
     if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
         kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, rows, br_st);
     } else {
@@ -235,6 +239,10 @@ void DsparkDrafter::Impl::run_mqa_batch(int S, int l, const DsparkBatchItem* ite
 void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
     const int total_n = S * n;
+    if (n > 0) {
+        after(st, br_st, ev_br[0]);
+        dspark_conf_h(conf_w, hcout, kT, n, kN, S, kT, conf_hp, br_st);
+    }
     const float* head_in = normed;
     if (n < kT) {
         dspark_compact_rows(normed, S, kT, n, kN, cur, st);
@@ -247,19 +255,17 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
     } else {
         kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
     }
+    if (n > 0) after(br_st, st, ev_br[1]);
     for (int i = 0; i < n; ++i) {
-        float* wi = w1p + (size_t) i * S * kMarkovR;
-        dspark_markov_gather_batch(w1, dtok_b, kT + 1, i, S, wi, st);
-        after(st, br_st, ev_br[0]);
-        dspark_conf_batch(conf_w, hcout, kT, i, wi, kN, S, kT, dconf, br_st);
-        dspark_markov_bias_batch(w2, wi, logits, (int) V, S, n, i, col, st);
         if (draw_stochastic) {
+            dspark_markov_bias_conf_batch(w1, w2, logits, conf_w + kN, conf_hp, dtok_b, kT + 1, i, (int) V, S, n, kT,
+                                          col, dconf, st);
             dspark_sample_batch(col, (int) V, d_draw_meta, i, S, dtok_b, kT + 1, n, d_q_ids, d_q_p, sample_ws, st);
         } else {
-            dspark_argmax_batch(col, (int) V, S, dtok_b, kT + 1, i + 1, am_ws_batch, st);
+            dspark_markov_step_greedy_batch(w1, w2, logits, conf_w + kN, conf_hp, dtok_b, kT + 1, i, (int) V, S, n, kT,
+                                            dconf, markov_ws, st);
         }
     }
-    if (n > 0) after(br_st, st, ev_br[1]);
     cudaMemcpyAsync(h_out_b, dtok_b, (size_t) S * (kT + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(h_conf_b, dconf, (size_t) S * kT * sizeof(float), cudaMemcpyDeviceToHost, st);
     if (draw_stochastic) {
