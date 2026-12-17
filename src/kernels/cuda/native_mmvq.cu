@@ -577,6 +577,21 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     launch_check();
 }
 
+void native_i8row_mmvq_tiles(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    validate_planes_shape(n_in, ncols, 32);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto* codes = static_cast<const int8_t*>(weights);
+    const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
+    const int row0 = 0;
+    const Q81Block* xs = static_cast<const Q81Block*>(x_q8_1);
+    launch_q8p_chain({codes, nullptr, rs}, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f, true);
+    launch_check();
+}
+
 void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                 void* stream) {
     if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_i8row_mmvq_segments takes 1 to 3 segments");
