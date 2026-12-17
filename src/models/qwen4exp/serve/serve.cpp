@@ -158,6 +158,11 @@ void Engine::warm_pipe_graphs() {
         else
             basalt::log::warn("basalt serve", "pipe batch: verifier %d of A0 A1 B0 B1 lacks its %d-row graphs: the pipeline "
                               "waits for a window to capture them", lack_v, lack_r);
+        if (pipe_reserve_held_) {
+            release_pipe_reserve();
+            basalt::log::info("basalt serve", "pipe batch: released %d MiB startup reserve (vram_reserve_mib=%d)",
+                              kPipeReserveMib, o.vram_reserve_mib);
+        }
     }
 }
 
