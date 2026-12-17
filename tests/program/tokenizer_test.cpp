@@ -30,6 +30,7 @@ constexpr PreTok kJoyai = basalt::models::deepseek41::pretok_joyai;
 constexpr PreTok kJoyai = nullptr;
 #endif
 constexpr PreTok kQwen35 = basalt::program::tokenizer::pretok_qwen35;
+constexpr PreTok kIsolated = basalt::program::tokenizer::pretok_isolated_numbers;
 constexpr PreTok kGlm4 = basalt::program::tokenizer::pretok_glm4;
 }  // namespace
 
@@ -548,6 +549,7 @@ int parity(const std::string& dir, const std::string& golden) {
                        : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
                        : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
                        : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
+                       : cfg.find("\"pre\": \"minicpm5\"") != std::string::npos   ? kIsolated
                        : kQwen35;
     if (pre == nullptr) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
@@ -810,6 +812,13 @@ int main(int argc, char** argv) {
     synthetic();
     sentencepiece();
     glm4_pieces();
+    std::vector<size_t> ends;
+    const std::string digits = "a  123４５６7";
+    kIsolated(digits.data(), digits.size(), ends);
+    CHECK(ends == std::vector<size_t>({1, 3, 6, 15, 16}));
+    const std::string contraction = "I'm'ſtring\r\nе́";
+    kIsolated(contraction.data(), contraction.size(), ends);
+    CHECK(ends == std::vector<size_t>({1, 3, 6, 11, 13, 15, 17}));
     json_scan_edges();
     memo_and_map_edges();
     if (failures) return 1;

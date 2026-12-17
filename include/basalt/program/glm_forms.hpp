@@ -8,4 +8,6 @@
 namespace basalt::program::tokenizer {
 /// The glm4 pre-tokenizer: `ends` gets where each piece of the text ends.
 void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends);
+/// Isolate numbers in groups of up to three before splitting words with Unicode contractions.
+void pretok_isolated_numbers(const char* text, size_t size, std::vector<size_t>& ends);
 }  // namespace basalt::program::tokenizer
