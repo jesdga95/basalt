@@ -227,6 +227,8 @@ def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
     pool = gpu_text(a.gpu_mode) == "pool"
     if pool and a.mock_engine:
         fail("gpu-mode pool needs the engine, not --mock-engine")
+    if getattr(a, "pool_weights_cards", None) is not None and not pool:
+        fail("pool-weights is a pool-mode option: give gpu-mode pool")
     if not a.mock_engine and not (a.model and a.engine_bin):
         fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
@@ -318,6 +320,16 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                     raise ModelError(f"{a.model}: max-running names {len(cards)} counts for "
                                      f"{len(cfg['pool_plans'])} pool cards: give one per card, in the order of gpu")
                 cfg["max_running_cards"] = list(cards)
+            # routing weights ("pool-weights": "6,6,2"): same shape rules; they only steer the router's fill order
+            weights = getattr(a, "pool_weights_cards", None)
+            if isinstance(weights, list) and weights:
+                if "pool_plans" not in cfg:
+                    raise ModelError(f"{a.model}: pool-weights {','.join(map(str, weights))}: weights per card need "
+                                     "gpu-mode pool")
+                if len(weights) != len(cfg["pool_plans"]):
+                    raise ModelError(f"{a.model}: pool-weights names {len(weights)} counts for "
+                                     f"{len(cfg['pool_plans'])} pool cards: give one per card, in the order of gpu")
+                cfg["pool_weights"] = list(weights)
             card = vision_card(mode)
             if card is not None:                       # a numbered sidecar card: the engine's sm_120 rule is the
                 if gpu_card_name(card) is None:        # engine's; the sidecar is its own build and says whether
@@ -817,6 +829,10 @@ def main() -> int:
             try:
                 configs = replica_configs(cfgs[i])
                 replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
+                for wi, replica in enumerate(replicas):   # routing weights ride on the service (router._grant)
+                    w = ((cfgs[i] or {}).get("pool_weights") or [])
+                    if wi < len(w):
+                        replica.pool_weight = w[wi]
                 s = replicas[0]
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
