@@ -194,6 +194,13 @@ target_include_directories(idle_expiry_test PRIVATE src/program/serve)
 target_link_libraries(idle_expiry_test PRIVATE warnings)
 basalt_cpu_test(NAME idle_expiry_test COMMAND idle_expiry_test)
 set_tests_properties(idle_expiry_test PROPERTIES TIMEOUT 60)
+# the stay-awake guard's sync decisions: release on SLEEP, re-acquire on WAKE, the no-op and refused paths
+# (stay_awake_sync.hpp over recording steps, CPU only)
+add_executable(stay_awake_sync_test tests/program/stay_awake_sync_test.cpp)
+target_include_directories(stay_awake_sync_test PRIVATE src/program/serve)
+target_link_libraries(stay_awake_sync_test PRIVATE warnings)
+basalt_cpu_test(NAME stay_awake_sync_test COMMAND stay_awake_sync_test)
+set_tests_properties(stay_awake_sync_test PROPERTIES TIMEOUT 60)
 
 # the gpu setting: parsing, the card choice and the roles, over fake card tables (CPU only)
 add_executable(gpu_select_test tests/program/gpu_select_test.cpp)
