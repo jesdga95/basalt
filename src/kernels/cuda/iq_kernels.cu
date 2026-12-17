@@ -451,7 +451,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const bool chain = sm90 && g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents (sm_90+)
     // Small group envelopes favor the cache-resident legacy MXFP4 path. Bound the decision by the host plan's
     // capacities, including entry capacity so a padded group grid with only a few entries still falls back.
-    const bool mxfp4_cpasync = cap_groups >= 4 && cap_entries >= 8;
+    const bool mxfp4_cpasync = cap_groups >= 2 && cap_entries >= 8;
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
