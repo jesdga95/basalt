@@ -42,6 +42,7 @@ OWN = frozenset({
     "src/kernels/cpu/ggml/ggml_mxfp8_neon.inc",
     "src/kernels/cpu/ggml/ggml_nvfp4_neon.inc",
     "src/prefill/mmq/mmq_host.cu",
+    "src/prefill/mmq/mx_staged.cuh",
 })
 
 

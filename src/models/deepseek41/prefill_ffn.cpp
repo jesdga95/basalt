@@ -395,6 +395,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         mmq::Product p;
         p.w = zero_copy ? nullptr : B.blobs;
         p.w_ptrs = zero_copy ? B.w_gu : nullptr;
+        p.w_ptrs_aligned8 = blobs_aligned8(el, L);
         p.type = el.gu_type;
         p.w_rows = 2 * (int64_t) g_.n_ff_exp;
         p.w_cols = g_.n_embd;
@@ -413,6 +414,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         mmq::Product d;
         d.w = zero_copy ? nullptr : (B.blobs + L.down_off);
         d.w_ptrs = zero_copy ? B.w_dn : nullptr;
+        d.w_ptrs_aligned8 = blobs_aligned8(el, L);
         d.type = el.d_type;
         d.w_rows = g_.n_embd;
         d.w_cols = g_.n_ff_exp;

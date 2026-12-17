@@ -194,6 +194,7 @@ struct PeerShare::Impl {
         mmq::Product p;
         p.w = zc ? nullptr : (l.stage + L.gu_stride * (size_t) l.q0);
         p.w_ptrs = zc ? (w_ptrs[sb] + l.q0) : nullptr;
+        p.w_ptrs_aligned8 = L.w_ptrs_aligned8;
         p.type = L.gu_type;
         p.w_rows = 2 * d.n_ff;
         p.w_cols = d.n_embd;

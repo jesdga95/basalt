@@ -372,11 +372,13 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
     return ggml_cuda_mmq_get_util_funcs<type, J, fallback>().write_back;
 }
 
+#include "mx_staged.cuh"
+
 // `fixup`: the tile's sums go whole to this block's slot of the fixup buffer, not to dst.
 // y and dst come as a base and the tile's offset: these kernels use every register a thread can have, and a 64-bit
 // sum formed before the K loop is one more value held through it.  The offset into y is an int with the K step's
 // added (y holds fewer than 2^31 ints, 8 GiB of activations a launch).
-template <ggml_type type, int J, bool fallback>
+template <ggml_type type, int J, bool fallback, bool staged>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y, const int offset_y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, const int offset_dst, float * __restrict__ tmp_fixup,
@@ -404,7 +406,19 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
-    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+    if constexpr (staged) {
+        static_assert(type == GGML_TYPE_MXFP4 && !fallback);
+        const char* weights = x + size_t(offset_x) * sizeof(block_mxfp4);
+        // Only the live prefix of the last group participates. The two dot widths share the same
+        // warp layout. Keeping the original tile indices also preserves the exact split-K fixups.
+        if (J > 64 && tile_y_max_j < 64) {
+            mmq_mx::product<64>(weights, stride_row_x * sizeof(block_mxfp4), y + offset_y, ncols_y,
+                                kb0_start, kb0_stop, tile_x, tile_y, sum);
+        } else {
+            mmq_mx::product<J>(weights, stride_row_x * sizeof(block_mxfp4), y + offset_y, ncols_y,
+                               kb0_start, kb0_stop, tile_x, tile_y, sum);
+        }
+    } else for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
         {
             const int * by0 = y + (offset_y + ncols_y * (kb0 * qk / ne_block) * sz);
@@ -456,7 +470,7 @@ static __device__ __forceinline__ const char * mmq_load_x_ptr(const char * __res
     return xp;
 }
 
-template <ggml_type type, int J, bool fallback, bool has_x_ptrs = false>
+template <ggml_type type, int J, bool fallback, bool has_x_ptrs = false, bool staged = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback), ggml_cuda_mmq_get_occupancy(type, J, fallback))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -551,7 +565,7 @@ static __global__ void mul_mat_q(
             offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
         }
 
-        mul_mat_q_process_tile<type, J, fallback>
+        mul_mat_q_process_tile<type, J, fallback, staged>
             (xp, offset_x, y, offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, false);
@@ -564,6 +578,26 @@ static __global__ void mul_mat_q(
     // kbc == k block continuous, current index in continuous ijk space.
     int kbc      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
     int kbc_stop = int64_t(blockIdx.x + 1)*(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
+
+    // A compact 2D launch is only used for whole K intervals. Each lane counts the nonempty
+    // column tiles of one expert. Reconstruct the original linear tile so the row map is unchanged.
+    if constexpr (staged) {
+        if (gridDim.y > 1) {
+            const int lane = threadIdx.x;
+            int prefix = lane < nchannels_y.z ? (expert_bounds[lane + 1] - expert_bounds[lane] + J - 1) / J : 0;
+#pragma unroll
+            for (int d = 1; d < 32; d *= 2) {
+                const int other = __shfl_up_sync(0xffffffffu, prefix, d);
+                if (lane >= d) prefix += other;
+            }
+            const int expert = __popc(__ballot_sync(0xffffffffu, prefix <= int(blockIdx.y)));
+            if (expert >= nchannels_y.z) return;
+            const int prev = __shfl_sync(0xffffffffu, prefix, (expert + 31) & 31);
+            const int j = int(blockIdx.y) - (expert == 0 ? 0 : prev);
+            kbc = ((blockIdx.x * nchannels_y.z + expert) * ntx.z + j) * blocks_per_ne00.z;
+            kbc_stop = kbc + blocks_per_ne00.z;
+        }
+    }
 
     kbc      -= fastmodulo(kbc,      blocks_per_ne00) % blocks_per_iter;
     kbc_stop -= fastmodulo(kbc_stop, blocks_per_ne00) % blocks_per_iter;
@@ -651,7 +685,7 @@ static __global__ void mul_mat_q(
             offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
         }
 
-        mul_mat_q_process_tile<type, J, fallback>
+        mul_mat_q_process_tile<type, J, fallback, staged>
             (xp, offset_x, y, offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, fixup);
@@ -820,6 +854,7 @@ struct mmq_args {
     int64_t ncols_max;
     int64_t ncols_opt; // value to optimize the tile size against, launch grid still uses ncols_max
     const char * const * x_ptrs = nullptr; // optional per-expert device pointer array
+    bool x_aligned8 = false;   // every expert's weights start 8-byte aligned (the staged MXFP4 launch)
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config) {
@@ -898,12 +933,37 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
     const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
 
-    mul_mat_q<type, J, fallback, has_x_ptrs><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-        (x_arg, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr,
-         blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
-         channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
-         sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntx_fd);
+    bool launched = false;
+    if constexpr (type == GGML_TYPE_MXFP4 && !fallback && J >= 96) {
+        const int bytes = nbytes_shared + mmq_mx::extra_bytes<J>;
+        dim3 grid = block_nums_stream_k;
+        // Use the staged kernel only for skewed groups where at least half the original grid is idle.
+        // Sum ceil(count/J) <= floor((sum count + n*(J-1))/J). Do not repartition split-K.
+        if (args.x_aligned8 && grid.x == ntiles_dst && args.ids_dst && args.nsamples_y == 1 &&
+            args.nchannels_y >= 2 && args.nchannels_y <= 32) {
+            const int upper = (args.ncols_y + args.nchannels_y * (J - 1)) / J;
+            if (upper > 1 && upper <= 65535 && 2 * upper < ntx * ntzw) grid = dim3(nty, upper);
+        }
+        if (grid.y > 1 && args.ncols_x % 256 == 0 &&
+            (uintptr_t(args.y) & 15) == 0 && ggml_cuda_info().devices[id].smpbo >= size_t(bytes)) {
+            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, false, has_x_ptrs, true>), bytes);
+            mul_mat_q<type, J, false, has_x_ptrs, true><<<grid, block_dims, bytes, stream>>>
+                (x_arg, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr,
+                 blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+                 channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+                 sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+                 ntx_fd);
+            launched = true;
+        }
+    }
+    if (!launched) {
+        mul_mat_q<type, J, fallback, has_x_ptrs><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+            (x_arg, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr,
+             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+             channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+             sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+             ntx_fd);
+    }
 
     if (!fixup_needed) {
         return;

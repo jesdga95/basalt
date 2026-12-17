@@ -76,6 +76,12 @@ inline basalt::prefill::mmq::ClampedTails clamped_tails_of(const ExpertLayer& el
     return t;
 }
 
+// Whether every expert's gate/up and down matrices of layer `el` start 8-byte aligned wherever its blobs lie (slots,
+// staging and pinned pieces are whole blobs apart): mmq::Product::w_ptrs_aligned8.
+inline bool blobs_aligned8(const ExpertLayer& el, const kernels::NativeExpertLayout& L) {
+    return el.blob_bytes % 8 == 0 && staged_stride(el) % 8 == 0 && L.down_off % 8 == 0;
+}
+
 inline ExpertTails tails_of(const ExpertLayer& el, const uint8_t* blobs, const int32_t* bounds, int n) {
     ExpertTails t;
     if (el.gu_type != kNvfp4) return t;

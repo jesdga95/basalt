@@ -174,6 +174,7 @@ bool PrefillFfnImpl::pipe_products(int il, const float* x, void* stream, std::st
                 mmq::Product p;
                 p.w = zero_copy ? nullptr : blobs;
                 p.w_ptrs = w_gu;
+                p.w_ptrs_aligned8 = blobs_aligned8(el, L);
                 p.type = el.gu_type;
                 p.w_rows = 2 * (int64_t) g_.n_ff_exp;
                 p.w_cols = g_.n_embd;
@@ -193,6 +194,7 @@ bool PrefillFfnImpl::pipe_products(int il, const float* x, void* stream, std::st
                 mmq::Product d;
                 d.w = zero_copy ? nullptr : (blobs + L.down_off);
                 d.w_ptrs = w_dn;
+                d.w_ptrs_aligned8 = blobs_aligned8(el, L);
                 d.type = el.d_type;
                 d.w_rows = g_.n_embd;
                 d.w_cols = g_.n_ff_exp;

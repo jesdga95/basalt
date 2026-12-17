@@ -13,6 +13,8 @@
 // bitwise equal when run in a half-width chunk with the tokens at different positions.  An all-zero token stays
 // exactly 0.  Every error line reports the max absolute error and the max absolute reference next to the rms and
 // the worst-row relative error.
+// --staged instead checks the staged launch of skewed MXFP4 groups (native gate/up and down shapes) against the plain
+// launch bitwise and a sampled double dot.
 // Then a microbench line: one layer at a 512-token chunk (128 experts, top 6) - gathers plus products - in us and
 // TFLOP/s.  --no-bench.  Exit 77 without a CUDA device.
 #include "basalt/prefill/moe_mmq.hpp"
@@ -416,6 +418,101 @@ void bench(cudaStream_t s, const Gate& gate) {
                 flop / us * 1e-6);
 }
 
+// The Native gate/up and down shapes. Compare every output bit, including a scattered destination
+// and split-K groups, then spot-check against dequantization and double accumulation.
+void staged(cudaStream_t s, int ne, int max_rows, int n, int k, bool pointers, bool timing) {
+    constexpr auto type = GGML_TYPE_MXFP4;
+    const size_t matrix = mmq::matrix_bytes(type, n, k);
+    std::vector<int32_t> bounds(1, 0);
+    for (int e = 0; e < ne; ++e)
+        bounds.push_back(bounds.back() + (e == 1 && ne >= 16 ? 0 : (max_rows > 1000 && e > 0 ? (pointers ? 95 : 48) : max_rows) - e % 11));
+    const int m = bounds.back();
+    std::vector<int32_t> ids(m);
+    for (int i = 0; i < m; ++i) ids[i] = m - i - 1;
+    Dev weights(matrix * ne), ptrs(ne * sizeof(void*)), bd(bounds.size() * 4), row(m * 4);
+    Dev act(size_t(m) * k * 4), aq(mmq::q8_bytes(m, k)), result(size_t(m) * n * 4);
+    std::mt19937 g(19 + n);
+    std::vector<uint8_t> w(matrix);
+    for (auto& v : w) v = uint8_t(g());
+    for (size_t i = 0; i < matrix; i += 17) w[i] = 118 + g() % 6;
+    std::vector<const void*> base(ne);
+    for (int e = 0; e < ne; ++e) {
+        uint8_t* dest = weights.as<uint8_t>() + e * matrix;
+        w[1] = uint8_t(e);
+        ck(cudaMemcpy(dest, w.data(), matrix, cudaMemcpyHostToDevice), "mx weights");
+        base[e] = dest;
+    }
+    std::vector<float> x(size_t(m) * k);
+    for (auto& v : x) v = float(int(g() % 2049) - 1024) / 1024.f;
+    ck(cudaMemcpy(act.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "mx activation");
+    ck(cudaMemcpy(ptrs.p, base.data(), ne * sizeof(void*), cudaMemcpyHostToDevice), "mx ptrs");
+    ck(cudaMemcpy(bd.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "mx bounds");
+    ck(cudaMemcpy(row.p, ids.data(), m * 4, cudaMemcpyHostToDevice), "mx ids");
+    mmq::quantize(act.as<float>(), nullptr, aq.p, type, k, k, m, s);
+    mmq::Context ctx;
+    mmq::Product p;
+    p.w = weights.p; p.w_ptrs = pointers ? ptrs.as<const void*>() : nullptr;
+    p.type = type; p.w_rows = n; p.w_cols = k; p.expert_bytes = matrix;
+    p.n = ne; p.xq = aq.p; p.bounds = bd.as<int32_t>(); p.ids = row.as<int32_t>();
+    p.total_rows = m; p.max_rows = max_rows; p.dst = result.as<float>(); p.ld_dst = n;
+    const auto compute = [&](bool stage) {
+        // the reference reads the same matrices through pointers it does not call aligned: the plain launch
+        p.w_ptrs = stage && !pointers ? nullptr : ptrs.as<const void*>();
+        p.w_ptrs_aligned8 = stage;
+        ck(cudaMemsetAsync(result.p, 0xff, size_t(m) * n * 4, s), "clear");
+        ctx.run(p, s);
+        ck(cudaStreamSynchronize(s), "mx product");
+        return download(result, size_t(m) * n);
+    };
+    const auto a = compute(false), b = compute(true);
+    if (std::memcmp(a.data(), b.data(), a.size() * 4) ||
+        !std::all_of(b.begin(), b.end(), [](float v) { return std::isfinite(v); }))
+        throw std::runtime_error("staged MXFP4 differs from MMQ");
+    std::vector<float> xr(k), wr(k);
+    double worst = 0, scale = 0;
+    for (int i : {0, m / 2, m - 1}) {
+        // Compare the dot itself. Read the actual D4 codes: host and device reciprocals
+        // can select adjacent Q8 codes at half-integer ties.
+        for (int l = 0; l < k; l += 128) {
+            struct D4 { float scale[4]; int8_t q[128]; } block;
+            static_assert(sizeof(D4) == 144);
+            const size_t at = (size_t(l / 128) * m + i) * sizeof(D4);
+            ck(cudaMemcpy(&block, aq.as<uint8_t>() + at, sizeof(D4), cudaMemcpyDeviceToHost), "read Q8");
+            for (int u = 0; u < 128; ++u) xr[l + u] = block.scale[u / 32] * block.q[u];
+        }
+        for (int j : {1, n / 2, n - 1}) {
+            ggml_get_type_traits(type)->to_float(w.data() + j * (matrix / n), wr.data(), k);
+            double ref = 0;
+            for (int l = 0; l < k; ++l) ref += double(xr[l]) * wr[l];
+            worst = std::max(worst, std::abs(ref - b[size_t(ids[i]) * n + j]));
+            scale = std::max(scale, std::abs(ref));
+        }
+    }
+    std::printf("staged MXFP4 n=%d k=%d ne=%d max=%d rows=%d ptr=%d BITWISE CPU max_abs %.3g normalized %.3g\n",
+                n, k, ne, max_rows, m, int(pointers), worst, worst / scale);
+    if (worst > scale * 2e-4) throw std::runtime_error("staged MXFP4 CPU mismatch");
+    if (!timing) return;
+    cudaEvent_t start, stop;
+    ck(cudaEventCreate(&start), "start");
+    ck(cudaEventCreate(&stop), "stop");
+    for (bool stage : {false, true, true, false}) {
+        p.w_ptrs = stage && !pointers ? nullptr : ptrs.as<const void*>();
+        p.w_ptrs_aligned8 = stage;
+        for (int i = 0; i < 3; ++i) ctx.run(p, s);
+        constexpr int count = 18;
+        ck(cudaEventRecord(start, s), "start");
+        for (int i = 0; i < count; ++i) ctx.run(p, s);
+        ck(cudaEventRecord(stop, s), "stop");
+        ck(cudaEventSynchronize(stop), "sync");
+        float ms = 0;
+        ck(cudaEventElapsedTime(&ms, start, stop), "events");
+        const double us = 1000. * ms / count;
+        std::printf("  mode=%d %.3f us %.2f TFLOP/s\n", int(stage), us, 2. * m * n * k / (us * 1e6));
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -433,6 +530,20 @@ int main(int argc, char** argv) {
         }
         cudaStream_t s;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+        if (argc > 1 && std::strcmp(argv[1], "--staged") == 0) {
+            for (int n : {2 * FF, N}) {
+                const int k = n == N ? FF : N;
+                staged(s, 32, 241, n, k, true, do_bench);
+                staged(s, 32, 395, n, k, true, do_bench);
+                staged(s, 32, 2051, n, k, true, do_bench);
+                staged(s, 16, 1017, n, k, false, do_bench);
+                staged(s, 6, 256, n, k, true, do_bench);
+                staged(s, 6, 109, n, k, true, do_bench);
+                staged(s, 6, 63, n, k, false, do_bench);
+            }
+            cudaStreamDestroy(s);
+            return 0;
+        }
         int rc = 0;
         // the three IQ2 gate/up formats the UD file's MXFP4 layers pair with MXFP4 down
         for (const ggml_type gt : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {

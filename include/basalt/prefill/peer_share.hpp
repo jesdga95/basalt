@@ -70,6 +70,7 @@ public:
         /// Peer-resident blobs can be read in place via Product::w_ptrs without a device-to-device copy when `stage` is
         /// empty and `act` does not read weight tails out of `Launch::stage`.
         bool zero_copy = false;
+        bool w_ptrs_aligned8 = false;   ///< the in-place blobs' matrices start 8-byte aligned (mmq::Product)
         /// Second card: a group's blobs into its staged buffer; empty: copies of blob_bytes each.
         std::function<void(const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* stage, void* stream)> stage;
         /// The step between the MMQ products: gu [rows][2 n_ff] -> h [rows][n_ff].

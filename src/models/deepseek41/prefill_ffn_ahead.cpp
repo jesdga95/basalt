@@ -39,6 +39,7 @@ prefill::PeerShare::Layer PrefillFfnImpl::share_layer(int il) const {
     sl.gu_stride = sl.stride;
     sl.down_off = L.down_off;
     sl.d_stride = sl.stride;
+    sl.w_ptrs_aligned8 = blobs_aligned8(el, L);
     sl.zero_copy = (el.gu_type != GGML_TYPE_NVFP4 && el.d_type != GGML_TYPE_NVFP4 &&
                     basalt::prefill::mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                     basalt::prefill::mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0);
@@ -793,6 +794,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
             mmq::Product p;
             p.w = zero_copy ? nullptr : blobs;
             p.w_ptrs = w_gu;
+            p.w_ptrs_aligned8 = blobs_aligned8(el, L);
             p.type = el.gu_type;
             p.w_rows = 2 * (int64_t) g_.n_ff_exp;
             p.w_cols = g_.n_embd;
@@ -811,6 +813,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
             mmq::Product d;
             d.w = zero_copy ? nullptr : (blobs + L.down_off);
             d.w_ptrs = w_dn;
+            d.w_ptrs_aligned8 = blobs_aligned8(el, L);
             d.type = el.d_type;
             d.w_rows = g_.n_embd;
             d.w_cols = g_.n_ff_exp;
@@ -843,6 +846,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
             mmq::Product p;
             p.w = blobs;
             p.w_ptrs = w_gu;
+            p.w_ptrs_aligned8 = blobs_aligned8(el, L);
             p.type = el.gu_type;
             p.w_rows = 2 * (int64_t) g_.n_ff_exp;
             p.w_cols = g_.n_embd;
@@ -861,6 +865,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
             mmq::Product d;
             d.w = ptr_mode ? nullptr : blobs + L.down_off;
             d.w_ptrs = w_dn;
+            d.w_ptrs_aligned8 = blobs_aligned8(el, L);
             d.type = el.d_type;
             d.w_rows = g_.n_embd;
             d.w_cols = g_.n_ff_exp;
