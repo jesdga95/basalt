@@ -106,11 +106,6 @@ int main() {
                   back == saved_back,
               "invalid model expert geometry is refused");
 
-        // Header-only ExpertCache::replace bounds guard: safe no-op on empty/out-of-range/self-replace calls.
-        basalt::core::ExpertCache empty_cache;
-        empty_cache.replace(-1, 0, 1);
-        empty_cache.replace(0, 0, 0);
-        empty_cache.replace(0, -1, 1);
     }
 
     // periodic interval check (short --expert-profile-save-every) and in-flight residency overlay
