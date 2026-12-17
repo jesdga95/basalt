@@ -519,8 +519,9 @@ class BoundedPathTest(unittest.TestCase):
                 return real_convert(n, ty, raw, *args)
 
             # Force several conversion chunks for both float and quantized source tensors.
+            # Use the tracker directly: Mock records raw memmap views and can keep shards open until GC.
             with mock.patch.object(verify_pack, "CONVERT_VALUES", 8), \
-                    mock.patch.object(verify_pack.S, "convert_tensor", side_effect=tracked):
+                    mock.patch.object(verify_pack.S, "convert_tensor", new=tracked):
                 ok, out = self.both(pack, str(gguf))
             self.assertTrue(ok, out)
             self.assertGreater(len(calls), 2)
