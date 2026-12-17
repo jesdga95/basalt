@@ -101,6 +101,11 @@ public:
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
         }
+        if ((o.diag_router_context != 0 && o.diag_router_context != 16 && o.diag_router_context != 32) ||
+            (o.diag_router_context && o.diag_router_trace.empty())) {
+            basalt::log::error("basalt deepseek41", "--diag-router-context needs --diag-router-trace and 16 or 32 dimensions");
+            return 2;
+        }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
             return 2;

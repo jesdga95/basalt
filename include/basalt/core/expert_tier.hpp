@@ -33,6 +33,7 @@
 #include <atomic>
 #include <cstdint>
 #include <chrono>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
@@ -69,6 +70,9 @@ struct ExpertTierSpec {
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
+    int diag_tier_homes = -1;
+    std::string diag_tier_trace;
+    int diag_tier_trace_stride = 1, diag_tier_trace_events = 65536;
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
@@ -494,7 +498,21 @@ private:
                            float* rows, bool reading);
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
     /// and starts reading them there; `reading[i]` marks those of `ids`.
-    bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
+    bool read_misses(int layer, const int32_t* ids, int k, bool* reading, int32_t* victims, std::string& err);
+    enum TraceKind : uint32_t { TraceBegin = 1, TraceLookup, TraceReadStart, TraceReadDone, TraceBoundary, TraceReset };
+    struct TraceEvent {
+        uint64_t sequence = 0, token = 0, time_ns = 0;
+        uint32_t kind = 0;
+        int32_t layer = -1, expert = -1, victim = -1;
+        uint32_t before = 0, after = 0, flags = 0, count = 0;
+        uint64_t bytes = 0, wait_ns = 0;
+    };
+    bool trace_open(std::string& err);
+    uint64_t trace_time_ns() const;
+    void trace_add(uint32_t kind, int layer = -1, int expert = -1, int victim = -1, uint32_t before = 0,
+                   uint32_t after = 0, uint32_t flags = 0, uint32_t count = 0, uint64_t bytes = 0, uint64_t wait_ns = 0);
+    void trace_flush();
+    void trace_close();
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
@@ -629,6 +647,15 @@ private:
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
+    std::FILE* trace_ = nullptr;
+    std::chrono::steady_clock::time_point trace_t0_{};
+    std::vector<TraceEvent> trace_events_;
+    uint64_t trace_sequence_ = 0, trace_written_ = 0, trace_window_ = 0;
+    uint64_t trace_read_bytes_ = 0;
+    uint32_t trace_read_count_ = 0;
+    bool trace_sample_ = true;
+    int trace_read_layer_ = -1;
+    bool trace_read_pending_ = false, trace_full_noted_ = false;
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took

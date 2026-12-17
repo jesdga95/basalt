@@ -142,6 +142,9 @@ public:
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
+    virtual void stage_router_scores(int layer, int n_tokens, const float* logits, const float* bias, void* stream) {
+        (void) layer; (void) n_tokens; (void) logits; (void) bias; (void) stream;
+    }
     /// The shared expert over the rows of a window.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.

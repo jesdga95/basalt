@@ -1,0 +1,45 @@
+#include "models/deepseek41/ops_kernels_internal.hpp"
+
+namespace basalt::models::deepseek41 {
+
+bool KernelOps::router_trace_inputs(std::string& err) {
+    if (m_.router_trace_path().empty()) return true;
+    const int nl = g_.n_layers;
+    std::string path = m_.router_trace_path();
+    if (m_.cards() > 1) path += ".card" + std::to_string(card_);
+    if (!trace_.open(path, nl, g_.n_expert, m_.tier_lo(card_), (uint64_t) m_.router_trace_limit(), err,
+                     m_.router_context_dimensions())) return false;
+    router_logits_host_.assign(nl, nullptr);
+    router_bias_host_.assign(nl, nullptr);
+    router_logits_dev_.assign(nl, nullptr);
+    router_bias_dev_.assign(nl, nullptr);
+    constexpr unsigned flags = cudaHostAllocPortable | cudaHostAllocMapped;
+    for (int il = 0; il < nl; ++il) {
+        if (m_.card_of(il) != card_) continue;
+        if (!sc_->host((void**) &router_logits_host_[il], (size_t) g_.n_expert * sizeof(float), flags) ||
+            !sc_->host((void**) &router_bias_host_[il], (size_t) g_.n_expert * sizeof(float), flags) ||
+            cudaHostGetDevicePointer((void**) &router_logits_dev_[il], router_logits_host_[il], 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &router_bias_dev_[il], router_bias_host_[il], 0) != cudaSuccess) {
+            err = "deepseek41: cannot allocate router-score trace slots";
+            return false;
+        }
+    }
+    if (!context_projection_.open(g_.n_embd, m_.router_context_dimensions(), err)) return false;
+    context_values_.resize((size_t) m_.router_context_dimensions());
+    return true;
+}
+
+void KernelOps::stage_router_scores(int layer, int n_tokens, const float* logits, const float* bias, void* stream) {
+    if (!trace_.enabled() || n_tokens != 1) return;
+    copy_words(logits, router_logits_dev_[layer], g_.n_expert, stream);
+    copy_words(bias, router_bias_dev_[layer], g_.n_expert, stream);
+}
+
+bool KernelOps::write_router_trace(int layer, std::string& err) {
+    if (!trace_.enabled() || router_rows_ != 1) return true;
+    if (context_projection_.dimensions()) context_projection_.project(h_x_, context_values_.data());
+    return trace_.write(layer, router_position_, router_rows_, router_logits_host_[layer], router_bias_host_[layer], err,
+                        context_values_.data());
+}
+
+}  // namespace basalt::models::deepseek41

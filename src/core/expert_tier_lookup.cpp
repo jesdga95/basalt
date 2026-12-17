@@ -107,6 +107,8 @@ void ExpertTier::settle() {
         if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess)
             basalt::log::error(s_.area.c_str(), "tier settle %s sync: %s", name, cudaGetErrorString(ce));
     }
+    trace_add(TraceBoundary);
+    trace_flush();
 }
 
 void ExpertTier::begin_token(int n_tokens) {
@@ -118,15 +120,37 @@ void ExpertTier::begin_token(int n_tokens) {
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
+    if (trace_) {
+        ++trace_window_;
+        const uint32_t stride = (uint32_t) std::max(s_.diag_tier_trace_stride, 1);
+        trace_sample_ = trace_window_ <= 64 || trace_window_ % stride == 0;
+    }
+    if (trace_sample_) trace_add(TraceBegin, -1, -1, -1, 0, 0, 0, (uint32_t) std::max(n_tokens, 1));
 }
 
-void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
+void ExpertTier::forget_use() {
+    std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
+    trace_add(TraceReset);
+}
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     land(layer);
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    uint32_t before[kMaxK];
+    int32_t victims[kMaxK];
+    if (trace_ && trace_sample_) {
+        for (int i = 0; i < k; ++i) {
+            const int e = ids[i];
+            victims[i] = -1;
+            before[i] = (uint32_t) ExpertHome::File;
+            if (e < 0 || e >= n_expert_) continue;
+            if (res_[(size_t) layer * n_expert_ + e] >= 0) before[i] = (uint32_t) ExpertHome::Vram;
+            else if (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e)) before[i] = (uint32_t) ExpertHome::Peer;
+            else if (pinned(layer, e)) before[i] = (uint32_t) ExpertHome::Ram;
+        }
+    }
+    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, trace_ && trace_sample_ ? victims : nullptr, err)) return false;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -163,6 +187,16 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             ++(core::policy::file_lookup(pinned(layer, e), lk.reading[i]) ? file_hits_ : ram_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
+        }
+    }
+    if (trace_ && trace_sample_) {
+        for (int i = 0; i < k; ++i) {
+            const int e = lk.experts[i];
+            const uint32_t after = lk.dev[i] ? (uint32_t) ExpertHome::Vram
+                : lk.peer[i] ? (uint32_t) ExpertHome::Peer
+                : e >= 0 && e < n_expert_ && pinned(layer, e) ? (uint32_t) ExpertHome::Ram : (uint32_t) ExpertHome::File;
+            trace_add(TraceLookup, layer, e, victims[i], before[i], after, lk.reading[i] ? 1u : 0u, (uint32_t) k,
+                      e >= 0 && e < n_expert_ ? blob_bytes_at(layer, e) : 0);
         }
     }
     return true;

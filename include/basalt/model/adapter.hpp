@@ -96,6 +96,13 @@ struct LoadRequest {
     std::string diag_dump;            ///< diagnostic: directory for per-layer tensor dumps (empty = off)
     int diag_tier_ram = -1;           ///< diagnostic: fixed RAM-tier experts per layer (-1 = sized from free memory)
     int diag_tier_vram = -1;          ///< diagnostic: fixed VRAM-tier experts per layer (-1 = sized from free memory)
+    int diag_tier_homes = -1;         ///< diagnostic: exact permanent main-card homes per layer
+    std::string diag_tier_trace;      ///< diagnostic: bounded routing and file-read trace
+    int diag_tier_trace_stride = 1;
+    int diag_tier_trace_events = 65536;
+    std::string diag_router_trace;    ///< diagnostic: bounded raw router logits and selection bias
+    int diag_router_trace_limit = 65536;
+    int diag_router_context = 0;      ///< diagnostic: normalized router-input projection dimensions
     GpuCards gpus;                    ///< the cards, main first, their mode and shares (multi_gpu.hpp)
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)

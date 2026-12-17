@@ -80,6 +80,7 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     const size_t max_rows = (size_t) ctx_ + 1;
     if (!shared_scratch() || !shared_iws(indexer_workspace_bytes((int) max_rows))) return oom(err);
     if (cudaHostAlloc((void**) &h_pos_, (size_t) nl * kPosStride * 4, cudaHostAllocPortable) != cudaSuccess) return oom(err);
+    if (!router_trace_inputs(err)) return false;
     return true;
 }
 
