@@ -120,6 +120,14 @@ int main(int argc, char** argv) {
     refused("another hook point", [](auto& k, auto&) { set(k, "glp.hook_point", kv_s("", "attn_out")); }, "hook point");
     refused("no hook point", [](auto& k, auto&) { drop(k, "glp.hook_point"); }, "is not residual_stream_post_layer");
     refused("rank 2", [](auto& k, auto&) { set(k, "glp.rank", kv_u("", 2)); }, "rank");
+    refused("a rank that is a bool", [](auto& k, auto&) { set(k, "glp.rank", kv_b("", true)); }, "rank other than 1");
+    refused("a v1 file with glp.dir_scales", [](auto& k, auto&) { k.push_back(kv_s("glp.dir_scales", "1.0")); }, "glp.dir_scales is a spec_version 2 key");
+    refused("a v1 file with glp.orientation_margin", [](auto& k, auto&) { k.push_back(kv_s("glp.orientation_margin", "1:0.5")); },
+            "glp.orientation_margin is a spec_version 4 key");
+    refused("an orphan glp.probe_sha256 (no probe tensors)", [](auto& k, auto&) { k.push_back(kv_s("glp.probe_sha256", "00")); },
+            "glp.probe_sha256 is a spec_version 4 key");
+    refused("a v1 file with glp.clamp_tau", [](auto& k, auto&) { k.push_back(kv_f("glp.clamp_tau", 0.1f)); }, "glp.clamp_tau is a spec_version 4 key");
+    refused("a v1 file with glp.layer_taus", [](auto& k, auto&) { k.push_back(kv_s("glp.layer_taus", "1:0.1")); }, "glp.layer_taus is a spec_version 4 key");
     refused("alpha_default as a string", [](auto& k, auto&) { set(k, "glp.alpha_default", kv_s("", "4.0")); }, "alpha_default");
     refused("alpha_default as a bool", [](auto& k, auto&) { set(k, "glp.alpha_default", kv_b("", true)); }, "alpha_default");
     refused("alpha_default NaN", [](auto& k, auto&) { set(k, "glp.alpha_default", kv_f("", std::nanf(""))); }, "alpha_default");

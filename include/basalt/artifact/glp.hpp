@@ -78,7 +78,7 @@ inline bool glp_check(const GgufFile& f, const std::string& mode, GlpInfo& info,
         return false;
     }
     const MetaValue* rank = f.get("glp.rank");
-    if (rank != nullptr && (!rank->is_num() || rank->num() != 1)) { err = "GLP: rank other than 1"; return false; }
+    if (rank != nullptr && (!rank->is_num() || rank->type == MetaType::BOOL || rank->num() != 1)) { err = "GLP: rank other than 1"; return false; }
     if (const MetaValue* a = f.get("glp.alpha_default"); a != nullptr) {
         if (!a->is_num() || a->type == MetaType::BOOL || !std::isfinite(a->num())) {
             err = "GLP: glp.alpha_default is not a finite number";
