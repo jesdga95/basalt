@@ -725,6 +725,7 @@ private:
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
+    std::optional<uint64_t> own_chunk_shortfall(int64_t chunk);   ///< no result if the prompt cannot use owned buffers
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
     std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
     /// each card's KV floor pages no session maps (its reservoir's free pages)
@@ -762,6 +763,10 @@ private:
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
+    // Retry a single card's incomplete cache regrow periodically while evicted experts wait for slots.
+    static constexpr int kRegrowRetryRounds = 256;
+    bool regrow_short_ = false;        ///< one card: the last regrow left evicted experts without their slots
+    int regrow_wait_ = 0;              ///< rounds left until room_take tries that regrow again
     /// per slot: the positions a trim refused while a prompt's loan was out keeps (-1: none); applied once the loan is
     /// back, dropped when the slot backs cells again
     std::vector<int64_t> trim_due_;

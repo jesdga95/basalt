@@ -164,6 +164,9 @@ protected:
     /// slot, so their replies are the same): many slots' prompts then share one pass over the weights.
     static constexpr int64_t kWindowReadMax = 128;
     double prompt_ms{};
+    Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
+    /// The net prompt read: from that RESUME to the read's end, without the restore's time.
+    double read_ms{};
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();

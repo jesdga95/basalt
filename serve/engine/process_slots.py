@@ -171,6 +171,8 @@ class EngineSlots:
                 # the read count of the whole request belongs beside the read time of all its runs, else a later run
                 # that re-reads almost nothing reports a stamp-sized prompt_ms for the whole prompt
                 last["prompt_ms"] = self.read_ms
+            if self.net_read is not None:
+                last["read_ms"], last["read_n"] = self.net_read
             first.clear()
         self._carry_drafts(carry, final)
 
