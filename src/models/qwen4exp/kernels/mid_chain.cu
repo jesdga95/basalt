@@ -39,6 +39,15 @@ bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t 
 
 namespace mkc {
 
+__device__ __forceinline__ void ldgsts4(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void ldgsts_wait() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+// the int8-row scale of `row`, past the n_out rows of row_bytes codes
+__device__ __forceinline__ const float* i8row_scale(const uint8_t* w, int n_out, size_t row_bytes, int row) {
+    return reinterpret_cast<const float*>(w + (size_t) n_out * row_bytes) + row;
+}
+
 // the kernel's argument record
 struct MP {
     Geo geo;
@@ -75,6 +84,7 @@ struct MPerm {
     DecRecArgs ra;
     Geo geo;
     int vb;   // logical CTA id (arrival ticket)
+    float isc[4][16];   // int8-row scales: the two pair groups' tiles, then the out tiles (alternating)
 };
 static_assert(sizeof(MPerm) <= 4096, "perm");
 
@@ -159,6 +169,13 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         pf_l2(hist + (size_t) (qk + qh * S) * 3, (size_t) S * 3 * 4);
         pf_l2(hist + (size_t) (2 * qk + head * S) * 3, (size_t) S * 3 * 4);
     }
+    if (tid == 64 && P.geo.tq == kNativeI8Row) {   // the scales of this CTA's pair and out tiles (one 64-byte line a tile) to L2
+        for (int k = 0; k < mine; ++k) {
+            const int tl = ps.tile(k), rb = (P_NIN / 256) * sb_bytes(kNativeI8Row);
+            pf_l2(tl < P_NTQ ? i8row_scale(P.lwq, P_NQ, rb, tl * 16) : i8row_scale(P.lwz, P_NZ, rb, (tl - P_NTQ) * 16), 64);
+        }
+        for (int oj = 0; oj < n_out; ++oj) pf_l2(i8row_scale(P.lwo, O_NOUT, P.geo.orow, (b + oj * G) * 16), 64);
+    }
     // the out tile `ot` (16 rows) into the tile region; the next one is prefetched to L2
     auto out_req = [&](int ot) {
         pfence();
@@ -167,6 +184,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         for (int r = 0; r < 16; ++r) bulk_w2s(sm + r * P.geo.ors, P.lwo + (size_t) (ot * 16 + r) * P.geo.orow, P.geo.orb, &P.ofull);
         if constexpr (FO == 8) for (int r = 0; r < 16; ++r) pf_l2(P.lwo + (size_t) (ot * 16 + r) * P.geo.orow + P.geo.orb, P.geo.orow - P.geo.orb);   // the row tails
         if (ot + G < O_TILES) pf_l2(P.lwo + (size_t) ((ot + G) * 16) * P.geo.orow, (size_t) 16 * P.geo.orow);
+        // the tile's int8-row scales into its smem row (this thread waits for them before the tile's reduction)
+        if (P.geo.to == kNativeI8Row)
+            for (int r = 0; r < 16; ++r) ldgsts4(&P.isc[2 + (((ot - b) / G) & 1)][r], i8row_scale(P.lwo, O_NOUT, P.geo.orow, ot * 16 + r));
         STP(true, ST_OUT_REQ1);
     };
     pdl_wait();
@@ -201,9 +221,11 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             const int ns = P.geo.ns, slot = k % ns;
             const uint8_t* s; int by, ty, no, row0; float* y;
             m_tile(p, P, ps.tile(k), s, by, ty, y, no, row0);
+            const int row_bytes = (P_NIN / 256) * sb_bytes(ty);
+            // the tile's int8-row scales into the group's smem row, waited for before the group's reduction barrier
+            if (ty == kNativeI8Row && ltid < 16) ldgsts4(&P.isc[gi][ltid], i8row_scale(ps.tile(k) < P_NTQ ? P.lwq : P.lwz, no, row_bytes, row0 + ltid));
             mwait(&P.slot[slot], ((PH >> (PB_SLOT + slot)) ^ (unsigned) (k / ns)) & 1u);   // slot uses before tile k: k / ns
             const uint8_t* sl = reinterpret_cast<const uint8_t*>(sm) + (size_t) slot * P.geo.slotb;
-            const int row_bytes = (P_NIN / 256) * sb_bytes(ty);
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
             by_tq_tz<FQ, FZ>(ty, P.geo.tq, [&](auto TY) { pair_terms_xr<decltype(TY)::value>(acc, sl + g * row_bytes, sl + (g + 8) * row_bytes, lw, hb, n, t, nchunk, xs, P.grid); });
             float* rw = gred + lw * 16 * kMaxCols;
@@ -211,6 +233,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             rw[g * kMaxCols + 2 * t + 1] = acc[1];
             rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
             rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
+            if (ty == kNativeI8Row && ltid < 16) ldgsts_wait();
             barn(2 + gi, 256);
             STP(ltid == 0 && k < ST_PAIR_REL - ST_TILE0, ST_TILE0 + k);   // the first tiles only: the record has room for seven
             const bool qrel = ps.tile(k) < P_NTQ && (k + 2 >= mine || ps.tile(k + 2) >= P_NTQ);   // this group's last qkv tile
@@ -222,7 +245,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                     constexpr int WS = 16 * kMaxCols;
                     const float v = ((rr2[0] + rr2[4 * WS]) + (rr2[WS] + rr2[5 * WS])) + ((rr2[2 * WS] + rr2[6 * WS]) + (rr2[3 * WS] + rr2[7 * WS]));
                     if (ty == kNativeI8Row)   // times the row's scale, past the matrix's codes
-                        y[(size_t) col * no + row0 + row] = i8row_out(v, ps.tile(k) < P_NTQ ? P.lwq : P.lwz, no, row_bytes, row0 + row);
+                        y[(size_t) col * no + row0 + row] = __fmul_rn(v, P.isc[gi][row]);
                     else
                         y[(size_t) col * no + row0 + row] = v;
                 }
@@ -525,6 +548,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 }
             }
         }
+        if (P.geo.to == kNativeI8Row && tid == 32) ldgsts_wait();   // this tile's scales (out_req's)
         cbar();
         if (oj + 1 < n_out && tid == 32) out_req(ot + G);   // the tile region is free
         if (tid < 16 * RC) {
@@ -546,7 +570,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                     }
                     bov = (h[0] + h[1]) + (h[2] + h[3]);
                 }
-                if (P.geo.to == kNativeI8Row) bov = i8row_out(bov, P.lwo, O_NOUT, P.geo.orow, ot * 16 + row);
+                if (P.geo.to == kNativeI8Row) bov = __fmul_rn(bov, P.isc[2 + (oj & 1)][row]);   // i8row_out's product
                 P.lbo[(size_t) col * O_NOUT + ot * 16 + row] = bov;
             }
         }
