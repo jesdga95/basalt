@@ -302,12 +302,12 @@ bool Engine::drain_resident_users() {
 
 // Only the engine thread may detach homes. A prompt retains its VRAM loan
 // across chunks, but the previous chunk's copy issuer must already be joined.
-uint64_t Engine::retreat_resident(const char* phase, bool in_prompt) {
+uint64_t Engine::retreat_resident(const char* phase, bool in_prompt, uint64_t margin) {
     if (!o.resident_budget || srcp != &src || !src.complement_ready() || !stages.empty() || peer.valid() ||
         o.vram_elastic || o.batch > 1 || ba_job || !src.elastic_top_up_bytes()) return 0;
     const auto reserve = basalt::platform::ram_reserve();
     const auto wanted = [&](uint64_t free) {
-        return basalt::core::resident_blocks::retreat(free, reserve, src.elastic_top_up_bytes());
+        return basalt::core::resident_blocks::retreat(free, reserve ? reserve + margin : 0, src.elastic_top_up_bytes());
     };
     if (!wanted(basalt::platform::available_memory())) return 0;
     const auto started = Clock::now();

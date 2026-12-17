@@ -1,6 +1,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/resident_blocks.hpp"
+#include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -803,6 +804,28 @@ void test_resident_retreat() {
     using namespace basalt::kernels::cpu;
     namespace rb = basalt::core::resident_blocks;
     constexpr uint64_t MiB = 1ull << 20;
+    {
+        constexpr uint64_t budget = 12ull << 30, reserve = 1536 * MiB, elastic = 4ull << 30;
+        require(!rb::prefill_margin(8192, 0, 0), "disabled budget added headroom");
+        require(!rb::prefill_margin(8191, budget / 2, budget), "short read added headroom");
+        require(!rb::prefill_margin(8192, 0, budget), "empty tier added headroom");
+        const auto full = rb::prefill_margin(24350, budget, budget);
+        require(rb::pressure_chunk(1214 * MiB, reserve, full) == 4096, "full tier missed pre-loan pressure");
+        require(rb::retreat(1214 * MiB, reserve + full, budget) == 1858 * MiB, "full tier pre-loan target");
+        require(rb::pressure_chunk(1812 * MiB, reserve, rb::prefill_margin(24350, 10459 * MiB, budget)) == 4096,
+                "partial recovery disabled pressure protection");
+        require(!rb::pressure_chunk(4096 * MiB, reserve, full), "healthy host changed prefill layout");
+        require(rb::prefill_margin(8192, budget / 2, budget) == 1024 * MiB, "prefill margin boundary");
+        const auto margin = rb::prefill_margin(14229, 5369 * MiB, budget);
+        const auto cap = rb::pressure_chunk(2048 * MiB, reserve, margin);
+        require(cap == 4096 && basalt::prefill::one_card_chunks(14229, cap, false, 0).first == 3584,
+                "long pressured part should have four safe chunks");
+        require(!rb::pressure_chunk(2816 * MiB, reserve, margin) && !rb::pressure_chunk(0, reserve, margin) &&
+                !rb::pressure_chunk(279 * MiB, 0, margin) && !rb::pressure_chunk(2048 * MiB, reserve, 0),
+                "unexpected chunk cap");
+        require(rb::retreat(2048 * MiB, reserve + margin, elastic) == 1024 * MiB, "pre-loan retreat");
+        require(!rb::retreat(2816 * MiB, reserve + margin, elastic), "ample RAM triggered retreat");
+    }
     const auto target = rb::retreat(753 * MiB, 1536 * MiB, 7ull << 30);
     require(target == 1295 * MiB, "753 MiB pressure target");
     require(!rb::retreat(0, 1536 * MiB, rb::block), "unknown memory triggered eviction");

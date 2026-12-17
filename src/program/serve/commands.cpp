@@ -218,9 +218,22 @@ Flow Runtime::dispatch() {
         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
         if (!got && !asleep) expire_idle_conversations();   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
+        // A parking or expiry deadline can outlast several RAM ticks. Preserve
+        // that deadline and give queued commands priority before each refill.
+        const auto wait_idle = [&](int ms) {
+            if (!wants_ram_ticks()) return next_idle_line(ms);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+            while (ms > 0) {
+                if (const int r = next_idle_line(std::min(ms, 1000))) return r;
+                if (try_next_line(line)) return 1;
+                if (ms >= 1000) maintain_ram(true);
+                ms = (int) std::chrono::ceil<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+            }
+            return 0;
+        };
         std::string pe;
         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
-            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
+            const int r = wait_idle(park_wait_ms > 0 ? park_wait_ms : 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
@@ -247,7 +260,7 @@ Flow Runtime::dispatch() {
         }
         // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine
         while (!asleep && !got && o.conversation_idle_seconds > 0) {
-            const int r = next_idle_line(kExpireCheckMs);
+            const int r = wait_idle(kExpireCheckMs);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             if ((got = r == 1 || try_next_line(line))) break;
             const BusyScope busy_scope("expire idle");

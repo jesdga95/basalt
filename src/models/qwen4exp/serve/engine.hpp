@@ -775,7 +775,7 @@ private:
     int init_verify();
     int init_tiers();
     int init_memory();
-    uint64_t retreat_resident(const char* phase, bool in_prompt);
+    uint64_t retreat_resident(const char* phase, bool in_prompt, uint64_t margin = 0);
     bool drain_resident_users();
     int capture_windows();
 };
