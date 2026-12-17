@@ -161,6 +161,9 @@ int main() {
     check(sized.checkpoint == core::conversation_checkpoint_bytes(g, 0, g.n_layers) + core::kRunningHeadBytes, "the spare running state");
     check(sized.pin_map == core::pin_mapping_bytes(la.pinned), "the locked memory's mapping");
     check(generate::batch_graph_budget(32, 1ll << 40, false) == 0, "no batch windows, no graph budget");
+    la.peer_prompt = 5ull << 20;
+    check(generate::late_bytes(la, 32, budget, false).held() == sized.held() + la.peer_prompt,
+          "the peer prompt's main-card allocation is reserved before the cache");
 
     // ---- what a batch start without the elastic KV's tail leaves out of its cache for the slots' first use
     const uint64_t counts = (uint64_t) core::Verifier::batch_graph_count(32), per = 8ull << 20;
