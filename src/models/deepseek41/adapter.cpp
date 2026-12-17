@@ -84,9 +84,15 @@ public:
 
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
-        if (row.id != model::Flag::draft_experts) return false;
-        o.draft_experts = (int) value.number;
-        return true;
+        if (row.id == model::Flag::draft_experts) {
+            o.draft_experts = (int) value.number;
+            return true;
+        }
+        if (row.id == model::Flag::proj_edit) {
+            o.proj_edit = value.text != nullptr ? value.text : "";
+            return true;
+        }
+        return false;
     }
 
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp16"}}; }
