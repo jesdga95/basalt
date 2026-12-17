@@ -16,6 +16,10 @@
 
 using namespace conversation_store_test;
 
+namespace conversation_store_test {
+void xxh64_and_parallel_hash_parity();
+}  // namespace conversation_store_test
+
 
 // The test's operator new: one allocation of `fail_new_of` bytes fails (0: none), or of up to kFailSlack bytes more,
 // which a standard library may add to align a large block.  Its delete frees through a pointer, which the compiler
@@ -344,6 +348,7 @@ int main() {
     written_within_budget(dir + "-budget", id);
     same_name_again(dir + "-again", id);
     interrupted_write(dir + "-interrupted", id);
+    xxh64_and_parallel_hash_parity();
     write_within_a_write(dir + "-within", id);
     ram_tier_to_store(dir + "-tiers", id);
     read_without_buffers(dir + "-buffers", id);
