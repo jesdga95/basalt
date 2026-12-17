@@ -1,6 +1,9 @@
-#include "model.hpp"
+#include "memory_plan.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -59,30 +62,57 @@ void* Model::take(size_t bytes) {
     return p;
 }
 
-Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&) try {
-    if (r.paths.size() != 1 || r.sessions > 1 || r.vision || r.spec > VerifyRows)
-        return error("expected one native text pack, one session and at most eight verify rows");
-    if (!r.kv.empty() && !model::kv_accepts(cache_formats(), r.kv)) return error(model::kv_refusal(cache_formats(), r.kv));
-    int8_kv = r.kv == "int8";
-    if (r.max_context <= 0 || r.max_context > MaxContext) return error("context outside the model range");
-    capacity = (int) r.max_context;
-    verify_rows = std::max(1, r.spec);
-    core::ModelFile file;
+StartPlan Model::measure(const model::LoadRequest& r, const core::ModelFile& file) {
+    if (file.part_paths().size() != 1 || r.sessions > 1 || r.vision || r.spec > VerifyRows)
+        throw std::runtime_error("expected one native text pack, one session and at most eight verify rows");
+    StartPlan plan;
+    auto& spec = plan.spec;
+    read_layout(file, spec);
+    spec.area = "basalt minicpm5";
+    spec.name = "minicpm5";
+    spec.n_layers = Layers;
+    spec.n_expert = Experts;
+    spec.top_k = Used;
+    spec.n_embd = H;
+    spec.n_ff = FF;
+    spec.path = file.path();
+    spec.gpus = r.gpus;
+    spec.diag_tier_ram = r.diag_tier_ram;
+    spec.diag_tier_vram = r.diag_tier_vram;
+    spec.diag_tier_frozen = r.diag_tier_frozen;
+    spec.vram_reserve_mib = r.vram_reserve_mib;
+    spec.expert_cache = r.expert_cache;
+    spec.resident_budget = r.resident_budget;
+    spec.pool_workers = r.pool_workers;
+    spec.pool_affinity = r.pool_affinity;
+    spec.pool_affinity_given = r.pool_affinity_given;
+    spec.expert_profile = r.expert_profile;
+    spec.claims_per_row = 128;
+    spec.victim_half_life = 256;
+    spec.admit_margin = 2;
+    auto& reserve = plan.reserve;
+    reserve.homes = reserve.copies = reserve.modules = 256ull << 20;
+    plan.minimum = core::ExpertTier::least_free(spec, reserve);
+    // An explicit cache asks for a fixed slot count, even when it exceeds the routing width.
+    const int requested = std::min(Experts, spec.expert_cache / spec.n_layers);
+    if (requested > Used)
+        plan.minimum += uint64_t(requested - Used) * (Layers - 1) * ((Blob + 255) / 256 * 256);
+    plan.unified = core::current_device_unified_memory();
+    Model preview;
+    plan.size = preview.layout(r, file, nullptr);
+    return plan;
+}
+
+// With no read plan, validate the same tensors and size the same calls without taking any buffers.
+Sizing Model::layout(const model::LoadRequest& r, const core::ModelFile& file, core::LoadPlan* reads) {
+    Sizing size;
     std::string err;
-    if (!file.open(r.paths.front(), err) || !file.load_meta(err)) return error(err);
-    // Single-file packs have a zero pack_id. The store fingerprint includes the section hashes.
-    pack_identity = core::conversation_store_hash_file(file.path(), 1);
+    verify_rows = std::max(1, r.spec);
+    const int source = reads ? reads->file_fd(fd) : -1;
+    const auto dense = file.range("gguf");
     const auto* tensors = file.meta().get("tensors");
     const auto* arch = file.meta().get("arch");
-    if (!arch || arch->s != "minicpm5" || !tensors || !tensors->is_object()) return error("invalid pack metadata");
-    core::ExpertTierSpec spec;
-    read_layout(file, spec);
-    fd = platform::open_fd_utf8(file.path());
-    if (fd < 0) return error("cannot open " + file.path());
-    const int source = reads.file_fd(fd);
-    const auto dense = file.range("gguf");
-    check(cudaGetDevice(&device));
-    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    if (!arch || arch->s != "minicpm5" || !tensors || !tensors->is_object()) throw std::runtime_error("invalid pack metadata");
     std::vector<std::pair<uint64_t,uint64_t>> spans;
     auto load = [&](const std::string& name, int type, int cols, int rows = 0, bool widen = false,
                     core::MappedTable* lookup = nullptr) -> void* {
@@ -97,6 +127,10 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
             off > dense.bytes || bytes > dense.bytes - off) throw std::runtime_error("bad shape or range for " + name);
         spans.emplace_back(off, off + bytes);
         if (name.starts_with("dspark.") && !draft) return nullptr;
+        const uint64_t device_bytes = widen ? bytes * 2 : bytes;
+        if (lookup) size.pinned += bytes;
+        else size.weights += core::cuda_malloc_bytes(device_bytes);
+        if (!reads) return nullptr;
         core::LoadItem item;
         item.file = source;
         item.off = dense.offset + off;
@@ -108,13 +142,17 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
             };
             if (!core::alloc_mapped_or_vram(bytes, item, "basalt minicpm5", name.c_str(), alloc_vram, *lookup, err))
                 throw std::runtime_error(err);
-            reads.add(item);
+            if (lookup->in_vram()) {
+                size.pinned -= bytes;
+                size.weights += core::cuda_malloc_bytes(bytes);
+            }
+            reads->add(item);
             return lookup->dev;
         }
         item.device = device;
-        item.dev = take(widen ? bytes * 2 : bytes);
+        item.dev = take(device_bytes);
         item.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
-        reads.add(item);
+        reads->add(item);
         return item.dev;
     };
     auto norm = [&](const std::string& name) { return (float*) load(name + ".weight", 30, H, 0, true); };
@@ -140,31 +178,37 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
         workspace.tickets_n = std::max(workspace.tickets_n, tickets);
     };
 
-    input = alloc<int32_t>(Window);
-    pos3 = alloc<int32_t>(3 * Window);
-    pick = alloc<int32_t>(verify_rows);
-    history = alloc<int32_t>(verify_rows * capacity);
-    logits = alloc<float>(verify_rows * Vocab);
-    lp_out = alloc<float>(verify_rows * kernels::kLogprobStride);
-    lp_scratch = alloc<float>(kernels::row_logprobs_scratch_floats(verify_rows, Vocab));
-    residual = alloc<uint16_t>(Window * H);
-    act = take(wg::act_bytes(H));
-    intermediate = take(wg::act_bytes(Dense));
-    x = alloc<float>(Window * H);
-    qgate = alloc<float>(Window * 2 * Q);
-    k = alloc<float>(Window * KV);
-    v = alloc<float>(Window * KV);
-    query = alloc<float>(Window * Q);
-    check(cudaEventCreateWithFlags(&routes_ready, cudaEventDisableTiming));
-    scores = alloc<float>(Window * Experts);
-    weights = alloc<float>(Window * Used);
-    ids = alloc<int32_t>(Window * Used);
-    shared = alloc<float>(Window * H);
-    xh = alloc<uint16_t>(Window * H);
-    hidden = alloc<uint16_t>(Window * Used * FF);
-    groups = alloc<Groups<MaxPairs>>(2);
-    check(cudaHostAlloc(&host, sizeof(Staging), cudaHostAllocMapped));
-    check(cudaHostGetDevicePointer(&mapped, host, 0));
+    auto scratch = [&](size_t bytes) -> void* {
+        size.scratch += core::cuda_malloc_bytes(std::max<size_t>(16, bytes));
+        return reads ? take(bytes) : nullptr;
+    };
+    auto buffer = [&]<class T>(T*& dst, size_t count) { dst = static_cast<T*>(scratch(count * sizeof(T))); };
+    buffer(input, Window);
+    buffer(pos3, 3 * Window);
+    buffer(pick, verify_rows);
+    buffer(logits, verify_rows * Vocab);
+    buffer(lp_out, verify_rows * kernels::kLogprobStride);
+    buffer(lp_scratch, kernels::row_logprobs_scratch_floats(verify_rows, Vocab));
+    buffer(residual, Window * H);
+    act = scratch(wg::act_bytes(H));
+    intermediate = scratch(wg::act_bytes(Dense));
+    buffer(x, Window * H);
+    buffer(qgate, Window * 2 * Q);
+    buffer(k, Window * KV);
+    buffer(v, Window * KV);
+    buffer(query, Window * Q);
+    if (reads) check(cudaEventCreateWithFlags(&routes_ready, cudaEventDisableTiming));
+    buffer(scores, Window * Experts);
+    buffer(weights, Window * Used);
+    buffer(ids, Window * Used);
+    buffer(shared, Window * H);
+    buffer(xh, Window * H);
+    buffer(hidden, Window * Used * FF);
+    buffer(groups, 2);
+    if (reads) {
+        check(cudaHostAlloc(&host, sizeof(Staging), cudaHostAllocMapped));
+        check(cudaHostGetDevicePointer(&mapped, host, 0));
+    }
 
     const bool has_draft = tensors->get("dspark.fc.weight") != nullptr;
     const bool active = has_draft && r.draft && verify_rows > 1;
@@ -178,23 +222,12 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     const int shared_type = tensors->get("blk.1.ffn_gate_shexp.scale") ? 45 : 30;
     const int glu_size = std::max(shared_type == 30 ? Window * FF : 0, active ? Block * Dense : 0);
     if (glu_size) {
-        gate = alloc<float>(glu_size);
-        up = alloc<float>(glu_size);
+        buffer(gate, glu_size);
+        buffer(up, glu_size);
     }
-    auto allocate_cache = [&](Layer& l) {
-        const size_t values = size_t(capacity) * KV;
-        if (int8_kv) {
-            const size_t scales = scale_bytes(capacity) / sizeof(uint16_t);
-            l.q8 = {alloc<int8_t>(values), alloc<int8_t>(values), alloc<uint16_t>(scales), alloc<uint16_t>(scales)};
-        } else {
-            l.keys = alloc<uint16_t>(values);
-            l.values = alloc<uint16_t>(values);
-        }
-    };
     for (int i = 0; i < Layers; ++i) {
         auto& l = layers[i];
         const std::string b = "blk." + std::to_string(i) + ".";
-        allocate_cache(l);
         l.attn_norm = norm(b + "attn_norm");
         l.ffn_norm = norm(b + "ffn_norm");
         product(l.qkv, H, 30, wg::Epilogue::Store);
@@ -222,9 +255,9 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
         DSpark unused{};
         auto& ds = active ? *draft : unused;
         if (active) {
-            ds.taps = alloc<uint16_t>(Window * Stages * H);
-            ds.base = alloc<float>(Block * Vocab);
-            ds.features = alloc<float>(Block * H);
+            buffer(ds.taps, Window * Stages * H);
+            buffer(ds.base, Block * Vocab);
+            buffer(ds.features, Block * H);
         }
         ds.hidden_norm = norm("dspark.hidden_norm");
         ds.norm = norm("dspark.norm");
@@ -244,9 +277,6 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
         for (int i = 0; i < Stages; ++i) {
             auto& l = ds.layers[i];
             const std::string b = "dspark.layers." + std::to_string(i) + ".";
-            if (active) {
-                allocate_cache(l);
-            }
             l.attn_norm = norm(b + "input_layernorm");
             l.ffn_norm = norm(b + "post_attention_layernorm");
             l.q_norm = (float*) load(b + "self_attn.q_norm.weight", 30, D, 0, true);
@@ -270,46 +300,64 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
                 for (auto* call : {&l.context, &l.qkv, &l.output, &l.gate_up, &l.down}) budget(*call);
         }
     }
-    if (spans.size() != tensors->members.size()) return error("unexpected dense tensor");
+    if (spans.size() != tensors->members.size()) throw std::runtime_error("unexpected dense tensor");
     std::sort(spans.begin(), spans.end());
     for (size_t i = 1; i < spans.size(); ++i)
-        if (spans[i].first < spans[i - 1].second) return error("overlapping dense tensors");
-    // Split-K reductions, attention scratch and routed outputs have disjoint
-    // lifetimes on the same stream. The shared FFN runs before routed tiles.
-    const auto attn = kernels::gqa_decode_scratch_floats(capacity, AttentionRows, Heads, D);
-    workspace.partial_floats = std::max({attn, workspace.partial_floats, size_t(MaxPairs) * H});
-    workspace.partial = alloc<float>(workspace.partial_floats);
-    workspace.tickets = alloc<int32_t>(workspace.tickets_n);
-    check(cudaMemsetAsync(workspace.tickets, 0, workspace.tickets_n * sizeof(int32_t), stream));
+        if (spans[i].first < spans[i - 1].second) throw std::runtime_error("overlapping dense tensors");
+    buffer(workspace.tickets, workspace.tickets_n);
+    size.layers = cache_layers();
+    size.rows = verify_rows;
+    size.split_floats = workspace.partial_floats;
+    return size;
+}
 
-    spec.area = "basalt minicpm5";
-    spec.name = "minicpm5";
-    spec.n_layers = Layers;
-    spec.n_expert = Experts;
-    spec.top_k = Used;
-    spec.n_embd = H;
-    spec.n_ff = FF;
-    spec.path = file.path();
-    spec.fd = fd;
-    spec.gpus = r.gpus;
-    spec.diag_tier_ram = r.diag_tier_ram;
-    spec.diag_tier_vram = r.diag_tier_vram;
-    spec.diag_tier_frozen = r.diag_tier_frozen;
-    spec.vram_reserve_mib = r.vram_reserve_mib;
-    spec.expert_cache = r.expert_cache;
-    spec.resident_budget = r.resident_budget;
-    spec.pool_workers = r.pool_workers;
-    spec.pool_affinity = r.pool_affinity;
-    spec.pool_affinity_given = r.pool_affinity_given;
-    spec.expert_profile = r.expert_profile;
-    spec.claims_per_row = 128;
-    spec.victim_half_life = 256;
-    spec.admit_margin = 2;
-    tier = std::make_unique<core::ExpertTier>(std::move(spec));
-    core::ExpertTier::Reserve reserve;
-    reserve.homes = reserve.copies = reserve.modules = 256ull << 20;
+void Model::allocate_context(const Sizing& size) {
+    history = alloc<int32_t>(size.history_count(capacity));
+    workspace.partial_floats = size.partial_floats(capacity);
+    workspace.partial = alloc<float>(workspace.partial_floats);
+    check(cudaMemsetAsync(workspace.tickets, 0, workspace.tickets_n * sizeof(int32_t), stream));
+    for (int i = 0; i < size.layers; ++i) {
+        Layer& l = i < Layers ? layers[i] : draft->layers[i - Layers];
+        if (int8_kv) {
+            const auto bytes = data_bytes(capacity), scales = scale_bytes(capacity) / sizeof(uint16_t);
+            l.q8 = {alloc<int8_t>(bytes), alloc<int8_t>(bytes), alloc<uint16_t>(scales), alloc<uint16_t>(scales)};
+        } else {
+            const auto values = data_bytes(capacity) / sizeof(uint16_t);
+            l.keys = alloc<uint16_t>(values);
+            l.values = alloc<uint16_t>(values);
+        }
+    }
+}
+
+Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&) try {
+    if (r.paths.size() != 1) return error("expected one native text pack");
+    if (!r.kv.empty() && !model::kv_accepts(cache_formats(), r.kv)) return error(model::kv_refusal(cache_formats(), r.kv));
+    int8_kv = r.kv == "int8";
+    core::ModelFile file;
+    std::string err;
+    if (!file.open(r.paths.front(), err) || !file.load_meta(err)) return error(err);
+    auto plan = measure(r, file);
+    uint64_t free = 0, total = 0;
+    if (!core::device_memory(-1, free, total, err)) return error(err);
+    if (auto why = plan.refusal(r.max_context, int8_kv, free); !why.empty()) return {Status::Refused, why};
+    capacity = (int) r.max_context;
+    // Single-file packs have a zero pack_id. The store fingerprint includes the section hashes.
+    pack_identity = core::conversation_store_hash_file(file.path(), 1);
+    fd = platform::open_fd_utf8(file.path());
+    if (fd < 0) return error("cannot open " + file.path());
+    check(cudaGetDevice(&device));
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    const auto pinned = plan.size.pinned;
+    plan.size = layout(r, file, &reads);
+    // A failed host pin moves a table to the card. Recheck before allocating the full context.
+    if (plan.size.pinned != pinned) {
+        if (auto why = plan.refusal(capacity, int8_kv, free); !why.empty()) return {Status::Refused, why};
+    }
+    allocate_context(plan.size);
+    plan.spec.fd = fd;
+    tier = std::make_unique<core::ExpertTier>(std::move(plan.spec));
     // The tier reads free memory after the mapped tables and any VRAM fallback are allocated.
-    if (!tier->open(reserve, host->rows, reads, err)) return error(err);
+    if (!tier->open(plan.reserve, host->rows, reads, err)) return error(err);
     return {};
 } catch (const std::exception& e) { return error(e.what()); }
 

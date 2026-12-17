@@ -32,6 +32,9 @@ inline Result error(const std::string& msg) { return {Status::Error, "minicpm5: 
 
 inline model::KvFormats cache_formats() { return {{"fp16"}, {"int8", true}}; }
 
+constexpr size_t cache_data_bytes(size_t n, bool int8) { return n * KV * (int8 ? 1 : sizeof(uint16_t)); }
+constexpr size_t cache_scale_bytes(size_t n, bool int8) { return int8 ? kernels::kv_scale_bytes(n * KV, false) : 0; }
+
 struct Layer {
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *bias = nullptr;
     const uint16_t* router = nullptr;
@@ -79,12 +82,16 @@ struct Staging {
     Groups<MaxPairs> batch[2];
 };
 
+struct Sizing;
+struct StartPlan;
+
 class Model final : public model::LoadedModel {
     friend class Session;
 public:
     ~Model() override;
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return capacity; }
+    static StartPlan measure(const model::LoadRequest&, const core::ModelFile&);
     Result plan(const model::LoadRequest&, core::LoadPlan&, Sessions&) override;
     Result attach(const model::LoadRequest&, Sessions&) override;
     const Layer& layer(size_t i) const { return i < Layers ? layers[i] : draft->layers[i - Layers]; }
@@ -100,13 +107,15 @@ public:
     int device = 0;
     bool int8_kv = false;
     int cache_format() const { return int8_kv ? 2 : 1; }
-    size_t data_bytes(size_t n) const { return n * KV * (int8_kv ? 1 : sizeof(uint16_t)); }
-    size_t scale_bytes(size_t n) const { return int8_kv ? kernels::kv_scale_bytes(n * KV, false) : 0; }
+    size_t data_bytes(size_t n) const { return cache_data_bytes(n, int8_kv); }
+    size_t scale_bytes(size_t n) const { return cache_scale_bytes(n, int8_kv); }
     int capacity = 0;
     int verify_rows = 1;
     float *logits = nullptr, *lp_scratch = nullptr, *lp_out = nullptr;
     int32_t *history = nullptr, *pick = nullptr;
 private:
+    void allocate_context(const Sizing&);
+    Sizing layout(const model::LoadRequest&, const core::ModelFile&, core::LoadPlan*);
     template<int N> void routed(int layer, int n, Groups<N>* plans);
     template<int N> void tiles(int bank, int n, const Groups<N>& plan);
     model::ModelDesc desc_ = description();

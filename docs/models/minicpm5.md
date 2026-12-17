@@ -2,6 +2,10 @@
 
 The native adapter runs text inference on one Blackwell GPU with one session and an FP16 KV cache by default. It uses Basalt's expert tier to share work between GPU and CPU. Prefill processes up to 64 tokens at a time and groups rows by routed expert. Decode defaults to one token per pass. Start with an 8192-token context on an 8 GiB card.
 
+Use [`--gpu-plan`](../configuration/gpus.md#what-fits-the-plans-memory-section) to estimate the largest context for FP16 and INT8 KV.
+The loader reserves the full requested context, including five additional KV layers when DSpark is active.
+The plan assumes the host can pin the lookup tables. If pinning fails, the loader checks the context again with those tables in VRAM.
+
 ## Convert a compressed-tensors NVFP4 checkpoint
 
 Use a complete checkpoint directory with its safetensors index, all shards, config, tokenizer files and chat template.
