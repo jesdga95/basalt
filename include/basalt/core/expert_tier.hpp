@@ -338,6 +338,10 @@ public:
     const uint8_t* pinned_blob(int layer, int e) const;
     /// Whether locate() exposed (layer, e) as pinned host memory at startup, before any cache movement.
     bool startup_pinned(int layer, int e) const { return startup_pinned_[(size_t) layer * n_expert_ + e] != 0; }
+    /// Host bytes for a startup-pinned expert: its current host blob, or a synchronous copy from its GPU home into the
+    /// layer's idle RAM swap place. The latter is reused by the next staged call in that layer. Null without either source;
+    /// a copy failure sets `err`. No file read or allocation.
+    const uint8_t* startup_host_blob(int layer, int e, std::string& err);
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.

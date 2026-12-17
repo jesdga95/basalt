@@ -186,7 +186,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
     int pinned = 0;
-    for (int e : used) pinned += tier_->startup_pinned(tl, e) && tier_->host_blob(tl, e) != nullptr;
+    for (int e : used) pinned += tier_->startup_pinned(tl, e);
     if (pinned == 0 && !tier_->peer()) return true;
     if (!share_buffers(err)) return false;
     const size_t n = (size_t) g_.n_embd;
@@ -199,11 +199,11 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     std::vector<int32_t> tok_row((size_t) T, -1);
     for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
         for (int e : used) {
-            const uint8_t* host = tier_->host_blob(tl, e);
-            if (!tier_->startup_pinned(tl, e) || host == nullptr || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
+            if (!tier_->startup_pinned(tl, e) || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
             if (s.cpu_rows + c > pinned - (int) s.jobs.size() - 1 || rows + c > prefillp::kShareRows) break;
             kernels::cpu::ExpertJobMulti j;
-            j.blob = host;
+            j.blob = tier_->host_blob(tl, e);
+            if (j.blob == nullptr) s.startup_jobs.push_back({(int) s.jobs.size(), e});
             j.nt = c;
             for (int i = 0; i < c; ++i) {
                 const int32_t p = by[(size_t) e][(size_t) i], t = p / K;
@@ -272,7 +272,21 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         const kernels::cpu::NativeFmt& f = tier_->fmt(tl);
         for (size_t i = 0; i < s.act_tokens.size(); ++i)
             kernels::cpu::native_quant_act(f, hx_ + (size_t) s.act_tokens[i] * g_.n_embd, act_ + i * kernels::cpu::kNativeActBytes);
-        tier_->pool()->run_split_multi_native(f, s.jobs.data(), (int) s.jobs.size());
+        size_t first = 0;
+        for (const Share::StartupJob& sj : s.startup_jobs) {
+            if (sj.job > (int) first)
+                tier_->pool()->run_split_multi_native(f, s.jobs.data() + first, sj.job - (int) first);
+            kernels::cpu::ExpertJobMulti& j = s.jobs[(size_t) sj.job];
+            core::OnDevice here(device_);
+            j.blob = tier_->startup_host_blob(tl, sj.expert, s.cpu_error);
+            if (j.blob == nullptr) {
+                if (s.cpu_error.empty()) s.cpu_error = "deepseek41: startup RAM expert has no recoverable GPU bytes";
+                return;
+            }
+            tier_->pool()->run_split_multi_native(f, &j, 1);
+            first = (size_t) sj.job + 1;
+        }
+        if (first < s.jobs.size()) tier_->pool()->run_split_multi_native(f, s.jobs.data() + first, (int) (s.jobs.size() - first));
     });
     return true;
 }
@@ -283,6 +297,10 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
     if (s.peer) {
         s.peer = false;
         if (!active_share(s.layer)->join(stream, err)) return false;
+    }
+    if (!s.cpu_error.empty()) {
+        err = s.cpu_error;
+        return false;
     }
     if (s.pair.empty()) return true;
     const size_t rows = s.pair.size(), n = (size_t) g_.n_embd;

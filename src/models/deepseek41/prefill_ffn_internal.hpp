@@ -113,6 +113,9 @@ private:
     struct Share {
         std::vector<kernels::cpu::ExpertJobMulti> jobs;
         std::vector<int32_t> act_tokens, pair;   // tokens whose activations the CPU needs; each CPU row's (token, slot) pair
+        struct StartupJob { int job, expert; };
+        std::vector<StartupJob> startup_jobs;     // jobs whose startup host bytes need the existing pinned staging
+        std::string cpu_error;
         int cpu_rows = 0;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
