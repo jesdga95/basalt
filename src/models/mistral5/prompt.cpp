@@ -4,6 +4,7 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
@@ -11,6 +12,8 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
+
+#include <cublas_v2.h>
 
 #include <algorithm>
 #include <numeric>
@@ -20,6 +23,8 @@ namespace bk = basalt::kernels;
 namespace mmq = basalt::prefill::mmq;
 
 namespace {
+
+constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39, kTypeMxfp8 = 46;
 constexpr uint64_t kMiB = 1ull << 20;
@@ -35,6 +40,7 @@ PromptPath::~PromptPath() {
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
+    if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
 }
 
@@ -53,6 +59,13 @@ bool PromptPath::init(std::string& err) {
         err = "cannot pin the prompt's staging";
         return false;
     }
+    cublasHandle_t h = nullptr;
+    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+        err = "cannot open cuBLAS for the prompt path";
+        return false;
+    }
+    blas_ = h;
+    cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     mmq_ = std::make_unique<mmq::Context>();
     return true;
 }
@@ -69,6 +82,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += (uint64_t) (P + 2) * 4 + bk::moe_sort_scratch((int) P, g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4;
     sum += mmq::q8_bytes(P, LT) + mmq::q8_bytes(P, F) + (uint64_t) P * F * 4;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
+    sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -88,6 +102,8 @@ bool PromptPath::alloc_all(std::string& err) {
     h_ = (float*) a((size_t) P * F * 4);
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+    xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
+    blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
         cudaGetLastError();
         free_all();
@@ -111,7 +127,8 @@ void PromptPath::free_all() {
 
 bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    const int want = std::min(kMaxChunk, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+    if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
+    const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;
@@ -134,7 +151,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         return most;
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
-    const uint64_t own = work_bytes(rows_) + kMargin;
+    uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
     for (int round = 0;; ++round) {
         const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
@@ -144,7 +161,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         if (avail >= need) break;
         // lending takes slots from every layer, so the staging grows by about two slots for each one a layer gives up
         const uint64_t short_b = need - avail, ask = need + short_b / 4 + 2 * short_b / (uint64_t) NL;
-        if (round == 8 || !tier->partial_lend() || !tier->lend(ask)) {
+        const bool lent = round < 8 && tier->partial_lend() && tier->lend(ask);
+        if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
+            rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
+            basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
+                              (unsigned long long) (short_b >> 20));
+            own = work_bytes(rows_) + kMargin;
+            round = -1;
+            continue;
+        }
+        if (!lent) {
             basalt::log::warn("basalt mistral5", "prompt path: %llu MiB short after %d lends (%d experts a layer off the card)",
                               (unsigned long long) (short_b >> 20), round, most);
             tier->reclaim(err, true);
@@ -258,6 +284,20 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
     p.dst = y;
     p.ld_dst = m.rows;
     mmq_->run(p, st);
+}
+
+void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
+                      cudaStream_t st) {
+    if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
+    bk::f32_to_bf16_bulk(x, xb_, (int64_t) rows * K, st);
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    const float one = 1.0f, zero = 0.0f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
+                                          xb_, CUDA_R_16BF, (int) K, &zero, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16: cuBLAS status " + std::to_string((int) e));
 }
 
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
