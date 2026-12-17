@@ -1,0 +1,196 @@
+// include/basalt/models/qwen4exp/kernels/kv_disk.hpp - disk-backed extension of qwen4exp INT8 KV streaming.
+//
+// Keeps KvStreamMap + CLOCK residency unchanged on GPU, holds a small circular host ring for in-flight / recent INT8
+// blocks plus compact per-block FP16 scales in RAM, and stores committed 4096-byte INT8 K+V code blocks in one shared
+// DirectFile backing store on disk.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/platform/direct_file.hpp"
+
+namespace basalt::kernels {
+
+/// One committed INT8 KV block (K codes + V codes for 4 cells x 2 kv_heads x 256 dims = 4096 B).
+inline constexpr int64_t kKvDiskPageBytes = 4096;
+/// Default per-layer circular host ring capacity in blocks (512 blocks = 2048 tokens).
+inline constexpr int64_t kKvDiskDefaultRingBlocks = 512;
+/// Maximum distinct blocks a single verify window (kVerifySegMaxT = 8 queries x 514 blocks) can select.
+inline constexpr int64_t kKvDiskMaxWindowBlocks = 4112;
+/// Bounded wait timeout (30 s) for host disk read completion before aborting via wait_abort.
+inline constexpr uint64_t kKvDiskWaitTimeoutNs = 30000000000ull;
+
+/// Pinned mapped host doorbell shared between the GPU disk-resolve kernels and the CPU I/O worker.
+struct KvDiskDoorbell {
+    uint64_t gpu_seq;
+    uint64_t active_seq;
+    volatile uint64_t req_seq;
+    volatile uint64_t done_seq;
+    volatile uint32_t layer;
+    volatile uint32_t miss_count;
+    volatile uint32_t ring_count;
+    volatile uint32_t failed;
+};
+
+/// Plain device-side descriptor passed by value to kv_stream disk kernels.
+struct KvDiskDev {
+    KvDiskDoorbell* doorbell = nullptr;
+    int32_t* miss_blocks = nullptr;    ///< mapped host [staging_blocks]
+    int32_t* miss_slots = nullptr;     ///< mapped host [staging_blocks]
+    int32_t* ring_blocks = nullptr;    ///< device [staging_blocks]
+    int32_t* ring_slots = nullptr;     ///< device [staging_blocks]
+    uint8_t* stage_codes = nullptr;    ///< mapped host [staging_blocks * kKvDiskPageBytes]
+    uint16_t* stage_scales = nullptr;  ///< mapped host [staging_blocks * 2 * half_scale_elems]
+    int64_t max_blocks = 0;
+    int64_t staging_blocks = 0;
+    int64_t flushed_blocks = 0;
+    int half_code_bytes = 0;
+    int half_scale_bytes = 0;
+};
+
+struct KvDiskCounters {
+    uint64_t disk_reads = 0;
+    uint64_t disk_writes = 0;
+    uint64_t bytes_read = 0;
+    uint64_t bytes_written = 0;
+    uint64_t read_batches = 0;
+    uint64_t write_batches = 0;
+    uint64_t ring_copies = 0;
+};
+
+/// Shared disk backing store + single async I/O worker for all layers of a single active conversation.
+class KvDiskBacking {
+public:
+    KvDiskBacking() = default;
+    ~KvDiskBacking();
+
+    KvDiskBacking(const KvDiskBacking&) = delete;
+    KvDiskBacking& operator=(const KvDiskBacking&) = delete;
+
+    /// Initializes the backing file in `dir`, shared staging buffers, and the host I/O worker.
+    bool init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
+              int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks);
+
+    /// Stops the worker, releases CUDA/host buffers, and closes + deletes the temporary backing file.
+    void release();
+
+    /// Registers one layer's host circular ring pointers (CPU-accessible host addresses) and allocates scale tables.
+    bool register_layer(int layer, const int8_t* ring_k, const int8_t* ring_v, const uint16_t* ring_ks,
+                        const uint16_t* ring_vs, std::string& err);
+
+    /// Flushes committed blocks `[flushed_blocks, upto_blocks)` from layer's host circular ring to disk.
+    bool flush_committed(int layer, int64_t upto_blocks, std::string& err);
+
+    /// Packs `[b0, b0 + count)` from GPU staging `stage` and writes them synchronously to disk for `layer`.
+    bool flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count, void* stream,
+                          std::string& err);
+
+    /// Resets conversation state (flushed counts, latched errors, doorbell fail flag) without reallocating buffers.
+    void reset_state();
+
+    /// Rewinds flushed block count on `layer` to `min(flushed_blocks, new_blocks)`.
+    void rewind_blocks(int layer, int64_t new_blocks);
+
+    /// Returns device descriptor for `layer` (includes current `flushed_blocks`).
+    KvDiskDev dev_for_layer(int layer) const;
+
+    int64_t ring_blocks() const { return ring_blocks_; }
+    int64_t staging_blocks() const { return staging_blocks_; }
+    int64_t max_blocks() const { return max_blocks_; }
+    int64_t flushed_blocks(int layer) const;
+    bool bypasses_cache() const { return file_.bypasses_cache(); }
+    const std::string& file_path() const { return file_path_; }
+
+    bool has_error() const;
+    std::string last_error() const;
+    KvDiskCounters counters() const;
+    void reset_counters();
+    uint64_t host_bytes() const;
+
+    /// Internal: called by `kv_stream_resolve_disk` on ring-only copies if tracked, or test accounting.
+    void note_ring_copies(uint64_t n);
+
+private:
+    struct LayerState {
+        const int8_t* ring_k = nullptr;
+        const int8_t* ring_v = nullptr;
+        const uint16_t* ring_ks = nullptr;
+        const uint16_t* ring_vs = nullptr;
+        std::vector<uint16_t> h_k_scale;
+        std::vector<uint16_t> h_v_scale;
+        int64_t flushed_blocks = 0;
+        bool registered = false;
+    };
+
+    uint64_t file_offset(int layer, int64_t block_id) const;
+    void worker_loop();
+    void handle_read_batch(uint32_t layer, uint32_t count);
+    void latch_error(const std::string& msg);
+
+    basalt::platform::DirectFile file_;
+    std::string file_path_;
+    int n_layers_ = 0;
+    int64_t max_blocks_ = 0;
+    int64_t ring_blocks_ = 0;
+    int64_t staging_blocks_ = 0;
+    QsaShapes shapes_{};
+    int half_code_bytes_ = 0;
+    int half_scale_bytes_ = 0;
+    int half_scale_elems_ = 0;
+
+    // Pinned mapped host allocations (CPU writes/reads via host ptr, GPU via dev ptr).
+    KvDiskDoorbell* h_doorbell_ = nullptr;
+    KvDiskDoorbell* d_doorbell_ = nullptr;
+    int32_t* h_miss_blocks_ = nullptr;
+    int32_t* d_miss_blocks_ = nullptr;
+    int32_t* h_miss_slots_ = nullptr;
+    int32_t* d_miss_slots_ = nullptr;
+    uint8_t* h_stage_codes_ = nullptr;
+    uint8_t* d_stage_codes_ = nullptr;
+    uint16_t* h_stage_scales_ = nullptr;
+    uint16_t* d_stage_scales_ = nullptr;
+
+    // Device-only scratch for in-ring copy indices.
+    int32_t* d_ring_blocks_ = nullptr;
+    int32_t* d_ring_slots_ = nullptr;
+
+    // 4KB-aligned host buffers for DirectFile I/O (safe under O_DIRECT / FILE_FLAG_NO_BUFFERING).
+    uint8_t* h_io_buf_ = nullptr;
+    uint8_t* h_flush_buf_ = nullptr;
+
+    std::vector<LayerState> layers_;
+
+    std::atomic<bool> initialized_{false};
+    std::atomic<bool> stop_requested_{false};
+    std::thread worker_;
+
+    std::atomic<bool> error_latched_{false};
+    mutable std::mutex err_mu_;
+    std::string last_error_;
+
+    mutable std::mutex cnt_mu_;
+    KvDiskCounters counters_{};
+};
+
+/// Resolves KV block selections with CLOCK residency in VRAM; serves un-flushed recent blocks from the host circular
+/// ring and previously committed blocks from the disk backing store via DirectFile.
+void kv_stream_resolve_disk(KvStreamMap m, const QsaAttnPools& slots, const KvHostPools& host, const KvDiskDev& disk,
+                            int layer, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
+                            const QsaShapes& s, void* stream);
+
+/// Packs `count` INT8 KV blocks from `stage[stage_off..stage_off+count)` into `disk.stage_codes` / `disk.stage_scales`.
+void kv_disk_pack_from_stage(const QsaAttnPools& stage, int64_t stage_off, int64_t count, const KvDiskDev& disk,
+                             void* stream);
+
+/// Unpacks `count` INT8 KV blocks from `disk.stage_codes` / `disk.stage_scales` into `stage[stage_off..stage_off+count)`.
+void kv_disk_unpack_to_stage(const QsaAttnPools& stage, int64_t stage_off, int64_t count, const KvDiskDev& disk,
+                             void* stream);
+
+}  // namespace basalt::kernels
