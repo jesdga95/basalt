@@ -918,6 +918,49 @@ int main() {
     CHECK(file_lookup(true, true));
     CHECK(!file_lookup(true, false));
 
+    // the #2916 reopen clamp: grow() sizes the extension-slot reopen to what the card holds NOW (the start's plan
+    // read free VRAM before the resident caches and the prompt workspaces sat beside the slots) instead of
+    // all-or-nothing, and an exact --expert-cache is never trimmed.
+    {
+        // Geometry shaped like #2916: uniform tier, 20 ext slots/layer planned, one slot in every layer = 550 MB,
+        // keep = reserve + modules + floor = 256 MiB.
+        const uint64_t MiB = 1ull << 20;
+        const uint64_t one_each = 550000000;
+        const uint64_t keep = 256 * MiB;
+        constexpr int64_t per_layer = 4;
+        constexpr int n_expert = 1214;
+        constexpr int64_t cap = -1;
+        constexpr int64_t planned = 20;
+        const uint64_t margin = 100 * MiB;   // the start's plan read free VRAM with this much over the 20-slot want
+        const uint64_t free_start = keep + (uint64_t) planned * one_each + margin;
+
+        // fits-all: the margin still there at the reopen — the full plan comes back (healthy machines unchanged).
+        CHECK(ext_reopen(planned, grow_slots(free_start, keep, 0, one_each, per_layer, n_expert, cap)) == planned);
+
+        // fits-part: the resident delta lands 161 MiB under the full want (the issue's "0.15 GiB less"), so
+        // open_sized's raw free-vs-want check refuses all 20 — the clamp reopens 19, and 19 provably passes that
+        // check (n * one_each + kReadPast <= free), so open_sized cannot refuse the clamped count.
+        constexpr uint64_t kReadPast = 64;
+        const uint64_t free_now = free_start - (margin + keep + (161 * MiB) - kReadPast);
+        const int64_t fits = grow_slots(free_now, keep, 0, one_each, per_layer, n_expert, cap);
+        CHECK(fits == planned - 1);
+        CHECK(ext_reopen(planned, fits) == planned - 1);
+        CHECK((uint64_t) fits * one_each + kReadPast <= free_now);
+
+        // fits-none: the delta wipes a whole slot — grow_slots says 0, ext_reopen keeps the plan and the caller's
+        // loud refusal (today's behavior, unchanged for that case).
+        const uint64_t free_gone = free_start - (19 * one_each + margin + (10 * MiB));
+        CHECK(grow_slots(free_gone, keep, 0, one_each, per_layer, n_expert, cap) == 0);
+        CHECK(ext_reopen(planned, 0) == planned);
+
+        // An exact --expert-cache: grow() never sizes its reopen for one (exact_per_layer_ > 0 skips the clamp, so
+        // fits stays 0 and ext_reopen keeps the plan), and the start's holds_exact keeps the loud refusal when the
+        // card cannot hold the exact count.
+        CHECK(ext_reopen(planned, 0) == planned);
+        CHECK(holds_exact(24, 4, 20));    // 4 base + 20 ext honours an exact 24 per layer
+        CHECK(!holds_exact(30, 4, 20));   // 24 per layer short of an exact 30: the start refuses, never trims
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;

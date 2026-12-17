@@ -507,9 +507,22 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     return true;
 }
 
+// The extension slots per layer `free_b` holds above the tier's room and the reserve: the one sizing plan_ext,
+// replan and grow's reopen share.
+int64_t ExpertTier::ext_fits(uint64_t free_b, uint64_t room) const {
+    if (per_layer_ >= n_expert_ || !cache_.valid()) return 0;
+    if (homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0) return 0;   // no source left for extension slots
+    const int64_t uniform = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_,
+                                                     cap_per_layer_);
+    if (!any_per_expert()) return uniform;
+    const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
+    const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
+    return std::max(uniform, fit_tiered_ext_slots(free_b, room, free_floor_, max_ext));
+}
+
 // The start's one plan of the slots beside the base arena: read once, after everything else the start allocates, then
-// held for good (a prompt's shrink and grow open the same size again). An exact --expert-cache the card cannot hold
-// stops the start.
+// held for good (grow reopens the planned size, or what the card holds when less fits beside the prompt workspaces).
+// An exact --expert-cache the card cannot hold stops the start.
 bool ExpertTier::plan_ext(std::string& err) {
     uint64_t free_b = 0, total_b = 0;
     std::string why;
@@ -517,17 +530,7 @@ bool ExpertTier::plan_ext(std::string& err) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
-    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
-        ext_n_ = 0;
-    } else {
-        const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
-        const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
-        const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
-        ext_n_ = any_per_expert()
-            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, reserve_ + modules_, free_floor_, max_ext))
-            : uniform_ext;
-    }
+    ext_n_ = ext_fits(free_b, reserve_ + modules_);
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
         err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_n_, " per layer", free_b,
                                         s_.vram_reserve_mib);
@@ -558,16 +561,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
             return false;
         }
     }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
-    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
-        ext_n_ = 0;
-    } else {
-        const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
-        const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
-        const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
-        const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
-        ext_n_ = any_per_expert() ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, room, free_floor_, max_ext)) : uniform_ext;
-    }
+    ext_n_ = ext_fits(free_b, reserve_ + (token_ > 0 ? 0 : modules_));
     grow();
     open_fetch_scratch(/*after_reclaim=*/token_ > 0);
     return true;
@@ -575,7 +569,18 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
 
 void ExpertTier::grow() {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid()) return;
-    const int64_t n = ext_n_;
+    const int64_t planned = ext_n_;
+    // The start's plan read free VRAM before the resident conversation's caches and the prompt workspaces sat beside
+    // the extension slots: the reopen takes back what the card holds now instead of dropping the whole plan. An
+    // exact --expert-cache is never trimmed (its refusal stays loud); a failed query keeps the planned count.
+    int64_t fits = 0;
+    uint64_t free_b = 0;
+    if (exact_per_layer_ <= 0) {
+        uint64_t total_b = 0;
+        std::string why;
+        if (core::device_memory(-1, free_b, total_b, why)) fits = ext_fits(free_b, reserve_ + modules_);
+    }
+    const int64_t n = core::policy::ext_reopen(planned, fits);
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
     bool any_tiered = false;
@@ -602,6 +607,11 @@ void ExpertTier::grow() {
         return;
     }
     ext_per_layer_ = n;
+    if (n < planned) {
+        ext_n_ = n;   // the plan follows what the card holds; a later replan re-plans on a new reserve
+        basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)",
+                          (long long) n, (long long) planned, (long long) (free_b >> 20));
+    }
     ext_cap_ = any_tiered ? std::move(caps) : std::vector<uint64_t>{};
     owner_.resize((size_t) slot_total(), -1);
     busy_.resize((size_t) slot_total(), 0);
