@@ -6,6 +6,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
@@ -74,6 +75,9 @@ struct DrafterWeights {
 class PromptPath;
 class TierExperts;
 
+/// The dry run of a start (memory_plan.hpp), from the pack's tensor table and experts layout.
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+
 class Gemma4Model final : public model::LoadedModel {
 public:
     Gemma4Model();
@@ -133,8 +137,6 @@ public:
     void set_least(uint64_t bytes) { least_ = bytes; }
     /// The full layers' bytes of one position.
     uint64_t position_bytes() const;
-    /// One conversation's window rings, whole (the KV pool maps them as far as the conversation reaches).
-    uint64_t rings_bytes() const;
 
 private:
     bool mxfp8_experts_ = false;
@@ -151,6 +153,7 @@ private:
     core::SharedKvPool kv_pool_;
     cudaStream_t clear_stream_ = nullptr;
     uint64_t least_ = 0, pool_spare_ = 0, floor_extra_ = 0;   // floor_extra_: the held floor beyond one conversation
+    core::KvFloorShape floor_shape_;   // the floor the start holds (kv_floor_shape)
     uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows
@@ -195,6 +198,20 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv);
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions);
+/// With the KV pool: a session's per-position caches as it lays them side by side (core::PooledKv::add_cells), each one's
+/// bytes a position: the full layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap`
+/// positions, the window and a chunk). False when the window layers' windows differ.
+bool pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap);
+/// The device bytes the start's attach allocates for `sessions` slots beside the pool, one allocation each as they are made:
+/// the forward's scratch and the prompt path's buffers the first session makes, and every session's own buffers (the
+/// drafter's chain with `drafter`, the picks, the logprobs' rows). The attach-time KV check's input in --gpu-plan.
+uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions);
+/// With the KV pool: a session's fixed region of it (its logits, the drafter's taps), mapped while it holds a conversation.
+uint64_t pool_fixed_bytes(const Geometry& g, bool drafter);
+/// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone, the one the start holds and
+/// --gpu-plan lays out: a conversation maps a session's fixed region, its full layers' cells and its rings as far as it
+/// reaches, in whole granules of `gran`; the expert tier, opened after it, keeps its least placement.
+core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int64_t context, int sessions, uint64_t gran);
 /// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
 void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets);
 

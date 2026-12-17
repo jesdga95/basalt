@@ -29,12 +29,15 @@ void Request::respell_prompt() {
     const std::vector<int32_t>* best = nullptr;
     HeldMeet meet;
     std::string from;
+    const int64_t first_image = runtime_.req_imgs.empty() ? -1 : runtime_.req_imgs.front().start;
+    const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
+    long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
+    int64_t best_cap = 0;
     const auto offer = [&](const std::vector<int32_t>& held, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
         const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
-        if (m.held <= 0) return false;
+        if (!respell_offer(m, n, want, ctx, req_clip, first_image, meet, best_cap)) return false;
         best = &held;
-        meet = m;
         from = name();
         return true;
     };
@@ -66,12 +69,9 @@ void Request::respell_prompt() {
                 best = &stored;
             }
         });
-    if (best == nullptr) return;
-    const int64_t first_image = runtime_.req_imgs.empty() ? -1 : runtime_.req_imgs.front().start;
-    if (!respell_before_media(meet, first_image)) return;
+    if (best == nullptr || !respell_before_media(meet, first_image)) return;
     const int64_t grown = meet.held + n - meet.resume;
-    const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
-    if (!respell_fits(grown, n, runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new, ctx)) return;
+    want = best_cap;
     const int64_t at = std::mismatch(best->begin(), best->begin() + std::min<int64_t>((int64_t) best->size(), n), ids32.begin()).first - best->begin();
     splice_held(best->data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
@@ -515,6 +515,9 @@ Flow Request::restore() {
         runtime_.checks.clear();
     }
     draft_begin();
+    // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it
+    // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end
+    turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);
@@ -529,7 +532,8 @@ Flow Request::restore() {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
-    std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
+    const long long eff_cap = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new;
+    std::printf("RESUME %lld %lld %lld\n", (long long) resume, (long long) n, eff_cap);   // reused, effective prompt, effective cap
     basalt::core::progress_at("reading the prompt, from token", read_from);
     std::fflush(stdout);
 
