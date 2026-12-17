@@ -934,6 +934,9 @@ int main() {
         test_arena_v8_mixed_layout();
         test_v8_spare_best_fit();
         test_shared_complement_pool();
+        test_shared_complement_heterogeneous();
+        test_shared_canonical_adaptive_backing();
+        test_shared_packed_gate();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

@@ -131,6 +131,13 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
 
 }  // namespace detail
 
+/// The arena kind: distinguishes private packed, shared packed, and shared canonical layouts.
+/// This gives the loader and mutation APIs an explicit ownership contract.
+enum class ArenaKind {
+    PrivatePacked,    // Private packed complement (no sharing)
+    SharedPacked,     // Shared packed complement (giveen's narrowing)
+    SharedCanonical   // Shared canonical layout (our contribution)
+};
 
 
 /// The files the experts come from: the blobs, and (for the shared arena's fingerprint) the index and layout they
@@ -378,6 +385,7 @@ public:
     // Call between verify windows (the pool reads the offsets during one).
     void set_spares(int64_t n) { spares_want_ = n; }
     int64_t spares_free() const { return (int64_t) spare_free_.size(); }
+    ArenaKind arena_kind() const { return arena_kind_; }
     bool complement_shared() const { return complement_shared_.valid(); }
     bool complement_shared_attached() const { return complement_shared_.valid() && !complement_shared_.is_owner(); }
     /// A free place for `layer`'s blob (or `expert`'s exact v8 size when `expert >= 0`), or nullptr.
@@ -480,6 +488,7 @@ private:
     const uint8_t* complement_host_ = nullptr;
     RamAllocation complement_allocation_;
     SharedRamRegion complement_shared_;
+    ArenaKind arena_kind_ = ArenaKind::PrivatePacked;  ///< the arena kind: private packed, shared packed, or shared canonical
     const uint8_t* complement_device_ = nullptr;
     std::vector<uint64_t> complement_slice_at_;
     std::vector<const uint8_t*> complement_slice_dev_;
