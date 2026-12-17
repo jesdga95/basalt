@@ -288,6 +288,32 @@ def input_messages(req: dict) -> list[dict]:
             messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": call_id})
             open_turn = None
             thinking.clear()
+        elif kind == "tool_search_call":
+            # replayed history: the model's own tool_search call, which the client executed itself
+            call_id = item.get("call_id")
+            if call_id is not None and not isinstance(call_id, str):
+                raise ResponsesError("call_id must be a string", param + ".call_id")
+            args = item.get("arguments")
+            if not isinstance(args, dict):
+                args = _search_arguments(args)
+            target = open_turn if open_turn is not None and not thinking else turn()
+            target.setdefault("tool_calls", []).append({"function": {"name": "tool_search", "arguments": args},
+                                                        "_call_id": call_id})
+        elif kind == "tool_search_output":
+            # the client's search result: the deferred tools it found, as this call's tool result
+            call_id = item.get("call_id")
+            if call_id is not None and not isinstance(call_id, str):
+                raise ResponsesError("call_id must be a string", param + ".call_id")
+            tools = item.get("tools")
+            if isinstance(tools, list) and tools:
+                content = json.dumps(tools, ensure_ascii=False)
+            elif isinstance(tools, str):
+                content = tools
+            else:
+                content = "No matching deferred tools were found."
+            messages.append({"role": "tool", "content": content, "_call_id": call_id})
+            open_turn = None
+            thinking.clear()
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")

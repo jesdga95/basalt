@@ -1,4 +1,4 @@
-"""Codex's hosted tool_search: passthrough, argument shapes and the dedicated call item."""
+"""Codex's hosted tool_search: passthrough, the dedicated call item and replayed history."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.api.responses import Assembler, _search_arguments, request_tools  # noqa: E402
+from serve.api.responses import Assembler, _search_arguments, input_messages, request_tools  # noqa: E402
 from serve.frontend import Event, ToolCall  # noqa: E402
 
 TS_DECL = {"type": "tool_search", "execution": "client", "description": "# Tool discovery",
@@ -95,6 +95,31 @@ class ToolSearchCallItem(unittest.TestCase):
         it = [e["item"] for e in evs if e["type"] == "response.output_item.done"][-1]
         self.assertEqual(it["type"], "tool_search_call")
         self.assertEqual(it["arguments"], {"query": "goal complete"})
+
+
+class ReplayedHistory(unittest.TestCase):
+    def test_replayed_call_and_output(self):
+        msgs = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "find the goal tools"},
+            {"type": "tool_search_call", "call_id": "ts_1", "execution": "client",
+             "arguments": {"query": "update goal"}},
+            {"type": "tool_search_output", "call_id": "ts_1", "status": "completed", "execution": "client",
+             "tools": [{"type": "function", "name": "update_goal", "description": "Update the goal.",
+                        "parameters": {"type": "object", "properties": {"status": {"type": "string"}}}}]}]})
+        asst = [m for m in msgs if m["role"] == "assistant"]
+        toolm = [m for m in msgs if m["role"] == "tool"]
+        self.assertEqual(asst[0]["tool_calls"][0]["function"]["name"], "tool_search")
+        self.assertEqual(asst[0]["tool_calls"][0]["function"]["arguments"], {"query": "update goal"})
+        self.assertIn("update_goal", toolm[0]["content"])
+        self.assertTrue(all("_call_id" not in m for m in msgs))
+
+    def test_bare_call_and_empty_tools(self):
+        msgs = input_messages({"input": [
+            {"type": "tool_search_call", "call_id": "ts_2", "execution": "client"},
+            {"type": "tool_search_output", "call_id": "ts_2", "status": "completed",
+             "execution": "client", "tools": []}]})
+        self.assertEqual(msgs[0]["tool_calls"][0]["function"]["arguments"], {})
+        self.assertIn("No matching", msgs[1]["content"])
 
 
 if __name__ == "__main__":
