@@ -57,10 +57,11 @@ void* Model::take(size_t bytes) {
 }
 
 Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&) try {
-    if (r.paths.size() != 1 || r.sessions > 1 || r.vision || r.spec > 1 || (r.kv != "" && r.kv != "fp16"))
-        return error("expected one native text pack, one session and FP16 KV without speculation");
+    if (r.paths.size() != 1 || r.sessions > 1 || r.vision || r.spec > VerifyRows || (r.kv != "" && r.kv != "fp16"))
+        return error("expected one native text pack, one session and FP16 KV and at most eight verify rows");
     if (r.max_context <= 0 || r.max_context > MaxContext) return error("context outside the model range");
     capacity = (int) r.max_context;
+    verify_rows = std::max(1, r.spec);
     core::ModelFile file;
     std::string err;
     if (!file.open(r.paths.front(), err) || !file.load_meta(err)) return error(err);
@@ -88,6 +89,7 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
             (rows && shape->items[1].num() != rows) || number(*t, "bytes") != bytes || off % 4096 ||
             off > dense.bytes || bytes > dense.bytes - off) throw std::runtime_error("bad shape or range for " + name);
         spans.emplace_back(off, off + bytes);
+        if (name.starts_with("dspark.") && !draft) return nullptr;
         core::LoadItem item;
         item.file = source;
         item.off = dense.offset + off;
@@ -123,11 +125,11 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
 
     input = alloc<int32_t>(Window);
     pos3 = alloc<int32_t>(3 * Window);
-    pick = alloc<int32_t>(1);
-    history = alloc<int32_t>(capacity);
-    logits = alloc<float>(Vocab);
-    lp_out = alloc<float>(kernels::kLogprobStride);
-    lp_scratch = alloc<float>(kernels::row_logprobs_scratch_floats(1, Vocab));
+    pick = alloc<int32_t>(verify_rows);
+    history = alloc<int32_t>(verify_rows * capacity);
+    logits = alloc<float>(verify_rows * Vocab);
+    lp_out = alloc<float>(verify_rows * kernels::kLogprobStride);
+    lp_scratch = alloc<float>(kernels::row_logprobs_scratch_floats(verify_rows, Vocab));
     residual = alloc<uint16_t>(Window * H);
     act = take(wg::act_bytes(H));
     intermediate = take(wg::act_bytes(Dense));
@@ -153,9 +155,12 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     matrix(head, "output", Vocab, logits);
     budget(head);
     const int shared_type = tensors->get("blk.1.ffn_gate_shexp.scale") ? 45 : 30;
-    if (shared_type == 30) {
-        gate = alloc<float>(Window * FF);
-        up = alloc<float>(Window * FF);
+    const bool has_draft = tensors->get("dspark.fc.weight") != nullptr;
+    const bool active = has_draft && r.draft && verify_rows > 1;
+    const int glu_size = std::max(shared_type == 30 ? Window * FF : 0, active ? Block * Dense : 0);
+    if (glu_size) {
+        gate = alloc<float>(glu_size);
+        up = alloc<float>(glu_size);
     }
     for (int i = 0; i < Layers; ++i) {
         auto& l = layers[i];
@@ -183,6 +188,60 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
         product(l.down, width, type, i ? wg::Epilogue::Store : wg::Epilogue::AddBf16);
         matrix(l.down, b + "ffn_down" + suffix, H, i ? shared : nullptr);
         for (auto* call : {&l.qkv, &l.output, &l.gate_up, &l.down}) budget(*call);
+    }
+    if (has_draft) {
+        if (active) draft = std::make_unique<DSpark>();
+        DSpark unused{};
+        auto& ds = active ? *draft : unused;
+        if (active) {
+            ds.taps = alloc<uint16_t>(Window * Stages * H);
+            ds.base = alloc<float>(Block * Vocab);
+            ds.features = alloc<float>(Block * (H + Rank));
+        }
+        ds.hidden_norm = norm("dspark.hidden_norm");
+        ds.norm = norm("dspark.norm");
+        ds.confidence = (float*) load("dspark.confidence_head.proj.weight", 30, H + Rank, 1, true);
+        ds.bias = (float*) load("dspark.confidence_head.proj.bias", 30, 1, 0, true);
+        ds.w1 = load("dspark.markov_head.markov_w1.weight", 30, Rank, Vocab);
+        product(ds.markov, Rank, 30, wg::Epilogue::Add);
+        matrix(ds.markov, "dspark.markov_head.markov_w2", Vocab, ds.base);
+        product(ds.fc, Stages * H, 30, wg::Epilogue::Store);
+        matrix(ds.fc, "dspark.fc", H, x);
+        ds.head = head;
+        ds.head.m[0].y = ds.base;
+        if (active) {
+            budget(ds.markov);
+            budget(ds.fc);
+        }
+        for (int i = 0; i < Stages; ++i) {
+            auto& l = ds.layers[i];
+            const std::string b = "dspark.layers." + std::to_string(i) + ".";
+            if (active) {
+                l.keys = alloc<uint16_t>((size_t) capacity * KV);
+                l.values = alloc<uint16_t>((size_t) capacity * KV);
+            }
+            l.attn_norm = norm(b + "input_layernorm");
+            l.ffn_norm = norm(b + "post_attention_layernorm");
+            l.q_norm = (float*) load(b + "self_attn.q_norm.weight", 30, D, 0, true);
+            l.k_norm = (float*) load(b + "self_attn.k_norm.weight", 30, D, 0, true);
+            product(l.qkv, H, 30, wg::Epilogue::Store);
+            matrix(l.qkv, b + "self_attn.q_proj", Q, qgate);
+            matrix(l.qkv, b + "self_attn.k_proj", KV, k);
+            matrix(l.qkv, b + "self_attn.v_proj", KV, v);
+            l.context = l.qkv;
+            l.context.n = 2;
+            l.context.m[0] = l.qkv.m[1];
+            l.context.m[1] = l.qkv.m[2];
+            product(l.output, Q, 30, wg::Epilogue::AddBf16);
+            matrix(l.output, b + "self_attn.o_proj", H, nullptr);
+            product(l.gate_up, H, 30, wg::Epilogue::Store);
+            matrix(l.gate_up, b + "mlp.gate_proj", Dense, gate);
+            matrix(l.gate_up, b + "mlp.up_proj", Dense, up);
+            product(l.down, Dense, 30, wg::Epilogue::AddBf16);
+            matrix(l.down, b + "mlp.down_proj", H, nullptr);
+            if (active)
+                for (auto* call : {&l.context, &l.qkv, &l.output, &l.gate_up, &l.down}) budget(*call);
+        }
     }
     if (spans.size() != tensors->members.size()) return error("unexpected dense tensor");
     std::sort(spans.begin(), spans.end());
@@ -229,6 +288,11 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
 Result Model::attach(const model::LoadRequest&, Sessions& sessions) {
     std::string err;
     if (!tier->attach(err)) return error(err);
+    if (draft) {
+        if (cudaMemcpy(draft->projection, draft->confidence, sizeof(draft->projection), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(&draft->intercept, draft->bias, sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return error("cannot read DSpark confidence weights");
+    }
     sessions.push_back(std::make_unique<Session>(*this));
     return {};
 }

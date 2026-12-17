@@ -35,7 +35,7 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
     if (positions < 0 || positions > valid) return error("invalid cache prefix");
     check(cudaStreamSynchronize(m.stream));
     kv.clear();
-    kv.resize(Layers);
+    kv.resize(m.cache_layers());
     const size_t bytes = (size_t) positions * KV * sizeof(uint16_t);
     auto save = [&](core::ConversationBuffer& b, const void* src) {
         b.resize_for_overwrite(bytes);
@@ -56,7 +56,7 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
 } catch (const std::exception& e) { return error(e.what()); }
 
 Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) try {
-    if (positions < 0 || positions > m.capacity || kv.size() != Layers) return error("invalid saved KV dimensions");
+    if (positions < 0 || positions > m.capacity || kv.size() != (size_t) m.cache_layers()) return error("invalid saved KV dimensions");
     const size_t bytes = (size_t) positions * KV * sizeof(uint16_t);
     for (const auto& l : kv)
         if (l.format != 1 || l.cells < positions || l.heads != KvHeads || l.head_dim != D || l.page_size != 1 ||

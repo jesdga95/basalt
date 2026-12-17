@@ -665,7 +665,7 @@ def main():
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
+    ap.add_argument("--drafter", metavar="DIR", help="MiniCPM5 DSpark directory or with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
@@ -859,8 +859,8 @@ def main():
         if a.trunk:
             ap.error("--trunk goes with an inkling2 checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) == "minicpm5_moe":
-            if a.drafter or a.head:
-                ap.error("--drafter and --head do not apply to minicpm5")
+            if a.head:
+                ap.error("--head does not apply to minicpm5")
             import checkpoint_minicpm5
             checkpoint_minicpm5.build(a, Job, die)
             return

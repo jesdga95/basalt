@@ -96,23 +96,32 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) try {
 } catch (const std::exception& e) { return error(e.what()); }
 
 Result Session::decode_window(const model::DecodeRequest& r) try {
-    if (r.n_tokens != 1) return error("decode takes one token");
-    if (auto result = validate(r.pos, r.tokens, 1); !result.ok()) return result;
+    const int n = r.n_tokens;
+    if (n < 1 || n > max_window()) return error("invalid decode window");
+    if (auto result = validate(r.pos, r.tokens, n); !result.ok()) return result;
     const int len = r.history ? r.history_len : 0;
     if (len < 0 || len > m.capacity) return error("invalid history length");
-    m.forward(r.tokens, 1, (int) r.pos, true);
-    valid = (int) r.pos + 1;
-    if (len) check(cudaMemcpyAsync(m.history, r.history, sizeof(int32_t) * (size_t) len, cudaMemcpyHostToDevice, m.stream));
+    rows = {};
+    m.forward(r.tokens, n, (int) r.pos, true);
+    valid = (int) r.pos + n;
+    row_count = n;
+    if (len) check(cudaMemcpyAsync(m.history, r.history, sizeof(int32_t) * n * len, cudaMemcpyHostToDevice, m.stream));
     rows = {m.logits, m.stream, m.history, len};
     sampling = r.sampling ? *r.sampling : kernels::SamplerParams{};
     if (!r.sampling) sampling.greedy = true;
-    if (r.next_token || r.row_tokens) {
-        int32_t pick;
-        if (auto result = resample_row(0, nullptr, nullptr, pick); !result.ok()) return result;
-        if (r.next_token) *r.next_token = pick;
-        if (r.row_tokens) *r.row_tokens = pick;
+    if (r.row_tokens) {
+        if (!sampling.greedy && sampling.temperature > 0.f &&
+            kernels::sampler_list_len(sampling.top_k, Vocab) > kernels::kSamplerNarrowMax &&
+            !kernels::sampler_wide_reserve(Vocab, m.stream)) return error("cannot reserve sampler workspace");
+        sampling.logit_bias = draws.bias();
+        kernels::sample_tokens(m.logits, n, Vocab, len ? m.history : nullptr, len, sampling, m.pick, m.stream);
+        check(cudaMemcpyAsync(r.row_tokens, m.pick, n * sizeof(int32_t), cudaMemcpyDeviceToHost, m.stream));
+        check(cudaStreamSynchronize(m.stream));
+        if (r.next_token) *r.next_token = r.row_tokens[n - 1];
+    } else if (r.next_token) {
+        if (auto result = resample_row(n - 1, nullptr, nullptr, *r.next_token); !result.ok()) return result;
     }
-    if (r.logits) return copy_logits(0, r.logits);
+    if (r.logits) return copy_logits(n - 1, r.logits);
     return {};
 } catch (const std::exception& e) { return error(e.what()); }
 
@@ -123,21 +132,21 @@ Result Session::set_logit_bias(const float* bias) {
 }
 
 Result Session::resample_row(int row, const uint32_t* mask, const float* bias, int32_t& token) {
-    if (row || !rows.logits) return error("no such logit row");
+    if (row < 0 || row >= row_count || !rows.logits) return error("no such logit row");
     std::string err;
     if (!draws.redraw(rows, row, sampling, mask, bias, true, m.pick, &token, err)) return error(err);
     return {};
 }
 
 Result Session::copy_logits(int row, float* out) try {
-    if (row || !rows.logits || !out) return error("no such logit row");
-    check(cudaMemcpyAsync(out, m.logits, Vocab * sizeof(float), cudaMemcpyDeviceToHost, m.stream));
+    if (row < 0 || row >= row_count || !rows.logits || !out) return error("no such logit row");
+    check(cudaMemcpyAsync(out, m.logits + row * Vocab, Vocab * sizeof(float), cudaMemcpyDeviceToHost, m.stream));
     check(cudaStreamSynchronize(m.stream));
     return {};
 } catch (const std::exception& e) { return error(e.what()); }
 
 Result Session::row_logprobs(int row, int n, const int32_t* picks, int top, float* out) {
-    if (row || n != 1 || !rows.logits || !picks || !out || top < 0 || top > kernels::kLogprobMaxTop)
+    if (row < 0 || n <= 0 || row > row_count - n || !rows.logits || !picks || !out || top < 0 || top > kernels::kLogprobMaxTop)
         return error("invalid logprob request");
     if (draws.logprobs(rows, row, n, picks, top, m.lp_scratch, m.lp_out, m.pick, out) != core::HeadDraws::Logprobs::ok)
         return error("cannot read logprobs");

@@ -35,6 +35,23 @@ struct Layer {
     uint16_t *keys = nullptr, *values = nullptr;
 };
 
+constexpr int Block = 7, VerifyRows = Block + 1, Stages = 5, Rank = 256;
+struct DraftLayer : Layer {
+    wg::Call context;
+    float *q_norm = nullptr, *k_norm = nullptr;
+};
+
+struct DSpark {
+    DraftLayer layers[Stages];
+    wg::Call fc, head, markov;
+    uint16_t* taps = nullptr;
+    const void* w1 = nullptr;
+    float *hidden_norm = nullptr, *norm = nullptr, *confidence = nullptr, *bias = nullptr;
+    float *base = nullptr, *features = nullptr;
+    float projection[H + Rank], intercept;
+    int pending = 0;
+};
+
 constexpr int Window = wg::kRows, AttentionRows = 8;
 static_assert(Window <= core::ExpertTier::kMaxRows);
 constexpr int MaxPairs = Window * Used;
@@ -55,13 +72,17 @@ struct Staging {
 };
 
 class Model final : public model::LoadedModel {
+    friend class Session;
 public:
     ~Model() override;
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return capacity; }
     Result plan(const model::LoadRequest&, core::LoadPlan&, Sessions&) override;
     Result attach(const model::LoadRequest&, Sessions&) override;
-    const Layer& layer(size_t i) const { return layers[i]; }
+    const Layer& layer(size_t i) const { return i < Layers ? layers[i] : draft->layers[i - Layers]; }
+    int cache_layers() const { return Layers + (draft ? Stages : 0); }
+    std::unique_ptr<DSpark> draft;
+    void propose(int anchor, int pos, int n);
     void forward(const int32_t* tokens, int n, int pos, bool head);
     void* take(size_t bytes);
     template<class T> T* alloc(size_t n) { return static_cast<T*>(take(n * sizeof(T))); }
@@ -69,6 +90,7 @@ public:
     cudaStream_t stream = nullptr;
     std::unique_ptr<core::ExpertTier> tier;
     int capacity = 0;
+    int verify_rows = 1;
     float *logits = nullptr, *lp_scratch = nullptr, *lp_out = nullptr;
     int32_t *history = nullptr, *pick = nullptr;
 private:
@@ -96,12 +118,16 @@ private:
 class Session final : public model::ModelSession {
 public:
     explicit Session(Model& model);
+    int max_window() const override { return m.verify_rows; }
+    bool copy_drafts() const override { return max_window() > 1; }
+    Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    Result draft_end(int32_t*, float*, int, int&, const DraftNeed&) override;
     Result decode_window(const model::DecodeRequest&) override;
     Result prefill_chunk(const model::PrefillRequest&) override;
     size_t running_bytes() const override { return 2 * sizeof(int64_t); }
     Result running_state(int64_t, bool, core::RunningState&) override;
     Result running_restored(int64_t, const uint8_t*) override;
-    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * Layers * KV * 2 * sizeof(uint16_t); }
+    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * m.cache_layers() * KV * 2 * sizeof(uint16_t); }
     Result save_cells(std::vector<core::ConversationKv>&, int64_t) override;
     Result restore_cells(const std::vector<core::ConversationKv>&, int64_t) override;
     Result set_logit_bias(const float*) override;
@@ -121,7 +147,7 @@ private:
     core::HeadDraws draws;
     core::HeadRows rows;
     kernels::SamplerParams sampling;
-    int valid = 0;
+    int valid = 0, row_count = 0;
     Result validate(int64_t pos, const int32_t* tokens, int n) const;
 };
 

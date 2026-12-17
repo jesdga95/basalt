@@ -1,6 +1,7 @@
 #include "model.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -171,13 +172,104 @@ void Model::forward(const int32_t* tokens, int n, int pos, bool with_head) {
             if (n == 1) routed(i, n, host->single);
             else routed(i, n, host->batch);
         }
+        // The projector reads the outputs of layers 1, 7, 13, 19 and 25.
+        if (draft && i % 6 == 1) {
+            constexpr size_t stride = H * sizeof(uint16_t);
+            check(cudaMemcpy2DAsync(draft->taps + (i / 6) * H, Stages * stride, residual, stride, stride, n,
+                                    cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+    if (draft) {
+        wg::gemm(draft->fc, draft->taps, n, workspace, stream);
+        wg::norm_pack(x, draft->hidden_norm, Eps, H, n, act, nullptr, stream);
+        for (const auto& l : draft->layers) {
+            wg::gemm(l.context, act, n, workspace, stream);
+            kernels::attn_qk_prepare(nullptr, k, v, nullptr, l.k_norm, Eps, rope, pos3, n, 0, KvHeads, nullptr,
+                                     l.keys, l.values, pos, stream, D, false, capacity);
+        }
     }
     if (with_head) {
-        wg::norm_pack(residual, final_norm, Eps, H, 1, act, nullptr, stream);
-        wg::gemm(head, act, 1, workspace, stream);
+        wg::norm_pack(residual, final_norm, Eps, H, n, act, nullptr, stream);
+        wg::gemm(head, act, n, workspace, stream);
     }
     tier->pump(-1, 3);
     check(cudaStreamSynchronize(stream));
 }
+
+void Model::propose(int anchor, int pos, int n) {
+    auto& ds = *draft;
+    int32_t tokens[Block], positions[3 * Block];
+    // The whole trained block participates in bidirectional attention.
+    const int count = std::min(Block, capacity - pos);
+    for (int i = 0; i < count; ++i) {
+        tokens[i] = i ? 5 : anchor;
+        std::fill_n(positions + 3 * i, 3, pos + i);
+    }
+    check(cudaMemcpyAsync(input, tokens, count * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    check(cudaMemcpyAsync(pos3, positions, 3 * count * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    kernels::iq_embed_rows(30, embedding, H * 2, input, count, H, x, stream);
+    kernels::to_bf16(x, residual, count * H, stream);
+    kernels::RopeSpec rope;
+    rope.rot = D;
+    rope.theta = rope.scaling.freq_base = Theta;
+    for (const auto& l : ds.layers) {
+        wg::norm_pack(residual, l.attn_norm, Eps, H, count, act, nullptr, stream);
+        wg::gemm(l.qkv, act, count, workspace, stream);
+        kernels::attn_qk_prepare(qgate, k, v, l.q_norm, l.k_norm, Eps, rope, pos3, count, Heads, KvHeads, query,
+                                 l.keys, l.values, pos, stream, D, false, capacity);
+        kernels::GqaWindowSeg segment{l.keys, l.values, pos, count, pos + count, capacity, capacity, true};
+        kernels::gqa_window_attn_segs(query, Heads, KvHeads, D, &segment, 1, workspace.partial, pos + count,
+                                      nullptr, stream, false, (uint16_t*) intermediate);
+        wg::gemm(l.output, intermediate, count, workspace, stream);
+        wg::norm_pack(residual, l.ffn_norm, Eps, H, count, act, nullptr, stream);
+        wg::gemm(l.gate_up, act, count, workspace, stream);
+        kernels::swiglu_bf16(gate, up, intermediate, count, Dense, Dense, stream);
+        wg::gemm(l.down, intermediate, count, workspace, stream);
+    }
+    wg::norm_pack(residual, ds.norm, Eps, H, n, act, ds.features, stream);
+    wg::gemm(ds.head, act, n, workspace, stream);
+    kernels::SamplerParams greedy{};
+    greedy.greedy = true;
+    for (int i = 0; i < n; ++i) {
+        float* prev = ds.features + n * H + i * Rank;
+        kernels::iq_embed_rows(30, ds.w1, Rank * 2, input + i, 1, Rank, prev, stream);
+        kernels::to_bf16(prev, (uint16_t*) act, Rank, stream);
+        ds.markov.m[0].y = ds.base + i * Vocab;
+        wg::gemm(ds.markov, act, 1, workspace, stream);
+        kernels::sample_tokens(ds.markov.m[0].y, 1, Vocab, nullptr, 0, greedy, input + i + 1, stream);
+    }
+    ds.pending = n;
+}
+
+Result Session::draft_begin(int32_t anchor, int64_t pos, int n) try {
+    if (!m.draft) return {Status::NotImplemented, "no DSpark weights"};
+    if (n < 1 || n >= max_window() || pos < 0 || pos > valid || pos >= m.capacity ||
+        anchor < 0 || anchor >= Vocab) return error("invalid DSpark block");
+    valid = (int) pos;
+    n = std::min(n, m.capacity - valid - 1);
+    if (!n) return {Status::NotImplemented, "no room for drafts"};
+    m.propose(anchor, valid, n);
+    return {};
+} catch (const std::exception& e) { return error(e.what()); }
+
+Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) try {
+    n = 0;
+    if (!m.draft || !m.draft->pending || !ids || !conf || max_n < 0) return error("invalid DSpark result");
+    auto& ds = *m.draft;
+    const int count = ds.pending;
+    ds.pending = 0;
+    float features[Block * (H + Rank)];
+    check(cudaMemcpyAsync(features, ds.features, count * (H + Rank) * sizeof(float), cudaMemcpyDeviceToHost, m.stream));
+    check(cudaMemcpyAsync(ids, m.input + 1, std::min(max_n, count) * sizeof(int32_t), cudaMemcpyDeviceToHost, m.stream));
+    check(cudaStreamSynchronize(m.stream));
+    for (; n < std::min(max_n, count); ++n) {
+        float score = ds.intercept;
+        for (int j = 0; j < H; ++j) score += features[n * H + j] * ds.projection[j];
+        for (int j = 0; j < Rank; ++j) score += features[count * H + n * Rank + j] * ds.projection[H + j];
+        conf[n] = 1.f / (1.f + std::exp(-score));
+        if (need && !need(conf, n, count)) break;
+    }
+    return {};
+} catch (const std::exception& e) { return error(e.what()); }
 
 }  // namespace basalt::models::minicpm5

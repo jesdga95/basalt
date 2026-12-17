@@ -76,6 +76,13 @@ int main(int argc, char** argv) {
 #else
     expect("hy4flash", false);
 #endif
+#ifdef BASALT_MODEL_MINICPM5
+    expect("minicpm5", true);
+    check(model::find_flag("--spec", "minicpm5") && model::find_flag("--suffix-draft", "minicpm5"),
+          "minicpm5 accepts speculative windows and prompt lookup");
+#else
+    expect("minicpm5", false);
+#endif
 #ifdef BASALT_MODEL_INKLING2
     expect("inkling2", true);
 #else
