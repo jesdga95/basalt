@@ -377,6 +377,22 @@ bool ErnieSession::hand_off(int T, std::string& err) {
     return true;
 }
 
+core::ExpertTier::Reserve ErnieSession::tier_reserve() {
+    PromptBufs probe;
+    uint64_t home_prompt = 0;
+    std::string pe;
+    make_prompt_bufs(probe, kHomePromptChunk, pe, &home_prompt);
+    // the ring beside the homes is permanent prompt scratch: cards that keep expert homes size it in too
+    const uint64_t home_ring = expert_ring_bytes(std::min(kHomeRingExperts, g_.n_expert));
+    const ctxp::TierReserve tr = ctxp::plan_tier_reserve(home_prompt, kMmqHeadroom, home_ring);
+    core::ExpertTier::Reserve res;
+    res.copies = tr.copies;
+    res.homes = tr.homes;
+    res.beside_homes = tr.beside_homes;
+    res.modules = tr.modules;
+    return res;
+}
+
 model::Result ErnieSession::prepare() {
     EndCall end_call{*this};
     std::string err;
@@ -400,21 +416,9 @@ model::Result ErnieSession::prepare() {
         if (st.tier) continue;   // a second session runs on the card's tier that the first one opened
 
         auto tier = std::make_shared<core::ExpertTier>(m_.tier_spec(c));
-        PromptBufs probe;
-        uint64_t home_prompt = 0;
-        std::string pe;
-        make_prompt_bufs(probe, kHomePromptChunk, pe, &home_prompt);
-        // the ring beside the homes is permanent prompt scratch: cards that keep expert homes size it in too
-        const uint64_t home_ring = expert_ring_bytes(std::min(kHomeRingExperts, g_.n_expert));
-        const ctxp::TierReserve tr = ctxp::plan_tier_reserve(home_prompt, kMmqHeadroom, home_ring);
-        core::ExpertTier::Reserve res;
-        res.copies = tr.copies;
-        res.homes = tr.homes;
-        res.beside_homes = tr.beside_homes;
-        res.modules = tr.modules;
         core::LoadPlan* lp = m_.planning();
         core::LoadPlan local_lp;
-        if (!tier->open(res, st.h_rows, lp ? *lp : local_lp, err)) return {model::Status::Error, err};
+        if (!tier->open(tier_reserve(), st.h_rows, lp ? *lp : local_lp, err)) return {model::Status::Error, err};
         st.tier = std::move(tier);
         opened_tier = true;
     }

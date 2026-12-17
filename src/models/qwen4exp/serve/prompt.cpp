@@ -79,6 +79,10 @@ int Engine::init_prompt() {
     borrow_bytes = 0;
     lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
 
+    // a layer split reads long prompts faster in smaller chunks: each chunk borrows fewer expert-cache slots.
+    // cap = 16896 tokens (66 x 256): a 16K prompt plus the chat template stays in one chunk
+    constexpr int64_t kSplitChunkCap = 16896;
+
     // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
     // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
     // chunk is the largest one every participant can lend (a smaller chunk only reads slower)
@@ -111,7 +115,8 @@ int Engine::init_prompt() {
             }
             // the largest chunk on the 256-token grid that `only` - or, with null, every stage - can lend, under
             // the operator's ceiling (auto_ceiling keeps a bare `auto` at 8192)
-            return engine_local::biggest_chunk(auto_ceiling, [&](int64_t t) -> bool { return fits(t, true, only); });
+            const int64_t ceiling = pf_parts.size() > 1 ? std::min<int64_t>(auto_ceiling, kSplitChunkCap) : auto_ceiling;
+            return engine_local::biggest_chunk(ceiling, [&](int64_t t) -> bool { return fits(t, true, only); });
         };
         const int64_t chunk = scan(nullptr);
         // A small card in a layer split caps every stage's chunk.  Named when it bites, so the regression is one
@@ -295,6 +300,13 @@ int Engine::init_prompt() {
     // its buffers' and the hand-off buffers' size; a larger chunk reads on CUDA0
     split_chunk_max = read_cap();
     split_ready = split_stages >= 2 && !pstages.empty();
+    // --no-prompt-split: a rig whose stage card costs more than the layers it takes reads every long prompt
+    // entirely on the main card.  The peer still holds and computes its experts, rows of each chunk included;
+    // only the prompt layers stay on CUDA0.
+    if (split_ready && o.no_prompt_split) {
+        basalt::log::info("basalt serve", "prompt split: off (--no-prompt-split); long prompts read on CUDA0");
+        split_ready = false;
+    }
     // the longest chunk every stage's lent slots hold beside its weights and session: the prompt buffers of a chunk grow
     // with the expert format, so a card may take only a shorter chunk than the main card reads
     if (split_ready && split_chunk_max >= 4096) {

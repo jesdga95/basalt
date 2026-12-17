@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -449,6 +450,36 @@ static void test_buffered_fallback_on_tmpfs() {
 }
 #endif
 
+/// A read that fails names the OS error: the completion carries its code and `os_error_text` spells it out. A
+/// directory stands in for a file whose reads fail: Linux opens it and fails the read (EISDIR), Windows refuses the
+/// open, and either error must name its code.
+static void test_failed_read_names_error() {
+    const std::string t5 = basalt::platform::os_error_text(5);
+    check(t5.rfind("error 5: ", 0) == 0 && t5.size() > 9 && t5.back() != '.' && t5.back() != '\n',
+          "os_error_text format");
+    const std::string dir = temp_path() + ".dir";
+    std::filesystem::create_directory(dir);
+    struct Cleanup {
+        std::string d;
+        void* mem;
+        ~Cleanup() { DirectFile::free_aligned(mem); std::error_code ec; std::filesystem::remove(d, ec); }
+    } cleanup{dir, DirectFile::alloc_aligned(4096)};
+    check(cleanup.mem != nullptr, "failed-read buffer allocation");
+    DirectFile f;
+    std::string error;
+    if (!f.open(dir, error)) {
+        check(error.find("(error ") != std::string::npos, "a refused open does not name its OS error");
+        return;
+    }
+    call_ok(f.submit(0, cleanup.mem, 4096, 7, error), error, "submit on a directory");
+    Completion c;
+    check(f.wait(&c, 1, 5000) == 1 && c.tag == 7, "failed read lost its completion");
+    check(!c.ok && c.os_error != 0, "a failed read carries no OS error");
+    check(basalt::platform::os_error_text(c.os_error).rfind("error " + std::to_string(c.os_error) + ": ", 0) == 0,
+          "failed read's error text");
+    f.close();
+}
+
 int main() {
     const std::string name = temp_path();
     void* memory = DirectFile::alloc_aligned(4096 * 18);
@@ -491,6 +522,7 @@ int main() {
         f.close();
         test_bounded_opens();
         test_mapped_elsewhere();
+        test_failed_read_names_error();
 #if defined(_WIN32)
         test_unbuffered_descriptor();
         test_close_with_reads_in_flight();

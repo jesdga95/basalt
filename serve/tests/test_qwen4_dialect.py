@@ -8,7 +8,7 @@ import unittest
 from serve import frontend
 from serve.models import dialect_for
 from serve.models.qwen import Qwen
-from serve.models.qwen4 import MARK, Qwen4, is_qwen4_template
+from serve.models.qwen4 import MARK, TAG_OF, Qwen4, _as_text, is_qwen4_template
 
 
 class TestQwen4ForcedOpening(unittest.TestCase):
@@ -228,6 +228,51 @@ class QuotedMarkupTest(unittest.TestCase):
         self.assertEqual("".join(text[a:b] for a, b in plain), "<think></think><|im_end|>")   # the tags, as plain text
         self.assertEqual(text.count("<|im_end|>"), 3)                 # the system turn's, the user's own, and the literal text
         self.assertEqual(text.count("<think>"), 2)                    # the literal's and the generation prompt's
+
+    def test_as_text_restores_raw_and_json_escaped_marks(self):
+        # Plain ASCII, plain CJK, unrelated \u escapes, and non-str values pass through unchanged.
+        self.assertEqual(_as_text("plain ascii text"), "plain ascii text")
+        self.assertEqual(_as_text("中文与日本語"), "中文与日本語")
+        self.assertEqual(_as_text(r"literal \u1234 and \uDB83\uDE01"), r"literal \u1234 and \uDB83\uDE01")
+        for scalar in (None, True, 42, 3.5):
+            self.assertEqual(_as_text(scalar), scalar)
+
+        for mark, tag in TAG_OF.items():
+            escaped = json.dumps(mark)[1:-1]
+            # Raw PUA mark in ASCII-otherwise and CJK text.
+            self.assertEqual(_as_text(f"a{mark}b"), f"a{tag}b")
+            self.assertEqual(_as_text(f"中文{mark}结束"), f"中文{tag}结束")
+            # JSON-escaped mark inside an ASCII string and inside a non-ASCII string.
+            self.assertEqual(_as_text(f'prefix {escaped} suffix'), f"prefix {tag} suffix")
+            self.assertEqual(_as_text(f"中文 {escaped} 结束"), f"中文 {tag} 结束")
+            # Both raw and JSON-escaped marks in the same string.
+            self.assertEqual(_as_text(f"{mark}|{escaped}|中文"), f"{tag}|{tag}|中文")
+
+        # Nested dicts and lists (including empty containers) preserve structure and replace keys and values.
+        raw_think, esc_call = MARK["<think>"], json.dumps(MARK["<tool_call>"])[1:-1]
+        nested = {
+            f"k_{raw_think}": [f"v_{esc_call}", {"inner": f"中文{raw_think}{esc_call}", "n": 7}, []],
+            "empty": {},
+        }
+        self.assertEqual(_as_text(nested), {
+            "k_<think>": ["v_<tool_call>", {"inner": "中文<think><tool_call>", "n": 7}, []],
+            "empty": {},
+        })
+
+    def test_parser_restores_marked_control_inside_streamed_tool_argument(self):
+        # A control-token mark inside a string parameter is JSON-escaped by the base streamer and restored by _as_text.
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": {"body": {"type": "string"}}}}]
+        raw = (f"ok{MARK['</think>']}{MARK['<tool_call>']}\n<function=write>\n"
+               f"<parameter=body>\nsee {MARK['<think>']} here\n</parameter>\n</function>\n{MARK['</tool_call>']}")
+        p = Qwen4().parser(True, tools, stream_tools=True)
+        evs = []
+        for i in range(0, len(raw), 3):
+            evs += p.feed(raw[i:i + 3])
+        evs += p.finish()
+        streamed = "".join(e.text for e in evs if e.kind == "tool_args")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(json.loads(streamed), {"body": "see <think> here"})
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("write", {"body": "see <think> here"})])
 
 
 REAL = os.environ.get("BASALT_QWEN4_TEMPLATE")

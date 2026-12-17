@@ -500,6 +500,18 @@ int guard_pause_cases() {
         std::printf("guard pause %-59s %s\n", what, ok ? "ok" : "   <-- WRONG");
         fail |= !ok;
     };
+    RamGuardEpoch epoch;
+    const uint64_t before_pause = epoch.sample();
+    check("a sample in the current running period is accepted", epoch.accepts(before_pause));
+    epoch.set_paused(true);
+    const uint64_t during_pause = epoch.sample();
+    check("a sample in flight is rejected while paused", !epoch.accepts(before_pause));
+    epoch.set_paused(false);
+    check("the same in-flight sample is rejected after wake", !epoch.accepts(before_pause));
+    check("a sample captured while paused is rejected after wake", !epoch.accepts(during_pause));
+    const uint64_t after_wake = epoch.sample();
+    epoch.set_paused(false);
+    check("a duplicate unpause keeps a fresh sample eligible", epoch.accepts(after_wake));
     start_ram_guard(0);
     ram_guard_pause(true);
     ram_guard_pause(false);
@@ -574,6 +586,8 @@ int stop_message_cases() {
         {"stalls, other programs", 2.5, stalled, 3.0, 0.5, "and the system stalls on memory (some 75%, full 45%)", false},
         {"no stall reading, the engine grew", 3139.0 / 1024, none, 0.5, 1.5, "RAM low (3139 MiB free < 3161 MiB guard)", true},
         {"other programs' share named", 0.9, calm, 2.0, 0.1, "other programs took 2048 MiB", false},
+        {"engine grew 222 MiB of a 1399 MiB drop", 0.9, calm, 1177.0 / 1024, 222.0 / 1024, "other programs took 1177 MiB", false},
+        {"engine grew 600 MiB of an 800 MiB drop", 0.9, calm, 200.0 / 1024, 600.0 / 1024, "lower --resident-budget-gib", true},
         {"nothing measured", 0.9, calm, 0.0, 0.0, "request stopped", false},
     };
     for (const Case& c : cases) {

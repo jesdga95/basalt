@@ -27,6 +27,18 @@ void KvArena::set_card_reservoir(int device, KvReservoir* reservoir) {
     r[(size_t) device] = reservoir;
 }
 
+namespace {
+// the current device's reservoir, as set_card_reservoir left it (null: none)
+KvReservoir* current_card_reservoir() {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = -1;
+    }
+    return dev >= 0 && (size_t) dev < card_reservoirs().size() ? card_reservoirs()[(size_t) dev] : nullptr;
+}
+}  // namespace
+
 KvArena::~KvArena() { close(); }
 
 bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
@@ -36,14 +48,9 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         err = "KvArena: empty layout";
         return false;
     }
-    flat_ = !vmm::supported() || (gran_ = vmm::granularity()) == 0;
-    if (flat_) gran_ = 2ull << 20;   // the same rounding as a typical VMM granularity
-    int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        dev = -1;
-    }
-    reservoir_ = dev >= 0 && (size_t) dev < card_reservoirs().size() ? card_reservoirs()[(size_t) dev] : nullptr;
+    flat_ = !vmm::supported() || vmm::granularity() == 0;
+    gran_ = map_granularity();
+    reservoir_ = current_card_reservoir();
     pages_ = pages;
     page_cells_ = page_cells;
     for (size_t i = 0; i < page_bytes.size(); ++i) {
@@ -67,6 +74,41 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
     return true;
 }
 
+bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint64_t>& page_bytes, int64_t pages,
+                      int64_t page_cells, std::string& err) {
+    close();
+    if (pages <= 0 || page_cells <= 0 || page_bytes.empty() || bases.size() != page_bytes.size() ||
+        std::find(page_bytes.begin(), page_bytes.end(), 0ull) != page_bytes.end()) {
+        err = "KvArena: empty layout";
+        return false;
+    }
+    flat_ = false;
+    gran_ = vmm::supported() ? vmm::granularity() : 0;
+    if (gran_ == 0) { err = "KvArena: a borrowed range needs virtual memory management"; return false; }
+    reservoir_ = current_card_reservoir();
+    pages_ = pages;
+    page_cells_ = page_cells;
+    for (size_t i = 0; i < page_bytes.size(); ++i) {
+        Array a;
+        a.page_bytes = page_bytes[i];
+        a.reserved = (page_bytes[i] * (uint64_t) pages + gran_ - 1) / gran_ * gran_;
+        if (bases[i] == nullptr || (uint64_t) (uintptr_t) bases[i] % gran_ != 0) {
+            err = "KvArena: a borrowed range does not start on a granule";
+            close();
+            return false;
+        }
+        a.range = std::make_unique<ElasticArray>();
+        std::string why;
+        if (!a.range->open_at(bases[i], a.reserved, why, 1)) {
+            err = "KvArena: " + why;
+            close();
+            return false;
+        }
+        arrays_.push_back(std::move(a));
+    }
+    return true;
+}
+
 void KvArena::set_contents(size_t i, std::vector<uint8_t> bytes) {
     if (i < arrays_.size()) arrays_[i].contents = std::move(bytes);
 }
@@ -78,11 +120,22 @@ void KvArena::close() {
     pages_ = 0;
 }
 
+uint64_t KvArena::map_granularity() {
+    const uint64_t g = vmm::supported() ? vmm::granularity() : 0;
+    return g != 0 ? g : 2ull << 20;   // a flat arena: the same rounding as a typical VMM granularity
+}
+
+uint64_t KvArena::array_bytes(uint64_t page_bytes, uint64_t tail_bytes, int64_t pages, int64_t page_cells, int64_t margin_cells,
+                              uint64_t gran, int64_t cells) {
+    const auto whole = [gran](uint64_t b) { return (b + gran - 1) / gran * gran; };
+    const int64_t want = cells > 0 ? cells + margin_cells : 0;
+    const int64_t n = std::min<int64_t>(pages, (want + page_cells - 1) / page_cells);
+    if (n == 0) return 0;
+    return std::min(whole(page_bytes * (uint64_t) pages + tail_bytes), whole((uint64_t) n * page_bytes + tail_bytes));
+}
+
 uint64_t KvArena::need(const Array& a, int64_t cells) const {
-    const int64_t want = cells > 0 ? cells + margin_ : 0;
-    const int64_t pages = std::min<int64_t>(pages_, (want + page_cells_ - 1) / page_cells_);
-    if (pages == 0) return 0;
-    return std::min(a.reserved, ((uint64_t) pages * a.page_bytes + a.tail_bytes + gran_ - 1) / gran_ * gran_);
+    return array_bytes(a.page_bytes, a.tail_bytes, pages_, page_cells_, margin_, gran_, cells);
 }
 
 void KvArena::recount() {

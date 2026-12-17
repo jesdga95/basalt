@@ -3,6 +3,7 @@ tokenizers and the parallel engine probes."""
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import subprocess
 import sys
@@ -184,10 +185,27 @@ class RegistryRules(unittest.TestCase):
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 262144)
         self.assertEqual(svc.model_entry()["context_length"], 262144)
 
-    def test_model_entry_names_the_effort_tiers_the_dialect_takes(self):
+    def test_model_entry_names_the_effort_tiers_the_template_takes(self):
         svc = service("A")
-        self.assertEqual(svc.model_entry()["reasoning"]["supported_efforts"],
-                         ["max", "xhigh", "high", "medium", "low", "none"])   # dialect_for(None) is the Qwen one
+        reasoning = svc.model_entry()["reasoning"]      # dialect_for(None) is the Qwen one
+        self.assertEqual(reasoning, {"supported_efforts": ["max", "medium", "low", "none"], "default_effort": "max"})
+        svc.reasoning_effort = "low"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "low")
+        svc.reasoning_effort = "none"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "none")
+
+    def test_model_entry_names_the_kv_formats_the_engine_declared(self):
+        svc = service("A")
+        self.assertNotIn("kv", svc.model_entry())                  # a model that takes no --kv, or one without a plan, has none
+        svc.kv_formats = {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}
+        self.assertEqual(svc.model_entry()["kv"],
+                         {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]})
+        svc.kv_formats = {"supported": ["fp8", "fp16"], "default": "fp8", "experimental": []}
+        self.assertEqual(svc.model_entry()["kv"]["experimental"], [])
+
+    def test_a_model_not_checked_yet_lists_no_kv(self):
+        r = Registry([("A", "a", 524288), ("B", "b")])
+        self.assertNotIn("kv", r.placeholder(r.slots[0], 0))
 
     def test_model_entry_omits_an_unknown_context(self):
         svc = service("A")
@@ -315,6 +333,63 @@ class Probes(unittest.TestCase):
         self.assertEqual([m[0].skipped for m in out], [[], [], ["--spec"]])
         self.assertEqual(out[2][2], ["--kv", "int8"])
         self.assertEqual(out[0][2], ["--kv", "int8", "--spec", "3"])
+
+
+class GpuPlanStartup(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.pack = root / "model.basalt"
+        self.pack.touch()
+        self.out = self.enterContext(mock.patch.object(sys, "stdout", new_callable=io.StringIO))
+        self.err = self.enterContext(mock.patch.object(sys, "stderr", new_callable=io.StringIO))
+        self.enterContext(mock.patch.object(server, "serve", side_effect=AssertionError("opened the API")))
+        self.argv = ["server", "--engine-bin", "engine", "--host", "127.0.0.1", "--port", "0"]
+
+    def test_explicit_plan_prints_native_json_with_serving_options(self):
+        plan = {"error": "", "memory": {"verdict": "fits"}}
+        args = [*self.argv, "--model", str(self.pack), "--vision", "dynamic", "--kv", "int8", "--max-context", "196608",
+                "--ple-io", "ram", "--gpu", "1,0", "--gpu-mode", "peer", "--gpu-share", "3,1", "--gpu-plan"]
+        done = subprocess.CompletedProcess([], 0, json.dumps(plan) + "\n", "")
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run", return_value=done) as run:
+            self.assertEqual(server.main(), 0)
+        self.assertEqual(self.out.getvalue().splitlines(), [json.dumps(plan)])
+        self.assertEqual(self.err.getvalue(), "")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0],
+                         ["engine", "--model", str(self.pack), "--serve", "--kv", "int8", "--max-context", "196608",
+                          "--ple-io", "ram", "--vision", "--gpu-plan", "--gpu", "1,0", "--gpu-mode", "peer",
+                          "--gpu-share", "3,1"])
+
+    def test_planner_error_has_no_startup_or_model_load_message(self):
+        done = subprocess.CompletedProcess([], 2, '{"error":"gpu: no GPU is visible"}\n', "")
+        args = [*self.argv, "--model", str(self.pack), "--gpu-plan"]
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run", return_value=done):
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertEqual(self.err.getvalue(), "[server] error: gpu: no GPU is visible\n")
+
+    def test_dry_runs_are_not_forwarded_from_model_settings(self):
+        config_path = self.pack.with_name("settings.json")
+        config_path.write_text(json.dumps({"version": 2, "models": [{"model": self.pack.name, "gpu-plan": True}]}),
+                               encoding="utf-8")
+        with mock.patch.object(sys, "argv", [*self.argv, "--config", str(config_path)]), \
+             mock.patch("serve.engine.vision.subprocess.run") as run:
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--gpu-plan is a command-line dry run for one explicit model", self.err.getvalue())
+        run.assert_not_called()
+
+    def test_dry_run_refuses_pool_placement_without_running_the_engine(self):
+        args = [*self.argv, "--model", str(self.pack), "--gpu", "1,0", "--gpu-mode", "pool", "--gpu-plan"]
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run") as run:
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("without --config, --mock-engine or --gpu-mode pool", self.err.getvalue())
+        run.assert_not_called()
 
 
 class ListFlags(unittest.TestCase):

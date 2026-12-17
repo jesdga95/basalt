@@ -65,9 +65,13 @@ one for batch windows, whose rounds cost differently. A runtime may hold a slot 
 elastic KV beside a prompt read); it keeps its place.
 
 A short text part before a prompt's last token (`Request::kWindowReadMax`, a model with `prompt_fold_window` above 1) is
-read as decode windows of forced rows: a batch admission leaves it to its slot (`BSlot::pend`), whose windows run in the
-rounds beside the other slots' (many prompts share one pass over the weights) and take the turn checkpoint after the last
-one; a solo request reads the same windows itself (`read_windows`), so its cells and reply are the same.
+read as decode windows of forced rows. A batch admission leaves it to its slot (`BSlot::pend`), so many prompts share
+one pass over the weights. A solo request reads the same windows itself (`read_windows`). When another slot is running
+or another admission is waiting for a separate slot, a fresh short text prompt can share both parts of its read.
+Its first stop must be the turn checkpoint within `prompt_fold_turn_limit`. A window ends exactly at that checkpoint
+and the slot saves it before reading the reply header. Groups containing these prefix windows split at the model's
+preferred width for one slot (`round_rows(1)`) so the forced rows keep the same expert plan. With all experts
+resident the full batch still fits.
 
 ## Shared code and what a model provides
 
