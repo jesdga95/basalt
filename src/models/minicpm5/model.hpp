@@ -45,11 +45,11 @@ struct DSpark {
     DraftLayer layers[Stages];
     wg::Call fc, head, markov;
     uint16_t* taps = nullptr;
-    const void* w1 = nullptr;
+    uint8_t* w1 = nullptr;
     float *hidden_norm = nullptr, *norm = nullptr, *confidence = nullptr, *bias = nullptr;
     float *base = nullptr, *features = nullptr;
     float projection[H + Rank], intercept;
-    int pending = 0;
+    int pending = 0, anchor = 0;
 };
 
 constexpr int Window = wg::kRows, AttentionRows = 8;
@@ -67,6 +67,7 @@ struct Staging {
     int32_t ids[MaxPairs], cpu_dst[MaxPairs];
     float x[Window * H];
     alignas(16) float rows[MaxPairs * H];
+    Groups<VerifyRows * Used> verify[2];
     Groups<Used> single[2];
     Groups<MaxPairs> batch[2];
 };
@@ -102,6 +103,7 @@ private:
     std::array<Layer, Layers> layers{};
     wg::Workspace workspace;
     wg::Call head;
+    uint8_t* host_embedding = nullptr;
     const void* embedding = nullptr;
     const float* final_norm = nullptr;
     cudaEvent_t routes_ready = nullptr;

@@ -69,6 +69,18 @@ int main(int argc, char** argv) {
             if (count != width - 1) std::exit(1);
             for (float c : conf)
                 if (!(c >= 0 && c <= 1)) std::exit(1);
+            for (int limit : {0, 2, width - 1}) {
+                int32_t prefix[width - 1];
+                float scores[width - 1];
+                int calls = 0;
+                require(session.draft_begin(block[0], n, width - 1));
+                require(session.draft_end(prefix, scores, width - 1, count, [&](const float* c, int j, int total) {
+                    if (total != width - 1 || j != calls++ || c[j] != conf[j]) std::exit(1);
+                    return j < limit;
+                }));
+                if (count != limit || calls != std::min(limit + 1, width - 1) ||
+                    !std::equal(prefix, prefix + count, block.begin() + 1)) std::exit(1);
+            }
         } else std::copy_n(prompt, width - 1, block.data() + 1);
         return block;
     };
