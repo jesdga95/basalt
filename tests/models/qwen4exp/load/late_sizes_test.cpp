@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
