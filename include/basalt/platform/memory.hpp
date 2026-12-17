@@ -5,6 +5,7 @@
 // minimum plus VirtualLock on Windows.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -313,6 +314,21 @@ struct BelowFloorClock {
         }
         if (since_ms < 0) since_ms = now_ms;
         return now_ms > since_ms ? (uint64_t) (now_ms - since_ms) : 0;
+    }
+};
+
+/// A polling sample belongs to the running period in which it was started. Pause transitions are serialized by the
+/// judgement lock; polling takes an epoch without holding that lock during OS reads or view reclamation.
+class RamGuardEpoch {
+    std::atomic<uint64_t> epoch_{0};
+
+public:
+    uint64_t sample() const { return epoch_.load(); }
+    static bool paused(uint64_t epoch) { return (epoch & 1) != 0; }
+    bool accepts(uint64_t epoch) const { return !paused(epoch) && sample() == epoch; }
+    void set_paused(bool pause) {
+        const uint64_t epoch = sample();
+        if (pause != paused(epoch)) epoch_.store(epoch + 1);
     }
 };
 

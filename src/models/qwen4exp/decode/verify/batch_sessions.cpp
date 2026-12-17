@@ -46,9 +46,9 @@ struct SlotsArena {
 
 }  // namespace
 
-uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, const SessionState& ss, int slots, int max_t) {
+uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t) {
     if (slots <= 0) return 0;
-    const int64_t rows = plan_rows(g, ss, max_t);
+    const int64_t rows = plan_rows(g, k, max_t);
     return SlotsArena(g, slots, rows).bytes + fold_bytes(g, slots, (int) rows, (int) exp_flag("gdn_fold", 0));
 }
 

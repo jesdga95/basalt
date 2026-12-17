@@ -231,6 +231,31 @@ def _is_string_choice_union(schema: dict) -> bool:
     return True
 
 
+def _is_bare_type_union(schema: dict) -> tuple[bool, bool]:
+    """Match schema.cpp's bare_type_union(): a oneOf/anyOf union whose branches carry only type/title/description
+    and include "string", returning (True, null) like the type list it spells."""
+    forms = schema.keys() & {"oneOf", "anyOf"}
+    if len(forms) != 1 or any(k in schema for k in ("type", "enum", "const", "properties", "items", "allOf")):
+        return False, False
+    branches = schema[next(iter(forms))]
+    if not isinstance(branches, list) or not branches:
+        return False, False
+    text = null = False
+    for b in branches:
+        if not isinstance(b, dict) or (b.keys() - {"type", "title", "description"}):
+            return False, False
+        bt = b.get("type")
+        if isinstance(bt, str):
+            types = [bt]
+        elif isinstance(bt, list) and bt and all(isinstance(x, str) for x in bt):
+            types = bt
+        else:
+            return False, False
+        text = text or "string" in types
+        null = null or "null" in types
+    return (True, null) if text else (False, False)
+
+
 def _text_kinds(schema) -> tuple[bool, bool]:
     """(text, null) for a parameter schema: whether the grammar lets the model write it as raw text (an all-string
     enum, finite string choices, type "string", a type list naming "string", or a union of plain strings and null),
@@ -249,6 +274,9 @@ def _text_kinds(schema) -> tuple[bool, bool]:
         return False, False
     if _is_string_choice_union(schema):
         return True, False
+    bare_text, bare_null = _is_bare_type_union(schema)
+    if bare_text:
+        return True, bare_null
     union = [schema[k] for k in ("anyOf", "oneOf", "allOf") if isinstance(schema.get(k), list)]
     if len(union) != 1 or not union[0] or ("allOf" in schema and len(union[0]) != 1):
         return False, False
@@ -271,9 +299,19 @@ def _decode_param(value: str, schema) -> object:
     if text:
         return None if null and value.strip() == "null" else value
     try:
-        return json.loads(value)
+        decoded = json.loads(value)
     except ValueError:
         return value
+    if _string_object_union(schema) and not isinstance(decoded, (dict, str)):
+        # Only a JSON object or quoted string has a typed interpretation in this mixed form.
+        return value
+    return decoded
+
+
+def _may_reopen(schema, value: str) -> bool:
+    """Text may contain a repeated parameter tag; a JSON object may not."""
+    return (schema is None or _text_kinds(schema)[0]
+            or _string_object_union(schema) and not value.lstrip(" \t\r\n").startswith("{"))
 
 
 def _deref(root: dict, schema):
@@ -296,6 +334,46 @@ def _deref(root: dict, schema):
     return schema
 
 
+def _object_text_types(root, schema, depth=0):
+    """Resolve refs in a string-or-object union and collect its leaf types; empty for an ambiguous branch."""
+    schema = _deref(root, schema)
+    if not isinstance(schema, dict) or depth > 16:
+        return schema, set()
+    t = schema.get("type")
+    if t == "object":
+        return schema, {"object"}
+    structural = ("enum", "const", "anyOf", "oneOf", "allOf", "properties", "items")
+    if t == "string" and not any(k in schema for k in structural):
+        return schema, {"string"}
+    if (isinstance(t, list) and "string" in t and all(v in ("string", "object") for v in t)
+            and not any(k in schema for k in ("enum", "const", "anyOf", "oneOf", "allOf"))):
+        return schema, set(t)
+    if t is not None or any(k in schema for k in ("enum", "const", "properties", "items")):
+        return schema, set()
+    for k in ("oneOf", "anyOf", "allOf"):
+        branches = schema.get(k)
+        if not isinstance(branches, list) or not branches or (k == "allOf" and len(branches) != 1):
+            continue
+        found = [_object_text_types(root, b, depth + 1) for b in branches]
+        if all(types for _, types in found):
+            return dict(schema, **{k: [b for b, _ in found]}), set().union(*(types for _, types in found))
+        return schema, set()
+    return schema, set()
+
+
+def _string_object_union(schema) -> bool:
+    _, types = _object_text_types({}, schema)
+    return types == {"string", "object"} and not _text_kinds(schema)[0]
+
+
+def _resolve_mixed_parameter(root, schema):
+    """Resolve nested refs for mixed-parameter decoding, retaining the union's structure."""
+    mixed, types = _object_text_types(root, schema)
+    if types == {"string", "object"} and not _text_kinds(mixed)[0]:
+        return mixed
+    return schema
+
+
 def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
     """The object variants of a oneOf/anyOf union, nested unions flattened."""
     schema = _deref(root, schema)
@@ -315,7 +393,7 @@ def _tool_properties(tool: dict | None) -> dict:
     params = (tool or {}).get("parameters") or {}
     props = params.get("properties") if isinstance(params, dict) else None
     if props or not isinstance(params, dict):
-        return props or {}
+        return {k: _resolve_mixed_parameter(params, v) for k, v in (props or {}).items()}
     variants = []
     for k in ("oneOf", "anyOf"):
         for alt in params.get(k) if isinstance(params.get(k), list) else []:
@@ -337,7 +415,7 @@ def _tool_properties(tool: dict | None) -> dict:
                 merged[name] = {"anyOf": cur["anyOf"] + ([value] if value not in cur["anyOf"] else [])}
             else:
                 merged[name] = {"anyOf": [cur, value]}
-    return merged
+    return {k: _resolve_mixed_parameter(params, v) for k, v in merged.items()}
 
 
 def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
@@ -355,7 +433,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         pname = rest[:rest.index(">")]
         rest = rest[rest.index(">") + 1:]
         prop = props.get(pname)
-        keep_reopen = prop is None or _text_kinds(prop)[0]
+        keep_reopen = _may_reopen(prop, rest)
         # the body stops before its </tool_call>: put it back, so a quoted whole close inside a value is told from
         # the real one the same way as in the output; non-string schema types cannot contain a reopened tag, so a
         # repeated <parameter=X> ends the first one instead of merging them into a string (#523)

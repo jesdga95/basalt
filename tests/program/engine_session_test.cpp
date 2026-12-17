@@ -61,6 +61,12 @@ int main(int argc, char** argv) {
     check(basalt::program::fixture_vocab_refusal(248069, 0, "d").empty(), "an unknown vocabulary refuses nothing");
     check(basalt::program::fixture_vocab_refusal(248069, 120832, "d").find("token id 248069, past this model's vocabulary of 120832") != std::string::npos,
           "fixtures of another tokenizer are refused by id and vocabulary");
+    {
+        const std::string answer = "{\"arch\":\"x\",\"kv\":{\"supported\":[\"fp16\",\"int8\"],\"default\":\"fp16\",\"experimental\":[]},\"spec\":0}";
+        check(basalt::program::plan_takes_kv(answer, "int8") && basalt::program::plan_takes_kv(answer, "fp16"), "a plan's kv list takes its formats");
+        check(!basalt::program::plan_takes_kv(answer, "k8v5") && !basalt::program::plan_takes_kv("{\"arch\":\"x\"}", "int8"),
+              "a format outside the list, and a plan without one, are not taken");
+    }
 
     const std::string self = std::filesystem::absolute(argv[0]).string();
     const std::string dir = std::filesystem::temp_directory_path().string();

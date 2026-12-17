@@ -547,7 +547,11 @@ const BTChat = typeof document === "undefined" ? null : (function () {
         const cfg = await getJson("api/salty/config", signal).catch(e => { if (e.name === "AbortError") throw e; return { error: e.message }; });
         return chatLiveState(snapshot(), cfg);
       }
-      if (c.function.name === "search_docs") return chatSearchText(await getJson(`api/docs/search?q=${encodeURIComponent(String(a.query ?? ""))}`, signal));
+      if (c.function.name === "search_docs") {
+        const asked = [...S.msgs].reverse().find(m => m.role === "user");      // the model's query plus the user's latest message
+        const q = `${String(a.query ?? "")} ${asked ? String(asked.content ?? "") : ""}`.trim();
+        return chatSearchText(await getJson(`api/docs/search?q=${encodeURIComponent(q)}`, signal));
+      }
       if (c.function.name === "read_doc") return (await getJson(`api/docs/read?path=${encodeURIComponent(String(a.path ?? ""))}${a.section ? `&section=${encodeURIComponent(String(a.section))}` : ""}`, signal)).content;
       return `Error: unknown tool ${c.function.name}`;
     } catch (e) {

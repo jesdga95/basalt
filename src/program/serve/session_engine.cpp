@@ -115,6 +115,7 @@ int SessionRuntime::init_after_input() {
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
+    basalt::core::progress_at("idle");
     return 0;
 }
 
@@ -126,9 +127,11 @@ void SessionRuntime::print_info() {
                                                 std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                 (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                           : std::string();
-    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s engine=" BASALT_VERSION "\n",
+    const std::string resident = o.resident_budget_given
+        ? " resident_budget_requested_bytes=" + std::to_string(o.resident_budget) : std::string();
+    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
                 (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
-                slots.c_str());
+                slots.c_str(), resident.c_str());
 }
 
 bool SessionRuntime::prompt_window_ready() {
@@ -179,6 +182,7 @@ void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started) {
+    basalt::core::progress_at("starting the session");
     std::string err;
     SessionRuntime runtime(o, file, err, started);
     const basalt::core::GpuLeftRunningExit left_running;

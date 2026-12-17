@@ -117,6 +117,10 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 - The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
   with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was
   free; when that is near zero, a larger page file lets it load.
+- A layer split's stage or a tier with peer cards whose RAM tier is sized automatically refills file experts around the
+  file cache, so the cache does not grow into the RAM reserve between requests (NTFS runs those reads one at a time,
+  since the pack is also mapped). A failed direct read falls back to the file cache. With `--resident-budget-gib` the
+  refills stay cached and concurrent: leave room for the file cache when choosing the budget.
 - Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
 - No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
 - `basalt serve` runs the Python server as a child.
@@ -156,6 +160,10 @@ cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
 
+Run configure and build with the same console code page and compiler language. If a previous build printed
+`/showIncludes` lines and `ninja -C build -t deps` shows zero dependencies for C++ objects, reconfigure and run
+`cmake --build build --clean-first` once to replace those objects and their missing header records.
+
 On Arm64 the CUDA architecture defaults to 121 and CUDA 13.4 or newer is needed, the first with Windows-on-Arm support
 ([arm64](arm64.md)). An x64 prompt on an Arm64 machine builds an x86-64 binary, which then refuses that GPU at start.
 
@@ -165,6 +173,25 @@ The executables land in `bin/` whatever the generator is (a Visual Studio genera
 
 If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree. CUDA 13.2+ headers need `/Zc:preprocessor`; the CMakeLists
 passes it to nvcc's host compiler.
+
+### Checking incremental builds with Ninja
+
+If MSVC's `/showIncludes` prefix differs from the one CMake recorded for Ninja, a header edit can leave objects built
+against different layouts. With `-DBUILD_TESTING=ON`, check that Ninja recorded a known C++ header before a full build:
+
+```bat
+cmake --build build --target platform_compiler_test
+ctest --test-dir build -R "^ninja_header_deps$" --no-tests=error --output-on-failure
+```
+
+For Ninja Multi-Config, add `--config Release` to the build and `-C Release` to CTest. A `STALE` entry means the dependency
+log no longer matches the object. Rebuild the test target first.
+
+If Ninja reports `#deps 0` or omits `basalt/platform/compiler.hpp`, configure in a fresh build folder and build from the
+same Developer command prompt, keeping the compiler language and code page unchanged. With the English MSVC language
+pack installed, you can run `set VSLANG=1033` before both steps. If using a compiler cache, retry without it. Repeat
+the check in the new folder, then rebuild all targets there. Until the check passes, use `cmake --build build --clean-first`
+after each header change.
 
 ## Numerics across the two builds
 
