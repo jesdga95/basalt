@@ -120,6 +120,7 @@ public:
     /// thread's drafts; a window's rows), lane 1 the prompt reads' (kTapRows rows of a chunk; a read may run beside other
     /// slots' windows).  Row r's tap of target slot k is at taps(lane) + (r * targets + k) * n_embd.
     static constexpr int kTapRows = 2048;
+    static constexpr int kLane1Chunk = 256;
     float* taps(int lane) const { return lane_[lane].taps; }
     int tap_rows(int lane) const { return lane_[lane].rows; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
@@ -228,6 +229,7 @@ private:
     const int32_t* col_of_ = nullptr;
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
+    void* lane1_taps_host_ = nullptr;                            // mapped pinned host taps for lane 1 (saves 80 MiB VRAM)
     bool map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes);
     bool shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
                             std::string& err);
@@ -238,7 +240,8 @@ private:
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
-        int rows = 0;      // tap rows: a commit's rows
+        int rows = 0;          // tap rows capacity
+        int scratch_rows = 0;  // per-call scratch rows (chunked when < rows)
         int kv_rows = 0;   // rows of kb and vb
         float* taps = nullptr;
         void* act = nullptr;   // bf16 rows for the window gemm: `rows` x (targets * n_embd), lane 0's also a draft's rows
