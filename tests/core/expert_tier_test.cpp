@@ -929,6 +929,17 @@ int main() {
                 CHECK(cudaSetDevice(1) == cudaSuccess);
                 bool ok1 = t1.open(r1, h_rows, split_plan, e1);
                 if (ok0 && ok1) {
+                    CHECK(pending0 == t0.ram_pending_bytes());
+                    CHECK(split_plan.pending_ram_bytes == pending0 + t1.ram_pending_bytes());
+                    // The test has uniform layers. Host VMM can fall back on individual allocations, so device
+                    // support alone does not determine whether a given span was pinned.
+                    const uint64_t capacity0 = kLayers * core::ram_padded(t0.ram_bytes() / kLayers);
+                    const uint64_t capacity1 = kLayers * core::ram_padded(t1.ram_bytes() / kLayers);
+                    CHECK(pending0 <= capacity0 && t1.ram_pending_bytes() <= capacity1);
+                    if (!platform::kPreferHostVmm) {
+                        CHECK(pending0 == capacity0);
+                        CHECK(split_plan.pending_ram_bytes == capacity0 + capacity1);
+                    }
                     core::Loader ld;
                     CHECK(cudaSetDevice(0) == cudaSuccess);
                     ok0 = ld.run(split_plan, e0) && t0.attach(e0);
@@ -937,13 +948,6 @@ int main() {
                 }
                 CHECK(ok0 && ok1);
                 if (ok0 && ok1) {
-                    // only the spans an allocation did not pin are pending for the next stage: a pinned span is
-                    // committed already, so the free RAM the next stage reads lacks it once (not twice)
-                    if (platform::kPreferHostVmm && core::vmm::host_mappable(0) && core::vmm::host_mappable(1)) {
-                        CHECK(pending0 == 0 && split_plan.pending_ram_bytes == 0);
-                    } else {
-                        CHECK(pending0 > 0 && split_plan.pending_ram_bytes == 2 * pending0);
-                    }
                     std::printf("expert_tier_test: split pending RAM %llu + %llu bytes\n", (unsigned long long) pending0,
                                 (unsigned long long) (split_plan.pending_ram_bytes - pending0));
                     for (int active : {0, 1}) {

@@ -187,6 +187,13 @@ uint64_t ExpertTier::ram_bytes() const {
     return n;
 }
 
+uint64_t ExpertTier::ram_pending_bytes() const {
+    uint64_t pending = 0;
+    for (const auto& allocation : ram_allocations_)
+        if (!allocation.allocation_pinned()) pending += allocation.capacity();
+    return pending;
+}
+
 int64_t ExpertTier::gpu_slots() const {
     int64_t n = slots();
     for (const auto& p : peers_)

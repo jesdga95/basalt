@@ -386,6 +386,8 @@ public:
     int64_t gpu_slots() const;
     /// The bytes of the pinned RAM tier's places, every layer's.
     uint64_t ram_bytes() const;
+    /// Capacity of RAM spans not pinned by their allocation, before the start's loader commits them.
+    uint64_t ram_pending_bytes() const;
 
     /// The lossy routing flags (ExpertTierSpec::route_*) this tier applies: 0 when off, or when every expert is held by a
     /// GPU (attach switches them off then, as nothing would be skipped and a bonus for every expert changes a biased choice).

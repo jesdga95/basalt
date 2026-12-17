@@ -150,10 +150,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             return false;
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
-        // a span the allocation did not pin takes its RAM only when the load reads into it, so a later tier of this
-        // start still sees that RAM as free: it is pending until then
-        if (!ram_allocations_[(size_t) l].allocation_pinned()) plan.pending_ram_bytes += span;
     }
+    // The later tier sizes against available RAM less the uncommitted spans. Count the full padded allocation so
+    // huge-page faults do not use more RAM than was accounted for.
+    plan.pending_ram_bytes += ram_pending_bytes();
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);
