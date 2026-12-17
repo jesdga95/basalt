@@ -433,14 +433,19 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
     // the drafting slots' first drafts in one pass and their chains in passes over the slots still drafting, each in
     // its own store (MtpDrafter::draft_slots); slot by slot otherwise.
-    bool one_pass = nfull >= 2;
+    // The current end-to-end gain is verified on a single card with every target expert resident. Keep the
+    // slot-by-slot draft path when the verifier has host or peer expert work, including during a cache loan.
+    const int64_t experts = rt.g.n_layers * rt.g.n_expert;
+    bool one_pass = nfull >= 2 && rt.stages.empty() && !rt.peer.valid() && rt.xpeers.empty() &&
+                    rt.ver.zero_doorbell() && experts > 0 && (int64_t) rt.host_res.size() == experts &&
+                    experts_home(rt.host_res, 0, experts);
     int pass_check = 0;
 #ifdef BASALT_MTP_SLOT_CHECKS
     // Test engine only: --exp mtp_slot_pass: 0 slot by slot; 2 the
     // passes checked against slot by slot, 3 with rounds on tier 1, 4-6 with a planted fault the check must count (a
     // slot's K/V appends; a slot's context limit; a chain step's input), 7 with a planted failure after a chain depth
     static const int pass_mode = (int) basalt::core::exp_flag("mtp_slot_pass", 1);
-    one_pass = pass_mode != 0 && one_pass;
+    one_pass = pass_mode >= 2 ? nfull >= 2 : pass_mode != 0 && one_pass;
     pass_check = pass_mode >= 2 ? pass_mode - 1 : 0;
 #endif
     std::vector<basalt::core::MtpDrafter::SlotDraft> sd;

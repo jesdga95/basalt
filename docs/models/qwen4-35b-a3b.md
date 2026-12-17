@@ -153,6 +153,8 @@ holds the cells a draft round reads drafts there in place instead of copying its
 The working draft KV is fully backed at startup. Each slot's codes and scales grow and shrink with its sequence,
 rounded independently to allocation granules. The startup line beginning with `mtp: draft K/V:` reports the working
 bytes and page tables.
+On one GPU with every target expert resident, eligible slots share a draft pass so its layer weights are read once for
+several slot rows. Other placements continue drafting slot by slot.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter (`--drafter mtp` takes
