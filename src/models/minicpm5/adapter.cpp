@@ -1,5 +1,7 @@
 #include "model.hpp"
 
+#include <algorithm>
+
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/program/glm_forms.hpp"
@@ -82,11 +84,13 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) try {
     if (r.n_images) return error("text only");
     if (auto result = validate(r.pos, r.tokens, r.n_tokens); !result.ok()) return result;
     rows = {};
-    for (int i = 0; i < r.n_tokens; ++i) {
+    for (int i = 0; i < r.n_tokens;) {
         if (r.stop && r.stop()) return {};
-        m.forward(r.tokens[i], (int) r.pos + i, false);
-        valid = (int) r.pos + i + 1;
-        if (r.progress) r.progress(i + 1);
+        const int n = std::min(Window, r.n_tokens - i);
+        m.forward(r.tokens + i, n, (int) r.pos + i, false);
+        i += n;
+        valid = (int) r.pos + i;
+        if (r.progress) r.progress(i);
     }
     return {};
 } catch (const std::exception& e) { return error(e.what()); }
@@ -96,7 +100,7 @@ Result Session::decode_window(const model::DecodeRequest& r) try {
     if (auto result = validate(r.pos, r.tokens, 1); !result.ok()) return result;
     const int len = r.history ? r.history_len : 0;
     if (len < 0 || len > m.capacity) return error("invalid history length");
-    m.forward(*r.tokens, (int) r.pos, true);
+    m.forward(r.tokens, 1, (int) r.pos, true);
     valid = (int) r.pos + 1;
     if (len) check(cudaMemcpyAsync(m.history, r.history, sizeof(int32_t) * (size_t) len, cudaMemcpyHostToDevice, m.stream));
     rows = {m.logits, m.stream, m.history, len};

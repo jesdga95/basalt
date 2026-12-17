@@ -1,6 +1,6 @@
 # MiniCPM5-15B-A2.5B
 
-The native adapter runs text inference on one Blackwell GPU with one session and an FP16 KV cache. It uses Basalt's expert tier to share work between GPU and CPU. Prompt processing currently runs one token at a time. Start with an 8192-token context on an 8 GiB card.
+The native adapter runs text inference on one Blackwell GPU with one session and an FP16 KV cache. It uses Basalt's expert tier to share work between GPU and CPU. Prefill processes up to 64 tokens at a time and groups rows by routed expert. Decode processes one token at a time. Start with an 8192-token context on an 8 GiB card.
 
 ## Convert a compressed-tensors NVFP4 checkpoint
 
