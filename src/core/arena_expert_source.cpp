@@ -167,6 +167,17 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         lbytes.push_back(lay.layer_total_bytes(l));
     }
     bounds.push_back(want);
+    // Engines that share one arena file fill it one at a time, and one that finds it filled for this pack reads
+    // nothing: the reads would rewrite the pages the others serve from.
+    basalt::platform::FileLock fill_lock;
+    struct Unlock {
+        basalt::platform::FileLock& lock;
+        ~Unlock() { basalt::platform::unlock_file(lock); }
+    } unlock{fill_lock};
+    if (!shared_arena_file.empty() && !basalt::platform::lock_file(shared_arena_file + ".lock", fill_lock)) {
+        err = "ArenaExpertSource: cannot lock " + shared_arena_file + ".lock";
+        return false;
+    }
     PinnedArena* a = new PinnedArena(want + (uint64_t) blob, bounds, shared_arena_file,
                                      arena_hash);
     if (!a->valid()) {
@@ -177,33 +188,39 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
               (why.empty() ? std::string{} : ": " + why);
         return false;
     }
-    // read through the file cache, which a warm restart serves from
-    const int fd = basalt::platform::open_fd_utf8(path);
-    if (fd < 0) {
-        delete a;
-        err = "ArenaExpertSource: cannot open " + path;
-        return false;
-    }
-    LoadPlan arena_plan;
-    const int arena_file = arena_plan.file_fd(fd);
-    for (size_t l = 0; l < (size_t) n_layers; ++l) {
-        LoadItem it;
-        it.file = arena_file;
-        it.off = files_in.experts.offset + loff[l];
-        it.bytes = lbytes[l];
-        it.host = a->data() + (size_t) loff[l];
-        arena_plan.add(it);
-    }
-    Loader arena_loader(std::max(threads, 1));
-    const auto arena_t0 = std::chrono::steady_clock::now();
-    std::string read_err;
-    const bool read_ok = arena_loader.run(arena_plan, read_err);
-    const double arena_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_t0).count();
-    basalt::platform::close_fd(fd);
-    if (!read_ok) {
-        delete a;
-        err = "ArenaExpertSource: the expert load was refused: " + read_err;
-        return false;
+    const bool filled = !shared_arena_file.empty() &&
+                        basalt::platform::shared_region_filled(a->mapping_base, arena_hash);
+    double arena_s = 0.0;
+    if (!filled) {
+        // read through the file cache, which a warm restart serves from
+        const int fd = basalt::platform::open_fd_utf8(path);
+        if (fd < 0) {
+            delete a;
+            err = "ArenaExpertSource: cannot open " + path;
+            return false;
+        }
+        LoadPlan arena_plan;
+        const int arena_file = arena_plan.file_fd(fd);
+        for (size_t l = 0; l < (size_t) n_layers; ++l) {
+            LoadItem it;
+            it.file = arena_file;
+            it.off = files_in.experts.offset + loff[l];
+            it.bytes = lbytes[l];
+            it.host = a->data() + (size_t) loff[l];
+            arena_plan.add(it);
+        }
+        Loader arena_loader(std::max(threads, 1));
+        const auto arena_t0 = std::chrono::steady_clock::now();
+        std::string read_err;
+        const bool read_ok = arena_loader.run(arena_plan, read_err);
+        arena_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_t0).count();
+        basalt::platform::close_fd(fd);
+        if (!read_ok) {
+            delete a;
+            err = "ArenaExpertSource: the expert load was refused: " + read_err;
+            return false;
+        }
+        if (!shared_arena_file.empty()) basalt::platform::mark_shared_region_filled(a->mapping_base, arena_hash);
     }
     arena_ = a;
     base_ = a->data();
@@ -226,7 +243,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     blobs_ = n_layers * n_expert;
     n_expert_ = n_expert;
     reads_ = 0;
-    note_ = a->note;
+    note_ = filled ? a->note + "; filled by another engine, nothing read" : a->note;
     gib_per_s_ = arena_s > 0 ? (double) want / 1073741824.0 / arena_s : 0.0;
     return true;
 }
