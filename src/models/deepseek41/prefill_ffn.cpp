@@ -178,6 +178,7 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_blob_bytes = max_blob;
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
             dims.enable_reduce = (tier_->peer_homes() == 0);
+            dims.allow_fp16_x = (x_f16_ != nullptr);
             auto sp = std::make_unique<StqPeerPrefill>();
             std::string pe;
             if (!sp->open(dims, pe)) {
@@ -185,6 +186,11 @@ bool PrefillFfnImpl::init(std::string& err) {
                                   "peer STQ prefill unavailable on card %d (%s): the main card stages those experts",
                                   dims.peer_device, pe.c_str());
                 continue;
+            }
+            if (sp->fp16_x_only()) {
+                basalt::log::info("basalt deepseek41",
+                                  "peer STQ prefill on card %d opened in FP16-activation mode (tight peer VRAM)",
+                                  dims.peer_device);
             }
             stq_peers_[c] = std::move(sp);
         }

@@ -2,7 +2,8 @@
 // ranges it may read. READ_GUARD_FILE names the file; READ_GUARD_RANGES lists the allowed byte ranges as
 // "begin-end,begin-end" (end exclusive). pread, pread64 and read (from the descriptor's offset) are checked as they return;
 // a mapping of the file keeps every page outside the ranges unreadable, and a touch of one ends the process from its fault.
-// A violation prints "read_guard: ..." on stderr and exits with code 86.
+// A violation prints "read_guard: ..." on stderr and exits with code 86. With READ_GUARD_TALLY set, the exit prints the
+// bytes read in each range, one "read_guard tally: begin-end bytes" line a range.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <signal.h>
@@ -17,7 +18,7 @@
 #include <unistd.h>
 
 #define MAX_RANGES 256
-static uint64_t g_lo[MAX_RANGES], g_hi[MAX_RANGES];
+static uint64_t g_lo[MAX_RANGES], g_hi[MAX_RANGES], g_read[MAX_RANGES];
 static int g_n = -1;
 static dev_t g_dev;
 static ino_t g_ino;
@@ -56,6 +57,8 @@ static void check(int fd, uint64_t off, uint64_t n, const char* how) {
         int hit = 0;
         for (int i = 0; i < g_n; ++i)
             if (at >= g_lo[i] && at < g_hi[i]) {
+                const uint64_t end = g_hi[i] < off + n ? g_hi[i] : off + n;
+                g_read[i] += end - at;
                 at = g_hi[i];
                 hit = 1;
                 break;
@@ -66,6 +69,13 @@ static void check(int fd, uint64_t off, uint64_t n, const char* how) {
             _exit(86);
         }
     }
+}
+
+__attribute__((destructor)) static void tally(void) {
+    if (!getenv("READ_GUARD_TALLY")) return;
+    for (int i = 0; i < g_n; ++i)
+        fprintf(stderr, "read_guard tally: %llu-%llu %llu\n", (unsigned long long) g_lo[i], (unsigned long long) g_hi[i],
+                (unsigned long long) g_read[i]);
 }
 
 ssize_t pread64(int fd, void* buf, size_t n, off_t off) {

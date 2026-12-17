@@ -120,7 +120,7 @@ class ConvertTest(unittest.TestCase):
         for k in m.names():
             self.assertTrue(m.verify(k), k)
         with open(m.path, "rb") as f:
-            self.assertEqual(f.read(12)[8:], struct.pack("<I", 3))
+            self.assertEqual(f.read(12)[8:], struct.pack("<I", 2))   # a one-file pack is version 2 (#2872)
         self.assertEqual(m.read("vision/mmproj"), self.mmproj)
         for k, v in self.tok.items():
             self.assertEqual(m.read("tokenizer/" + k), v)
