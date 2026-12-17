@@ -323,6 +323,81 @@ class BitExactPerfParityTest(unittest.TestCase):
         self.assertEqual(S.q8_0(x), _ref_q8_0(x))
         self.assertEqual(S.q8_0(np.empty(0, dtype=np.float32)), b"")
 
+        # Chunk boundaries, tails, all-zero, mixed-zero, non-contiguous, read-only, and non-f32 inputs
+        for nb in (0, 1, 17, 1023, 1024, 1025, 2049):
+            sub = x[:nb]
+            self.assertEqual(S.q8_0(sub), _ref_q8_0(sub))
+        self.assertEqual(S.q8_0(np.zeros((1025, 32), dtype=np.float32)),
+                         _ref_q8_0(np.zeros((1025, 32), dtype=np.float32)))
+        self.assertEqual(S.q8_0(np.full((1025, 32), np.float32(-0.0), dtype=np.float32)),
+                         _ref_q8_0(np.full((1025, 32), np.float32(-0.0), dtype=np.float32)))
+        self.assertEqual(S.q8_0(x[::3]), _ref_q8_0(x[::3]))
+        self.assertEqual(S.q8_0(x[::-1, ::-1]), _ref_q8_0(x[::-1, ::-1]))
+        strided_cols = rng.standard_normal((120, 64)).astype(np.float32)[:, ::2]
+        self.assertEqual(S.q8_0(strided_cols), _ref_q8_0(strided_cols))
+        self.assertEqual(S.q8_0(np.asfortranarray(x[:1025])), _ref_q8_0(np.asfortranarray(x[:1025])))
+        ro = x[:1025].copy()
+        ro.flags.writeable = False
+        self.assertEqual(S.q8_0(ro), _ref_q8_0(ro))
+        self.assertEqual(S.q8_0(x[:64].astype(np.float64)), _ref_q8_0(x[:64].astype(np.float64)))
+        self.assertEqual(S.q8_0(x[:64].astype(">f4")), _ref_q8_0(x[:64].astype(">f4")))
+
+        # Every half-integer +/-0.5..+/-126.5 and +/-1 ULP neighbors (with unit scale d = 127 / 127 = 1.0)
+        half_blocks = []
+        for k in range(127):
+            h = np.float32(k + 0.5)
+            for sgn in (np.float32(1.0), np.float32(-1.0)):
+                v = sgn * h
+                blk = np.zeros(32, dtype=np.float32)
+                blk[0] = np.float32(127.0)
+                blk[1] = np.nextafter(v, np.float32(0.0))
+                blk[2] = v
+                blk[3] = np.nextafter(v, sgn * np.float32(128.0))
+                blk[4] = np.float32(-127.0)
+                blk[5] = np.float32(-0.0)
+                half_blocks.append(blk)
+        halves = np.stack(half_blocks)
+        self.assertEqual(S.q8_0(halves), _ref_q8_0(halves))
+
+        # Subnormals, near-max magnitudes, infinities, and NaN bit patterns
+        extremes = np.stack([
+            np.array([np.uint32(1).view(np.float32)] + [0.0] * 31, dtype=np.float32),
+            np.array([1e-40, -1e-40, 0.0, -0.0] * 8, dtype=np.float32),
+            np.array([np.finfo(np.float32).tiny, -np.finfo(np.float32).tiny, 0.0, -0.0] * 8, dtype=np.float32),
+            np.array([3.4e38, -3.4e38, 1e38, 0.0] * 8, dtype=np.float32),
+            np.array([np.finfo(np.float32).max, -np.finfo(np.float32).max, 0.0, 1e38] * 8, dtype=np.float32),
+            np.array([np.inf, 1.0, -1.0, 0.0] * 8, dtype=np.float32),
+            np.array([-np.inf, 1.0, -1.0, 0.0] * 8, dtype=np.float32),
+            np.array([np.nan, 1.0, -1.0, 0.0] * 8, dtype=np.float32),
+            np.array([np.uint32(0xFFC00000).view(np.float32), 1.0, -1.0, 0.0] * 8, dtype=np.float32),
+        ])
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            self.assertEqual(S.q8_0(extremes), _ref_q8_0(extremes))
+
+    def test_bf16_to_f32_bit_exact_all_patterns(self):
+        all16 = np.arange(65536, dtype=np.uint16)
+        tiled = np.tile(all16, 4)
+        cases = [
+            all16,
+            tiled,
+            tiled.reshape(256, 1024),
+            tiled.reshape(262144, 1),
+            tiled.reshape(8, 64, 512),
+            tiled.reshape(256, 1024).T,
+            np.tile(all16, 8).reshape(512, 1024)[::2, ::2],
+            tiled.astype(">u2"),
+            np.empty(0, dtype=np.uint16),
+            np.empty((4, 0), dtype=np.uint16),
+            np.array(0x3F80, dtype=np.uint16),
+            np.uint16(0xBF80),
+        ]
+        for arr in cases:
+            want = (arr.astype(np.uint32) << np.uint32(16)).view(np.float32)
+            got = S._bf16_to_f32(arr)
+            self.assertEqual(got.shape, want.shape)
+            self.assertEqual(got.dtype, np.float32)
+            np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+
     def test_fp8_rows_to_q8_0_bit_exact_and_refuses_non_finite(self):
         finite = np.array([c for c in range(256) if (c & 0x7F) != 0x7F], dtype=np.uint8)
         # Repeat to multiple of 32 and PLE_DIM

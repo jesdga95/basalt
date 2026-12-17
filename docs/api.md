@@ -11,6 +11,9 @@ then have no UI to draw).
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/v1/vram`, `/v1/trace`,
   `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes (`/apply-template`,
   `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
+- `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
+  `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
+  no model load. Neither generates a reply.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
