@@ -62,15 +62,22 @@ void leave_background_priority_case() {
     MEMORY_PRIORITY_INFORMATION orig_memory{};
     const bool memory_read = GetProcessInformation(self, ProcessMemoryPriority, &orig_memory, sizeof orig_memory);
 
-    // the class Task Scheduler starts a task's program at goes to normal, and the call says it raised it
+    // the class Task Scheduler gives a task's program goes to normal, and the call says it raised it
     check(SetPriorityClass(self, BELOW_NORMAL_PRIORITY_CLASS) && leave_background_priority() &&
               GetPriorityClass(self) == NORMAL_PRIORITY_CLASS,
           "leave_background_priority raises a below-normal class to normal");
 
-    // an idle class was asked for (start /low): the engine leaves it, and says it raised nothing
-    check(SetPriorityClass(self, IDLE_PRIORITY_CLASS) && !leave_background_priority() &&
-              GetPriorityClass(self) == IDLE_PRIORITY_CLASS,
-          "leave_background_priority leaves an idle class as asked");
+    // an idle class was asked for (start /low): the engine leaves the process alone, class and memory
+    // priority both (the contract's "memory priority included"), and says it raised nothing
+    MEMORY_PRIORITY_INFORMATION idle_low{}, idle_back{};
+    idle_low.MemoryPriority = MEMORY_PRIORITY_LOW;
+    check(SetPriorityClass(self, IDLE_PRIORITY_CLASS) &&
+              SetProcessInformation(self, ProcessMemoryPriority, &idle_low, sizeof idle_low) &&
+              !leave_background_priority() &&
+              GetPriorityClass(self) == IDLE_PRIORITY_CLASS &&
+              GetProcessInformation(self, ProcessMemoryPriority, &idle_back, sizeof idle_back) &&
+              idle_back.MemoryPriority == MEMORY_PRIORITY_LOW,
+          "leave_background_priority leaves an idle class and its memory priority as asked");
 
     // a memory priority below normal is raised to normal, and reads back as normal
     MEMORY_PRIORITY_INFORMATION low{}, back{};
