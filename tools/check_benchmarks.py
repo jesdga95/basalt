@@ -22,6 +22,7 @@ TEST_ACCEPT = tuple(f"accept_{t}_pct" for t in TESTS)
 TEST_DRAFT = tuple(f"draft_len_{t}" for t in TESTS)
 OPTIONAL = {"notes", "cpu", "ram_gbps", "engine_args", "engine_version", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
 GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps"}
+MAX_ENGINE_ARGS = 300
 PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -124,8 +125,8 @@ def check_row(r, err):
     for key in TEST_ACCEPT:
         if key in r and not (is_num(r[key]) and 0 <= r[key] <= 100):
             err(f"{key} must be a number from 0 to 100")
-    if "engine_args" in r and not (is_text(r["engine_args"]) and len(r["engine_args"]) <= 300 and not CONTROL.search(r["engine_args"])):
-        err("engine_args must be a non-empty string of at most 300 characters, without control characters")
+    if "engine_args" in r and not (is_text(r["engine_args"]) and len(r["engine_args"]) <= MAX_ENGINE_ARGS and not CONTROL.search(r["engine_args"])):
+        err(f"engine_args must be a non-empty string of at most {MAX_ENGINE_ARGS} characters, without control characters")
     if "ram_gbps" in r and not is_pos(r["ram_gbps"]):
         err("ram_gbps must be a number > 0")
     if "cpu" in r and not (is_text(r["cpu"]) and len(r["cpu"]) <= 80 and not CONTROL.search(r["cpu"])):
@@ -184,18 +185,46 @@ def model_slug(model):
 
 def engine_tokens(args):
     """Keep a comma-separated card or share list together, including when the commas have spaces around them."""
-    return re.sub(r" *, *", ",", args).split()
+    tokens = []
+    for part in args.split():
+        # As in raw_gpu_layout in community_row.cpp, join only parts of a value, never a flag and its value.
+        if tokens and len(tokens) % 2 == 0 and (tokens[-1].endswith(",") or part.startswith(",")):
+            tokens[-1] += part
+        else:
+            tokens.append(part)
+    return tokens
 
 
-def gpu_layout(row):
-    """The preset's mode and shares in GPU order. Missing flags stay empty, including on runs without engine_args."""
+def share_ratio(csv):
+    """Return the exact integer ratio in card order, or None for an invalid list of positive decimal weights."""
+    if len(csv) > MAX_ENGINE_ARGS or "," not in csv:
+        return None
+    values = csv.split(",")
+    if not all(re.fullmatch(r"[0-9]+(?:\.[0-9]*)?|\.[0-9]+", s) for s in values):
+        return None
+    parts = [s.partition(".") for s in values]
+    scale = max(len(frac) for _, _, frac in parts)
+    weights = [int(whole + frac.ljust(scale, "0")) for whole, _, frac in parts]
+    if not all(weights):
+        return None
+    divisor = math.gcd(*weights)
+    return ",".join(str(w // divisor) for w in weights)
+
+
+def raw_gpu_layout(row):
+    """The preset's mode and shares as recorded, without spaces around commas. Missing flags stay empty."""
     args = row.get("engine_args")
     tokens = engine_tokens(args) if isinstance(args, str) else []
     flags = dict(zip(tokens[::2], tokens[1::2]))
     return flags.get("--gpu-mode", ""), flags.get("--gpu-share", "")
 
 
-def row_id(row):
+def gpu_layout(row):
+    mode, shares = raw_gpu_layout(row)
+    return mode, share_ratio(shares) or shares
+
+
+def row_id(row, *, layout=None):
     """The first ID_LEN hex digits of the sha256 of the setup, including the GPU layout when specified.
     The text hashed is a compact JSON array, numbers as "%.0f" and strings quoted as json_quote in community_row.cpp
     does, so the bench computes the same id."""
@@ -210,21 +239,24 @@ def row_id(row):
     parts = [q(lower_ascii(sub) if isinstance(sub, str) else ""), q(row.get("model")), q(row.get("quant")), q(row.get("cpu")),
              n(row.get("ram_gib")), q(row.get("os")),
              "[" + ",".join(f"[{q(g.get('name'))},{n(g.get('vram_gib'))},{n(g.get('power_w'))}]" for g in gpus) + "]"]
-    layout = gpu_layout(row)
+    if layout is None:
+        layout = gpu_layout(row)
     if any(layout):
         parts.extend(q(value) for value in layout)
     text = "[" + ",".join(parts) + "]"
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:ID_LEN]
 
 
-def run_path(row):
+def run_path(row, *, layout=None):
     """<model slug>/<id>.json for a new file, relative to the runs folder."""
-    return f"{model_slug(row['model'])}/{row_id(row)}.json"
+    return f"{model_slug(row['model'])}/{row_id(row, layout=layout)}.json"
 
 
 def matches_run_path(row, path, *, allow_legacy=True):
-    """An existing run can have the id computed without the GPU layout."""
-    return path == run_path(row) or (allow_legacy and path == run_path(dict(row, engine_args="")))
+    """Existing runs can have an id made without a layout or with the original, unreduced weights."""
+    if path == run_path(row):
+        return True
+    return allow_legacy and (path == run_path(row, layout=("", "")) or path == run_path(row, layout=raw_gpu_layout(row)))
 
 
 def same_setup(a, b):

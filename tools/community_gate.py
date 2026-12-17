@@ -26,8 +26,9 @@ PATH_RE = re.compile(re.escape(RUNS_PREFIX) + r"[^/]+/[0-9a-f]{%d}\.json" % cb.I
 MAX_NEW_ROWS = 12
 PRESET = "community-1"
 # The engine arguments the community preset passes (bench_main.cpp; the cards, their mode and shares are the submitter's): anything else is a lossy or off-preset run.
-ENGINE_FLAGS = {"--gpu": r"\d+(,\d+)*", "--gpu-mode": "peer|split|tensor", "--gpu-share": r"\d+(\.\d+)?(,\d+(\.\d+)?)*",
-                "--max-context": r"\d{4,7}", "--kv": "|".join(re.escape(k) for k in cb.KV_FORMATS)}
+ENGINE_FLAGS = {"--gpu": re.compile(r"\d+(,\d+)*").fullmatch, "--gpu-mode": re.compile("peer|split|tensor").fullmatch,
+                "--gpu-share": cb.share_ratio, "--max-context": re.compile(r"\d{4,7}").fullmatch,
+                "--kv": re.compile("|".join(re.escape(k) for k in cb.KV_FORMATS)).fullmatch}
 # Band: a new row's decode_tps and prefill_16k_tps must lie in [lowest/BAND, highest*BAND] of the earlier rows of the
 # same model, GPU name and GPU count (different quants of one card spread widely).
 BAND = 2.5
@@ -35,7 +36,7 @@ BAND = 2.5
 CAP_DECODE, CAP_PREFILL = 2000, 40000
 # prefill_64k_tps over prefill_16k_tps, bounded around the spread of the table.
 RATIO_LOW, RATIO_HIGH = 0.3, 6.0
-CAPS = {"submitter": 40, "notes": 200, "cpu": 80, "engine_args": 300, "quant": 40, "preset": 30, "gpu_name": 80}
+CAPS = {"submitter": 40, "notes": 200, "cpu": 80, "engine_args": cb.MAX_ENGINE_ARGS, "quant": 40, "preset": 30, "gpu_name": 80}
 TEXT_RE = re.compile(r"^[^<>`\\]*$")
 URL_RE = re.compile(
     r"(?i)\b(https?|ftp|file|data|javascript|ssh|git)\s*:|//|www\.|\bt\.me\b|@"
@@ -95,11 +96,14 @@ def check_engine_args(row, label, gate):
     toks = cb.engine_tokens(args)
     i = 0
     while i < len(toks):
-        pat = ENGINE_FLAGS.get(toks[i])
-        if pat is None or i + 1 >= len(toks) or not re.fullmatch(pat, toks[i + 1]):
+        valid = ENGINE_FLAGS.get(toks[i])
+        if valid is None or i + 1 >= len(toks) or not valid(toks[i + 1]):
             gate.fail(f"{label}: engine_args has '{toks[i]}' outside the community preset's --gpu, --gpu-mode, --gpu-share, --max-context and --kv (a lossy or off-preset run)")
             return
         i += 2
+    flags = dict(zip(toks[::2], toks[1::2]))
+    if "--gpu" in flags and "--gpu-share" in flags and flags["--gpu"].count(",") != flags["--gpu-share"].count(","):
+        gate.fail(f"{label}: --gpu-share needs one positive number per card of --gpu")
 
 
 def plausible(row, earlier, label, gate):

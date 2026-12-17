@@ -50,7 +50,7 @@ std::vector<int> engine_gpu_order(int peer_device, const std::vector<int>& peer_
 std::vector<std::string> split_gpu_ids(const std::string& csv);
 
 /// True when the two rows are one setup: submitter (ASCII letters compared without case), model, quant, every GPU
-/// (name, vram_gib, power_w, in order), cpu, ram_gib, os and the GPU mode and shares in engine_args all match.
+/// (name, vram_gib, power_w, in order), cpu, ram_gib, os and the GPU mode and share ratio in engine_args all match.
 /// Missing hardware fields match either value. An omitted mode or share matches only another omission. The checker
 /// (tools/check_benchmarks.py, same_setup) applies the same rule. Neither compares kv.
 bool community_same_setup(const CommunityRow& a, const CommunityRow& b);
@@ -81,7 +81,8 @@ struct CommunityEdit {
 };
 
 /// Writes the row to <dir>/runs/<model slug>/<id>.json, where `dir` is the community folder (docs/community).
-/// Updates the same setup in place even if its id omits the GPU layout, keeping its notes when `row` has none.
+/// Updates the same setup in place even if its id omits the GPU layout or uses unreduced weights.
+/// Keeps existing notes when `row` has none, and the spelling of the weights if the filename depends on it.
 /// False with `err` set on any failure.
 bool community_write_run(const std::string& dir, const CommunityRow& row, std::string& err, CommunityEdit* edit = nullptr);
 

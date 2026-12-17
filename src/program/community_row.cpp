@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <utility>
 
 #include "basalt/platform/file.hpp"
 
@@ -137,8 +138,72 @@ struct GpuLayout {
     bool operator==(const GpuLayout&) const = default;
 };
 
+// Scaling decimal weights to a common unit can exceed 64 bits. Long division keeps every digit, including
+// when two different splits would round to the same float. The empty string represents a zero remainder.
+std::pair<std::string, std::string> divide_digits(const std::string& n, const std::string& divisor) {
+    std::string quotient, rem;
+    for (char digit : n) {
+        if (!rem.empty() || digit != '0') rem += digit;
+        char q = '0';
+        while (rem.size() > divisor.size() || (rem.size() == divisor.size() && rem >= divisor)) {
+            int borrow = 0;
+            for (size_t i = 0; i < divisor.size() || borrow; ++i) {
+                char& d = rem[rem.size() - 1 - i];
+                const int sub = i < divisor.size() ? divisor[divisor.size() - 1 - i] - '0' : 0;
+                const int diff = d - '0' - sub - borrow;
+                borrow = diff < 0;
+                d = (char) ('0' + diff + 10 * borrow);
+            }
+            rem.erase(0, rem.find_first_not_of('0'));
+            ++q;
+        }
+        if (!quotient.empty() || q != '0') quotient += q;
+    }
+    return {quotient, rem};
+}
+
+// The checker caps the entire engine_args string at 300 characters.
+constexpr size_t kMaxEngineArgs = 300;
+
+// Use the smallest integer ratio in card order for the id and comparison only.
+std::string share_ratio(const std::string& csv) {
+    if (csv.size() > kMaxEngineArgs || csv.find(',') == std::string::npos || csv.back() == ',') return csv;
+    std::vector<std::string> weights;
+    size_t scale = 0;
+    std::istringstream in(csv);
+    for (std::string w; std::getline(in, w, ',');) {
+        if (w.empty() || w.find_first_not_of("0123456789.") != std::string::npos) return csv;
+        const size_t dot = w.find('.');
+        if (dot != std::string::npos) {
+            if (w.size() == 1 || w.find('.', dot + 1) != std::string::npos) return csv;
+            scale = std::max(scale, w.size() - dot - 1);
+        }
+        weights.push_back(w);
+    }
+    std::string gcd;
+    for (std::string& w : weights) {
+        const size_t dot = w.find('.');
+        const size_t places = dot == std::string::npos ? 0 : w.size() - dot - 1;
+        if (dot != std::string::npos) w.erase(dot, 1);
+        w.append(scale - places, '0');
+        w.erase(0, w.find_first_not_of('0'));
+        if (w.empty()) return csv;
+        for (std::string r = w; !r.empty() && gcd != "1";) {
+            std::string next = divide_digits(gcd, r).second;
+            gcd = std::move(r);
+            r = std::move(next);
+        }
+    }
+    std::string ratio;
+    for (const std::string& w : weights) {
+        if (!ratio.empty()) ratio += ',';
+        ratio += gcd == "1" ? w : divide_digits(w, gcd).first;
+    }
+    return ratio;
+}
+
 // Only these two preset arguments distinguish runs on the same cards. An unspecified layout is its own setup.
-GpuLayout gpu_layout(const CommunityRow& row) {
+GpuLayout raw_gpu_layout(const CommunityRow& row) {
     GpuLayout layout;
     std::istringstream args(row.engine_args);
     for (std::string flag, value; args >> flag >> value;) {
@@ -151,6 +216,12 @@ GpuLayout gpu_layout(const CommunityRow& row) {
         if (flag == "--gpu-mode") layout.mode = value;
         if (flag == "--gpu-share") layout.share = value;
     }
+    return layout;
+}
+
+GpuLayout gpu_layout(const CommunityRow& row) {
+    GpuLayout layout = raw_gpu_layout(row);
+    layout.share = share_ratio(layout.share);
     return layout;
 }
 
@@ -357,45 +428,82 @@ static std::string run_id(const CommunityRow& r, const GpuLayout& layout) {
 
 std::string community_run_id(const CommunityRow& r) { return run_id(r, gpu_layout(r)); }
 
+// A missing file is the only failure that leaves err empty.
+static bool read_run(const std::string& path, CommunityRow& row, std::string& err) {
+    err.clear();
+    std::FILE* in = platform::open_file_utf8(path, "rb");
+    if (!in) {
+        if (errno != ENOENT) err = "cannot read " + path;
+        return false;
+    }
+    std::string text;
+    char buf[1 << 14];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, in)) > 0) text.append(buf, n);
+    const bool bad = std::ferror(in) != 0;
+    std::fclose(in);
+    if (bad) { err = "cannot read " + path; return false; }
+    if (!community_parse_row(text, row, err)) { err += " in " + path; return false; }
+    return true;
+}
+
 bool community_write_run(const std::string& dir, const CommunityRow& row_in, std::string& err, CommunityEdit* edit) {
     CommunityRow row = row_in;
     const std::string folder = dir + "/runs/" + community_model_slug(row.model);
     const GpuLayout layout = gpu_layout(row);
     const std::string id = run_id(row, layout);
     std::string path = folder + "/" + id + ".json";
-    // A run named by hardware alone may already record this layout. Update it in place only for that layout.
-    std::string previous = path;
-    std::FILE* in = platform::open_file_utf8(path, "rb");
-    if (!in && errno == ENOENT && layout != GpuLayout{}) {
-        previous = folder + "/" + run_id(row, {}) + ".json";
-        in = platform::open_file_utf8(previous, "rb");
-    }
-    if (!in && errno != ENOENT) { err = "cannot read " + previous; return false; }
     if (edit) *edit = CommunityEdit();
-    if (in) {
-        std::string text;
-        char buf[1 << 14];
-        size_t n;
-        while ((n = std::fread(buf, 1, sizeof buf, in)) > 0) text.append(buf, n);
-        const bool bad = std::ferror(in) != 0;
-        std::fclose(in);
-        if (bad) { err = "cannot read " + previous; return false; }
-        CommunityRow old;
-        if (!community_parse_row(text, old, err)) { err += " in " + previous; return false; }
-        // Compare the ids: a live RAM or VRAM reading can have fractions the file rounds to whole GiB.
-        if (community_run_id(old) == id) {
-            path = previous;
-            if (row.notes.empty()) row.notes = old.notes;
-            if (edit) {
-                edit->replaced = true;
-                edit->notes = old.notes;
-            }
-        } else if (previous == path) {
-            err = path + " holds a different setup";
-            return false;
-        }
+    CommunityRow old;
+    // Compare ids because a live RAM or VRAM reading can have fractions the file rounds to whole GiB.
+    bool matched = read_run(path, old, err);
+    if (!err.empty()) return false;
+    if (matched && community_run_id(old) != id) { err = path + " holds a different setup"; return false; }
+    if (!matched && layout != GpuLayout{}) {
+        // A run named by hardware alone may already record this layout. Only that layout can update it.
+        const std::string previous = folder + "/" + run_id(row, {}) + ".json";
+        matched = read_run(previous, old, err) && community_run_id(old) == id;
+        if (!err.empty()) return false;
+        if (matched) path = previous;
     }
     if (!platform::make_dirs(folder)) { err = "cannot create " + folder; return false; }
+    // A file named with literal shares cannot be located from another spelling of the ratio. Only look
+    // after both direct paths miss, and verify the original id before reusing any file in the model folder.
+    if (!matched && !layout.share.empty()) {
+        std::vector<platform::DirFile> files;
+        if (!platform::list_files(folder, files)) { err = "cannot list " + folder; return false; }
+        std::string spelling;
+        for (const auto& file : files) {
+            if (file.name.size() != id.size() + 5 || !file.name.ends_with(".json") || file.bytes > 65536) continue;
+            const std::string candidate = folder + "/" + file.name;
+            CommunityRow other;
+            std::string ignored;
+            if (!read_run(candidate, other, ignored) || other.engine_args.find("--gpu-share") == std::string::npos) continue;
+            const GpuLayout raw = raw_gpu_layout(other);
+            if (raw == layout || community_run_id(other) != id || run_id(other, raw) + ".json" != file.name) continue;
+            if (matched) { err = "multiple files for the same GPU share ratio: " + path + " and " + candidate; return false; }
+            spelling = raw.share;
+            path = candidate;
+            old = std::move(other);
+            matched = true;
+        }
+        if (matched) {
+            // The original spelling is part of this filename. Keep it, taking all other flags from the new run.
+            const size_t at = row.engine_args.rfind("--gpu-share") + std::strlen("--gpu-share");
+            row.engine_args.replace(at, row.engine_args.find(" --", at) - at, " " + spelling);
+            if (row.engine_args.size() > kMaxEngineArgs || folder + "/" + run_id(row, raw_gpu_layout(row)) + ".json" != path) {
+                err = "cannot preserve the original GPU shares of " + path;
+                return false;
+            }
+        }
+    }
+    if (matched) {
+        if (row.notes.empty()) row.notes = old.notes;
+        if (edit) {
+            edit->replaced = true;
+            edit->notes = old.notes;
+        }
+    }
     const std::string text = community_row_text(row) + "\n";
     std::FILE* f = platform::open_file_utf8(path, "wb");
     if (!f) { err = "cannot write " + path; return false; }

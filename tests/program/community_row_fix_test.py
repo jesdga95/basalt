@@ -108,6 +108,32 @@ with tempfile.TemporaryDirectory() as d:
     report("spaces around share separators preserve both ids", [apply_layout(c, r) for r in spaced] == paths[-2:] and
            [cb.row_id(r) for r in spaced] == ids[-2:] and check(c)[0] == 0)
 
+    # A ratio identifies the run, but the row still records the arguments of the latest measurement.
+    ratios = [layout("split --gpu-share " + s) for s in
+              ("3,1", "3.0,1.0", "6,2", "0.75, 0.25", "00.30,0.1", ".75,.25", "3.,1.",
+               "300000000000000000000,100000000000000000000")]
+    ratio_paths = [apply_layout(c, r) for r in ratios]
+    report("equivalent shares update one file", len(set(ratio_paths)) == 1 and
+           all(cb.row_id(r) == "d73552012755" and cb.same_setup(r, ratios[0]) for r in ratios) and
+           os.path.basename(ratio_paths[0]) == "d73552012755.json" and
+           json.loads(read(ratio_paths[0]))["engine_args"] == ratios[-1]["engine_args"] and check(c)[0] == 0, ratio_paths)
+    distinct = [layout("split --gpu-share " + s) for s in ("1,3", "3.000000000000001,1")]
+    distinct_paths = [apply_layout(c, r) for r in distinct]
+    report("share order and small differences matter", len({ratio_paths[0], *distinct_paths}) == 3 and check(c)[0] == 0)
+    malformed = dict(row(), engine_args="--gpu 0,1 --gpu-mode split --gpu-share ,2")
+    bad_id = subprocess.check_output([exe, "--ids", put(fresh(d), malformed)], text=True).strip()
+    report("a malformed share does not match an omitted share", bad_id == cb.row_id(malformed) != cb.row_id(layouts[1]))
+
+    three = row()
+    three["gpus"].append(three["gpus"][-1].copy())
+    group = [dict(three, engine_args="--gpu 0,1,2 --gpu-mode split --gpu-share " + s)
+             for s in ("2,3,5", "0.2,0.3,0.5", "4,6,10", "2,3,6")]
+    files = [put(fresh(d), r) for r in group]
+    ids = subprocess.check_output([exe, "--ids", *files], text=True).split()
+    dup = subprocess.check_output([exe, "--dup", *files], text=True).splitlines()
+    report("all cards participate in the ratio", ids == [cb.row_id(r) for r in group] and
+           ids[0] == ids[1] == ids[2] != ids[3] and dup == ["1 0", "2 0"], ids, dup)
+
     # A file named by hardware alone can already have a mode and shares. Only that layout may update it.
     c = fresh(d)
     legacy = "qwen3.8-flash-next/253ee53ee08e.json"
@@ -118,15 +144,41 @@ with tempfile.TemporaryDirectory() as d:
            missing.returncode != 0 and "different setup" in missing.stdout and read(old) == before)
     other = apply_layout(c, layouts[-2])
     report("another share leaves the original file and notes alone", read(old) == before and "notes" not in json.loads(read(other)))
-    repeat = dict(row(), engine_args="--gpu 2,3 --gpu-share 1,2  --gpu-mode split --max-context 16384 --kv fp16")
+    repeat = dict(row(), engine_args="--gpu 2,3 --gpu-share 0.25,0.50  --gpu-mode split --max-context 16384 --kv fp16")
     same = apply_layout(c, repeat)
     updated = json.loads(read(old))
     report("the same layout updates the original id and keeps its notes", same == os.path.normpath(old) and
            updated.get("notes") == "unequal split" and updated["decode_tps"] == repeat["decode_tps"] and
+           updated["engine_args"] == repeat["engine_args"] and
            cb.row_id(repeat) == cb.row_id(layouts[-1]) and cb.same_setup(repeat, layouts[-1]) and check(c, "--fix")[0] == 0)
     put(c, layouts[-1])
     code, out = check(c)
     report("a second file for the same layout is refused", code == 1 and "update that run" in out, out)
+
+    # An id made with the literal weights still identifies exactly that ratio. No other file may claim it.
+    c = fresh(d)
+    old = put(c, dict(ratios[2], notes="old split", decode_tps=1.0), "qwen3.8-flash-next/ca5ad92819bc.json")
+    before = read(old)
+    report("a file named by unreduced shares still passes", check(c, "--fix")[0] == 0 and read(old) == before)
+    other = apply_layout(c, distinct[0])
+    report("a reversed ratio leaves the old split alone", read(old) == before and "notes" not in json.loads(read(other)))
+    repeat = dict(row(), engine_args="--gpu 2,3 --gpu-share 0.75, 0.25 --gpu-mode split --max-context 16384 --kv fp16")
+    same = apply_layout(c, repeat)
+    updated = json.loads(read(old))
+    report("equivalent shares update the earlier split and preserve its id", same == os.path.normpath(old) and
+           updated.get("notes") == "old split" and updated["decode_tps"] == repeat["decode_tps"] and
+           updated["engine_args"] == repeat["engine_args"].replace("0.75, 0.25", "6,2") and check(c)[0] == 0)
+    duplicate = put(c, ratios[3], "qwen3.8-flash-next/27f5cffaeb85.json")
+    before = read(old), read(duplicate)
+    conflict = subprocess.run([exe, "--apply", c, "plain", ratios[0]["engine_args"]], capture_output=True, text=True)
+    report("ambiguous earlier splits are not overwritten", conflict.returncode != 0 and "multiple files" in conflict.stdout and
+           (read(old), read(duplicate)) == before and not os.path.exists(os.path.join(c, cb.RUNS_DIR, cb.run_path(ratios[0]))))
+
+    c = fresh(d)
+    stray = put(c, dict(ratios[2], notes="unrelated"), "qwen3.8-flash-next/0123456789ab.json")
+    before = read(stray)
+    current = apply_layout(c, ratios[0])
+    report("a mismatched name cannot supply notes", read(stray) == before and "notes" not in json.loads(read(current)))
 
     old_row = row()
     del old_row["engine_args"]
