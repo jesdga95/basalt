@@ -877,6 +877,7 @@ int run_grammar_schema_test() {
     test_bare_type_unions();
     test_union_parameters();
     test_open_parameters();
+    test_optional_after_undeclared();
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();
