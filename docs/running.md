@@ -88,7 +88,8 @@ borrows the cache's last slots, and a reply decoding beside it can then differ b
 ## The console log
 
 Every line starts with `[server]`. Values are `key=value`. Start-up prints a legend, a line per model, `ready`, `loaded`, `kv`, `slots`.
-While a prompt is read, a slot prints `pp=<read>/<total>` with the rate. While requests generate, a `live` line appears every 2 s.
+While a prompt is read, a slot prints `pp=<read>/<total>` with the rate. While requests generate, a `live` line appears every 2 s:
+each slot's `t/s` is its mean rate since its first token, and `total` is the slots' rates summed.
 The `kv` line gives the session state (KV cache and recurrent state) each card backs. A model whose slots hold their whole
 context from the start prints its size and tokens. A model whose KV grows with the conversations prints `elastic`:
 
@@ -121,6 +122,8 @@ The API's `timings` object and the matching `done`-line values are request-level
 
 When the engine reports decode windows, `timings.decode_windows` counts them and `timings.decode_window_tokens` counts output tokens from those passes. Dividing the latter by the former gives the server log's `dl` before rounding. The counts include prompt-lookup windows and are independent of draft acceptance.
 
+When the engine reports its net read time, `timings.read_ms` is the prompt read from the engine's RESUME to the read's end, the conversation restore's time left out, summed over the request's engine runs, and `timings.read_per_second` counts the newly read tokens per second of it. An engine that reports no read time leaves both out.
+
 The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
 taken from the file); `[server] engine log: PATH` names it at start. A log of 10 MiB or more moves to `engine.log.1` at the
 next start. Each line starts with the local time the server received it, `MM-DD HH:MM:SS`. When RAM admission closes, the engine says so once
@@ -144,10 +147,13 @@ the page always shows:
 
 
 - Decode and prefill: the live rate with a 60 s chart; when idle, the last request's decode and the last prompt read of at least 512
-  new tokens (a cached follow-up has no meaningful read rate). The decode number's tooltip has the best decode and the conversation
-  cache; the prefill number's has the last prompt, its prefix cache hit and the best prefill (the fastest read listed when the
-  server has none yet).
-- Experts: where the last request's expert lookups were served (VRAM, a peer card, CPU and RAM, the SSD), as a legend, and a map
+  new tokens (a cached follow-up has no meaningful read rate). While generating, the decode figure is the tokens of the last 2 s
+  summed over every generating request, and the header labels it with the window and the scope; the log's `live` line differs by
+  design: its per-slot rates are means since each request's first token. The decode number's tooltip has the best decode and the
+  conversation cache; the prefill number's has the last prompt, its prefix cache hit and the best prefill (the fastest read listed
+  when the server has none yet).
+- Experts: where the last request's expert lookups were served (VRAM, a peer card, CPU and RAM, the SSD), as a legend that adds up to 100% (the SSD is the share of the request's routed lookups
+  whose expert had to be read from the file, counted once per read; a later lookup of that RAM copy counts as CPU and RAM), and a map
   of 640 experts sampled evenly from every layer (`experts_map`): its colour is where the expert lives now, its brightness how often
   decode looked it up lately, an ember edge a lookup off the GPUs in the last second. A dense model shows its weights by bytes.
   Experts on the SSD turn the heading amber.
@@ -188,7 +194,7 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
   `unaccounted` subtracts the union of mapped and transferring slots and the loaned slots from the allocation. The cumulative
   `skipped_refills` counts cover refusals during primary-to-peer reassignment and reset with the engine.
-- **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance overall and per position, expert lookups by tier, conversation cache, engine state, GPU/VRAM parts and RAM parts); a dashboard made for another engine's names can use Prometheus relabeling.
+- **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance overall and per position, expert lookups by tier, conversation cache, engine state, GPU/VRAM parts and RAM parts); a dashboard made for another engine's names can use Prometheus relabeling. [Metrics for sizing a server](metrics.md) lists the queue time, KV refusal, preemption, KV fill and high-water-mark metrics, with ready queries for sizing context against concurrency.
 
 The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) while exactly one request runs. The conversation cache
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints
@@ -230,13 +236,14 @@ they were made with, and checked by hash; a bad file is deleted. The folder is c
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.
 
-A conversation is whole in RAM on its way to the disk, from its copy off the card until its files are written, and again when it is
-read back. `--conversation-cache-disk-queue-mib` (default 4096, about 350K tokens of Qwen4-35B-A3B with int8 KV) is the most RAM the conversations on their way to the disk hold at
-one time; one larger than that is not stored. Raise it for a longer context (a million tokens of Qwen4-35B-A3B with int8 KV are about
-12 GiB), or lower it to keep that RAM free. It is a ceiling, not a reservation: a conversation is copied only while that much RAM is
-free above `conversation-cache-min-free-mib`, and the RAM is given back once the files are written. A conversation larger than the
-whole budget is not stored either. The log says so when the queue or the budget (it names the setting), the RAM or the volume keeps a
-conversation off the disk.
+The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)
+caps the RAM held by all queued snapshots, including the one being written. A whole snapshot must fit in the
+queue and in free RAM above the guard. The writer releases that RAM after the write. For example, a million
+Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
+RAM and disk space are available. The limit reserves no memory.
+
+Zero disables queueing. A supported session can still write directly under memory pressure as described below.
+To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
 time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
@@ -363,6 +370,14 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
+- On Windows and WSL2, a page-locked RAM copy plans against what the machine will pin, not only the free RAM: the automatic
+  copy (no `--resident-budget-gib`) also caps its whole arena (the experts, the adaptive swaps' free places and the prompt
+  path's lend region) at 45% of the machine's total RAM. When the cap holds the whole expert set and the places, the
+  lend region stays in what the cap leaves, on a single card only (with `--gpu-mode peer` or another card's experts the
+  complement and the places are pinned alone under the cap, no lend region); otherwise the hottest experts are kept up to the cap, the rest are read
+  from the mapped files and there is no lend region. The start log names the bound (`page-locked complement bounded
+  to ... GiB`). An explicit `--resident-budget-gib` is not lowered by that roof; it is still bounded by the free RAM
+  above the reserve.
 
 ## Vision: `--vision`
 
@@ -405,7 +420,8 @@ video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair o
 phone's portrait clip arrives sideways.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints
-`video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB.
+`video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB, in a container that holds the whole video (MP4/MOV,
+Matroska/WebM, AVI, MPEG-PS/TS, Ogg, FLV, WMV, MXF, raw H.264/HEVC/AV1 and similar); playlists, manifests and scripts are refused.
 
 Qwen3.8-Flash-Next's frames decode on the encoder's GPU with NVDEC (H.264, HEVC, AV1, VP9 and the older codecs FFmpeg's NVDEC takes); a stream NVDEC
 refuses decodes on the CPU, with the same pixels. Qwen3.8-27B's frames always decode on the CPU. With `dynamic` the expert cache lends NVDEC the memory for the decode when no

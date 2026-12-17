@@ -268,6 +268,11 @@ struct ConversationCheckpoint {
     /// The model's running state, its parts as the model names them.
     CheckpointBytes state_a, state_b, state_c, state_d, state_e;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
+    /// The turn end where the chain's latest run of exact continuations began (a request that resumed from a
+    /// checkpoint, or read from the start): a template that keeps a turn's reasoning while tool calls go on and drops
+    /// it once the next user message comes renders that next turn's history the same only up to here.  A slot keeps it
+    /// beside its root and latest turn ends.  Not stored by the disk tier.
+    bool anchor = false;
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
@@ -291,6 +296,16 @@ inline bool conversation_keeps_latest_turn(const std::vector<ConversationCheckpo
         if (c.source == ConversationCheckpoint::kTurnEnd) turn = std::max(turn, pos);
     }
     return turn > root;
+}
+
+// The first `kept` tokens of a prompt, which the chain's conversation holds, reach the chain's anchor
+// (ConversationCheckpoint::anchor): the next user turn after a run of tool calls whose reasoning the template has since
+// dropped.  It continues that conversation from the anchor, though turn ends past it (the tool calls' own) are not on
+// its path.
+inline bool conversation_keeps_anchor(const std::vector<ConversationCheckpoint>& checkpoints, int64_t kept) {
+    for (const auto& c : checkpoints)
+        if (c.anchor && c.source == ConversationCheckpoint::kTurnEnd && (int64_t) c.ids.size() <= kept) return true;
+    return false;
 }
 
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
@@ -418,7 +433,7 @@ bool conversation_ids_equal_linear(const int32_t* ids, size_t n, const Token* pr
 /// so that case compares in bulk (`memcmp` over the slice); any other token width falls back to the element-wise loop.
 template<class Token>
 bool conversation_ids_equal(const int32_t* ids, size_t n, const Token* prompt) {
-    if constexpr (std::is_same_v<Token, int32_t>) return std::memcmp(ids, prompt, n * sizeof(int32_t)) == 0;
+    if constexpr (std::is_same_v<Token, int32_t>) return n == 0 || std::memcmp(ids, prompt, n * sizeof(int32_t)) == 0;
     else return conversation_ids_equal_linear(ids, n, prompt);
 }
 
@@ -490,6 +505,22 @@ public:
     const ConversationSegmentPool& segment_pool() const { return segment_pool_; }
     bool has_recyclable_slot() const {
         return std::any_of(entries_.begin(), entries_.end(), [](const auto& image) { return image.recycle_segments; });
+    }
+    // Full 16 MiB segments drop_untiered_park() will recycle from the sole parked untiered image.
+    size_t recyclable_slot_segments() const {
+        if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return 0;
+        const auto& image = entries_.front();
+        if (!image.from_slot || !image.recycle_segments) return 0;
+        size_t n = 0;
+        for (const auto& layer : image.kv)
+            n += layer.k.full_segments() + layer.v.full_segments() + layer.k_scale.full_segments() +
+                 layer.v_scale.full_segments() + layer.pooled.full_segments();
+        return n;
+    }
+    // Segments the untiered prefault pool still needs beyond the recyclable segments already held by the parked slot.
+    size_t untiered_prefault_target(size_t full_segments) const {
+        const size_t reuse = recyclable_slot_segments();
+        return full_segments > reuse ? full_segments - reuse : 0;
     }
     // A replacement capture can supplement its prefaulted pool up to the same limit.
     void recycle_slot(SavedConversation&& image, size_t limit, bool replace_pool = true) {
@@ -615,6 +646,15 @@ public:
         auto& newest = entries_.back();
         newest.parked_at = newest.last_hit = conversation_monotonic_ns();
         return drop_superseded(ids, images, checkpoints, cvec, /*recycle_limit=*/0, /*keep_newest=*/true);
+    }
+
+    /// Each parked conversation with no pictures and the control-vector state `cvec`: its live tokens, the model's own
+    /// pieces.  A prompt that spells a reply in other pieces is respelled against these before `best` matches it by
+    /// ids (Request::respell_prompt); the references hold until the cache next changes.
+    template <class F>
+    void each_live_ids(bool cvec, F&& f) const {
+        for (const auto& e : entries_)
+            if (e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(e.live.ids);
     }
 
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the

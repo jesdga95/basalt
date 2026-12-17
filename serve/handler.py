@@ -18,13 +18,14 @@ from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerStarting)
-from serve.security import (host_allowed, host_names_for, key_matches, origin_allowed, page_origin, peer_of,
-                            remote_reason, url_host)
+from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
+                            peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
-from serve.service import QUEUE_BEAT_S, Service
+from serve.service_core import QUEUE_BEAT_S
+from serve.service import Service
 from serve.util.ui_state import UIState, stream_state
 from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
@@ -55,6 +56,11 @@ def unimplemented_family(path: str) -> str | None:
     """The OpenAI family `path` belongs to that this server does not implement, or None.  Segment-wise: `/v1/files`
     answers for `/v1/files/file-1/content` and not for `/v1/filestore`."""
     return next((f for f in NOT_IMPLEMENTED_FAMILIES if path == f or path.startswith(f + "/")), None)
+# The model's routes outside /v1/: like /v1/*, a foreign page's POST to one is refused when the server has no API key
+MODEL_PATHS = frozenset({
+    "/tokenize", "/detokenize", "/apply-template", "/api/v1/generate", "/api/extra/generate/stream",
+    "/api/extra/tokencount",
+})
 # Routes that mutate server/model state: require JSON + same-origin (or trusted origin) before reading any body
 OWN_PAGE_ROUTES = {
     "/api/monitor/clear": "the request monitor can be cleared",
@@ -78,7 +84,8 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 # connection died without a close (a laptop sleeping, a link dropping mid-body) left the thread blocked in
 # rfile.read() for the life of the server: the request never reached the engine and the thread was lost. It is a
 # per-read deadline, not a total one - a slow client that keeps sending bytes is never cut off. A header read that
-# expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body.
+# expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body. The request line and
+# headers, which come before any authentication, also have a total deadline (handler_body.HTTP_HEAD_S).
 HTTP_BODY_S = 60.0
 # A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
 DRAIN_BODY_S = 2.0
@@ -205,7 +212,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             return False
 
         def _foreign_page(self) -> bool:
-            """Without an API key, refuse a /v1 or tokenizer POST from another site's page: its Origin must be
+            """Without an API key, refuse a /v1 or MODEL_PATHS POST from another site's page: its Origin must be
             allowed (no Origin is fine) and, with one, the body must be JSON."""
             origin = self.headers.get("Origin")
             if shared.api_key or not origin:
@@ -312,6 +319,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             else:
                 data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
+            self.wfile.flush()
 
         def _queue_refused(self, e) -> None:
             """A queue limit's answer, in the shape of the API called: 429 for a full queue, 503 for a wait that ran
@@ -352,17 +360,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """Read and drop a body this route will not read, up to the control-body cap: a connection closed
             with unread bytes in its receive buffer is reset on Windows, and the client can lose the answer
             owed to it; a body above the cap is left unread rather than held. A body already read is not read
-            again, and a body that stops arriving holds the refusal for the control-body deadline, not the
-            socket's."""
+            again, and a body that stops arriving, or drips, holds the refusal for the control-body deadline in all,
+            not the socket's."""
             if getattr(self, "_body_read", False):
                 return
             timeout = self.connection.gettimeout()
             self.connection.settimeout(DRAIN_BODY_S)
+            self.rfile.raw.deadline = time.monotonic() + DRAIN_BODY_S
             try:
                 self._body(limit=CONTROL_BODY_MAX)
             except (BadBody, OSError, ValueError):
                 self.close_connection = True
             finally:
+                self.rfile.raw.deadline = None
                 self.connection.settimeout(timeout)
 
         def _authorized(self) -> bool:
@@ -375,6 +385,15 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._drain_body()
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
+
+        def _html(self, body: bytes) -> None:
+            """A page of this server. Another site's page may not frame it: its buttons control the model."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", frame_ancestors(shared.trusted_origins))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         @starting_guard
         def do_GET(self):
@@ -418,23 +437,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 version = (getattr(shown.engine, "info", {}) or {}).get("version") if shown else None
                 return self._json(200, openapi_spec(str(version) if version else None))
             if path in ("/docs", "/redoc"):
-                body = docs_page(path).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 if api_script:                              # split ports: before any script, where the client APIs are
                     body = body.replace(b"<script", api_script + b"<script", 1)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                return self._html(body)
             if path == "/api/monitor":
                 if not self._authorized():
                     return
@@ -449,7 +457,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     qs = parse_qs(urlsplit(self.path).query)
                     name = qs.get("model", [None])[0]
                     fmt = qs.get("format", [None])[0]
-                    from serve.prometheus import CONTENT_TYPE as PROM_CT, render_prometheus, wants_prometheus
+                    from serve.prometheus import (CONTENT_TYPE as PROM_CT, prom_entries, render_prometheus,
+                                                  wants_prometheus)
                     if wants_prometheus(self.headers.get("Accept"), fmt):
                         if name is not None:
                             svcs = [router.service_for(name)]
@@ -458,9 +467,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                 return
                         else:
                             svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
-                        snap_of = router.prom_snapshot if hasattr(router, "prom_snapshot") else lambda s: s.prom_snapshot()
-                        entries = [(router.metrics(s, model_queue=True), snap_of(s)) for s in svcs]
-                        body = render_prometheus(entries).encode("utf-8")
+                        body = render_prometheus(prom_entries(router, svcs)).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
                         self.send_header("Cache-Control", "no-cache")
@@ -572,7 +579,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._json(404, {"error": {"message": "not found"}})
             if not self._authorized():
                 return
-            if (path.startswith("/v1/") or path in ("/tokenize", "/detokenize")) and self._foreign_page():
+            if (path.startswith("/v1/") or path in MODEL_PATHS) and self._foreign_page():
                 self._drain_body()
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server

@@ -34,23 +34,28 @@ inline uint64_t bytes_per_position(int n_hca, int n_dsa, int hca_ratio, int hca_
     return hca_per_pos + dsa_bytes_per_position(n_dsa, mla_kv_lora, mla_rope, idx_dim, fmt);
 }
 
-/// The positions each session backs at start: the elastic base (kElasticKvBase solo, kElasticKvBaseBatch batch), or the floor
-/// --kv-pool full|N holds when that is more (full: the whole context), never more than the context.
-inline int64_t dsa_base_positions(int64_t asked, int sessions, int64_t kv_floor) {
-    const int64_t base = sessions > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase;
-    const int64_t held = kv_floor == core::kKvFloorFull ? asked : kv_floor;
-    return std::min<int64_t>(asked, std::max(base, held));
+/// The positions each session backs at start: the elastic base (kElasticKvBase solo, kElasticKvBaseBatch batch), never more
+/// than the context. A --kv-pool floor is held beside them, the model's (core/kv_floor.hpp; floor_positions).
+inline int64_t dsa_base_positions(int64_t asked, int sessions) {
+    return std::min<int64_t>(asked, sessions > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase);
+}
+
+/// The positions of the MLA-DSA caches the start backs or holds, every session's together: their bases, or the floor
+/// --kv-pool full|N holds when that is more (full: every session at the whole context; N tokens, at most that).
+inline int64_t startup_positions(int64_t asked, int sessions, int64_t kv_floor) {
+    const int64_t whole = (int64_t) std::max(sessions, 1) * asked;
+    const int64_t held = kv_floor == core::kKvFloorFull ? whole : std::min(kv_floor, whole);
+    return std::max((int64_t) std::max(sessions, 1) * dsa_base_positions(asked, sessions), held);
 }
 
 /// Startup KV bytes for one session: fixed HCA compressed rows (full context, ~1.2 MiB/layer at 262K) plus
 /// the elastic MLA-DSA caches backed up to `base` positions (kElasticKvBase solo, kElasticKvBaseBatch batch).
 inline uint64_t startup_kv_bytes(int64_t asked, int n_hca, int n_dsa, int hca_ratio, int hca_head_dim,
-                                 int mla_kv_lora, int mla_rope, int idx_dim, CacheFormat fmt, int sessions = 1,
-                                 int64_t kv_floor = 0) {
+                                 int mla_kv_lora, int mla_rope, int idx_dim, CacheFormat fmt, int sessions = 1) {
     const bool fp8 = fmt == CacheFormat::Fp8;
     const uint64_t hca_row = layout::hca_row_bytes(fp8, hca_head_dim);
     const uint64_t hca_comp = (uint64_t) n_hca * ((uint64_t) asked / (uint64_t) std::max(1, hca_ratio) + 2) * hca_row;
-    const int64_t base = dsa_base_positions(asked, sessions, kv_floor);
+    const int64_t base = dsa_base_positions(asked, sessions);
     return hca_comp + (uint64_t) base * dsa_bytes_per_position(n_dsa, mla_kv_lora, mla_rope, idx_dim, fmt);
 }
 
