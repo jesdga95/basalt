@@ -96,7 +96,7 @@ The dry run covers:
   start picks, each card's layers, weights, KV and expert cache of its own layers.
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
-- Gemma 4: one card.
+- Gemma 4: one card. With a two-card split, the plan reports both cards and `"mode":"split"`, but gives no memory estimate.
 - Muse Glimmer 1.5: one card, and split over any number of cards at the start's cut (the main card filled first), each card's
   layers, weights and cells.
 - Mistral 5 Nano: one card, and peer with up to five cards (experts, a block of layers each); split is refused. A decode or batch

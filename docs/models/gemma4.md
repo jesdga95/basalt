@@ -70,7 +70,7 @@ The `gemma4` architecture (code in `src/models/gemma4`):
 
 ## Memory
 
-The projections and the head sit on the main card; the embedding stays in RAM. The 26B A4B's routed experts are placed by
+On one card, the projections and the head sit on that card. The embedding stays in RAM. The 26B A4B's routed experts use
 the shared expert tier: every one the card holds beside the caches is a home there (all of them on a 32 GB card), the rest,
 the least routed first by the shipped profile (`data/profiles/gemma4-30x128.prof`), are homes in page-locked RAM.
 
@@ -82,7 +82,7 @@ the least routed first by the shipped profile (`data/profiles/gemma4-30x128.prof
   layers' buffers, one filling while the other is read), whose room the copies beside the homes give up for the prompt.
 
 The sliding layers' rings are a fixed size; the full layers' cells grow with `--max-context`, up to the models' 262,144.
-Served on one card, every pack backs its slots' caches from the KV pool ([continuous batching](../architecture/continuous.md)):
+Every pack backs its slots' caches from the KV pool ([continuous batching](../architecture/continuous.md)):
 the pool keeps room for one conversation of the whole context, the 26B A4B's expert tier takes what that leaves, and its
 batch windows hold 16 rows a slot up to 64 while every expert is on the card (16 when some are in RAM, whose prompt chunks read
 between the windows). One request runs at a time unless `--max-running N` asks for up to 64. With
@@ -98,6 +98,22 @@ between the windows). One request runs at a time unless `--max-running N` asks f
 | 12B | 16 GB | 11.5 GiB | about 73,700 | about 192,500 |
 
 The 31B's weights do not fit a 16 GB card.
+
+## Two cards
+
+Use `--gpu 0,1 --gpu-mode split` to run the 12B, 26B A4B, or 31B on two cards. Each card holds a range of layers and its
+part of the KV cache. Decode windows and prompt chunks cross the cut through page-locked host memory. The first card
+holds the output head. The second holds the drafter and the caches that it reads.
+
+By default, Basalt divides planned bytes in proportion to free VRAM. With `--gpu-share 1,1`, it picks the layer
+boundary closest to equal bytes, including fixed costs. An explicit share does not move to make a part fit. If no
+automatic cut fits with all experts on the cards, the 26B A4B can use RAM-backed experts on either part. Each part has
+its own expert tier. Both tiers share one CPU worker pool. The split does not accept `--expert-cache` or
+`--resident-budget-gib`.
+
+Both cards back the same token positions. `--kv-pool full` reserves the whole context for every requested slot. A numeric
+floor reserves whole conversations and one partial conversation. The card that can hold fewer positions sets the limit for both.
+`--gpu-plan` reports the selected cards and split mode without a split memory estimate.
 
 With `--vision dynamic` the image encoder keeps no card memory beside the caches: its kernels' few MiB come out of the
 card's spare, and vision on or off give the same context.

@@ -180,7 +180,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
 | Inkling 2 Mini | 2 cards: the experts that spilled from the main card, held on the peer | 2 cards | refused |
 | Muse Glimmer 1.5 | refused (dense: no experts to lend) | 8 cards | refused |
-| Gemma 4 (single card only) | refused | refused | refused |
+| Gemma 4 | refused | 2 cards: one expert tier and KV pool per range | refused |
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
 | Mistral 5 Nano | 6 cards: experts by layer block | refused | refused |
 
