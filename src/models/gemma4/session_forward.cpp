@@ -2,11 +2,19 @@
 // body, the drafter's chain and the draw.
 #include "models/gemma4/session_internal.hpp"
 
-#include "basalt/core/device_take.hpp"
-
 namespace basalt::models::gemma4 {
 
-void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
+void* Session::alloc(size_t bytes, bool& ok) {
+    void* p = nullptr;
+    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+        ok = false;
+        return nullptr;
+    }
+    int device = m_.device();
+    if (m_.split()) cudaGetDevice(&device);
+    bufs_.push_back({device, p});
+    return p;
+}
 
 // The full layers' launch bound: a power of two at least the keys of the call's last position.
 int64_t Session::full_keys_of(int64_t last) {
@@ -34,6 +42,33 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
+    if (m_.split()) {
+        struct Reset {
+            Session& s;
+            ~Reset() { s.set_card(0); }
+        } reset{*this};
+        if (TierExperts* ex = m_.experts(0); ex && !ex->begin_window(main_stream_, err)) return false;
+        {
+            const core::OnDevice on(m_.card_device(1));
+            if (TierExperts* ex = m_.experts(1); ex && !ex->begin_window(second_stream_, err)) {
+                if (TierExperts* first = m_.experts(0)) first->abort_window();
+                return false;
+            }
+        }
+        const bool ok = launch_window(tokens, rows, pos0, head, err);
+        bool good = ok;
+        for (int c = 0; c < 2; ++c) {
+            if (TierExperts* ex = m_.experts(c)) {
+                const core::OnDevice on(m_.card_device(c));
+                if (ok) {
+                    ex->issue_copies();
+                    ex->end_window(rows, c == 0 ? main_stream_ : second_stream_);
+                } else ex->abort_window();
+                if (ex->failed(err)) good = false;
+            }
+        }
+        return good;
+    }
     TierExperts* ex = m_.experts();
     if (ex && !ex->begin_window(stream_, err)) return false;
     const bool ok = launch_window(tokens, rows, pos0, head, err);
@@ -47,6 +82,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
 bool Session::launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
     const int64_t keys = stage(tokens, rows, pos0, nullptr);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_layers;
+    if (m_.split()) return split_body(rows, head, keys, logits_, err);
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
@@ -61,6 +97,64 @@ bool Session::launch_window(const int32_t* tokens, int rows, int64_t pos0, int h
     if (!gr.launch(stream_, err)) return false;
     graphs_.emplace(key, std::move(gr));
     return check(err);
+}
+
+bool Session::split_body(int rows, int head, int64_t keys, float* logits, std::string& err) {
+    struct Reset {
+        Session& s;
+        ~Reset() { s.set_card(0); }
+    } reset{*this};
+    Shared& first = *sh_;
+    const size_t residual = (size_t) rows * g_.n_embd * sizeof(float);
+    const size_t act = (size_t) rows * g_.n_embd * sizeof(uint16_t);
+    const size_t io = 2 * (size_t) first.R * sizeof(int32_t);
+    uint8_t* h = (uint8_t*) m_.cut_stage();
+    bool copied = true;
+    const auto copy = [&](void* dst, const void* src, size_t n, cudaMemcpyKind kind) {
+        if (copied) copied = cudaMemcpyAsync(dst, src, n, kind, stream_) == cudaSuccess;
+    };
+    const auto join = [&](const char* part) {
+        if (cudaStreamSynchronize(stream_) == cudaSuccess && copied && check(err)) return true;
+        if (err.empty()) err = std::string("the ") + part + " part's layer hand-off failed";
+        return false;
+    };
+    body(rows, 0, keys, nullptr, nullptr, 0, m_.cut());
+    copy(h, first.x, residual, cudaMemcpyDeviceToHost);
+    copy(h + residual, first.act, act, cudaMemcpyDeviceToHost);
+    copy(h + residual + act, first.io, io, cudaMemcpyDeviceToHost);
+    if (!join("first")) return false;
+
+    set_card(1);
+    Shared& second = *split_sh_;
+    copy(second.x, h, residual, cudaMemcpyHostToDevice);
+    copy(second.act, h + residual, act, cudaMemcpyHostToDevice);
+    copy(second.io, h + residual + act, io, cudaMemcpyHostToDevice);
+    if (!copied) return join("second");
+    body(rows, 0, keys, nullptr, nullptr, m_.cut(), g_.n_layers);
+    if (view_) {
+        for (int i = 0; i < view_->n; ++i) {
+            Session* s = static_cast<Session*>(view_->ss[i]);
+            const auto& sg = view_->w.segs[(size_t) i];
+            if (s->tap_) copy(s->tap_, second.xn + (size_t) sg.row0 * g_.n_embd, (size_t) sg.rows * g_.n_embd * sizeof(float),
+                              cudaMemcpyDeviceToDevice);
+        }
+    } else if (tap_) copy(tap_, second.xn, residual, cudaMemcpyDeviceToDevice);
+    if (head > 0) copy(h, second.xn, residual, cudaMemcpyDeviceToHost);
+    if (!join("second")) return false;
+    if (head == 0) return true;
+
+    set_card(0);
+    copy(first.xn, h, residual, cudaMemcpyHostToDevice);
+    if (!copied) return join("first");
+    bk::PdlScope pdl(true, true);
+    head_rows(rows, head, logits, nullptr);
+    return check(err);
+}
+
+void Session::set_card(int card) {
+    cudaSetDevice(m_.card_device(card));
+    stream_ = card == 0 ? main_stream_ : second_stream_;
+    x_ = card == 0 ? sh_.get() : split_sh_.get();
 }
 
 bool Session::check(std::string& err) {
@@ -118,16 +212,21 @@ void Session::product(const Mat& m, float* y, int64_t ld_y, int rows) {
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn
 // (and `tap`, when set: the drafter's input), the head over the last `head` rows into `logits` ([head][V], softcapped).
-void Session::body(int rows, int head, int64_t full_keys, float* logits, float* tap) {
+void Session::body(int rows, int head, int64_t full_keys, float* logits, float* tap, int l0, int l1) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int64_t F = m_.n_ff_pad();
     const int32_t* tok = x.io;
     const int32_t* pos = x.io + x.R;
     bk::PdlScope pdl(true, true);
-    embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
-    wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-    for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
+    if (l1 < 0) l1 = g_.n_layers;
+    if (l0 == 0) {
+        embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+        wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+    }
+    TierExperts* ex = m_.experts(m_.card_of(l0));
+    const bool off = ex && ex->off_card();
+    for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
@@ -182,25 +281,30 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
             bk::RouterArgs ra;
             ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
             bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, stream_);
-            TierExperts& ex = *m_.experts();
-            const bool off = ex.off_card();
-            if (off) ex.ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
-            bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
+            if (off) ex->ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
+            bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex->tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
             bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
             L.gelu = true;
             const int pairs = rows * g_.n_used;
             bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
                                       x.xq, x.ex_scr, x.ex_rows, stream_);
-            if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_);
+            if (off) ex->merge(l, rows, x.ids, x.ex_rows, stream_);
             fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            fe.next_w = l + 1 == m_.cut() ? m_.cut_norm() : m_.layer(l + 1).attn_norm;
+            fe.act = x.act;
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
         ffn_end(fe, rows, E, stream_);
     }
+    if (l1 == g_.n_layers) head_rows(rows, head, logits, tap);
+}
+
+void Session::head_rows(int rows, int head, float* logits, float* tap) {
+    Shared& x = *x_;
+    const int E = g_.n_embd;
     if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
@@ -240,7 +344,7 @@ void Session::draft_chain(int n) {
     greedy.greedy = true;
     greedy.temperature = 0.f;
     for (int j = 0; j < n; ++j) {
-        embed_rows(m_.embedding(), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_);
+        embed_rows(m_.embedding(m_.split() ? 1 : 0), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_);
         dproduct(dw.pre, ds_.in, 2 * E, ds_.hs);
         for (const DrafterLayer& w : dw.layers) {
             const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;

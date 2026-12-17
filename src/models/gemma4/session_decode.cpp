@@ -51,22 +51,58 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
-    if (TierExperts* ex = m_.experts(); ex && !ex->begin_window(v.stream, err)) return false;
+    if (m_.split()) {
+        for (int c = 0; c < 2; ++c) {
+            set_card(c);
+            if (TierExperts* ex = m_.experts(c); ex && !ex->begin_window(stream_, err)) {
+                for (int a = 0; a < c; ++a) { set_card(a); if (TierExperts* opened = m_.experts(a)) opened->abort_window(); }
+                set_card(0);
+                return false;
+            }
+        }
+        set_card(0);
+    } else if (TierExperts* ex = m_.experts(); ex && !ex->begin_window(v.stream, err)) return false;
     key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
     return true;
 }
 
-bool Session::batch_forward(const model::BatchView& v, std::string&) {
+bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
-    body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, nullptr);
+    const int64_t keys = full_keys_of(v.w.max_pos);
+    bool ok = true;
+    if (m_.split()) {
+        lookups_ += (int64_t) v.w.rows * g_.n_used * g_.n_layers;
+        ok = split_body(v.w.rows, v.w.rows, keys, sh_->blog, err);
+    } else body(v.w.rows, v.w.rows, keys, sh_->blog, nullptr);
     view_ = nullptr;
-    return true;
+    return ok;
+}
+
+bool Session::batch_end(std::optional<cudaError_t> synced) {
+    if (!m_.split()) return synced == cudaSuccess;
+    const bool ok = synced && *synced == cudaSuccess;
+    bool good = ok;
+    std::string err;
+    for (int c = 0; c < 2; ++c) {
+        set_card(c);
+        if (!ok) {
+            if (TierExperts* ex = m_.experts(c)) ex->abort_window();
+            cudaStreamSynchronize(stream_);
+        } else {
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) good = false;
+            if (TierExperts* ex = m_.experts(c); ex && ex->failed(err)) good = false;
+        }
+    }
+    set_card(0);
+    return good;
 }
 
 void Session::batch_take(const model::BatchView& v, int i) {
-    if (TierExperts* ex = m_.experts(); ex && i == 0) {   // once a window, after its launch
-        ex->issue_copies();
-        ex->end_window(v.w.rows, v.stream);
+    if (i == 0) {
+        if (m_.split()) {
+            for (int c = 0; c < 2; ++c) { set_card(c); if (TierExperts* ex = m_.experts(c)) { ex->issue_copies(); ex->end_window(v.w.rows, stream_); } }
+            set_card(0);
+        } else if (TierExperts* ex = m_.experts()) { ex->issue_copies(); ex->end_window(v.w.rows, v.stream); }
     }
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
@@ -77,7 +113,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     head_rows_ = h;
     win_pos_ = r.pos;
     win_rows_ = r.n_tokens;
-    if (tap_)
+    if (tap_ && !m_.split())
         cudaMemcpyAsync(tap_, sh_->xn + (size_t) sg.row0 * g_.n_embd, (size_t) sg.rows * g_.n_embd * 4, cudaMemcpyDeviceToDevice,
                         v.stream);
     if (h == 0) return;
@@ -112,10 +148,14 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 // the KV format and the experts' placement (a community row reads both); a dense model has no expert to spill
 std::string Session::info_words() const {
     const std::string kv = m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
+    if (m_.split() && m_.tier()) {
+        const std::array<core::ExpertTier*, 2> tiers{m_.tier(0), m_.tier(1)};
+        return core::tier_info_words(tiers, kv);
+    }
     core::ExpertTier* t = m_.tier();
     return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
                    " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
-             : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
+             : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + m_.gpu_embedding_bytes()) +
                    " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
                    program::spill_words({});   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
 }
@@ -155,31 +195,43 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
     n = std::min(n, kRows - 1);
     if (n < 1 || pos < 1 || pos - 1 < win_pos_ || pos - 1 >= win_pos_ + win_rows_) return {};   // no state for the row before
+    std::optional<core::OnDevice> device;
+    cudaStream_t st = stream_;
+    if (m_.split()) {
+        device.emplace(m_.card_device(1));
+        set_card(1);
+        st = second_stream_;
+    }
+    struct Restore {
+        Session& s;
+        bool split;
+        ~Restore() { if (split) s.set_card(0); }
+    } restore{*this, m_.split()};
     ds_.io_h[0] = (int32_t) pos;
     ds_.io_h[1] = (int32_t) pos - 1;
     ds_.io_h[2] = anchor;
-    cudaMemcpyAsync(ds_.io, ds_.io_h, 3 * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(ds_.io, ds_.io_h, 3 * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(ds_.in + g_.n_embd, tap_ + (size_t) (pos - 1 - win_pos_) * g_.n_embd, (size_t) g_.n_embd * 4,
-                    cudaMemcpyDeviceToDevice, stream_);
+                    cudaMemcpyDeviceToDevice, st);
     std::string err;
     try {
         auto it = ds_.graphs.find(n);
         if (it != ds_.graphs.end()) {
-            if (!it->second.launch(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
+            if (!it->second.launch(st, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
         } else if (ds_.direct.insert(n).second) {
             draft_chain(n);
         } else {
             core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
+            if (!gr.begin(st, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
             draft_chain(n);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
+            if (!gr.end(st, err) || !gr.launch(st, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
             ds_.graphs.emplace(n, std::move(gr));
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("gemma4: the drafter: ") + e.what()};
     }
-    cudaMemcpyAsync(ds_.io_h + 3, ds_.io + 3, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
-    cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+    cudaMemcpyAsync(ds_.io_h + 3, ds_.io + 3, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, st);
     ds_.pending = n;
     return {};
 }
@@ -188,7 +240,10 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     n = 0;
     if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
     if (ds_.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the drafter failed"};
+    std::optional<core::OnDevice> device;
+    if (m_.split()) device.emplace(m_.card_device(1));
+    const cudaStream_t st = m_.split() ? second_stream_ : stream_;
+    if (cudaStreamSynchronize(st) != cudaSuccess) return {model::Status::Error, "gemma4: the drafter failed"};
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[3 + i];

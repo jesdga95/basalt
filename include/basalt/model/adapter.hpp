@@ -583,6 +583,8 @@ public:
     /// Card `card`'s part of a several-card run once loaded (0 = the main card), for the start line after the load
     /// (model/multi_gpu.hpp gpu_parts_line): the peer's report when the model has one; empty: nothing to say.
     virtual std::string gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
+    /// True only for a diagnostic layer split whose two logical parts share one physical device.
+    virtual bool split_on_one_card() const { return false; }
 };
 
 /// A started model and its sessions.

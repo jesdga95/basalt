@@ -4,6 +4,30 @@
 
 namespace basalt::models::gemma4 {
 
+bool Session::split_suffix(const int32_t* tokens, int rows, int64_t pos, cudaStream_t first, bool picture, std::string& err) {
+    void* stage = m_.prompt_stage();
+    const size_t bytes = (size_t) rows * g_.n_embd * sizeof(float);
+    const cudaError_t copied = cudaMemcpyAsync(stage, sh_->prompt.output_rows(), bytes, cudaMemcpyDeviceToHost, first);
+    if (cudaStreamSynchronize(first) != cudaSuccess || copied != cudaSuccess) {
+        err = "the first part's prompt hand-off failed";
+        return false;
+    }
+    const core::OnDevice on(m_.card_device(1));
+    PromptPath& suffix = split_sh_->prompt;
+    if (!suffix.begin(second_stream_, err)) return false;
+    struct End {
+        PromptPath& p;
+        cudaStream_t stream;
+        ~End() { cudaStreamSynchronize(stream); p.end(); }
+    } end{suffix, second_stream_};
+    suffix.chunk_suffix(tokens, rows, pos, static_cast<const float*>(stage), m_.cut(), caches_, second_stream_, picture);
+    if (cudaStreamSynchronize(second_stream_) != cudaSuccess) {
+        err = "the second part's prompt failed";
+        return false;
+    }
+    return check(err);
+}
+
 // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
 // piece of more rows than a decode window runs the prompt path, a shorter one decode windows, so a prompt's rows take
 // the same arithmetic in one call or one call a piece. A piece read beside batch windows (r.beside, on a worker thread)
@@ -11,7 +35,10 @@ namespace basalt::models::gemma4 {
 // no scratch, stream or graph with the windows.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
-    if (r.beside) on.emplace(m_.device());
+    if (r.beside) {
+        if (m_.split()) return {model::Status::Error, "gemma4: a split prompt reads between decode windows"};
+        on.emplace(m_.device());
+    }
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
@@ -32,7 +59,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 ~End() { p.end(); }
             } end{sh_->prompt};
             try {
-                sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, m_.split() ? m_.cut() : -1);
+                if (m_.split() && !split_suffix(r.tokens + t0, n, at, ps, false, err))
+                    return {model::Status::Error, "gemma4: " + err};
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("gemma4: the prompt: ") + e.what()};
             }
@@ -95,7 +124,9 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         ~End() { p.end(); }
     } end{sh_->prompt};
     try {
-        sh_->prompt.picture(rows, n_rows, pos, caches_, stream_);
+        sh_->prompt.picture(rows, n_rows, pos, caches_, stream_, m_.split() ? m_.cut() : -1);
+        if (m_.split() && !split_suffix(nullptr, n_rows, pos, stream_, true, berr))
+            return {model::Status::Error, "gemma4: " + berr};
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("gemma4: the picture: ") + e.what()};
     }

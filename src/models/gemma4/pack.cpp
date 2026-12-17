@@ -14,7 +14,7 @@ using namespace basalt::model::pack_json;
 }  // namespace
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
-    if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
+    if (!p.file.open(path, err, true) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
     const Json* arch = meta.get("arch");
     if (!arch || !arch->is_string() || arch->s != "gemma4") {
@@ -121,7 +121,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
+        const Json* offset = t.get("offset");
+        if (!offset || offset->u64() > sec->bytes || r.bytes > sec->bytes - offset->u64()) {
+            err = path + ": tensor " + name + " extends outside " + section;
+            return false;
+        }
+        r.path = sec->path;
+        r.offset = sec->offset + offset->u64();
         p.tensors.emplace(name, std::move(r));
     }
 
