@@ -105,8 +105,8 @@ uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budge
 /// The share of total RAM a page-locked arena's roof allows (pinned_arena_roof).
 inline constexpr uint64_t kPinnedArenaRoofPercent = 45;
 
-/// The most one page-locked arena may take: the RAM room the machine offers, capped at kPinnedArenaRoofPercent of its
-/// total RAM (0 total: no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count
+/// The most one page-locked arena may take under the Windows driver model (Windows, and WSL2 through it):
+/// the RAM room the machine offers, capped at kPinnedArenaRoofPercent of its total RAM (0 total: no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count
 /// against it.
 uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram);
 
@@ -315,7 +315,7 @@ public:
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
-    uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
+    uint64_t pinned_bytes() const { return complement_pinned_ && !unpinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
@@ -442,7 +442,7 @@ public:
 private:
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
-    mutable std::once_flag advise_once_;
+    mutable std::mutex advise_mu_;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's exact bytes, and its offset in the mapped section: per expert for a v8 layer, else the slot stride.
     uint64_t blob_bytes_at(int64_t layer, int64_t expert) const {

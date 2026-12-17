@@ -147,6 +147,9 @@ protected:
     int64_t yielded_at{};
     int yielded_slot{};
     int64_t turn_at{};
+    /// The turn checkpoint at `turn_at` becomes the chain's anchor (ConversationCheckpoint::anchor): this request did
+    /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
+    bool turn_anchor{};
     int64_t root_at{};
     int64_t media_at{};
     int64_t media_prefix_at{};
@@ -161,6 +164,9 @@ protected:
     /// slot, so their replies are the same): many slots' prompts then share one pass over the weights.
     static constexpr int64_t kWindowReadMax = 128;
     double prompt_ms{};
+    Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
+    /// The net prompt read: from that RESUME to the read's end, without the restore's time.
+    double read_ms{};
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();

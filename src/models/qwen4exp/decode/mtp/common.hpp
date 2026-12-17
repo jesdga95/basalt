@@ -75,7 +75,20 @@ constexpr int64_t kDraftCtxPromptRows = 384;
 // the rows the target's candidates leave free for the reply's own picks
 constexpr int64_t kDraftCtxPickRows = 64;
 
+// carves one allocation: a first pass with no base counts the bytes, a second hands out the pointers
+struct Bump {
+    uint8_t* base = nullptr;
+    uint64_t used = 0;
+    template <typename T> T* take(uint64_t n) {
+        T* p = base ? (T*) (base + used) : nullptr;
+        used += (n * sizeof(T) + 255) & ~255ull;
+        return p;
+    }
+};
+
 double ms_since(Clock::time_point t);
+/// The round and chain graphs read every hyper-connection with the one-kernel read (Flash-Next's widths).
+bool dec_draft_hcf();
 basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g);
 bool read_file(const FileRange& r, std::vector<uint8_t>& out);
 

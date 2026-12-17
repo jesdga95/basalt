@@ -4,6 +4,8 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
+#include "peer_keep.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -67,6 +69,38 @@ public:
         p.host.expert_bytes = (uint64_t) p.host.experts * 32 * kMiB;
         p.cards.push_back(c);
     }
+};
+
+// the made-up model with its planner reading the pack through the ask's PackReads: the read it counts runs once for
+// every plan of a memory_json, and each plan sees the object it filled
+class ReadPlanner final : public ModelAdapter {
+public:
+    const char* arch() const override { return "made-up"; }
+    std::string validate(const basalt::GgufFile&) const override { return {}; }
+    ModelDesc describe(const basalt::GgufFile&) const override { return {}; }
+    TokenizerSpec tokenizer_spec() const override { return {}; }
+    int max_slots() const override { return 1; }
+    basalt::program::GpuModes gpu_modes() const override { return {}; }
+    TokenNames token_names() const override { return {}; }
+    PreTokenizer pretokenizer() const override { return {}; }
+    basalt::program::grammar::ToolForm tool_form() const override { return {}; }
+    KvFormats kv_formats() const override { return planner_.kv_formats(); }
+    void plan_memory(const MemoryAsk& ask, MemoryPlan& p) const override {
+        struct Read {
+            int n = 0;
+        };
+        const Read& r = ask.reads->get<Read>([this](Read& t) { t.n = ++reads; });
+        ++plans;
+        if (r.n != reads) {
+            p.reason = "made-up: another read's object";
+            return;
+        }
+        planner_.plan_memory(ask, p);
+    }
+    mutable int reads = 0, plans = 0;
+
+private:
+    Planner planner_;
 };
 
 MemoryAsk ask(const std::string& kv, int64_t context) {
@@ -286,6 +320,15 @@ int main() {
         CHECK(r.free == 16384 * kMiB && r.reclaimed == 1384 * kMiB);
         CHECK(has(memory_json(planner, ask("fp16", 32768)), "\"reclaimed\":0,"));
     }
+    // the planner reads its pack once for the asked plan and every plan of the largest-context search, and the answer is
+    // the one it gives reading for each; a new ask reads again
+    {
+        const ReadPlanner rp;
+        const std::string j = memory_json(rp, ask("fp16", 32768));
+        CHECK(j == memory_json(planner, ask("fp16", 32768)));
+        CHECK(rp.reads == 1 && rp.plans > 2);
+        CHECK(memory_json(rp, ask("fp16", 98304)) == memory_json(planner, ask("fp16", 98304)) && rp.reads == 2);
+    }
     // one the card cannot hold: refused, in the planner's words
     {
         const std::string j = memory_json(planner, ask("fp16", 131072));
@@ -362,6 +405,22 @@ int main() {
         CHECK(held <= 2000);
         if (p.cards.size() == 3) CHECK(p.cards[0].experts > p.cards[2].experts);
     }
+    // --peer-reserve-mib 600,4096,600: each peer keeps its own reserve, so the one driving a display holds fewer experts
+    {
+        std::vector<CardRoom> rooms;
+        const GpuCards c = gpu_cards(basalt::program::GpuMode::Peer, {32, 16, 16, 16}, rooms);
+        PeerSpec s;
+        s.deal = PeerDeal::Experts;
+        s.reserve = 600 * kMiB;
+        s.reserves = {600 * kMiB, 4096 * kMiB, 600 * kMiB};
+        s.unit.assign(2000, 100 * kMiB);
+        MemoryPlan p;
+        plan_peers(c, rooms, s, std::vector<uint64_t>(4, 0), p);
+        CHECK(p.why.empty() && p.cards.size() == 3);
+        for (size_t i = 0; i < p.cards.size(); ++i)
+            CHECK(p.cards[i].reserve == s.reserves[i] && p.cards[i].used() + p.cards[i].reserve <= p.cards[i].free);
+        if (p.cards.size() == 3) CHECK(p.cards[1].experts < p.cards[0].experts && p.cards[1].experts < p.cards[2].experts);
+    }
     // 8 cards, few experts: each of the seven peers takes some, all of them dealt
     {
         std::vector<CardRoom> rooms;
@@ -388,6 +447,52 @@ int main() {
         MemoryPlan p;
         plan_peers(c, rooms, s, std::vector<uint64_t>(4, 0), p);
         CHECK(p.cards.size() == 3 && has(p.why, "GPU 3"));
+    }
+    // #2941: the plan's peer keep is the start's keep sizing over the same terms - the mappings locked after the cache
+    // and the first peer's split and prompt rows beside the tier's own loads - so a deal over the start's measured
+    // figure and over the plan's idle figure hold the same experts; the keep that left the mappings and the split rows
+    // out dealt more than the start's room holds
+    {
+        using basalt::core::verify_detail::gdn_keep_heads;
+        using basalt::core::verify_detail::gdn_stream_saving;
+        const basalt::core::ModelGeometry g;
+        CHECK(gdn_keep_heads(g, 600e9, 400e9) == 10);
+        CHECK(gdn_keep_heads(g, 1000e9, 100e9) == 0);
+        CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 1) > 0.0);
+        CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 8) < 0.0);
+        constexpr uint64_t kTier = 512 * kMiB, kPin = 640 * kMiB, kSplit = 300 * kMiB, kPrompt = 200 * kMiB;
+        using basalt::models::qwen4exp::engine_local::peer_keep_bytes;
+        using basalt::models::qwen4exp::engine_local::PeerKeep;
+        // the start's keep: its figure is measured after the tier loads, so the tier's term is 0
+        const uint64_t start_keep = peer_keep_bytes(PeerKeep{0, kPin, kSplit, kPrompt}, true);
+        CHECK(start_keep == ((kPin + kSplit + kPrompt + kMiB - 1) / kMiB) * kMiB);
+        // the plan's keep over the idle figure: the same terms plus the tier's own loads
+        const uint64_t plan_keep = peer_keep_bytes(PeerKeep{kTier, kPin, kSplit, kPrompt}, true);
+        CHECK(plan_keep == start_keep + kTier);
+        // a peer after the first: the mappings alone
+        CHECK(peer_keep_bytes(PeerKeep{0, kPin, kSplit, kPrompt}, false) == ((kPin + kMiB - 1) / kMiB) * kMiB);
+        // 300 experts of 32 MiB over a 10 GiB peer: the plan over the idle figure and the start over its measured
+        // figure leave the same room and deal the same; the pre-fix keep (the tier's loads and the prompt rows alone)
+        // deals more than the start's room holds
+        std::vector<CardRoom> rooms;
+        const GpuCards c = gpu_cards(basalt::program::GpuMode::Peer, {32, 10}, rooms);
+        PeerSpec s;
+        s.deal = PeerDeal::Experts;
+        s.reserve = 128 * kMiB;
+        s.unit.assign(300, 32 * kMiB);
+        MemoryPlan p_plan, p_start, p_pre;
+        plan_peers(c, rooms, s, {0, plan_keep}, p_plan);
+        std::vector<CardRoom> measured = rooms;
+        measured[1].free -= kTier;
+        plan_peers(c, measured, s, {0, start_keep}, p_start);
+        plan_peers(c, rooms, s, {0, kTier + kPrompt}, p_pre);
+        CHECK(p_plan.why.empty() && p_start.why.empty() && p_pre.why.empty());
+        CHECK(p_plan.cards.size() == 1 && p_start.cards.size() == 1 && p_pre.cards.size() == 1);
+        CHECK(p_plan.cards[0].runtime == plan_keep);
+        const int64_t held_plan = p_plan.cards[0].experts, held_start = p_start.cards[0].experts,
+                      held_pre = p_pre.cards[0].experts;
+        CHECK(held_plan == held_start);
+        CHECK(held_pre > held_start);
     }
     // an expert tier's placement (ExpertTier::open and plan_ext): 10 layers of 64 experts of 4 MiB, 8 routed
     {
@@ -472,6 +577,14 @@ int main() {
         CHECK(on_peers == 12 * 64 && p.host.experts == 0);
         CHECK(p.cards[1].experts > 0 && p.cards[2].experts > 0 && p.cards[3].experts > p.cards[1].experts);
         CHECK(p.cards[0].experts == 12 * 64);
+        // a reserve a peer: each peer card reports its own and stays within its room past it
+        peers.reserves = {128 * kMiB, 6 * kGiB, 128 * kMiB};
+        MemoryPlan q;
+        q.experts_total = 12 * 64;
+        plan_tier_card(c, t, 12, "made-up: not enough device memory for the expert tier", q, &peers);
+        CHECK(q.why.empty() && q.cards.size() == 4);
+        for (size_t i = 1; i < q.cards.size(); ++i)
+            CHECK(q.cards[i].reserve == peers.reserves[i - 1] && q.cards[i].used() + q.cards[i].reserve <= q.cards[i].free);
     }
     // the KV floor (--kv-pool): "on" backs what the start backs; "full" the slots' whole contexts; N tokens whole conversations
     // and the rest in one; a floor the card cannot hold is refused as the start refuses it, with the count that fits
