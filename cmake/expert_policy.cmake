@@ -9,7 +9,7 @@ set_target_properties(basalt_expert_policy_gru_residual PROPERTIES PREFIX "")
 install(TARGETS basalt_expert_policy_gru_residual LIBRARY DESTINATION lib/basalt/expert_policy/gru-residual-v1
   RUNTIME DESTINATION lib/basalt/expert_policy/gru-residual-v1)
 install(FILES policies/gru_residual/package/policy.json policies/gru_residual/package/architecture.json
-  policies/gru_residual/package/training.json policies/gru_residual/package/training.py
+  policies/gru_residual/package/training.json policies/gru_residual/training.py
   policies/gru_residual/package/weights.rmodel DESTINATION lib/basalt/expert_policy/gru-residual-v1)
 
 if(BUILD_TESTING)
