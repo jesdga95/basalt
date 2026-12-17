@@ -161,6 +161,9 @@ int main() {
         c.given = {0.5, 0.5};
         s.room = spec.room;
         CHECK(split_cut(c, s).first[1] == 23);
+        c.diag_cut = 40;
+        CHECK(split_cut(c, s).first[1] == 40);
+        c.diag_cut = 0;
         // without main_first the same cards keep the free-VRAM cut
         c.given.clear();
         c.main_first = false;
@@ -255,6 +258,34 @@ int main() {
         const SplitCut cut = split_cut(c, s);
         CHECK(cut.error.empty());
         CHECK(cut.first == std::vector<int>({0, 1, 4}));
+    }
+
+    {
+        // Non-additive totals: range staging and page rounding change the total at each boundary.
+        GpuCards c = two(GpuMode::Split, 15 * GiB, 15 * GiB);
+        SplitSpec s;
+        s.boundaries = {{{11, 27}, {}}, {{17, 19}, {}}, {{21, 20}, {}}, {{31, 12}, {}}};
+        s.room = {32, 32};
+        CHECK(split_cut(c, s).first == std::vector<int>({0, 3}));
+        c.main_first = true;   // main-first placement uses per-layer costs, not exact boundaries
+        const SplitCut exact = split_cut(c, s);
+        CHECK(exact.error.empty() && exact.first == std::vector<int>({0, 3}));
+        c.main_first = false;
+        c.given = {0.5, 0.5};
+        CHECK(split_cut(c, s).need == std::vector<uint64_t>({21, 20}));
+        s.room[0] = 17;
+        CHECK(!split_cut(c, s).error.empty() && split_cut(c, s).first[1] == 3);
+        c.given.clear();
+        CHECK(split_cut(c, s).error.empty() && split_cut(c, s).first[1] == 2);
+        c.diag_cut = 3;
+        CHECK(!split_cut(c, s).error.empty() && split_cut(c, s).first[1] == 3);
+        s.room[0] = 32;
+        s.boundaries[2].refusal = "the second range needs an earlier layer";
+        CHECK_EQ(split_cut(c, s).error, s.boundaries[2].refusal);
+        c.diag_cut = 0;
+        CHECK(split_cut(c, s).error.empty() && split_cut(c, s).first[1] == 2);
+        c.given = {0.75, 0.25};
+        CHECK(split_cut(c, s).error.empty() && split_cut(c, s).first[1] == 4);
     }
 
     // ---- peer: the expert deal by share

@@ -8,6 +8,7 @@
 
 #include "basalt/program/gpu_select.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -60,6 +61,13 @@ struct SplitSpec {
     std::vector<uint64_t> layer;        ///< per layer: its weights plus its KV and state at the context and slots
     std::vector<uint64_t> fixed;        ///< per card: what it holds whatever its layers (the main card's head, drafter, scratch)
     std::vector<uint64_t> room;         ///< per card: the bytes it has for the model, past its reserves
+    struct Boundary {
+        std::array<uint64_t, 2> need;   ///< exact totals for both ranges, including their fixed costs
+        std::string refusal;           ///< the ranges cannot run together, even if their bytes fit
+    };
+    /// For two cards with non-additive costs, the totals at cuts 1 through layers - 1 instead of `layer` and `fixed`.
+    std::vector<Boundary> boundaries{};
+    int layers() const { return boundaries.empty() ? (int) layer.size() : (int) boundaries.size() + 1; }
 };
 
 struct SplitCut {
@@ -68,12 +76,10 @@ struct SplitCut {
     std::string error;                  ///< non-empty: no run (a card would hold nothing, or its part does not fit)
 };
 
-/// The cut nearest the Split shares (or --diag-gpu-cut; or, GpuCards::main_first without gpu-share, each card filled in
-/// turn from the main card): card i ends where the bytes of cards 0..i come nearest their
-/// shares of every card's bytes, fixed included (the head, the drafter, the scratch). Without `gpu-share`, when that
-/// cut does not fit, layers move onto a card that has room, the nearest such cut, and a cut that still does not fit is
-/// refused. `gpu-share` and --diag-gpu-cut stay as given. A card whose share is less than a layer would hold nothing
-/// and is refused; so is a card whose part does not fit its room, with its numbers.
+/// The cut nearest the Split shares, with fixed costs included. With per-layer costs and `main_first`, an automatic cut
+/// fills each card in turn instead. Exact boundaries use their own totals and refusal reasons. An automatic share cut
+/// that does not fit moves to the nearest cut that fits, if any. `gpu-share` and --diag-gpu-cut do not move to fit.
+/// A card that would hold nothing or that needs more than its room is refused.
 SplitCut split_cut(const GpuCards& c, const SplitSpec& s);
 
 /// "layers 0-29" of card `i` of a cut over `n_layers`.
