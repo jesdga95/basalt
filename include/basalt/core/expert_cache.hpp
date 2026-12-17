@@ -203,13 +203,6 @@ public:
     /// again, as the shrink's retirement had cleared it.  False for a bad index or a slot past the live count.
     bool restore(int64_t layer, int64_t expert, int32_t slot);
 
-    /// Publish a same-layer replacement after its slot copy has completed.
-    void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
-        auto& old = residency_[(size_t) layer * n_expert_ + old_expert];
-        residency_[(size_t) layer * n_expert_ + new_expert] = old;
-        old = kNotResident;
-    }
-
     /// **GIVE EACH LAYER ITS OWN SLOTS.**
     ///
     /// `admit` hands out slots in ARRIVAL ORDER from one counter shared by every layer
