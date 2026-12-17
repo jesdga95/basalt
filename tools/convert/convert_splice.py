@@ -603,8 +603,8 @@ def splice_one_copy(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
-def dspark_record(path: Path) -> dict:
-    return {"section": "dspark/gguf", "bytes": path.stat().st_size, "architecture": "dflash"}
+def dspark_record(size: int) -> dict:
+    return {"section": "dspark/gguf", "bytes": size, "architecture": "dflash"}
 
 
 def add_dspark(a) -> None:
@@ -625,7 +625,7 @@ def add_dspark(a) -> None:
     meta = json.loads(m.read("meta"))
     if meta.get("arch") != "deepseek41":
         die(f"{pack} is no deepseek41 pack")
-    meta["dspark"] = dspark_record(dspark)
+    meta["dspark"] = dspark_record(dspark.stat().st_size)
     meta["sources"].append(source_record(dspark))
     try:
         append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
