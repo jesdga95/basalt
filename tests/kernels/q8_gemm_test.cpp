@@ -281,7 +281,8 @@ void test_invariance_and_segmented(std::mt19937& rng) {
 // The int8-row products (the shared expert's gate/up and down at the Qwen4 shapes) at wide windows: every column's rows are
 // bitwise the one-column launch's (native_i8row_mmvq's one-column path is the gemv kernel), for windows up to the
 // column cap; native_i8row_mmvq_tiles (the tile blocks at every width) at 1 to 8 columns the same, also on a shape with
-// a partial last tile and an input width off the gemv's 512 step, and it writes no column past the window.
+// a partial last tile and an input width off the gemv's 512 step, and it writes no column past the window; a second
+// matrix beside the first in one launch (native_i8row_mmvq_tiles_multi, native_i8row_mmvq_multi) the same.
 void test_i8row_window_invariance(std::mt19937& rng) {
     namespace bk = basalt::kernels;
     cudaStream_t st = nullptr;
@@ -344,6 +345,54 @@ void test_i8row_window_invariance(std::mt19937& rng) {
         }
         std::printf("PASS native_i8row_mmvq %s T up to %d, native_i8row_mmvq_tiles T 1..8: bitwise one column each\n", s.name,
                     s.wide ? TMAX : 1);
+        // a second matrix of the same input (its rows off the tile step) beside the first in one launch: each matrix's
+        // columns bitwise its own one-column launches, and no column past the window
+        const int M2 = s.M + 8;
+        std::vector<uint8_t> w2((size_t) M2 * s.K + (size_t) M2 * 4);
+        for (size_t i = 0; i < (size_t) M2 * s.K; ++i) w2[i] = (uint8_t) (int8_t) code(rng);
+        for (int r = 0; r < M2; ++r) {
+            const float v = 0.001f + 0.01f * std::abs(dist(rng));
+            std::memcpy(w2.data() + (size_t) M2 * s.K + (size_t) r * 4, &v, 4);
+        }
+        void* dw2 = nullptr;
+        float* y2 = nullptr;
+        ck(cudaMalloc(&dw2, w2.size()), "i8 w2");
+        ck(cudaMemcpy(dw2, w2.data(), w2.size(), cudaMemcpyHostToDevice), "i8 w2 up");
+        ck(cudaMalloc(&y2, (size_t) TMAX * M2 * 4), "i8 y2");
+        for (int c = 0; c < TMAX; ++c)
+            bk::native_i8row_mmvq(dw2, (const char*) dxq + (size_t) c * colb, y2 + (size_t) c * M2, s.K, M2, 1, st);
+        std::vector<float> ref2((size_t) TMAX * M2), got2((size_t) TMAX * M2);
+        ck(cudaMemcpyAsync(ref2.data(), y2, ref2.size() * 4, cudaMemcpyDeviceToHost, st), "i8 ref2");
+        auto pair_check = [&](int T, bool tiles) {
+            const char* fn = tiles ? "native_i8row_mmvq_tiles_multi" : "native_i8row_mmvq_multi";
+            ck(cudaMemsetAsync(y1, 0xff, (size_t) TMAX * s.M * 4, st), "i8 clear");
+            ck(cudaMemsetAsync(y2, 0xff, (size_t) TMAX * M2 * 4, st), "i8 clear2");
+            const bk::I8RowMat m[2] = {{dw, y1, s.M}, {dw2, y2, M2}};
+            if (tiles) bk::native_i8row_mmvq_tiles_multi(m, 2, dxq, s.K, T, st);
+            else bk::native_i8row_mmvq_multi(m, 2, dxq, s.K, T, st);
+            const int cols = std::min(T + 1, TMAX);
+            ck(cudaMemcpyAsync(got.data(), y1, (size_t) cols * s.M * 4, cudaMemcpyDeviceToHost, st), "i8 got");
+            ck(cudaMemcpyAsync(got2.data(), y2, (size_t) cols * M2 * 4, cudaMemcpyDeviceToHost, st), "i8 got2");
+            ck(cudaStreamSynchronize(st), "i8 sync");
+            if (std::memcmp(ref.data(), got.data(), (size_t) T * s.M * 4) != 0 ||
+                std::memcmp(ref2.data(), got2.data(), (size_t) T * M2 * 4) != 0) {
+                std::printf("FAIL %s %s + %d rows T=%d: not bitwise the one-column launches\n", fn, s.name, M2, T);
+                std::exit(1);
+            }
+            if (T == TMAX) return;
+            const auto* p1 = reinterpret_cast<const uint8_t*>(got.data() + (size_t) T * s.M);
+            const auto* p2 = reinterpret_cast<const uint8_t*>(got2.data() + (size_t) T * M2);
+            for (size_t i = 0; i < (size_t) M2 * 4; ++i)
+                if ((i < (size_t) s.M * 4 && p1[i] != 0xff) || p2[i] != 0xff) {
+                    std::printf("FAIL %s %s + %d rows T=%d: wrote column %d\n", fn, s.name, M2, T, T);
+                    std::exit(1);
+                }
+        };
+        for (int T = 1; T <= 8; ++T) pair_check(T, true);
+        for (int T : {1, 2, 3, 4, 8, 16, 17, 64, 129, 320}) pair_check(T, false);
+        std::printf("PASS native_i8row_mmvq_tiles_multi T 1..8, native_i8row_mmvq_multi T 1..320 %s + %d rows: bitwise one "
+                    "column each\n", s.name, M2);
+        cudaFree(dw2); cudaFree(y2);
         cudaFree(dw); cudaFree(dxq); cudaFree(dx); cudaFree(y1);
     }
     cudaStreamDestroy(st);
