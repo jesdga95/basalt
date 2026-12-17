@@ -78,7 +78,6 @@ bool ExpertTier::finish_bulk() {
             res_[(size_t) b.layer * n_expert_ + b.expert] = b.slot;
             busy_[(size_t) b.slot] = 0;
         }
-        if (ext_zero_pending_) ext_n_ = ext_per_layer_;
     } else {
         // A submitted copy need not have landed. Keep the host source and recall entry, and retire the reservation.
         const int64_t nb = base_slots();

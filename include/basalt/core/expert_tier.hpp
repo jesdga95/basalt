@@ -577,7 +577,7 @@ private:
     std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
     std::chrono::steady_clock::time_point ram_t0_{};
-    int64_t ext_n_ = 0;                     ///< planned extension slots per layer, reduced after a successful partial reopen
+    int64_t ext_n_ = 0;                     ///< planned extension slots per layer — the start's plan, kept across partial reopens
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)

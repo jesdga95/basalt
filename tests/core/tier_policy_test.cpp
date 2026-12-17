@@ -919,11 +919,11 @@ int main() {
     CHECK(file_lookup(true, true));
     CHECK(!file_lookup(true, false));
 
-    // the #2916 reopen clamp: grow() sizes the extension-slot reopen to what the card holds NOW (the start's plan
+    // the reopen clamp: grow() sizes the extension-slot reopen to what the card holds NOW (the start's plan
     // read free VRAM before the resident caches and the prompt workspaces sat beside the slots) instead of
     // all-or-nothing, and an exact --expert-cache is never trimmed.
     {
-        // Geometry shaped like #2916: uniform tier, 20 ext slots/layer planned, one slot in every layer = 550 MB,
+        // Geometry: uniform tier, 20 ext slots/layer planned, one slot in every layer = 550 MB,
         // keep = reserve + modules + floor = 256 MiB.
         const uint64_t MiB = 1ull << 20;
         const uint64_t one_each = 550000000;
@@ -937,7 +937,7 @@ int main() {
         CHECK(with_headroom == planned - 1);
         CHECK(ext_reopen(planned, true, with_headroom) == planned);
 
-        // fits-part: the resident delta lands 161 MiB under the full want (the issue's "0.15 GiB less"), so
+        // fits-part: the resident delta lands 161 MiB under the full want, so
         // open_sized's raw free-vs-want check refuses all 20 — the clamp reopens 19, and 19 provably passes that
         // check (n * one_each + kReadPast <= free), so open_sized cannot refuse the clamped count.
         const uint64_t free_now = full_bytes - 161 * MiB;

@@ -305,10 +305,10 @@ int main() {
                 ReportedFree cap(full_bytes);
                 tier.grow_start();
                 CHECK(tier.grow_finish());
-                CHECK(tier.slots() == (exact ? full_slots : want));
+                CHECK(tier.slots() == full_slots);
             }
             CHECK(verify_all_resident(tier, 0, data, blob, n_res));
-            CHECK(n_res == (exact ? full_slots : want));
+            CHECK(n_res == full_slots);
         }
     }
 #endif
