@@ -111,12 +111,14 @@ bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char
         return true;
     }
 
-    // Attacher: verify header matches before waiting for owner completion.
-    // Spin briefly in case owner just mapped and is still writing header fields.
-    for (int i = 0; i < 50 && hdr->magic != kMagic; ++i) {
+    // Wait for the owner to publish the initialized header before reading its fields.
+    // The platform exposes the newly zeroed mapping before the owner initializes it.
+    uint32_t state = hdr->state.load(std::memory_order_acquire);
+    for (int i = 0; i < 50 && state == 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        state = hdr->state.load(std::memory_order_acquire);
     }
-    const bool ok = (hdr->magic == kMagic && hdr->version == kVersion && hdr->capacity == capacity);
+    const bool ok = state != 0 && hdr->magic == kMagic && hdr->version == kVersion && hdr->capacity == capacity;
     if (!ok || !wait_for_ready(hdr, label)) {
         reg->close();
         return false;
