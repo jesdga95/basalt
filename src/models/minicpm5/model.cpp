@@ -45,8 +45,8 @@ Model::~Model() {
     tier.reset();
     if (routes_ready) cudaEventDestroy(routes_ready);
     if (host) cudaFreeHost(host);
-    if (host_embedding) cudaFreeHost(host_embedding);
-    if (draft && draft->w1) cudaFreeHost(draft->w1);
+    if (embedding.host) cudaFreeHost(embedding.host);
+    if (draft && draft->w1.host) cudaFreeHost(draft->w1.host);
     for (void* p : owned) cudaFree(p);
     if (stream) cudaStreamDestroy(stream);
     if (fd >= 0) platform::close_fd(fd);
@@ -85,7 +85,7 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     std::vector<std::pair<uint64_t,uint64_t>> spans;
     auto load = [&](const std::string& name, int type, int cols, int rows = 0, bool widen = false,
-                    uint8_t** lookup = nullptr) -> void* {
+                    core::MappedTable* lookup = nullptr) -> void* {
         const auto* t = tensors->get(name);
         if (!t || number(*t, "type_id") != (uint64_t) type) throw std::runtime_error("missing or mistyped " + name);
         const auto* shape = t->get("shape");
@@ -102,12 +102,14 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
         item.off = dense.offset + off;
         item.bytes = bytes;
         if (lookup) {
-            check(cudaHostAlloc(lookup, bytes, cudaHostAllocMapped));
-            item.host = *lookup;
+            auto alloc_vram = [&](uint64_t n) {
+                bool ok = true;
+                return core::device_take(owned, n, ok);
+            };
+            if (!core::alloc_mapped_or_vram(bytes, item, "basalt minicpm5", name.c_str(), alloc_vram, *lookup, err))
+                throw std::runtime_error(err);
             reads.add(item);
-            void* mapped_table;
-            check(cudaHostGetDevicePointer(&mapped_table, *lookup, 0));
-            return mapped_table;
+            return lookup->dev;
         }
         item.device = device;
         item.dev = take(widen ? bytes * 2 : bytes);
@@ -167,7 +169,8 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     const bool has_draft = tensors->get("dspark.fc.weight") != nullptr;
     const bool active = has_draft && r.draft && verify_rows > 1;
     // Sparse lookups touch one row per token. Leave room for routed weights.
-    embedding = load("token_embd.weight", 30, H, Vocab, false, active ? &host_embedding : nullptr);
+    if (active) load("token_embd.weight", 30, H, Vocab, false, &embedding);
+    else embedding = {nullptr, load("token_embd.weight", 30, H, Vocab), device};
     final_norm = norm("output_norm");
     product(head, H, 30, wg::Epilogue::Store);
     matrix(head, "output", Vocab, logits);
@@ -305,6 +308,7 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     tier = std::make_unique<core::ExpertTier>(std::move(spec));
     core::ExpertTier::Reserve reserve;
     reserve.homes = reserve.copies = reserve.modules = 256ull << 20;
+    // The tier reads free memory after the mapped tables and any VRAM fallback are allocated.
     if (!tier->open(reserve, host->rows, reads, err)) return error(err);
     return {};
 } catch (const std::exception& e) { return error(e.what()); }

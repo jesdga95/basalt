@@ -2,6 +2,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -51,7 +52,7 @@ struct DSpark {
     DraftLayer layers[Stages];
     wg::Call fc, head, markov;
     uint16_t* taps = nullptr;
-    uint8_t* w1 = nullptr;
+    core::MappedTable w1;
     float *hidden_norm = nullptr, *norm = nullptr, *confidence = nullptr, *bias = nullptr;
     float *base = nullptr, *features = nullptr;
     float projection[H + Rank], intercept;
@@ -115,8 +116,7 @@ private:
     std::array<Layer, Layers> layers{};
     wg::Workspace workspace;
     wg::Call head;
-    uint8_t* host_embedding = nullptr;
-    const void* embedding = nullptr;
+    core::MappedTable embedding;
     const float* final_norm = nullptr;
     cudaEvent_t routes_ready = nullptr;
     Staging* host = nullptr;
