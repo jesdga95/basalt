@@ -21,7 +21,8 @@ namespace {
 size_t q8_bytes(int64_t rows, int64_t K) { return (size_t) rows * (size_t) (K / 32) * 36; }
 
 int64_t proj_width(const Geometry& g) {
-    return std::max<int64_t>((int64_t) g.gdp.conv_cols() + g.gdp.out_cols(), (int64_t) g.n_head * g.head_dim + 2 * g.head_dim);
+    return std::max<int64_t>({(int64_t) g.gdp.conv_cols() + g.gdp.out_cols(), (int64_t) g.n_head * g.head_dim + 2 * g.head_dim,
+                              2 * (int64_t) g.n_embd});   // the MTP block's concatenated input too
 }
 
 // The forward's scratch of `R` rows through `a` (bytes -> pointer). `context`: the keys an attention row reads at most.
@@ -40,8 +41,9 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.qf = f((int64_t) R * g.idx_heads * g.idx_dim), w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = f((int64_t) R * g.n_head * g.head_dim);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
-    w.ffh = f(R * wide);
-    w.xq = a(q8_bytes(R, wide));
+    const int64_t RW = std::min(R, kRows);   // windows only: a prompt chunk's products have their own planes (prompt.hpp)
+    w.ffh = f(RW * wide);
+    w.xq = a(q8_bytes(RW, wide));
     w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));

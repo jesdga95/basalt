@@ -138,7 +138,7 @@ private:
     bool chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err);
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
-    void glu(Work& w, float* h, int64_t n, int rows);
+    void glu(Work& w, float* h, int64_t n);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);

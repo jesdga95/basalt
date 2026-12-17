@@ -26,8 +26,8 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
         else stage(w, next + r0, n, pos0 + r0);
         embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
-        mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.ffh, stream_);
-        mx8(w, mt.eh, w.ffh, n, w.xf);
+        mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.proj, stream_);   // proj: 2 E a row and more
+        mx8(w, mt.eh, w.proj, n, w.xf);
         bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
         sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true);
     }

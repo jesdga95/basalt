@@ -1,9 +1,10 @@
 // src/models/mistral5/prompt.hpp - a Mistral 5 session's prompt path: a read of more rows than a window runs in chunks of
 // up to kMaxChunk rows (fewer for a shorter read: the buffers are sized to it), each one forward of the session's blocks
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
-// tensor cores (prefill/moe_mxfp8.hpp, through MMQ's Product), the BF16 ones on cuBLAS with the rows rounded to BF16,
-// the routed experts' MXFP4 codes widened to E4M3 against MXFP8 rows on the same tensor cores (prefill/moe_mxfp8.hpp,
-// W4A8), grouped by expert and read in place: the card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The path's
+// tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
+// codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
+// card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The squared ReLU of the MLPs
+// and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
 #pragma once
@@ -14,19 +15,33 @@
 
 #include <cstdint>
 #include <memory>
-#include <set>
 #include <string>
-#include <utility>
 #include <vector>
 
-namespace basalt::prefill::mmq {
-class Context;
-}
+#include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::models::mistral5 {
 
 class Session;
 struct Work;
+
+/// The device buffers of a run of routed-expert products over up to max_pairs (row, slot) pairs.
+struct ExpertBufs {
+    void* sort_scr = nullptr;
+    int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
+    void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
+    /// Their bytes (each buffer allocated on its own).
+    static uint64_t bytes(const Geometry& g, int64_t max_pairs);
+};
+
+/// The routed experts of `rows` rows' choices ids [rows][n_used] (a negative id: a pair another card computes, left out)
+/// over the layer's blobs (device tables [n_expert] of the up and down matrices' addresses): the pairs sorted by expert,
+/// the up product (W4A8) on the rows of xq_lat (MXFP8 planes of lat_rows latent rows, gathered by token) with the
+/// squared ReLU into H's MXFP8 planes in its epilogue, the down product's FP32 rows to out [pair = row * n_used + slot]
+/// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
+void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
+                     const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
+                     int64_t max_pairs, float* out, cudaStream_t st);
 
 class PromptPath {
 public:
@@ -55,13 +70,21 @@ public:
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
+    /// product's epilogue to MXFP8 planes, never to FP32 rows.
+    void mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
-    /// The routed experts of MoE layer `l`: latent rows `lat` [rows][n_latent], choices `ids` [rows][k] into `out`
-    /// [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
-    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// A MoE layer's latent rows `lat` [rows][n_latent] rounded to its experts' MXFP8 input planes (lat_planes()).
+    void latent(const float* lat, int rows, cudaStream_t st);
+    const void* lat_planes() const { return xq_lat_; }
+    /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
+    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
+    void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
+    void plan_rows(int rows, cudaStream_t st);
+    prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
     bool alloc_all(std::string& err);
     void free_all();
@@ -70,8 +93,6 @@ private:
     Mistral5Model& m_;
     Session& s_;
     std::unique_ptr<Work> w_;
-    std::unique_ptr<prefill::mmq::Context> mmq_;
-    std::set<std::pair<int, int64_t>> loaded_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
@@ -80,15 +101,14 @@ private:
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
-    int32_t *iota_ = nullptr, *bounds1_ = nullptr;   // 0.. rows_ * k; {0, rows}
-    void* xq_ = nullptr;                             // q8_1 or MXFP8 planes of a product's input
+    int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
+    int plan_rows_ = 0;
+    void* xq_ = nullptr;                             // MXFP8 planes of a product's input
     uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
-    void* sort_scr_ = nullptr;
-    int32_t *bounds_ = nullptr, *tok_ = nullptr, *dst_ = nullptr, *exp_ = nullptr, *blk_ = nullptr;
-    void *xq_lat_ = nullptr, *xq_h_ = nullptr;
-    float* h_ = nullptr;                             // [rows_ * k][n_ff_exp]
+    ExpertBufs eb_;
+    void* xq_lat_ = nullptr;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;

@@ -186,7 +186,8 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     if (rows > kRows) {   // a prompt chunk: every expert on the card or staged
-        prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+        prompt_->latent(w.lat, rows, stream_);
+        prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
     } else {
         decode_experts(w, mw, rows, ring);
     }
@@ -216,16 +217,19 @@ void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring)
                               w.ex_scr, w.ex_rows, stream_);
 }
 
-// The squared ReLU in place; a window's leaves its q8_1 codes in w.xq for the product after it.
-void Session::glu(Work& w, float* h, int64_t n, int rows) {
-    if (rows > kRows) relu2(h, h, n, g_.clamp, stream_);
-    else relu2_q8_1(h, h, w.xq, n, g_.clamp, stream_);
+// A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.
+void Session::glu(Work& w, float* h, int64_t n) {
+    relu2_q8_1(h, h, w.xq, n, g_.clamp, stream_);
 }
 
 void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq) {
+    if (rows > kRows) {
+        prompt_->mlp(mw.sh_up, mw.sh_down, x, rows, out, stream_);
+        return;
+    }
     mx8(w, mw.sh_up, x, rows, w.ffh, !xq);
-    glu(w, w.ffh, (int64_t) rows * mw.sh_up.rows, rows);
-    mx8(w, mw.sh_down, w.ffh, rows, out, rows > kRows);
+    glu(w, w.ffh, (int64_t) rows * mw.sh_up.rows);
+    mx8(w, mw.sh_down, w.ffh, rows, out, false);
 }
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
@@ -249,9 +253,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
     for (const BlockWeights& b : m_.blocks()) {
         if (b.b.kind == Kind::Mlp) {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
-            mx8(w, b.up, w.xf, rows, w.ffh, !xq);
-            glu(w, w.ffh, (int64_t) rows * b.up.rows, rows);
-            mx8(w, b.down, w.ffh, rows, w.upd, rows > kRows);
+            if (rows > kRows) {
+                prompt_->mlp(b.up, b.down, w.xf, rows, w.upd, stream_);
+            } else {
+                mx8(w, b.up, w.xf, rows, w.ffh, !xq);
+                glu(w, w.ffh, (int64_t) rows * b.up.rows);
+                mx8(w, b.down, w.ffh, rows, w.upd, false);
+            }
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
