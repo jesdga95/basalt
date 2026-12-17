@@ -91,6 +91,8 @@ struct I8RowMat {
     int n_out;
 };
 void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
+/// native_i8row_mmvq_multi on the tile blocks at every width, one launch: the same bits.
+void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
 void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                 void* stream);
 
