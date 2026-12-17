@@ -634,7 +634,8 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         int64_t m_rows = 0, p_rows = 0;
         for (int e = 0; e < NE; ++e) m_rows += here(e);
         for (int e : peer) p_rows += (int64_t) by[(size_t) e].size();
-        constexpr size_t kKeep = 12;   // 2 stage buffers x 6 launch_experts, as prepare_peer stages them
+        // the experts prepare_peer started staging stay (BASALT_EXP_PEER_STAGE sets how many groups)
+        const size_t kKeep = active_share(il - tier_lo_) ? active_share(il - tier_lo_)->prepared() : 0;
         std::vector<int> cand;
         for (size_t i = std::min(kKeep, peer.size()); i < peer.size(); ++i) {
             const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, peer[i]);
