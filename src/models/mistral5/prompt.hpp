@@ -1,7 +1,8 @@
 // src/models/mistral5/prompt.hpp - a Mistral 5 session's prompt path: a read of more rows than a window runs in chunks of
-// up to kMaxChunk rows (fewer for a shorter read: the buffers are sized to it), each one forward of the session's blocks over chunk-wide buffers (the DeltaProduct states kept as
-// the rows go). The MXFP8 products run on the FP8 block-scaled tensor cores (prefill/moe_mxfp8.hpp, through MMQ's
-// Product), the routed experts MXFP4 x q8_1 on the int8 tensor cores (prefill/moe_mmq.hpp) grouped by expert and read in
+// up to kMaxChunk rows (fewer for a shorter read: the buffers are sized to it), each one forward of the session's blocks
+// over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
+// tensor cores (prefill/moe_mxfp8.hpp, through MMQ's Product), the BF16 ones on cuBLAS with the rows rounded to BF16,
+// the routed experts MXFP4 x q8_1 on the int8 tensor cores (prefill/moe_mmq.hpp) grouped by expert and read in
 // place: the card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
@@ -29,7 +30,7 @@ struct Work;
 
 class PromptPath {
 public:
-    static constexpr int kMaxChunk = 8192;
+    static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
 
     PromptPath(Mistral5Model& m, Session& s);
@@ -54,6 +55,8 @@ public:
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
+    void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
     /// The routed experts of MoE layer `l`: latent rows `lat` [rows][n_latent], choices `ids` [rows][k] into `out`
     /// [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
@@ -75,9 +78,13 @@ private:
     std::vector<void*> bufs_;
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
+    int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
     int32_t *iota_ = nullptr, *bounds1_ = nullptr;   // 0.. rows_ * k; {0, rows}
     void* xq_ = nullptr;                             // q8_1 or MXFP8 planes of a product's input
+    uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
+    void* blas_ = nullptr;                           // cublasHandle_t
+    void* blas_ws_ = nullptr;
     void* sort_scr_ = nullptr;
     int32_t *bounds_ = nullptr, *tok_ = nullptr, *dst_ = nullptr, *exp_ = nullptr;
     void *xq_lat_ = nullptr, *xq_h_ = nullptr;

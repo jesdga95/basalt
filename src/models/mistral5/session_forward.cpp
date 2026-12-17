@@ -94,6 +94,14 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
+void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
+    if (rows > kRows) {
+        prompt_->bf16(w, n_out, K, x, rows, y, ld_y, stream_);
+        return;
+    }
+    bk::bf16_gemv_fp32_mmvf_multi(x, K, w, y, ld_y, K, n_out, rows, stream_);
+}
+
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go.
 void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
@@ -103,7 +111,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     mx8(w, b.gdp.in, w.xa, rows, w.proj);
     float* ab = window ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
-    bk::bf16_gemv_fp32_mmvf_multi(w.xa, E, b.gdp.ab.w, ab, abw, E, abw, rows, stream_);
+    bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
@@ -131,7 +139,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     mx8(w, s.qkv, x, rows, w.proj);
     kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, stream_);
-    bk::bf16_gemv_fp32_mmvf_multi(x, E, s.idx_kw.w, w.kw, kwr, E, kwr, rows, stream_);
+    bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_affine_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
         mx8(w, s.idx_q, w.xln, rows, w.iq);
@@ -168,14 +176,14 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool 
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
-    bk::bf16_gemv_fp32_mmvf_multi(x, E, mw.lat_down.w, w.lat, LT, E, LT, rows, stream_);
+    bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     if (rows > kRows) {   // a prompt chunk: every expert on the card or staged
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         decode_experts(w, mw, rows, ring);
     }
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bk::bf16_gemv_fp32_mmvf_multi(w.latn, LT, mw.lat_up.w, out, E, LT, E, rows, stream_);
+    bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 
 // A window's experts: the card's from the tier's table, those off it through the doorbell.
