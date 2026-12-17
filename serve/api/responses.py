@@ -386,6 +386,8 @@ def request_tools(req: dict):
         if not isinstance(name, str) or not name:
             raise ResponsesError("a tool needs a name", param + ".name")
         flat = f"{namespace}.{name}" if namespace else name
+        if names.get(flat) == (None, "tool_search", "tool_search"):
+            raise ResponsesError("tool_search conflicts with a declared tool", param + ".name")
         description = tool.get("description")
         if description is not None and not isinstance(description, str):
             raise ResponsesError("tool description must be a string", param + ".description")
@@ -438,6 +440,13 @@ def request_tools(req: dict):
             # but its calls must leave as dedicated tool_search_call items (execution "client"):
             # the client's tool_search handler rejects plain function_call items as an unsupported
             # payload, so a passthrough function_call would kill the turn.
+            if tool.get("execution") not in (None, "client"):
+                skipped.append(kind)
+                continue
+            if tool.get("name") not in (None, "tool_search"):
+                raise ResponsesError("the hosted tool_search has a fixed name", param + ".name")
+            if "tool_search" in names:
+                raise ResponsesError("tool_search conflicts with a declared tool", param + ".name")
             params = tool.get("parameters")
             if not isinstance(params, dict):
                 params = {"type": "object",
@@ -446,12 +455,11 @@ def request_tools(req: dict):
                                          "limit": {"type": "number",
                                                    "description": "Maximum number of tools to return."}},
                           "required": ["query"]}
-            ts_name = tool.get("name") or "tool_search"
-            add({"type": "function", "name": ts_name,
+            add({"type": "function", "name": "tool_search",
                  "description": tool.get("description")
                                 or "Search the available deferred tools (apps, namespaces) by keyword",
                  "parameters": params}, param)
-            names[ts_name] = (None, ts_name, "tool_search")
+            names["tool_search"] = (None, "tool_search", "tool_search")
         elif kind in HOSTED_TOOLS or isinstance(kind, str):
             skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
@@ -463,17 +471,16 @@ def request_tools(req: dict):
     # call to ToolName{namespace, name}, so a flattened plain name misses the registration (the goal
     # tools live under the "goals" namespace) and is rejected as an unsupported call.
     input_items = req.get("input")
-    if isinstance(input_items, list):
-        known = {t["name"] for t in tools}
-
-        def redeclare(entry, namespace=None):
+    if names.get("tool_search") == (None, "tool_search", "tool_search") and isinstance(input_items, list):
+        def redeclare(entry, namespace=None, ns_description=""):
             if not isinstance(entry, dict):
                 return
             if entry.get("type") == "namespace":
-                ns = entry.get("name")
-                if isinstance(ns, str) and ns:      # a namespace without a usable name is skipped
-                    for member in entry.get("tools") or []:
-                        redeclare(member, ns)
+                ns, members = entry.get("name"), entry.get("tools")
+                desc = entry.get("description")
+                if namespace is None and isinstance(ns, str) and ns and isinstance(members, list):
+                    for member in members:
+                        redeclare(member, ns, desc if isinstance(desc, str) else "")
                 return
             if entry.get("type") not in (None, "function"):
                 return
@@ -481,16 +488,14 @@ def request_tools(req: dict):
             if not isinstance(name, str) or not name:
                 return
             flat = f"{namespace}.{name}" if namespace else name
-            if flat in known:
+            if flat in names:
                 return
             params = entry.get("parameters")
             desc = entry.get("description")
-            tools.append({"name": flat,
-                          "description": desc if isinstance(desc, str) else "",
-                          "parameters": params if isinstance(params, dict)
-                                        else {"type": "object", "properties": {}}})
-            names[flat] = (namespace, name, "function")
-            known.add(flat)
+            add({"type": "function", "name": name,
+                 "description": desc if isinstance(desc, str) else "",
+                 "parameters": params if isinstance(params, dict) else None},
+                "input.tool_search_output.tools", namespace, ns_description)
 
         for item in input_items:
             if isinstance(item, dict) and item.get("type") == "tool_search_output":
