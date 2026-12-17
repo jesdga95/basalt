@@ -1,4 +1,5 @@
 // src/program/grammar/schema_free_text.cpp - free-text rules for raw XML-style tool parameter values.
+#include "basalt/program/grammar/schema.hpp"
 #include "schema_internal.hpp"
 
 #include <algorithm>
@@ -71,7 +72,11 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
             seen.push_back(a);
             size_t k = (std::min)(seen.size(), n);
             while (k > 0 && !std::equal(chars.begin(), chars.begin() + (std::ptrdiff_t) k, seen.end() - (std::ptrdiff_t) k)) --k;
-            if (k == n) continue;
+            if (k == n) {
+                if (!tool_form().text_reopen.empty())
+                    alts.push_back(gbnf_format_literal(a + tool_form().text_reopen) + " free-text-0");
+                continue;
+            }
             alts.push_back(gbnf_format_literal(a) + " free-text-" + std::to_string(k));
             if (reserve_object) add_leading_step(lead, "free-text-", a, k);
         }

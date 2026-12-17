@@ -619,6 +619,12 @@ class OutputParser(CodeTracker):
     def _hold(self, text: str, tags: tuple[str, ...]) -> int:
         return hold_back(text, tags)
 
+    function_prefix = FUNC_START
+
+    def _parse_call(self, body):
+        name = body.strip()[len("<function="):].split(">", 1)[0]
+        return parse_tool_call(body, self.schemas.get(name))
+
     def _call_end(self, final: bool) -> int:
         """Where the open call's body ends in self.buf (at its close tag); -1: not yet."""
         if self.by_id:
@@ -694,9 +700,9 @@ class OutputParser(CodeTracker):
                     opens = not self._in_code() and not self.line.strip()
                     self._restore(snap)
                     rest = self.buf[c + len(self.call_open):].lstrip() if opens else ""
-                    if opens and len(rest) < len(FUNC_START) and FUNC_START.startswith(rest):
+                    if opens and len(rest) < len(self.function_prefix) and self.function_prefix.startswith(rest):
                         return out                  # the name has not arrived: hold until it does
-                    if not (opens and rest.startswith(FUNC_START)):
+                    if not (opens and rest.startswith(self.function_prefix)):
                         out.append(self._reasoning(self.buf[:c + len(self.call_open)]))
                         self.buf = self.buf[c + len(self.call_open):]
                         continue
@@ -763,9 +769,9 @@ class OutputParser(CodeTracker):
                         self.buf = self.buf[i + len(self.call_open):]
                         continue
                     rest = self.buf[i + len(self.call_open):].lstrip()
-                    if len(rest) < len(FUNC_START) and FUNC_START.startswith(rest):
+                    if len(rest) < len(self.function_prefix) and self.function_prefix.startswith(rest):
                         return out                  # the name has not arrived: hold until it does
-                    if not rest.startswith(FUNC_START):
+                    if not rest.startswith(self.function_prefix):
                         # a tag the answer names but no call follows: the text it writes, like a quoted one
                         out.append(Event("content", self._track(self.buf[:i + len(self.call_open)])))
                         self.buf = self.buf[i + len(self.call_open):]
@@ -794,9 +800,8 @@ class OutputParser(CodeTracker):
                     return out
                 body = self.buf[:i]
                 self._buf = self._buf[i + len(self.call_close):]
-                name = body.strip()[len("<function="):].split(">", 1)[0]
                 try:
-                    call = parse_tool_call(body, self.schemas.get(name))
+                    call = self._parse_call(body)
                 except ValueError:
                     out.append(Event("reasoning" if self.think_open else "content", self.call_open + body + self.call_close))
                     self._reset_scan()

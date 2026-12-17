@@ -1,5 +1,8 @@
 """MiniCPM5 text chat with the pack's template and its boolean thinking switch."""
+import re
+
 from serve import frontend
+from serve.tool_calls import ToolCall, _decode_param, _tool_properties
 from serve.models import Dialect
 from serve.util.text import IM_END
 
@@ -9,7 +12,8 @@ class MiniCPM5(Dialect):
     stop_texts = (IM_END, "</s>")
     reasoning_close = "\n</think>\n\n"
     grammar_bans_thinking = True
-    caps = {**Dialect.caps, "supports_system_role": True}
+    caps = {**Dialect.caps, "supports_system_role": True, "supports_tool_calls": True,
+            "supports_parallel_tool_calls": True}
 
     def template_kwargs(self, kwargs):
         out = super().template_kwargs(dict(kwargs))
@@ -18,13 +22,61 @@ class MiniCPM5(Dialect):
         return out
 
     def template(self, source):
+        # Split before the final '>' so replayed tool arguments remain valid CDATA.
+        source = source.replace("set val_str = param_value %}",
+                                "set val_str = param_value | replace(']]>', ']]]]><![CDATA[>') %}")
+        source = source.replace("wrap it in a CDATA block:",
+                                "wrap it in a CDATA block (write ]]> as ]]]]><![CDATA[> inside it):")
         return frontend.ChatTemplate(source)
 
     def parser(self, thinking, tools, stream_tools=True):
-        return frontend.OutputParser(thinking=thinking, tools=None, stream_tools=stream_tools)
+        if not tools:
+            return frontend.OutputParser(thinking=thinking, tools=None, stream_tools=False)
+        # Emit each complete call together so CDATA delimiters never leak into streamed arguments.
+        return MiniCPM5Parser(thinking=thinking, tools=tools, stream_tools=False)
 
     def literal_tags(self, controls):
         return frontend.literal_tags(controls)
 
     def forced_opening(self, name):
-        raise frontend.TemplateRequestError("MiniCPM5 tool calls are not supported")
+        return MiniCPM5Parser.call_open + (f'{name}">' if name else "")
+
+
+class MiniCPM5Parser(frontend.OutputParser):
+    call_open = '<function name="'
+    function_prefix = ""
+    call_close = "</function>"
+    param = re.compile(r'\s*<param name="([^"<>]+)">(<!\[CDATA\[.*?\]\]>|.*?)</param>', re.S)
+
+    def _call_end(self, final):
+        pos = 0
+        while True:
+            close = self.buf.find(self.call_close, pos)
+            if close < 0:
+                return -1
+            start = self.buf.find("<![CDATA[", pos)
+            if start < 0 or start > close:
+                return close
+            end = self.buf.find("]]>", start + 9)
+            if end < 0:
+                return -1
+            pos = end + 3
+
+    def _parse_call(self, body):
+        name, sep, params = body.partition('">')
+        if not sep or not name or '"' in name or '<' in name:
+            raise ValueError("invalid function name")
+        schema = _tool_properties(self.schemas.get(name))
+        args = {}
+        pos = 0
+        params = params.rstrip()
+        while pos < len(params):
+            match = self.param.match(params, pos)
+            if not match:
+                raise ValueError("invalid function parameter")
+            key, value = match.groups()
+            if value.startswith("<![CDATA[") and value.endswith("]]>"):
+                value = value[9:-3].replace("]]><![CDATA[", "")
+            args[key] = _decode_param(value, schema.get(key))
+            pos = match.end()
+        return ToolCall(name=name, arguments=args)

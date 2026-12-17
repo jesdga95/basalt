@@ -66,7 +66,21 @@ public:
     model::TokenNames token_names() const override {
         return {{"</s>", "<|im_end|>"}, "<|im_start|>", "", "", "assistant", "system"};
     }
-    program::grammar::ToolForm tool_form() const override { return {}; }
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm f;
+        f.call_open = "<function name=\"";
+        f.call_close = "</function>";
+        f.fn_mid = "\">";
+        f.param_open = "<param name=\"";
+        f.param_mid_text = "\"><![CDATA[";
+        f.param_mid_value = "\">";
+        f.param_close_text = "]]></param>";
+        f.param_close = "</param>";
+        f.text_end = "]]>";
+        f.text_reopen = "<![CDATA[";
+        f.trigger = "<function";
+        return f;
+    }
 };
 }  // namespace
 
