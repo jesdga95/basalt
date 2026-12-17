@@ -241,6 +241,7 @@ public:
 private:
     struct Run;
     friend struct PrefillFusedRefusalTest;   // drives Run, Chunk and Experts directly, for the refusal test
+    friend struct PrefillQsaLoraParityTest;  // drives Chunk::inputs and Chunk::qsa directly, for the LoRA parity test
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);

@@ -60,6 +60,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
+  src/models/qwen4exp/kernels/loop_adaptive.cu
 )
 # the v3 prompt attention and the decode attention (its NVFP4 tile decode) build in their own small static library for the arch-specific target, so its NVFP4 codes
 # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
@@ -83,11 +84,12 @@ set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8
-                      model_qwen4exp_prompt_attn model_qwen4exp_peer_tiles)
+                      model_loop_kernels model_qwen4exp_prompt_attn model_qwen4exp_peer_tiles)
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
 add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/layer_ops.cpp src/models/qwen4exp/decode/layer_run.cpp src/models/qwen4exp/decode/expert_dispatch.cpp
   src/models/qwen4exp/decode/session.cpp
+  src/models/qwen4exp/loop/hooks.cpp
   src/models/qwen4exp/decode/session_graphs.cpp
   src/models/qwen4exp/decode/session_loop.cpp
   src/models/qwen4exp/decode/kv_arena.cpp
@@ -153,7 +155,7 @@ if(BUILD_TESTING)
   endif()
 endif()
 target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_qwen4exp_kernels kernels_cpu window_gemm ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_loop model_loop_kernels model_qwen4exp_kernels kernels_cpu window_gemm ${_gpu_runtime_target})
 
 # The prompt path: batched prompt processing (tensor-core GEMMs through cuBLAS).
 add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu src/models/qwen4exp/prefill/kernels.cu
@@ -170,6 +172,7 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/stream.cpp
   src/models/qwen4exp/prefill/ahead.cpp
   src/models/qwen4exp/prefill/layer.cpp
+  src/models/qwen4exp/prefill/loop.cpp
   src/models/qwen4exp/prefill/gdn.cpp
   src/models/qwen4exp/prefill/qsa.cpp
   src/models/qwen4exp/prefill/shared_expert.cpp

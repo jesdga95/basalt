@@ -38,12 +38,15 @@ void Prefill::release() {
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
+    (void) core::cuda_drain_error("prefill release: the syncs");
     impl_->peer_stage.release();
     impl_->stager.reset();
+    (void) core::cuda_drain_error("prefill release: the stager");
     for (int i = 0; i < RING_MAX; ++i) {
         if (impl_->copied[i]) { cudaEventDestroy(impl_->copied[i]); impl_->copied[i] = nullptr; }
         if (impl_->used[i]) { cudaEventDestroy(impl_->used[i]); impl_->used[i] = nullptr; }
     }
+    (void) core::cuda_drain_error("prefill release: the ring events");
     for (int b = 0; b < 2; ++b) {
         if (impl_->hand[b]) { cudaFreeHost(impl_->hand[b]); impl_->hand[b] = nullptr; }
         if (impl_->ple_copied[b]) { cudaEventDestroy(impl_->ple_copied[b]); impl_->ple_copied[b] = nullptr; }
@@ -56,9 +59,11 @@ void Prefill::release() {
     if (impl_->cpu_rows) { cudaFreeHost(impl_->cpu_rows); impl_->cpu_rows = nullptr; impl_->cpu_rows_n = 0; }
     if (impl_->cpu_s) { cudaStreamDestroy(impl_->cpu_s); impl_->cpu_s = nullptr; }
     if (impl_->ahead_ev) { cudaEventDestroy(impl_->ahead_ev); impl_->ahead_ev = nullptr; }
+    (void) core::cuda_drain_error("prefill release: the host buffers and streams");
     if (impl_->guess_host) { cudaFreeHost(impl_->guess_host); impl_->guess_host = impl_->guess_host_dev = nullptr; }
     for (void* p : impl_->owned) cudaFree(p);
     impl_->owned.clear();
+    (void) core::cuda_drain_error("prefill release: the owned buffers");
     impl_->tok_dev = nullptr;
     impl_->hist = nullptr;
     impl_->ident_table = nullptr;

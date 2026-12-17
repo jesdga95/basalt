@@ -35,6 +35,8 @@
 #include <cmath>
 #include <mutex>
 #include <string>
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
+#include "basalt/model/loop/kernels.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -231,7 +233,20 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
+    // The looped adapter's extra passes add visits, so they add rows to the per-layer tables and
+    // their own anchors, scratch and LoRA temporaries; loop_ and lora_rank_ are set in init before
+    // the arena is counted, and the static sizing path (arena_bytes) has no adapter, so loop_ is
+    // false there and every term below falls to zero.
+    const bool loop = loop_ && lp_ != nullptr;
+    const int rank = lora_rank_;
+    const uint64_t LT = loop ? T : 0;
+    const basalt::model::loop::Config* const lc = loop ? &lp_->config() : nullptr;
+    const bool gate = lc != nullptr && lc->adaptive;
+    const bool cache = lc != nullptr && lc->cache_1x;
+    const uint64_t nG = (uint64_t) (g.n_gdn_layers() + loop_extra_gdn(g, lp_, lb_, le_));
+    const uint64_t nQ = (uint64_t) (g.n_qsa_layers() + loop_extra_qsa(g, lp_, lb_, le_));
+    const basalt::kernels::LoopScratchFloats lsf =
+        basalt::kernels::loop_scratch_floats((int64_t) LT, (int64_t) HC, (int64_t) N, rank);
     const uint64_t HS = (uint64_t) basalt::kernels::NG_HIST * basalt::kernels::ple_hc_dim();
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD),
@@ -289,6 +304,25 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     ple_win_ = b.take<float>(2 * T * HC * N);
     ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
     ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
+    R_anchor_ = b.take<float>(LT * HC * N); R_mprev_ = b.take<float>(LT * HC * N);
+    float* const lsc = b.take<float>(lsf.total());   // null on the counting pass
+    loop_sc_ = loop && lsc != nullptr ? basalt::kernels::loop_scratch_at(lsc, (int64_t) LT, (int64_t) HC,
+                                                            (int64_t) N, rank)
+                                      : basalt::kernels::LoopScratch{};
+    ab_ = b.take<float>(LT * 2 * HV);
+    lora_tmp_ = b.take<float>(LT * kLoopTargets * (uint64_t) rank);
+    if (gate) {
+        gate_r0_ = b.take<float>(T * HC * N);
+        gate_r1_ = b.take<float>(T * HC * N);
+        gate_syn_ = b.take<float>(2 * T);
+    }
+    if (cache) {
+        const int64_t lo = std::max<int64_t>(lb_, 0), hi = le_ < 0 ? g.n_layers : le_;
+        const basalt::kernels::LoopStateImage im = basalt::kernels::loop_state_image_bytes(g, *ss_, *lc, lo, hi, max_t);
+        state_img_gdn_ = im.gdn;
+        state_img_qsa_ = im.qsa;
+        state_img_ = b.take<uint8_t>(2 * (im.gdn + im.qsa));
+    }
     {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         bool need_v8 = false;
@@ -381,10 +415,22 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     size_window(wo->ne1, g, ss.qsa_states[ss.qsa_primary()].max_cells, ss.k, max_t);
 
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, K = (uint64_t) ss.k;
-    const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv, IQ = (uint64_t) g.idx_q_heads;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers();
+    const basalt::kernels::QsaShapes s = shapes_of(g);
+    cap_ = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 
+    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, K = (uint64_t) ss.k;
+    const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv;
+    const uint64_t IQ = (uint64_t) g.idx_q_heads;
+    // the looped adapter's extra passes run on state slots after the base ones
+    lp_ = ss.loop;
+    loop_ = loop_runs(lp_, lb_, le_);
+    steps_ = loop_steps(g, lp_, lb_, le_);
+    step_layer_.clear();
+    for (const LoopStep& st : steps_) step_layer_.push_back(st.layer);
+    const uint64_t nG = (uint64_t) (g.n_gdn_layers() + loop_extra_gdn(g, lp_, lb_, le_));
+    lora_rank_ = loop_ ? lp_->max_rank() : 0;
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&

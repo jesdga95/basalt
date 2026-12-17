@@ -30,6 +30,9 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adaptive.hpp"
+#include "basalt/model/loop/kernels.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -840,6 +843,22 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
+    // the looped adapter (loop_hooks.hpp; null when off): the stage's visits and their layers, the kept residuals, the
+    // entry/mixer scratch, the a/b rows of a LoRA visit and one LoRA scratch per target (the shared expert's on its own
+    // stream)
+    const LoopAdapter* lp_ = nullptr;
+    bool loop_ = false;
+    std::vector<LoopStep> steps_;
+    std::vector<int64_t> step_layer_;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *ab_ = nullptr, *lora_tmp_ = nullptr;
+    basalt::kernels::LoopScratch loop_sc_;
+    // the adaptive gate: the pass-0/pass-1 outputs, the syndromes, and the 1x cache's two state snapshots
+    float* gate_r0_ = nullptr;
+    float* gate_r1_ = nullptr;
+    float* gate_syn_ = nullptr;
+    uint8_t* state_img_ = nullptr;
+    uint64_t state_img_gdn_ = 0, state_img_qsa_ = 0;
+    int lora_rank_ = 0;   // lora_tmp_'s floats per row and target
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;

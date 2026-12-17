@@ -5,7 +5,7 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
-- [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
+- [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors) · [Looped adapter](#looped-adapter)
 - Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [checking a config file](config-check.md), [doctor's JSON report](doctor-json.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
 
 ## How settings are given
@@ -199,6 +199,14 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `relaxed-drafting` | entry or engine (`[P]`) | `true` or 0 to 1 | off | Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting) |
 | `route-tail-skip` | entry or engine (`[R]`) | `true` or 1 to k-1 (k: the model's routed experts per token; 1 to 9 on Flash-Next and Qwen4-35B-A3B) | off | Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry; alone, R is k-1. Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
 | `route-prior` | entry or engine (`[LAMBDA]`) | `true` or 0 to 16 | off | Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Adds LAMBDA to held experts' router scores; alone, LAMBDA is 0.5 (DeepSeek 0.1, Hy4-flash 0.01, ERNIE-5.5-Flash 0.05). Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
+| `loop-adapter` | entry or engine | file or directory | off | A looped adapter: the core layers run again with per-pass LoRAs and a cross-pass mixer, through the verify windows. Models without loop hooks refuse it. Needs `loop-passes` to change the pass count. |
+| `loop-passes` | entry or engine (`[N]`) | integer | the checkpoint's `num_passes` | Core passes per token: `1` is the base model bit for bit, `2` and above run the looped adapter's per-pass LoRAs, up to the checkpoint's `max_trained_passes`. Needs `loop-adapter`; the prompt runs once either way, so prefill is not repeated. |
+| `loop-adaptive` | entry or engine | switch | off | Qwen4-35B-A3B only. Per-token early exit: 1, 2 or the full pass count from the Hyper-Connection syndrome; the other passes' state is discarded (see `loop-cache-1x`). Needs `loop-adapter`. |
+| `loop-cache-1x` | entry or engine | switch | off | Qwen4-35B-A3B only. Extra passes reuse the pass-0 GDN/QSA state slots with a snapshot/restore; the recurrent state the sequence keeps is pass 0's. Saves the extra passes' state memory. Needs `loop-adapter`. |
+| `loop-tau-p1` | entry or engine | number | 2.536153 | The first Hyper-Connection syndrome threshold: a token at or below it takes one pass. Needs `loop-adaptive`. |
+| `loop-tau-p2` | entry or engine | number | 2.607781 | The second Hyper-Connection syndrome threshold: a token above the first and at or below it takes two passes. Needs `loop-adaptive`. |
+| `loop-cal-dump` | entry or engine | file | off | Write the collected gate syndromes (at most 20,000 tokens) to a file, for calibration. |
+| `loop-stats` | entry or engine | file | off | Write the gate's tokens and passes distribution to a file. |
 
 ## Slots
 
@@ -280,6 +288,29 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+
+## Looped adapter
+
+Qwen4-35B-A3B, opt-in. The adapter repeats physical layers 12..27 with shared weights, separate GDN/QSA state per
+visit, a trained workspace entry and four sparse cross-pass mixers. The pack still has 40 physical layers.
+Use `ckpt_best_alesha_v3.safetensors` and its `.json` sibling from
+[Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B).
+Every extra pass adds state and compute, not another copy of the model's weights.
+
+| Setting | Where | Type, values | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `loop-adapter` | engine | path | off | The adapter's `.safetensors` (its `.json` beside it), or a directory holding them; F32, BF16 or F16 tensors. Models without loop hooks refuse it. |
+| `loop-passes` | engine | 1 .. the checkpoint's `max_trained_passes` (3 for this adapter) | checkpoint `num_passes` | 1 dispatches the original fast path without bridges or extra state. 2 and more use trained looping. |
+
+It decodes through the verify windows: `--serve`, or the CLI with `--spec N` and `--prefill`. It runs at any
+`max-running`, every slot holding its own state for each extra visit (its caches backed from the KV pool as it grows),
+on one card, with `gpu-mode peer` (peer has not been measured) or with `gpu-mode split` when every cut falls outside
+the core, so the core's passes run on one card; a cut inside the core is refused, naming it (set `gpu-share` to move
+it; split has not been measured). What is off while it loops, and why: [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md#looped-adapter).
+Checkpoints with a nonzero LoRA B are refused until that path is checked against the reference.
+
+Change passes at startup, not in the middle of a conversation. State for different adapters or pass counts is not
+interchangeable. See [looped adapter precision](../precision/looped-adapter.md) for the arithmetic and validation limits.
 
 ## Imported Responses history
 

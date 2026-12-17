@@ -13,6 +13,10 @@
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#ifdef BASALT_MODEL_QWEN4EXP
+#include "../../src/models/qwen4exp/cli/options.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -168,6 +172,18 @@ int main(int argc, char** argv) {
         o->mtp_max_t = 4;
         check(q->planned_spec(*o) == 6, "qwen4exp keeps --spec with a separate MTP cap");
 
+
+#ifdef BASALT_MODEL_QWEN4EXP
+        models::qwen4exp::Options loop;
+        loop.serve = true;
+        loop.loop.adapter = "adapter.safetensors";
+        loop.loop.passes = 3;
+        check(!q->finish_flags(loop) && loop.batch == 1 &&
+                  !models::qwen4exp::cli::validate_generation_options(loop, false),
+              "looped serving accepts the implicit single slot");
+        loop.batch = 2;
+        check(!models::qwen4exp::cli::validate_generation_options(loop, false), "looped serving takes parallel slots");
+#endif
         check(lossy_of(*q, {}).empty(), "qwen4exp with no flag is not lossy");
         const auto one = lossy_of(*q, {"--route-tail-skip", "7"});
         check(one.size() == 1 && one[0].flag == "--route-tail-skip" &&
@@ -376,3 +392,4 @@ int main(int argc, char** argv) {
     }
     return failures ? 1 : 0;
 }
+

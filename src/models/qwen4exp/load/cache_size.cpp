@@ -8,6 +8,8 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adaptive.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "window_rows.hpp"
 #include "late_bytes.hpp"
 #include "context.hpp"
@@ -18,11 +20,34 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+int64_t loop_late_bytes(const Options& o, const basalt::core::ModelGeometry& g, const basalt::model::loop::Config& c, int rank,
+                        bool one_card) {
+    const int64_t T = basalt::models::qwen4exp::window_rows(o);   // the verifier's rows, a batch window's with slots
+    const int64_t nG = basalt::core::loop_extra_gdn(g, c, 0, g.n_layers);
+    const int64_t nQ = basalt::core::loop_extra_qsa(g, c, 0, g.n_layers);
+    int64_t b = T * (2 * nG * g.ssm_conv_channels + 2 * nG * g.ssm_v_heads + nQ * g.idx_key_dim + 4 * g.hc_dim() + g.hc +
+                     (1 + basalt::core::kLoopTargets) * rank) * (int64_t) sizeof(float);
+    // The adaptive gear's kept pass outputs, their syndromes and, with the 1x cache, the second state image.
+    if (c.adaptive) b += T * (2 * g.hc_dim() + 2) * (int64_t) sizeof(float);
+    if (c.cache_1x) {
+        const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+        int64_t core_gdn = 0;
+        for (int64_t l = c.core_lb; l < c.core_le; ++l) core_gdn += ((l % I) == (I - 1)) ? 0 : 1;
+        b += 2 * core_gdn * ((int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                             (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) * (int64_t) sizeof(float);
+    }
+    if (o.prompt_cache > 0 && one_card)
+        b += nG * ((g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size) + g.ssm_conv_channels * (g.ssm_d_conv - 1)) *
+             (int64_t) sizeof(float);
+    return b;
+}
+
 void chain_b_off(Context& context, int dev) {
     auto& o = *context.o;
     *context.pipe_batch_want = false;
     o.vram_reserve_mib -= *context.kPairMib0;
     basalt::log::info("basalt generate", "pipe batch: off: experts would leave VRAM (CUDA%d)", dev);
+
 }
 
 int cache_size(Context& context) {
@@ -176,7 +201,20 @@ int cache_size(Context& context) {
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
         const auto window_b = [&](int rows) -> int64_t { return (int64_t) window_bytes(la, rows); };
         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
-        const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
+        // The looped adapter's extra passes add device rows the cache sizing did not see: the prompt chunk keeps
+        // R's anchors per pass, and a server's verify windows add the adapter's anchors, its row-kernel scratch
+        // and its LoRA temporaries after the cache is sized, so they come out of the reserve like everything
+        // else.  late_bytes() prices the shapes it allocates itself; the loop's shapes are ours, so they are
+        // added beside its result, not inside it.
+        int64_t loop_b = 0;
+        if (basalt::core::loop_runs(context.loop, 0, g.n_layers)) {
+            if (prefill_mib > 0)
+                loop_b += 2 * o.prefill_chunk * g.hc_dim() * (int64_t) sizeof(float);
+            if (o.serve)
+                loop_b += loop_late_bytes(o, g, context.loop->config(), context.loop->max_rank(), !multi_gpu);
+        }
+        const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b +
+            loop_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
                                           (int64_t) expert_total_bytes, window_b);
@@ -198,7 +236,8 @@ int cache_size(Context& context) {
                                                    basalt::core::vmm::granularity());
         if (rows < want)
             basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
-        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + first_b;
+        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + first_b +
+            loop_b;
         // page-locked host memory takes device memory for its mapping (pin_mapping_bytes), for what a server locks after
         // this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
         if (o.serve) {
@@ -237,7 +276,7 @@ int cache_size(Context& context) {
         }
         // the log's figures: the draft head on its own, what the rest of the start loads, what the first requests add
         o.first_request_bytes = first_b;
-        int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b;
+        int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b + loop_b;   // the loop's rows too
         int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
@@ -500,3 +539,5 @@ int cache_size(Context& context) {
 }
 
 }
+
+

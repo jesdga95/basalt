@@ -1,4 +1,6 @@
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/tier_policy.hpp"
+#include "basalt/model/loop/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt_version.h"
 #include "context.hpp"
@@ -310,6 +312,9 @@ int token_path(Context& context) {
     context.peer = &peer;
     context.xpeers = &xpeers;
     context.peers = &peers;
+    // the looped adapter's core runs several times a token: the adaptive tier counts each visit's lookups, discounted by
+    // the layer's visits as Inkling's copies are
+    if (context.loop != nullptr) drive.d.usage_weight = basalt::core::policy::visit_weights(context.loop->config().visit_counts());
     context.drive = &drive;
     context.routing = &routing;
     context.gr = &gr;

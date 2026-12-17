@@ -833,7 +833,7 @@ void Session::end_prompt() {
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
     if (!hist.empty() && e_.slots_running_ <= 1)
         seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
-                               e_.g.n_expert, e_.peer);
+                               e_.g.n_expert, e_.peer, e_.drive.d.usage_weight);
 }
 
 Result Session::round_begin(int running) {
