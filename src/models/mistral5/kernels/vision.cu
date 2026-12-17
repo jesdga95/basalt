@@ -24,8 +24,6 @@ __device__ __forceinline__ uint16_t to_bf16(float v) {
     return *reinterpret_cast<const uint16_t*>(&b);
 }
 
-__device__ __forceinline__ float from_bf16(uint16_t u) { return __uint_as_float((uint32_t) u << 16); }
-
 // A block's sum, the warps' partial sums added in warp order.
 __device__ float block_sum(float v, float* red) {
 #pragma unroll

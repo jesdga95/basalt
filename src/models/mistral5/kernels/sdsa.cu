@@ -93,14 +93,6 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
     if (lane == 0) reinterpret_cast<float*>(row + 2 * kSdsaHeadDim)[g] = s;
 }
 
-// The value of element i (0..255) of the key (part 0) or value (part 1) of a cache row.
-__device__ __forceinline__ float kv_at(const uint8_t* row, int part, int i, KvFmt f) {
-    if (f == KvFmt::Bf16) return __uint_as_float((uint32_t) reinterpret_cast<const uint16_t*>(row)[part * 256 + i] << 16);
-    const float s = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim)[part * 2 + (i >> 7)];
-    const uint8_t c = row[part * 256 + i];
-    return (f == KvFmt::Fp8 ? from_e4m3(c) : (float) (int8_t) c) * s;
-}
-
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
 __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
                                    const float* __restrict__ kn, const float* __restrict__ kb, float eps,

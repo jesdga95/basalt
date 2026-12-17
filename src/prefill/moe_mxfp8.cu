@@ -270,13 +270,13 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
             cp_async4(bs + row * kB4Row + 4 * w,
                       w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kB4Row + 4 * w);
         }
-        return;
-    }
-    for (int i = threadIdx.x; i < kBR * 9; i += kThreads) {
-        const int row = i / 9, part = i - row * 9;
-        const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBlockBytes;
-        const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
-        cp_async16(bs + row * kBRowStride + part * 16, src_al + part * 16);
+    } else {
+        for (int i = threadIdx.x; i < kBR * 9; i += kThreads) {
+            const int row = i / 9, part = i - row * 9;
+            const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBlockBytes;
+            const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
+            cp_async16(bs + row * kBRowStride + part * 16, src_al + part * 16);
+        }
     }
 }
 
