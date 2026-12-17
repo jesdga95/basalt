@@ -305,5 +305,5 @@ class RawRoutes:
             self._take_turn()
             count = self.svc.count_media_tokens(messages, tools, kw, force, self._image_access(), media)
         else:
-            count = len(self.svc.encode_prompt(messages, tools, kw))
+            count = len(self.svc.encode_prompt(messages, tools, kw, force=force))
         self._json(200, {"input_tokens": count})

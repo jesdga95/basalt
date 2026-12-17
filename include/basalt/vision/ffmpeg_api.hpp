@@ -64,6 +64,9 @@ struct Ffmpeg {
 
     /// FFmpeg's text for an error code.
     std::string error_text(int code) const;
+
+    /// Opens only a local video in an allowed container, and fails if either restriction cannot be installed.
+    int open_video_input(ff::AVFormatContext** fmt, const std::string& path) const;
 };
 
 /// Tries each row of `rows` in order and fills `out` from the first whose four libraries load and agree. False

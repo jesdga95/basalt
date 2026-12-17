@@ -160,6 +160,41 @@ class UnionParameters(unittest.TestCase):
             self.assertEqual(json.loads(streamed), {"name": "123", "every": 8}, step)
 
 
+class StringOrObjectUnion(unittest.TestCase):
+    SCHEMA = {"name": "Send", "parameters": {"type": "object", "properties": {"message": {"anyOf": [
+        {"type": "string"}, {"oneOf": [
+            {"type": "object", "properties": {"type": {"const": "stop"}}},
+            {"$ref": "#/$defs/approve"}]}]}},
+        "$defs": {"approve": {"type": "object", "properties": {"type": {"const": "approve"}}}}}}
+
+    def check(self, values, expected):
+        params = "".join(f"<parameter=message>\n{v}\n</parameter>\n" for v in values)
+        body = f"<function=Send>\n{params}</function>"
+        wanted = {"message": expected}
+        self.assertEqual(parse_tool_call(body, self.SCHEMA).arguments, wanted)
+        wire = "<tool_call>\n" + body + "\n</tool_call>"
+        for step in (1, 7, len(wire)):
+            parser = OutputParser(thinking=False, tools=[self.SCHEMA], stream_tools=True)
+            events = []
+            for i in range(0, len(wire), step):
+                events += parser.feed(wire[i:i + step])
+            events += parser.finish()
+            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), wanted, step)
+            self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [wanted], step)
+
+    def test_raw_text_keeps_type(self):
+        for value in ("a\n\n## b", "true", "42", "null", "[1]", "text with {braces}", ""):
+            self.check([value], value)
+        self.check(['"{text}"'], "{text}")
+
+    def test_object_keeps_type(self):
+        self.check(['{"type": "stop"}'], {"type": "stop"})
+        self.check(['{"type": "approve"}'], {"type": "approve"})
+        # Repeated objects close separately, preserving the final object's type.
+        self.check(['{"type": "stop"}', '{"type": "approve"}'], {"type": "approve"})
+
+
 class RepeatedNonStringParameters(unittest.TestCase):
     """A repeated non-string <parameter=X> closes at the first </parameter> instead of merging into a string (#523)."""
 

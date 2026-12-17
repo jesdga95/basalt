@@ -112,10 +112,12 @@ public:
             int can = 0;
             cudaDeviceCanAccessPeer(&can, dev_[0], dev_[1]);
             peer_ = can != 0;
-            if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
-                cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
-                err = "out of pinned memory for the split hand-off";
-                return false;
+            if (!peer_ && dev_[0] != dev_[1]) {
+                if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
+                    cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
+                    err = "out of pinned memory for the split hand-off";
+                    return false;
+                }
             }
         }
         const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), 8), 1 << 16);
