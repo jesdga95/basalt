@@ -39,7 +39,7 @@ class Migrate(unittest.TestCase):
                          ("mtp/dense", self.mw.tobytes()), ("mtp/dense.index", mtp_index), ("profile", b"P" * 20),
                          ("hc8", b"old"), ("vision/mmproj", b"M" * 100)]
         self.v1 = self.t / "old.basalt"
-        saved, model_file.VERSION = model_file.VERSION, 1
+        saved, model_file.LEGACY_VERSION = model_file.LEGACY_VERSION, 1   # a one-file pack writes the legacy version
         try:
             w = ModelWriter(str(self.v1))
             for n, b in self.sections:
@@ -47,7 +47,7 @@ class Migrate(unittest.TestCase):
             w.add_bytes("meta", json.dumps(self.meta).encode())
             w.close()
         finally:
-            model_file.VERSION = saved
+            model_file.LEGACY_VERSION = saved
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -91,7 +91,7 @@ class Migrate(unittest.TestCase):
         self.assertFalse((self.t / "again.basalt.partial").exists())
 
     def _write_v1(self, path: Path, sections: list[tuple[str, bytes]]) -> None:
-        saved, model_file.VERSION = model_file.VERSION, 1
+        saved, model_file.LEGACY_VERSION = model_file.LEGACY_VERSION, 1   # a one-file pack writes the legacy version
         try:
             w = ModelWriter(str(path))
             for n, b in sections:
@@ -99,7 +99,7 @@ class Migrate(unittest.TestCase):
             w.add_bytes("meta", json.dumps(self.meta).encode())
             w.close()
         finally:
-            model_file.VERSION = saved
+            model_file.LEGACY_VERSION = saved
 
     def test_migrate_without_dense_index(self):
         src = self.t / "no_dense.basalt"
