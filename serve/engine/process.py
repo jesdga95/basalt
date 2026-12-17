@@ -60,7 +60,6 @@ import json
 import math
 import os
 import queue
-import re
 import signal
 import subprocess
 import threading
@@ -77,6 +76,7 @@ from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent,
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
+from serve.util.text import valid_think_close, valid_think_close_seq
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
 from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_facts, engine_line, frame_pipes,
                                         info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
@@ -783,10 +783,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             keys += f" penalty_last_n={int(pln) if _number(pln) else PENALTY_LAST_N_DEFAULT}"
         tt = sampling.get("thinking_temperature")
         tc = sampling.get("think_close")
-        if _number(tt) and _number(tc) and float(tt) >= 0.0 and int(tc) >= 0:
+        if _number(tt) and valid_think_close(tc) and float(tt) >= 0.0 and tc >= 0:
             keys += f" think_temp={float(tt)!r} think_close={int(tc)}"
             seq = sampling.get("think_close_seq")
-            if isinstance(seq, str) and re.fullmatch(r"\d{1,10}(,\d{1,10}){0,3}", seq):
+            if valid_think_close_seq(seq):
                 keys += f" think_close_seq={seq}"
         seed = sampling.get("seed")
         if _number(seed) and seed == int(seed):

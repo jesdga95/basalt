@@ -16,6 +16,7 @@ from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vi
 from serve.util.config_json import load_config_json
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
+from serve.util.text import THINK_CLOSE_MAX, valid_think_close, valid_think_close_seq
 
 
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
@@ -532,10 +533,6 @@ def more_samplers_on(req: dict) -> list[str]:
     return on
 
 
-# 1 to 4 comma-separated non-negative token ids (the engine reads at most 4)
-THINK_CLOSE_SEQ_RE = re.compile(r"\d{1,10}(,\d{1,10}){0,3}")
-
-
 def checked_sampling(req: dict) -> None:
     """A request's sampling fields against SAMPLING_KEYS (the model file's rules): ValueError naming the first one out
     of range, so the request gets a 400 before streaming; a field left out or null takes the defaults.  A value is
@@ -545,11 +542,11 @@ def checked_sampling(req: dict) -> None:
         if value is not None and not ok(value):
             raise ValueError(f"{key}: expected {expected}, not {value!r}")
     tc = req.get("think_close")
-    if tc is not None and not (_whole(tc) and tc >= -1):
-        raise ValueError(f"think_close: expected an integer >= -1, not {tc!r}")
+    if tc is not None and not valid_think_close(tc):
+        raise ValueError(f"think_close: expected an integer -1..{THINK_CLOSE_MAX}, not {tc!r}")
     tcs = req.get("think_close_seq")
-    if tcs is not None and not (isinstance(tcs, str) and THINK_CLOSE_SEQ_RE.fullmatch(tcs)):
-        raise ValueError(f"think_close_seq: expected 1 to 4 comma-separated token ids, not {tcs!r}")
+    if tcs is not None and not valid_think_close_seq(tcs):
+        raise ValueError(f"think_close_seq: expected 1 to 4 comma-separated token ids 0..{THINK_CLOSE_MAX}, not {tcs!r}")
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")

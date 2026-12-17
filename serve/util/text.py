@@ -2,9 +2,23 @@
 from __future__ import annotations
 
 import codecs
+import re
 
 
 IM_END = "<|im_end|>"
+
+
+THINK_CLOSE_MAX = (1 << 31) - 1   # the engine stores the closing token IDs as int32_t
+
+
+def valid_think_close(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool) and
+            -1 <= value <= THINK_CLOSE_MAX and value == int(value))
+
+
+def valid_think_close_seq(value) -> bool:
+    return (isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}(,[0-9]{1,10}){0,3}", value) is not None and
+            all(int(token) <= THINK_CLOSE_MAX for token in value.split(",")))
 
 
 class ByteTokenizer:
