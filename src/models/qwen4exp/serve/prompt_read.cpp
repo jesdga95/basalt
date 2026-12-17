@@ -279,23 +279,24 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
 // What a read of `tokens` tokens on an idle card lacks for buffers of its own (lend's own-memory test, its chunk at the
 // full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
 uint64_t Engine::read_room_wanted(int64_t tokens) {
+    if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
+    // A part the verify windows read lays out no prompt buffers.
+    if (tokens <= o.short_read) return 0;
     // A parked conversation only releases room for the prompt above the held KV floor.
     if (!park_frees_vram(0)) return 0;
-    return own_read_shortfall(tokens).value_or(0);
+    const int64_t chunk = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;
+    return own_chunk_shortfall(chunk).value_or(0);
 }
 
-std::optional<uint64_t> Engine::own_read_shortfall(int64_t tokens) {
-    if (tokens <= 0 || pf_parts.empty()) return 0;
+std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk) {
+    if (pf_parts.empty()) return 0;
     if (pf_parts.size() != 1 || !stages.empty()) return std::nullopt;
     if (pf_parts[0].first < 0) return 0;
-    // a part the verify windows read (slot_read's short read) lays out no prompt buffers: no room is wanted for them
-    if (tokens <= o.short_read) return 0;
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     if (keep_loan) return std::nullopt;
     PfPart& p = pf_parts[0];
     const basalt::core::OnDevice on(p.dev);
-    const int64_t want = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;
-    const uint64_t need = want > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, want) : 0;
+    const uint64_t need = chunk > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk) : 0;
     if (need == 0) return std::nullopt;
     if (p.own_bytes >= need) return 0;
     size_t free_b = 0, total_b = 0;

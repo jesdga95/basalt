@@ -712,7 +712,7 @@ int Session::prefill_alone_rows() const {
     if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
     // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
     const int64_t chunk = e_.read_cap();
-    if (chunk <= 0 || e_.own_read_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
+    if (chunk <= 0 || e_.own_chunk_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
     return kAloneRows;
 }
 
