@@ -20,6 +20,10 @@
 
 #include "basalt/prefill/moe_mxfp8.hpp"
 
+namespace basalt::kernels {
+struct RouterArgs;
+}
+
 namespace basalt::models::mistral5 {
 
 class Session;
@@ -75,6 +79,11 @@ public:
     void mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    /// The router and the latent projection of the rows' normed inputs `x` [rows][n_embd]: x rounded to BF16 once for
+    /// both products (lat [rows][n_latent] = x . lat_down^T); the router's scores from x's BF16 split hi + lo (two
+    /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
+    void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
+               const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// A MoE layer's latent rows `lat` [rows][n_latent] rounded to its experts' MXFP8 input planes (lat_planes()).
     void latent(const float* lat, int rows, cudaStream_t st);
     const void* lat_planes() const { return xq_lat_; }
@@ -83,6 +92,8 @@ public:
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
+    void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
+                 cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);

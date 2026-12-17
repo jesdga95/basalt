@@ -8,6 +8,7 @@
 
 #include "basalt/kernels/doorbell.cuh"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -86,6 +87,13 @@ __global__ void add_kernel(const float* __restrict__ a, const float* __restrict_
     bk::pdl_wait();
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = a[i] + b[i];
+}
+
+__global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float hi = __uint_as_float((uint32_t) hl[i] << 16);
+        hl[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i] - hi));
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
@@ -421,6 +429,12 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     bk::launch_pdl(latent_combine_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
         eps, out);
     check("latent_combine");
+}
+
+void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_lo_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, hi_lo, n);
+    check("bf16_lo");
 }
 
 void add(const float* a, const float* b, float* y, int64_t n, void* stream) {

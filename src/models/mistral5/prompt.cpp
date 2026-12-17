@@ -7,6 +7,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
@@ -310,14 +311,32 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
                       cudaStream_t st) {
     if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
     bk::f32_to_bf16_bulk(x, xb_, (int64_t) rows * K, st);
+    gemm_xb(w, n_out, K, rows, y, ld_y, false, st);
+}
+
+// y [rows][ld_y] (+)= xb_ [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
+void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
+                         cudaStream_t st) {
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
-    const float one = 1.0f, zero = 0.0f;
+    const float one = 1.0f, beta = accumulate ? 1.0f : 0.0f;
     const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
-                                          xb_, CUDA_R_16BF, (int) K, &zero, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
+                                          xb_, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
                                           CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16: cuBLAS status " + std::to_string((int) e));
+}
+
+void PromptPath::route(const float* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,
+                       const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int64_t E = g.n_embd, n = (int64_t) rows * E;
+    bk::f32_to_bf16_bulk(x, xb_, n, st);
+    gemm_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false, st);
+    gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false, st);
+    bf16_lo(x, xb_, n, st);
+    gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, true, st);
+    bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
 uint64_t ExpertBufs::bytes(const Geometry& g, int64_t max_pairs) {
