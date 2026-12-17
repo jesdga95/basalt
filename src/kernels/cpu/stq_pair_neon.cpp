@@ -468,9 +468,4 @@ void stq_rows_neon(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, i
     else stq_rows_sh<1>(n, w, n_in, a, nt, out, r0, r1);
 }
 
-void exl3_prep_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) { prep_exl3_neon(x, suh_f16, n, a); }
-void exl3_rows_neon(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
-    rows_neon(k2, w, n_in, a, nt, out, r0, r1);
-}
-
 }  // namespace basalt::kernels::cpu::exl3_detail
