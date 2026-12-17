@@ -26,6 +26,13 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Mistral5Model>(); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "mistral5"}; }
+
+    // the routing of 28 held-out chat, code and prose prompts, 512 greedy tokens each (the 28 MoE layers and the MTP
+    // block's, 512 experts): the hottest experts copied to the card first, the next homed on a second card
+    std::vector<std::string> shipped_profiles(const std::string& key) const override {
+        if (key != "mistral5-72x512") return {};
+        return {key + ".prof"};
+    }
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS].
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
