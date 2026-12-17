@@ -83,8 +83,8 @@ void native_i8row_mmvq_tiles(const void* weights, const void* x_q8_1, float* y, 
 bool native_i8row_swiglu_down_supported(int n_in, int ncols, const void* weights);
 void native_i8row_swiglu_down(const float* gate, const float* up, const void* weights, float* y, int n_in, int n_out,
                               int ncols, void* stream);
-/// Up to 3 int8-row matrices of one input (each its own allocation, 16-byte aligned) in one launch where the columns are
-/// at most 3 and n_in a multiple of 512, else a native_i8row_mmvq each: the same bits as native_i8row_mmvq either way.
+/// Up to 3 int8-row matrices of one input (each its own allocation, 16-byte aligned) in one launch, except at 1 to 3
+/// columns with n_in not a multiple of 512 (a native_i8row_mmvq each): the same bits as native_i8row_mmvq either way.
 struct I8RowMat {
     const void* w;
     float* y;
