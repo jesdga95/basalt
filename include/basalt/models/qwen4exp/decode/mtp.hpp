@@ -486,7 +486,7 @@ private:
     /// st_'s table to store `id` in place, its working pages put back first
     bool enter_view(int id, std::string& err);
     /// the working K/V's written pages back to the sequence it holds
-    void spill();
+    bool spill();
     std::vector<KvArena*> store_arena_;
     /// the pages a store has backed now (a lazy store's range maps with its slot's cells); every page when all are
     int64_t store_mapped(int id) const;
@@ -504,7 +504,7 @@ private:
     static constexpr int64_t kStoreRollback = 16384;
     /// pages [a, b) of one sequence's K/V into another's; `*_work`: that side is the working state (all pages in place,
     /// or its ring)
-    void copy_pages(int to, bool to_work, int from, bool from_work, int64_t a, int64_t b, const KvArr* lay, int na);
+    bool copy_pages(int to, bool to_work, int from, bool from_work, int64_t a, int64_t b, const KvArr* lay, int na);
     /// KV streaming beside stores: the ring's pages of the sequence it holds, as far as its store keeps them, over the
     /// host copy (which every sequence appends to), so a conversation image read from that copy has the sequence's
     /// own window.  Waits for the drafter's stream; a no-op without a ring or stores.

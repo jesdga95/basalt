@@ -117,7 +117,7 @@ void MtpDrafter::restored_main(int64_t cells, int64_t held) {
     if (!store_lo_.empty()) store_lo_[(size_t) n_stores_] = restored_held_from(held, cells);
 }
 
-void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int64_t a, int64_t b, const KvArr* lay,
+bool MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int64_t a, int64_t b, const KvArr* lay,
                             int na) {
     // the working state holds every page in place, or its ring (`block % n_slots`), which reaches as
     // far back as any store (load)
@@ -136,22 +136,26 @@ void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int6
     for (int64_t p = a; p < b;) {
         const int64_t n = std::min({b - p, run(to, to_work, p), run(from, from_work, p)});
         for (int i = 0; i < na; ++i)
-            cudaMemcpy2DAsync(at(to, to_work, i, p), pitch(to, to_work, i), at(from, from_work, i, p), pitch(from, from_work, i),
-                              (size_t) lay[i].page_bytes, (size_t) n, cudaMemcpyDeviceToDevice, cs_);
+            if (cudaMemcpy2DAsync(at(to, to_work, i, p), pitch(to, to_work, i), at(from, from_work, i, p), pitch(from, from_work, i),
+                                  (size_t) lay[i].page_bytes, (size_t) n, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess)
+                return false;
         p += n;
     }
+    return true;
 }
 
-void MtpDrafter::spill() {
+bool MtpDrafter::spill() {
     if (!view_ && dirty_hi_ > dirty_lo_) {   // the written pages go back to the sequence that held them, as far as its ring reaches
         KvArr lay[4];
         const int na = kv_layout(lay);
         const int64_t ps = shapes_of(*g_).page_size;
         const size_t c = (size_t) cur_;
         const int64_t pg1 = std::min<int64_t>({store_pages_[c], (std::min(dirty_hi_, store_hi_[c]) + ps - 1) / ps, store_mapped(cur_) < store_ring_[c] ? store_mapped(cur_) : INT64_MAX});
-        copy_pages(cur_, false, cur_, true, std::max<int64_t>(dirty_lo_ / ps, pg1 - store_ring_[c]), pg1, lay, na);
+        if (!copy_pages(cur_, false, cur_, true, std::max<int64_t>(dirty_lo_ / ps, pg1 - store_ring_[c]), pg1, lay, na))
+            return false;
     }
     dirty_lo_ = dirty_hi_ = 0;
+    return true;
 }
 
 bool MtpDrafter::view_holds(int id, int64_t lo) const {
@@ -170,7 +174,7 @@ bool MtpDrafter::view_ok(int id, int64_t lo, int64_t hi) const {
 bool MtpDrafter::enter_view(int id, std::string& err) {
     if (view_ && id == cur_) return true;
     const OnDevice on_device(device_);
-    spill();
+    if (!spill()) { err = "mtp: spilling the working K/V failed"; return false; }
     if (cudaMemcpyAsync(st_.page_table, view_tabs_ + (size_t) (id + 1) * (size_t) st_.n_pages, (size_t) st_.n_pages * 4,
                         cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
         err = "mtp: pointing the draft K/V at a store failed";
@@ -197,10 +201,13 @@ bool MtpDrafter::use_store(int id, std::string& err) {
         view_ = false;
         dirty_lo_ = dirty_hi_ = 0;
     }
-    spill();
+    if (!spill()) { err = "mtp: spilling the working K/V failed"; return false; }
     // the new sequence's last pages: all its window reads
     const int64_t n1 = std::min<int64_t>({store_pages_[(size_t) id], (store_hi_[(size_t) id] + ps - 1) / ps, store_mapped(id) < store_ring_[(size_t) id] ? store_mapped(id) : INT64_MAX});
-    copy_pages(id, true, id, false, std::max<int64_t>(0, n1 - store_ring_[(size_t) id]), n1, lay, na);
+    if (!copy_pages(id, true, id, false, std::max<int64_t>(0, n1 - store_ring_[(size_t) id]), n1, lay, na)) {
+        err = "mtp: swapping the K/V failed";
+        return false;
+    }
     cur_ = id;
     dirty_lo_ = dirty_hi_ = 0;
     if (cudaGetLastError() != cudaSuccess) { err = "mtp: swapping the K/V failed"; return false; }
@@ -241,7 +248,10 @@ bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err, b
         if (!s.ok) { err = "mtp: the source sequence's draft window has left its store"; return false; }
         first = s.first;   // the pages below are never read: the window starts above them
     }
-    copy_pages(to, work_holds(to), from, work_holds(from), first, n1, lay, na);
+    if (!copy_pages(to, work_holds(to), from, work_holds(from), first, n1, lay, na)) {
+        err = "mtp: copying the K/V failed";
+        return false;
+    }
     if (work_holds(to)) note_cells(0, cells);
     store_hi_[(size_t) to] = std::min<int64_t>({cells, st_.max_cells, store_pages_[(size_t) to] * ps});
     store_lo_[(size_t) to] = std::max(first * ps, store_lo_[(size_t) from]);   // the pages copied, as the source held them
