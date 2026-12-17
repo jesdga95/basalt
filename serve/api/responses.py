@@ -11,6 +11,7 @@ typed SSE events.
   * Function, `namespace` and `custom` tools are supported; hosted tools are dropped except `tool_search`, which
     Codex serves itself (its calls leave as dedicated `tool_search_call` items); `additional_tools` items,
     the tool declarations Codex replays from a session's history, are skipped.
+  * Replayed agent messages retain explicit input text as assistant history. Encrypted parts are unavailable.
   * Foreign compaction items are skipped. Visible history before and after them is retained.
     If no readable conversation remains, the request is refused.
   * Thinking returns as `reasoning_text` and, unless the request sets `reasoning.summary` to `"none"`, also on the
@@ -113,6 +114,33 @@ def _content(content, param):
     return _parts_of(parts)
 
 
+def _agent_history(item, param) -> str:
+    """Keep explicit text in a replayed agent message without interpreting encrypted bytes."""
+    content = item.get("content")
+    if not isinstance(content, list):
+        raise ResponsesError("agent message content must be an array", param + ".content")
+    texts = []
+    readable = False
+    for j, part in enumerate(content):
+        path = f"{param}.content[{j}]"
+        if not isinstance(part, dict):
+            raise ResponsesError("expected a content part object", path)
+        kind = part.get("type")
+        if kind == "encrypted_content":
+            texts.append("[Encrypted part unavailable]")
+        elif kind == "input_text":
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise ResponsesError("text must be a string", path + ".text")
+            if text.strip():
+                readable = True
+                texts.append(text)
+        else:
+            raise ResponsesError(f"agent message content parts of type {kind!r} are not supported",
+                                 path + ".type", "unsupported_parameter")
+    return "[Inter-agent message]\n" + "\n".join(texts) if readable else ""
+
+
 def _reasoning_text(item, param) -> str:
     """The thinking of a reasoning item: reasoning_text content, else our own encrypted_content, else a summary part."""
     content = item.get("content")
@@ -201,6 +229,7 @@ def input_messages(req: dict) -> list[dict]:
     thinking = []                                    # reasoning waiting for the assistant turn it belongs to
     open_turn = None                                 # the assistant message the next function_call joins
     skipped_compaction = False
+    skipped_agent_history = False
 
     def turn(content=""):
         nonlocal open_turn
@@ -290,6 +319,14 @@ def input_messages(req: dict) -> list[dict]:
                                  "themselves", param, "unsupported_parameter")
         elif kind == "additional_tools":
             continue                                # replayed tool declarations; the request's tools are the live set
+        elif kind == "agent_message":
+            content = _agent_history(item, param)
+            open_turn = None
+            thinking.clear()
+            if content:
+                messages.append({"role": "assistant", "content": content})
+            else:
+                skipped_agent_history = True
         elif kind in COMPACTION_ITEMS:
             skipped_compaction = True
             open_turn = None
@@ -297,9 +334,10 @@ def input_messages(req: dict) -> list[dict]:
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
-    if skipped_compaction and not any(m["role"] != "system" and (m["content"] or m.get("tool_calls"))
+    if (skipped_compaction or skipped_agent_history) and not any(m["role"] != "system" and (m["content"] or m.get("tool_calls"))
                                       for m in messages):
-        raise ResponsesError("no conversation remains after skipping unreadable compaction history; "
+        omitted = "compaction history" if skipped_compaction else "inter-agent history"
+        raise ResponsesError(f"no conversation remains after skipping unreadable {omitted}; "
                              "resend readable history or send a new message", "input", "unsupported_parameter")
     _order_tool_results(messages)
     # leading system/developer messages merge into one system message; later ones become user messages

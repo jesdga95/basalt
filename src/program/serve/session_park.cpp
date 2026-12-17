@@ -121,11 +121,48 @@ bool SessionRuntime::park_idle_slot(int b) {
     const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20,
                                      disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
     const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
-    bool to_ram = keep && conversations->enabled() && capture_admit(
+    const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec;
+    bool to_ram = keep && conversations->enabled() && slot_park_fits(cell_est, cks, merge_solo, warm_credit) && capture_admit(
         cell_est - std::min(cell_est, warm_credit) + park_prefault_inflight_bytes(), floor);
     if (keep && conversations->enabled() && !to_ram) {
         shed_park_pool();
-        to_ram = capture_admit_shedding(cell_est + park_prefault_inflight_bytes(), floor);
+        to_ram = slot_park_fits(cell_est, cks, merge_solo) && capture_admit_shedding(cell_est + park_prefault_inflight_bytes(), floor);
+    }
+    size_t bytes = 0;
+    if (to_ram) {
+        try {
+            basalt::core::SavedConversation image;
+            const std::vector<ConvCheckpoint> none;
+            std::string se;
+            if (!capture(image, ids, imgs, none, cvec, se)) {
+                basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
+                return false;
+            }
+            if (!basalt::core::conversation_memory_admit(basalt::core::conversation_available_memory(), 0, floor)) {
+                basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: RAM below the %llu MiB floor "
+                                  "after its capture", who.c_str(), (unsigned long long) (floor >> 20));
+                return false;
+            }
+            to_ram = slot_park_fits(image.bytes(), cks, merge_solo);
+            if (to_ram) {
+                image.checkpoints = std::move(cks);
+                if (merge_solo) {
+                    merge_prefix_checkpoints(
+                        solo_checks(), image.checkpoints, ids, imgs,
+                        [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
+                        [](const int32_t* a, size_t n_ids, const int32_t* d) {
+                            return basalt::core::conversation_ids_equal(a, n_ids, d);
+                        });
+                }
+                bytes = image.bytes();
+                conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
+                for (auto& sc : conversations->take_spilled())
+                    if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
+            }
+        } catch (const std::bad_alloc&) {
+            basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM: allocation failed", who.c_str());
+            return false;
+        }
     }
     double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
     const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
@@ -163,40 +200,6 @@ bool SessionRuntime::park_idle_slot(int b) {
         }
         noted = since;
         return false;
-    }
-
-    size_t bytes = 0;
-    if (to_ram) {
-        try {
-            basalt::core::SavedConversation image;
-            const std::vector<ConvCheckpoint> none;
-            std::string se;
-            if (!capture(image, ids, imgs, none, cvec, se)) {
-                basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
-                return false;
-            }
-            if (!basalt::core::conversation_memory_admit(basalt::core::conversation_available_memory(), 0, floor)) {
-                basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: RAM below the %llu MiB floor "
-                                  "after its capture", who.c_str(), (unsigned long long) (floor >> 20));
-                return false;
-            }
-            image.checkpoints = std::move(cks);
-            if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
-                merge_prefix_checkpoints(
-                    solo_checks(), image.checkpoints, ids, imgs,
-                    [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
-                    [](const int32_t* a, size_t n_ids, const int32_t* d) {
-                        return basalt::core::conversation_ids_equal(a, n_ids, d);
-                    });
-            }
-            bytes = image.bytes();
-            conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
-            for (auto& sc : conversations->take_spilled())
-                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
-        } catch (const std::bad_alloc&) {
-            basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM: allocation failed", who.c_str());
-            return false;
-        }
     }
 
     if (b >= 0) bs[(size_t) b].cached = false;
