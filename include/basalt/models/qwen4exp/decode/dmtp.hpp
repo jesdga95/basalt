@@ -42,6 +42,10 @@ inline DmtpWeights dmtp_weights_of(const std::string& v) {
     return v == "nvfp4" ? DmtpWeights::Nvfp4 : DmtpWeights::Bf16;
 }
 
+/// The pack's model, read from the GGUF metadata's general.name (else the pack's own name); a trailing parenthesized
+/// part (the projector's tag) is not the model's name, and an unnamed pack reads as empty.
+std::string pack_model(const Json& meta);
+
 struct DmtpConfig {
     int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, rotary = 0, ff = 0, conv_group = 0;
     int rank = 0, top_k = 0, hc = 0, hc_lowrank = 0;

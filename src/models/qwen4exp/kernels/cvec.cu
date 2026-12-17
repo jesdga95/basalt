@@ -204,6 +204,17 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     g_cvec.n_embd = n_embd;
     g_cvec.hc = hc;
     g_cvec.joint = joint;
+    {   // FNV-1a over everything that decides the steered rows
+        uint64_t h = 1469598103934665603ull;
+        const auto mix = [&h](const void* p, size_t n) {
+            for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<const unsigned char*>(p)[i]) * 1099511628211ull;
+        };
+        const int64_t head[6] = {mode, first, last, n_embd, hc, joint ? 1 : 0};
+        mix(head, sizeof head);
+        mix(dir.data(), dir.size() * sizeof(float));
+        mix(s.data(), s.size() * sizeof(float));
+        g_cvec.identity = h;
+    }
     g_cvec.steered.assign(s.size(), false);
     for (size_t l = 0; l < s.size(); ++l) g_cvec.steered[l] = s[l] != 0.0f;
     return true;

@@ -1,20 +1,22 @@
 // tests/artifact/glp_test.cpp - the GLP reader (basalt/artifact/glp.hpp) on synthetic files (no model, no GPU): a file
-// as the spec writes it is taken with its alpha, a plain control vector passes untouched, and every rule a reader
-// must hold refuses the file: version, mode (and absent mode = add), hook point, rank, layer 0, names, widths, unit
-// length, layer ids and the content hash.
+// as the spec writes it is taken with its alpha (0 and negative too), a plain control vector passes untouched, and
+// every rule a reader must hold refuses the file: version (and glp keys without one, and keys of a later version),
+// mode (and absent mode = add), hook point, rank, alpha, layer 0, names (and their aliases), widths, unit length,
+// layer ids and the content hash.  Real GLP files given on the command line (`glp_test FILE.gguf...`; cmake
+// -DBASALT_GLP_FILES="a.gguf;b.gguf") must be taken in project mode with their content hash present and verified.
 #include "basalt/artifact/glp.hpp"
-#include "basalt/artifact/sha256.hpp"
+#include "cvec_files.hpp"
 
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
-#include <cstring>
+#include <exception>
 #include <filesystem>
-#include <fstream>
 #include <functional>
-#include <map>
+#include <limits>
 #include <string>
 #include <vector>
+
+using namespace cvec_files;
 
 namespace {
 int g_fail = 0;
@@ -23,90 +25,10 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 
-template <class T> void put(std::vector<uint8_t>& b, T v) {
-    const auto n = b.size();
-    b.resize(n + sizeof(T));
-    std::memcpy(b.data() + n, &v, sizeof(T));
-}
-void put_str(std::vector<uint8_t>& b, const std::string& s) {
-    put<uint64_t>(b, s.size());
-    b.insert(b.end(), s.begin(), s.end());
-}
-
-struct Kv {
-    std::string key;
-    int type;          // 4 = u32, 6 = f32, 8 = string
-    uint32_t u = 0;
-    float f = 0;
-    std::string s;
-};
-Kv kv_u(const std::string& key, uint32_t u) { Kv k{key, 4, u, 0.0f, std::string()}; return k; }
-Kv kv_f(const std::string& key, float f) { Kv k{key, 6, 0, f, std::string()}; return k; }
-Kv kv_s(const std::string& key, const std::string& v) { Kv k{key, 8, 0, 0.0f, v}; return k; }
-struct Dir {
-    std::string name;
-    std::vector<float> v;
-};
-
-std::vector<float> unit(int n, int seed) {
-    std::vector<float> v((size_t) n);
-    double s = 0;
-    for (int i = 0; i < n; ++i) { v[(size_t) i] = (float) std::sin(1.0 + seed * 7.0 + i * 0.37); s += (double) v[(size_t) i] * v[(size_t) i]; }
-    for (auto& x : v) x = (float) (x / std::sqrt(s));
-    return v;
-}
-
-std::string content_hash(const std::vector<Dir>& dirs) {
-    std::map<long, const Dir*> by;
-    for (const Dir& d : dirs) by[std::strtol(d.name.c_str() + 10, nullptr, 10)] = &d;
-    std::string bytes;
-    for (const auto& [l, d] : by) bytes.append(reinterpret_cast<const char*>(d->v.data()), d->v.size() * 4);
-    return basalt::sha256_hex(bytes);
-}
-
-std::filesystem::path write_gguf(const std::vector<Kv>& kvs, const std::vector<Dir>& dirs) {
-    static int n = 0;
-    std::vector<uint8_t> b;
-    put<uint32_t>(b, 0x46554747u);   // "GGUF"
-    put<uint32_t>(b, 3);
-    put<uint64_t>(b, dirs.size());
-    put<uint64_t>(b, kvs.size() + 1);
-    put_str(b, "general.architecture"); put<uint32_t>(b, 8); put_str(b, "controlvector");
-    for (const Kv& k : kvs) {
-        put_str(b, k.key);
-        put<uint32_t>(b, (uint32_t) k.type);
-        if (k.type == 4) put<uint32_t>(b, k.u);
-        else if (k.type == 6) put<float>(b, k.f);
-        else put_str(b, k.s);
-    }
-    uint64_t off = 0;
-    for (const Dir& d : dirs) {
-        put_str(b, d.name);
-        put<uint32_t>(b, 1);
-        put<uint64_t>(b, d.v.size());
-        put<uint32_t>(b, 0);
-        put<uint64_t>(b, off);
-        off += (d.v.size() * 4 + 31) / 32 * 32;
-    }
-    b.resize((b.size() + 31) / 32 * 32, 0);
-    for (const Dir& d : dirs) {
-        const size_t at = b.size();
-        b.resize(at + (d.v.size() * 4 + 31) / 32 * 32, 0);
-        std::memcpy(b.data() + at, d.v.data(), d.v.size() * 4);
-    }
-    const auto p = std::filesystem::temp_directory_path() / ("basalt_glp_test_" + std::to_string(n++) + ".gguf");
-    std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
-    return p;
-}
-
-// a file as the spec writes it: three layers, width 16
+// a file as the spec writes it: three layers, width 16, alpha 0.5
 struct Spec {
     std::vector<Dir> dirs{{"direction.1", unit(16, 1)}, {"direction.2", unit(16, 2)}, {"direction.3", unit(16, 3)}};
-    std::vector<Kv> kvs() const {
-        return {kv_u("glp.spec_version", 1), kv_s("glp.mode", "project"), kv_s("glp.hook_point", "residual_stream_post_layer"),
-                kv_u("glp.rank", 1), kv_f("glp.alpha_default", 0.5f), kv_s("glp.layer_ids_zero_based", "1,2,3"),
-                kv_s("glp.content_sha256", content_hash(dirs))};
-    }
+    std::vector<Kv> kvs() const { return glp_keys(dirs, 0.5f); }
 };
 
 bool read(const std::vector<Kv>& kvs, const std::vector<Dir>& dirs, const std::string& mode, basalt::GlpInfo& info, std::string& err) {
@@ -118,6 +40,16 @@ bool read(const std::vector<Kv>& kvs, const std::vector<Dir>& dirs, const std::s
     }
     std::filesystem::remove(p);
     return ok;
+}
+
+void set(std::vector<Kv>& kvs, const std::string& key, const Kv& v) {
+    for (Kv& k : kvs) if (k.key == key) { k = v; k.key = key; return; }
+    Kv k = v;
+    k.key = key;
+    kvs.push_back(k);
+}
+void drop(std::vector<Kv>& kvs, const std::string& key) {
+    for (size_t i = 0; i < kvs.size(); ++i) if (kvs[i].key == key) { kvs.erase(kvs.begin() + (long) i); return; }
 }
 
 // the spec's file with `edit` applied to its keys and tensors: refused, and the error says so
@@ -133,16 +65,21 @@ void refused(const char* what, const std::function<void(std::vector<Kv>&, std::v
     check(!ok && err.find(says) != std::string::npos, what);
     if (ok || err.find(says) == std::string::npos) std::printf("    error was: %s\n", err.c_str());
 }
-void set(std::vector<Kv>& kvs, const std::string& key, const Kv& v) {
-    for (Kv& k : kvs) if (k.key == key) { k = v; k.key = key; return; }
-    kvs.push_back(v);
-}
-void drop(std::vector<Kv>& kvs, const std::string& key) {
-    for (size_t i = 0; i < kvs.size(); ++i) if (kvs[i].key == key) { kvs.erase(kvs.begin() + (long) i); return; }
+// the spec's file with `edit` applied: taken, with `alpha`
+void taken(const char* what, const std::function<void(std::vector<Kv>&, std::vector<Dir>&)>& edit, double alpha) {
+    Spec s;
+    auto kvs = s.kvs();
+    auto dirs = s.dirs;
+    edit(kvs, dirs);
+    basalt::GlpInfo info;
+    std::string err;
+    const bool ok = read(kvs, dirs, "project", info, err);
+    check(ok && info.glp && info.has_alpha && info.alpha == alpha, what);
+    if (!ok) std::printf("    error was: %s\n", err.c_str());
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::printf("taken\n");
     {
         Spec s;
@@ -151,18 +88,58 @@ int main() {
         check(read(s.kvs(), s.dirs, "project", info, err) && info.glp && info.mode == "project", "the spec's file is taken");
         check(info.has_alpha && info.alpha == 0.5, "its glp.alpha_default is read");
         check(read({}, s.dirs, "add", info, err) && !info.glp, "a plain control vector (no glp keys) passes as before");
+        auto kvs = s.kvs();
+        drop(kvs, "glp.content_sha256");
+        check(read(kvs, s.dirs, "project", info, err) && info.width == 16, "no content hash: taken (verifying it is optional)");
+        kvs = s.kvs();
+        kvs.push_back(kv_s("glp.generator", "captain-vector 0.8.0"));
+        kvs.push_back(kv_s("glp.dose_cos", "1:0.1,2:0.1,3:0.1"));
+        kvs.push_back(kv_b("glp.orthonormal", true));
+        check(read(kvs, s.dirs, "project", info, err), "provenance and informational keys are taken (never gated)");
     }
+    taken("alpha_default 0 is taken (the reader applies it as no edit)", [](auto& k, auto&) { set(k, "glp.alpha_default", kv_f("", 0.0f)); }, 0.0);
+    taken("a negative alpha_default keeps its sign", [](auto& k, auto&) { set(k, "glp.alpha_default", kv_f("", -0.75f)); }, -0.75);
+
     std::printf("refused\n");
     refused("spec_version 2", [](auto& k, auto&) { set(k, "glp.spec_version", kv_u("", 2)); }, "spec_version");
-    refused("a spec_version 2 key", [](auto& k, auto&) { k.push_back(kv_s("glp.layer_scales", "1")); }, "spec_version 2 key");
+    refused("spec_version that is not an integer", [](auto& k, auto&) { set(k, "glp.spec_version", kv_b("", true)); }, "spec_version");
+    refused("a spec_version 2 key", [](auto& k, auto&) { k.push_back(kv_s("glp.layer_scales", "1:1")); }, "spec_version 2 key");
+    refused("a v1 file with glp.clamp", [](auto& k, auto&) { k.push_back(kv_s("glp.clamp", "relu")); }, "glp.clamp is a spec_version 4 key");
+    refused("a v1 file with glp.clamp none", [](auto& k, auto&) { k.push_back(kv_s("glp.clamp", "none")); }, "spec_version 4 key");
+    refused("a v1 file with glp.stream_convention", [](auto& k, auto&) { k.push_back(kv_s("glp.stream_convention", "concat")); },
+            "glp.stream_convention is a spec_version 4 key");
+    refused("a v1 file with glp.layer_biases", [](auto& k, auto&) { k.push_back(kv_s("glp.layer_biases", "1:0.5")); }, "spec_version 4 key");
+    refused("a v1 file with a probe tensor", [](auto&, auto& d) { d.push_back({"probe.1", unit(16, 1)}); }, "spec_version 4 tensor");
     refused("glp keys without spec_version", [](auto& k, auto&) { drop(k, "glp.spec_version"); }, "without glp.spec_version");
+    refused("only glp.alpha_default, no spec_version", [](auto& k, auto&) { k = {kv_f("glp.alpha_default", 2.0f)}; },
+            "glp.alpha_default without glp.spec_version");
     refused("the engine's mode is not the file's", [](auto&, auto&) {}, "needs --cvec-mode project", "add");
     refused("an absent mode means add", [](auto& k, auto&) { drop(k, "glp.mode"); }, "needs --cvec-mode add");
+    refused("a mode this reader does not know", [](auto& k, auto&) { set(k, "glp.mode", kv_s("", "ablate")); }, "unknown mode 'ablate'");
+    refused("a mode that is not a string", [](auto& k, auto&) { set(k, "glp.mode", kv_u("", 0)); }, "glp.mode is not a string");
     refused("another hook point", [](auto& k, auto&) { set(k, "glp.hook_point", kv_s("", "attn_out")); }, "hook point");
+    refused("no hook point", [](auto& k, auto&) { drop(k, "glp.hook_point"); }, "is not residual_stream_post_layer");
     refused("rank 2", [](auto& k, auto&) { set(k, "glp.rank", kv_u("", 2)); }, "rank");
-    refused("a rank-2 tensor name", [](auto&, auto& d) { d[0].name = "direction.1.0"; }, "rank-1 files only");
+    refused("alpha_default as a string", [](auto& k, auto&) { set(k, "glp.alpha_default", kv_s("", "4.0")); }, "alpha_default");
+    refused("alpha_default as a bool", [](auto& k, auto&) { set(k, "glp.alpha_default", kv_b("", true)); }, "alpha_default");
+    refused("alpha_default NaN", [](auto& k, auto&) { set(k, "glp.alpha_default", kv_f("", std::nanf(""))); }, "alpha_default");
+    refused("alpha_default infinite", [](auto& k, auto&) {
+        set(k, "glp.alpha_default", kv_f("", std::numeric_limits<float>::infinity()));
+    }, "alpha_default");
+    refused("a rank-2 tensor name", [](auto&, auto& d) { d[0].name = "direction.1.1"; }, "plain decimal");
     refused("direction.0", [](auto&, auto& d) { d[0].name = "direction.0"; }, "layer 0");
     refused("a tensor that is no direction", [](auto&, auto& d) { d[0].name = "bias.1"; }, "not a direction.N");
+    refused("direction.01 (an alias of direction.1)", [](auto& k, auto& d) {
+        d[0].name = "direction.01";
+        set(k, "glp.content_sha256", kv_s("", content_hash(d)));
+    }, "plain decimal");
+    refused("direction.01 next to direction.1", [](auto& k, auto& d) {
+        d[1].name = "direction.01";
+        set(k, "glp.content_sha256", kv_s("", content_hash(d)));
+        set(k, "glp.layer_ids_zero_based", kv_s("", "1,3"));
+    }, "plain decimal");
+    refused("direction.+1", [](auto&, auto& d) { d[0].name = "direction.+1"; }, "plain decimal");
+    refused("direction.1 with a trailing space", [](auto&, auto& d) { d[0].name = "direction.1 "; }, "plain decimal");
     refused("directions of two widths", [](auto&, auto& d) { d[2].v = unit(8, 3); }, "not as wide");
     refused("a direction not of unit length", [](auto& k, auto& d) {
         for (auto& x : d[1].v) x *= 2.0f;
@@ -170,13 +147,29 @@ int main() {
     }, "not 1");
     refused("layer ids that do not match the tensors", [](auto& k, auto&) { set(k, "glp.layer_ids_zero_based", kv_s("", "1,2,4")); }, "layer_ids_zero_based");
     refused("a content hash that does not match", [](auto&, auto& d) { d[1].v[3] = -d[1].v[3]; }, "content_sha256");
-    {
-        Spec s;
-        auto kvs = s.kvs();
-        drop(kvs, "glp.content_sha256");
+
+    std::printf("names\n");
+    check(basalt::glp_direction_layer("direction.1") == 1 && basalt::glp_direction_layer("direction.39") == 39 &&
+              basalt::glp_direction_layer("direction.0") == 0, "canonical names give their layer");
+    check(basalt::glp_direction_layer("direction.01") < 0 && basalt::glp_direction_layer("direction.") < 0 &&
+              basalt::glp_direction_layer("direction.-1") < 0 && basalt::glp_direction_layer("direction.1x") < 0 &&
+              basalt::glp_direction_layer("direction.00") < 0, "aliases and malformed names give none");
+
+    if (argc > 1) std::printf("real files\n");
+    for (int i = 1; i < argc; ++i) {
         basalt::GlpInfo info;
         std::string err;
-        check(read(kvs, s.dirs, "project", info, err) && info.width == 16, "no content hash: taken (verifying it is optional)");
+        bool ok = false, hashed = false;
+        try {
+            basalt::GgufFile f(argv[i]);
+            hashed = f.get("glp.content_sha256") != nullptr;
+            ok = basalt::glp_check(f, "project", info, err);
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        const std::string what = std::filesystem::path(argv[i]).filename().string() + ": taken, content_sha256 verified";
+        check(ok && info.glp && hashed, what.c_str());
+        if (!ok) std::printf("    error was: %s\n", err.c_str());
     }
 
     std::printf(g_fail ? "glp_test: %d FAILED\n" : "glp_test: all passed\n", g_fail);

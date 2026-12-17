@@ -3,18 +3,21 @@
 // package (its `02-cvec-projection-mode.patch`, and `01-qwen4exp-cvec-hooks.patch` for WHERE it applies).
 //
 // After layer l's FFN write - llama.cpp's `build_cvec(res_hc, il)` right after the layer's second
-// `build_hc_combine` - every one of the hc residual streams h of every token becomes
+// `build_hc_combine` - for l in [first, last], every one of the hc residual streams h of every token becomes
 //
-//   project:  h <- h - s_l (h . v_l) v_l        v_l = d / |d|, s_l = |d|, d = the scaled direction
+//   project:  h <- h - s_l (h . v_l) v_l        v_l = d / |d|, s_l = |d|
 //   add:      h <- h + d                        llama.cpp's stock additive control vector
 //
-// for l in [first, last].  A joint vector (n_embd * hc wide) takes h as a token's hc streams together, stream-major
-// (a GLP file's residual_stream_post_layer direction): one dot product over all of them, then the same update.  `d` is the GGUF's `direction.<src>` times the file's scale (summed over files), with
-// src = l (per-layer) or one fixed layer (single:L, project mode only), exactly as llama.cpp's loader places it;
-// layer 0 has no direction.  Off unless a vector is loaded (--control-vector-scaled); a loaded one is switched
-// per request through a device flag, so the captured graphs are the same either way.  With the flag off the
-// result is bit-identical to the engine without a vector: the kernel then only applies the pending residual
-// write, with the fused read's own arithmetic.
+// `d` is the GGUF's `direction.<src>` times the file's scale (summed over files), with src = l (per-layer) or one
+// fixed layer (single:L, project mode only), as llama.cpp's loader places it; layer 0 has no direction.  A GLP
+// project file never folds its alpha into the direction: v_l is its stored unit direction and s_l its alpha, sign
+// included.  A joint vector (n_embd * hc wide) takes h as a token's hc streams together, stream-major (a GLP file's
+// residual_stream_post_layer direction): one dot product over all of them, then the same update.
+//
+// A layer of zero strength has s_l = 0 and is not steered (`covers` is false, so no kernel runs there); when no layer
+// is, no vector is loaded.  A loaded vector is switched per request through a device flag, so the captured graphs are
+// the same either way.  With the flag off the result is bit-identical to the engine without a vector: the kernel then
+// only applies the pending residual write, with the fused read's own arithmetic.
 #pragma once
 
 #include <cstdint>
@@ -31,6 +34,7 @@ struct Cvec {
     int first = 0, last = -1;     ///< the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
     bool joint = false;           ///< width n_embd * hc (all streams as one vector), else n_embd (each stream)
+    uint64_t identity = 0;        ///< a hash of the tables, the mode, the layers and the width: what the vector computes
     bool loaded() const { return dir != nullptr; }
     /// Layer l's FFN write is followed by the vector (with a real direction there).  Decided at load time, never
     /// per request: it changes where the residual write happens, so the graphs depend on it.

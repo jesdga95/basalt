@@ -76,6 +76,19 @@ int main() {
     std::string err;
     if (!k::cvec_upload(dir, s, /*project*/ 0, 4, 44, N, HC, /*joint*/ false, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
     check(k::cvec().covers(kLayer) && !k::cvec().covers(kOff) && !k::cvec().covers(45), "covers(): steered layers only");
+    {   // the identity the conversation disk store takes: the same tables give the same, another scale or range another
+        const uint64_t id0 = k::cvec().identity;
+        if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, /*joint*/ false, err)) return 2;
+        const bool same = k::cvec().identity == id0;
+        std::vector<float> s2 = s;
+        s2[(size_t) kLayer] = 1.0f;
+        if (!k::cvec_upload(dir, s2, 0, 4, 44, N, HC, /*joint*/ false, err)) return 2;
+        const bool scale = k::cvec().identity != id0;
+        if (!k::cvec_upload(dir, s, 0, 4, 43, N, HC, /*joint*/ false, err)) return 2;
+        const bool range = k::cvec().identity != id0;
+        if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, /*joint*/ false, err)) return 2;
+        check(id0 != 0 && same && scale && range, "identity: the same tables the same, another scale or layer range another");
+    }
 
     std::vector<float> R((size_t) (T * D)), bo((size_t) (T * N)), inj((size_t) (T * HC));
     for (auto& x : R) x = nd(rng) * 3.0f;
@@ -133,6 +146,38 @@ int main() {
         std::printf("    max |h'.v| %.3g\n", worst);
         check(worst < 1e-3, "s = 1 projects the direction out");
     }
+    // a negative s (a GLP file's negative alpha) keeps its sign: h - (-0.5)(h.v) v grows the component to 1.5 (h.v)
+    s[(size_t) kLayer] = -0.5f;
+    if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, /*joint*/ false, err)) return 2;
+    check(k::cvec().covers(kLayer), "a negative s steers its layer");
+    up(dR, R);
+    k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+    ck(cudaDeviceSynchronize(), "project s=-0.5");
+    {
+        const auto got = down(dR, R.size());
+        double worst = 0.0;
+        for (int64_t t = 0; t < T; ++t)
+            for (int64_t c = 0; c < HC; ++c) {
+                double before = 0.0, after = 0.0;
+                for (int64_t j = 0; j < N; ++j) {
+                    before += (double) R[(size_t) (t * D + c * N + j)] * dir[(size_t) (kLayer * N + j)];
+                    after += (double) got[(size_t) (t * D + c * N + j)] * dir[(size_t) (kLayer * N + j)];
+                }
+                worst = std::fmax(worst, std::fabs(after - 1.5 * before));
+            }
+        std::printf("    max |h'.v - 1.5 h.v| %.3g\n", worst);
+        check(worst < 1e-3, "s = -0.5 grows the component along v by half (the sign is kept)");
+    }
+    // s = 0 is no layer: not covered, so no kernel runs there
+    s[(size_t) kLayer] = 0.0f;
+    s[(size_t) kLayer + 1] = 1.0f;
+    for (int64_t j = 0; j < N; ++j) dir[(size_t) ((kLayer + 1) * N + j)] = dir[(size_t) (kLayer * N + j)];
+    if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, /*joint*/ false, err)) return 2;
+    check(!k::cvec().covers(kLayer) && k::cvec().covers(kLayer + 1), "s = 0 leaves its layer unsteered (covers() is false)");
+    s[(size_t) kLayer + 1] = 0.0f;
+    for (int64_t j = 0; j < N; ++j) dir[(size_t) ((kLayer + 1) * N + j)] = 0.0f;
+    s[(size_t) kLayer] = 1.0f;
+    if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, /*joint*/ false, err)) return 2;
 
     // ---- 4. a layer without a direction
     up(dR, R);

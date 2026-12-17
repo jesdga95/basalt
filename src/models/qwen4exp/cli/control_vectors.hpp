@@ -14,7 +14,7 @@ struct Options;
 
 namespace basalt::models::qwen4exp::cli {
 
-bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g, std::string& summary,
-                          std::string& error);
+bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g, const std::string& model,
+                          std::string& summary, std::string& error);
 
 }  // namespace basalt::models::qwen4exp::cli
