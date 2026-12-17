@@ -107,6 +107,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch in ("hy4flash", "hy_v4_flash"):
         from serve.models.hy4flash import Hy4Flash
         return Hy4Flash()
+    if arch == "mistral5":
+        from serve.models.mistral5 import Mistral5
+        return Mistral5()
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
