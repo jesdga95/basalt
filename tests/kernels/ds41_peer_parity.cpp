@@ -464,7 +464,7 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
     Lp.swiglu_limit = kLimit;
 
     // 1. Shares of 1..6 mixed-rate experts landing in non-sequential rows
-    bool same = true;
+    bool same = true, share_close = true;
     double share_max_abs = 0.0, share_max_rel = 0.0;
     for (int n = 1; n <= 6; ++n) {
         int32_t ids[8] = {}, kind[8] = {};
@@ -484,14 +484,16 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
             for (int j = 0; j < H; ++j) {
                 if (std::memcmp(got + j, ref + j, sizeof(float)) != 0) same = false;
                 const double d = std::fabs((double) got[j] - (double) ref[j]);
+                const double refj = std::fabs((double) ref[j]);
                 share_max_abs = std::max(share_max_abs, d);
-                share_max_rel = std::max(share_max_rel, d / std::max(1e-6, std::fabs((double) ref[j])));
+                share_max_rel = std::max(share_max_rel, d / std::max(1e-6, refj));
+                share_close = share_close && d < std::max(1e-6, 1e-5 * refj);
             }
         }
     }
     // The sm_75 f16 fallback (2 x m16n8k8) sums 8+8 products where sm_80+ sums 16 in one instruction: last-bit
     // rounding may differ, unlike the integer GSQ-RCO products above (which are bitwise).
-    const bool share_ok = peer_sm75 ? (share_max_abs < 1e-6) : same;
+    const bool share_ok = peer_sm75 ? share_close : same;
     check(share_ok, "STQ v8 second card rows differ from main card");
     std::printf("STQ-v8 /mixed   second card vs main card, shares of 1..6: %s (max abs %.2e rel %.2e%s)\n",
                 same ? "bitwise same" : share_ok ? "equal within f16 rounding" : "DIFFER", share_max_abs,

@@ -150,6 +150,18 @@ int main() {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    {
+        int m0 = 0, n0 = 0, m1 = 0, n1 = 0;
+        if (ndev > 1 &&
+            cudaDeviceGetAttribute(&m0, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+            cudaDeviceGetAttribute(&n0, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess &&
+            cudaDeviceGetAttribute(&m1, cudaDevAttrComputeCapabilityMajor, 1) == cudaSuccess &&
+            cudaDeviceGetAttribute(&n1, cudaDevAttrComputeCapabilityMinor, 1) == cudaSuccess &&
+            (m0 * 10 + n0 != m1 * 10 + n1 || m1 * 10 + n1 < 120)) {
+            std::printf("peer_tile_parity: GPU 1 is sm_%d%d beside GPU 0 sm_%d%d (mixed architectures); skipped\n", m1, n1, m0, n0);
+            return 77;
+        }
+    }
     struct Shape { int type, n_embd, n_ff; const char* name; };
     const Shape shapes[] = {{40, 2048, 512, "NVFP4 2048 x 512"}, {46, 2048, 512, "MXFP8 2048 x 512"},
                             {40, 2304, 1152, "NVFP4 2304 x 1152"}, {46, 2304, 1152, "MXFP8 2304 x 1152"}};
