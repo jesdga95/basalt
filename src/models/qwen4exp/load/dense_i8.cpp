@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -137,7 +138,7 @@ bool DenseI8::place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::We
         return false;
     }
     const int file = reads.file(r.path);
-    FILE* fp = std::fopen(r.path.c_str(), "rb");
+    FILE* fp = basalt::platform::open_file_utf8(r.path, "rb");
     if (fp == nullptr) {
         err = "dense_i8 (tp2): cannot open " + r.path;
         return false;
@@ -192,7 +193,7 @@ bool DenseI8::place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::We
             raw.resize(full_bytes);
             col0.resize(sub_bytes);
             col1.resize(sub_bytes);
-            if (fseeko(fp, (off_t) (r.offset + t.offset), SEEK_SET) != 0 ||
+            if (basalt::platform::fseek64(fp, (int64_t) (r.offset + t.offset), SEEK_SET) != 0 ||
                 std::fread(raw.data(), 1, full_bytes, fp) != full_bytes) {
                 std::fclose(fp);
                 err = "dense_i8 (tp2): failed reading column-sliced tensor " + t.name;
