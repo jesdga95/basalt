@@ -96,11 +96,16 @@ avoids the fused-MoE JIT (it can start many compiler processes and fill RAM): `-
 Generation is limited by the KV cache and, with offload, by PCIe; extraction is prefill only and runs faster per token.
 `extract.py --model-name` and `--model-sha` set the name and checkpoint hash recorded in the metadata.
 
-The corpus builder and the role masks read the chat markup of the checkpoint's family, picked from its `config.json` `model_type`:
-Gemma 4 (turn, thought-channel and tool-response tokens, and its tool-call format, from the chat template) and Qwen4 (the
-checkpoint's own encoder, `encoding_qwen4.py`, with reasoning effort off: the empty `<think></think>` is part of the prompt, a tool
-call ends its turn with `<|im_end|>` and the canned response is a `tool` turn). Another model family needs its own markup in
-`common.py` and `gen.py` before it can have a reference. A Qwen4 checkpoint needs a vLLM with Qwen4 support (vLLM PR #71659 or later),
+The corpus builder and role masks use the checkpoint's `model_type` from `config.json`.
+
+- Gemma 4 uses the template's turn, thought-channel and tool-response tokens.
+- Qwen4 uses the checkpoint's `encoding_qwen4.py` with reasoning effort off. The empty think block belongs to the prompt.
+  A tool call ends with `<|im_end|>` and the canned response forms a tool turn.
+- MiniCPM5 uses the checkpoint template with thinking disabled and one BOS. Scoring includes generated function calls
+  and the assistant's stop token (`<|im_end|>` or `</s>`). The empty think block and tool results belong to the prompt.
+  Verify vLLM support for the checkpoint revision and router before generating a BF16 reference.
+
+A Qwen4 checkpoint needs a vLLM with Qwen4 support (vLLM PR #71659 or later),
 run with `VLLM_ENABLE_V1_MULTIPROCESSING=0` (CUDA is already initialized when its engine process would be forked).
 
 ## Score a Basalt pack

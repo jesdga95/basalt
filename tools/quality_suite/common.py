@@ -1,4 +1,4 @@
-"""Shared helpers for quality suite v2: the chat family of a checkpoint, token roles from its chat markup (Gemma 4, Qwen4),
+"""Shared helpers for quality suite v2: the chat family of a checkpoint, token roles from its chat markup (Gemma 4, Qwen4, MiniCPM5),
 reference-file IO."""
 import json, os
 import numpy as np
@@ -58,11 +58,12 @@ def token_roles(ids, S, model_id):
 
 
 def chat_family(model_dir):
-    """The chat markup a checkpoint uses, from its config.json model_type: "gemma4" or "qwen4"."""
-    mt = json.load(open(os.path.join(model_dir, "config.json"))).get("model_type", "")
-    for fam in ("gemma4", "qwen4"):
+    """The chat markup a checkpoint uses, from its config.json model_type."""
+    with open(os.path.join(model_dir, "config.json")) as f:
+        mt = json.load(f).get("model_type", "")
+    for fam in ("gemma4", "qwen4", "minicpm5"):
         if mt.startswith(fam): return fam
-    raise SystemExit(f"{model_dir}: model_type {mt!r} has no chat markup in tools/quality_suite (Gemma 4 and Qwen4 do)")
+    raise SystemExit(f"{model_dir}: model_type {mt!r} has no chat markup in tools/quality_suite")
 
 
 def qwen4_special_ids(tok):
@@ -95,8 +96,50 @@ def qwen4_roles(ids, S, assistant_id):
     return roles
 
 
+class MiniCPM5Chat:
+    """Thinking off. Keep the template's single BOS and append subsequent turns after the generated stop."""
+
+    def __init__(self, tok):
+        self.tok = tok
+        self.end = tok.convert_tokens_to_ids("<|im_end|>")
+        self.stops = [self.end, tok.eos_token_id]
+        self.call = tok.convert_tokens_to_ids("<function")
+        self.header = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n", add_special_tokens=False)
+
+    def prompt_ids(self, messages, tools=None):
+        text = self.tok.apply_chat_template(messages, tools=tools, tokenize=False,
+                                            add_generation_prompt=True, enable_thinking=False)
+        ids = self.tok.encode(text, add_special_tokens=False)
+        if ids[:1] != [self.tok.bos_token_id] or ids[-len(self.header):] != self.header:
+            raise ValueError("unexpected MiniCPM5 chat template or thinking header")
+        return ids
+
+    def next_turn(self, role, content):
+        turn = self.prompt_ids([{"role": role, "content": content}])
+        return self.tok.encode("\n", add_special_tokens=False) + turn[1:]
+
+    def roles(self, ids):
+        roles = np.full(len(ids), ROLE_OTHER, dtype=np.uint8)
+        if ids and ids[0] == self.tok.bos_token_id:
+            roles[0] = 0
+        i = 0
+        while i < len(ids):
+            if ids[i] == self.header[0] and ids[i:i + len(self.header)] == self.header:
+                i += len(self.header)
+                while i < len(ids):
+                    roles[i] = ROLE_ASSISTANT
+                    i += 1
+                    if ids[i - 1] in self.stops:
+                        break
+            else:
+                i += 1
+        return roles
+
+
 def chat_roles(family, tok):
-    """roles(ids) for a checkpoint's chat family (token_roles for Gemma 4, qwen4_roles for Qwen4)."""
+    """roles(ids) for a checkpoint's chat family."""
+    if family == "minicpm5":
+        return MiniCPM5Chat(tok).roles
     if family == "qwen4":
         S, aid = qwen4_special_ids(tok), tok.tokenize_segment("assistant")[0]
         return lambda ids: qwen4_roles(ids, S, aid)
