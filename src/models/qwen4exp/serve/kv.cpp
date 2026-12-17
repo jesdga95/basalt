@@ -389,11 +389,8 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
             return host_res[(size_t) j] < 0 && !queued[(size_t) j] && (!src.complement_ready() || src.has_resident(l, ex));
         };
         const int64_t layer = i / g.n_expert;
-        // A reserve slot's unbacked occupant (whoever adaptive swaps put there) may refill its own slot
-        // unbacked from the file: it is the victim pool. Backed occupants self-refill via usable().
-        const bool self_ok = usable(i) ||
-                             (host_res[(size_t) i] < 0 && !queued[(size_t) i] && slot < src.quota_floor_slots() &&
-                              !src.has_resident(layer, i % g.n_expert));
+        // A slot's own evicted expert may refill its slot from RAM or the mapped pack (matching memory.cpp).
+        const bool self_ok = host_res[(size_t) i] < 0 && !queued[(size_t) i];
         if (self_ok && fits_slot(slot, layer, i % g.n_expert)) return i;
         // Below the victim quota's floor, only the slot's own expert may refill it: a backed
         // substitute would spend the reserve, and the reserved (unbacked) occupants cannot regrow.
@@ -405,6 +402,15 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
             if (!usable(j) || !fits_slot(slot, layer, ex)) continue;
             const float u = gain(j);
             if (u > best) { best = u; pick = j; }
+        }
+        if (pick == kRefillDrop && src.complement_ready()) {
+            // No RAM-backed substitute exists in this layer (e.g. every expert started in VRAM): refill from the pack.
+            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                const int64_t j = layer * g.n_expert + ex;
+                if (host_res[(size_t) j] >= 0 || queued[(size_t) j] || !fits_slot(slot, layer, ex)) continue;
+                const float u = gain(j);
+                if (u > best) { best = u; pick = j; }
+            }
         }
         return pick;
     };
