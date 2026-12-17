@@ -43,6 +43,47 @@ PromptPath::~PromptPath() {
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
+    const auto& peers = m_.tier()->peers();
+    for (size_t c = 0; c < bounce_.st.size(); ++c) {
+        int prev = 0;
+        cudaGetDevice(&prev);
+        cudaSetDevice(peers[c]->device());
+        if (bounce_.st[c]) {
+            cudaStreamSynchronize(bounce_.st[c]);
+            cudaStreamDestroy(bounce_.st[c]);
+        }
+        for (int b = 0; b < 2; ++b)
+            if (bounce_.out[c * 2 + b]) cudaEventDestroy(bounce_.out[c * 2 + b]);
+        cudaSetDevice(prev);
+    }
+    if (bounce_.host) cudaFreeHost(bounce_.host);
+}
+
+bool PromptPath::open_bounce(std::string& err) {
+    core::ExpertTier* tier = m_.tier();
+    if (!tier || tier->peers().empty() || tier->peer_homes() <= 0) return true;
+    const auto& peers = tier->peers();
+    bounce_.st.assign(peers.size(), nullptr);
+    bounce_.out.assign(peers.size() * 2, nullptr);
+    int prev = 0;
+    cudaGetDevice(&prev);
+    bool ok = true;
+    for (size_t c = 0; c < peers.size() && ok; ++c) {
+        cudaSetDevice(peers[c]->device());
+        ok = cudaStreamCreateWithFlags(&bounce_.st[c], cudaStreamNonBlocking) == cudaSuccess &&
+             cudaEventCreateWithFlags(&bounce_.out[c * 2], cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&bounce_.out[c * 2 + 1], cudaEventDisableTiming) == cudaSuccess;
+    }
+    cudaSetDevice(prev);
+    const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
+    if (!ok || cudaHostAlloc((void**) &bounce_.host, bytes, cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError();
+        bounce_.host = nullptr;
+        err = "cannot pin the prompt's bounce of the second card's experts (" + std::to_string(bytes >> 20) + " MiB)";
+        return false;
+    }
+    bounce_.n = tier->peer_homes();
+    return true;
 }
 
 bool PromptPath::init(std::string& err) {
@@ -67,7 +108,7 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
-    return true;
+    return open_bounce(err);
 }
 
 // The bytes of the buffers alloc_all takes (the staging apart).
@@ -201,12 +242,22 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
-        int k = 0;
+        int k = 0, nb = 0;
         for (int e = 0; e < NE; ++e) {
-            const uint8_t* dev = tier->locate(l, e).dev;
+            const core::ExpertTier::Source src = tier->locate(l, e);
+            const uint8_t* dev = src.dev;
             if (!dev) {
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
-                ram_[(size_t) l].push_back({k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes});
+                Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                if (!x.host) {   // a second card's home
+                    if (!src.peer || nb >= bounce_.n) {
+                        free_all();
+                        err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
+                        return false;
+                    }
+                    x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
+                }
+                ram_[(size_t) l].push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
             dn[(size_t) l * NE + e] = dev + L.down_off;
@@ -251,8 +302,30 @@ void PromptPath::issue(int l) {
     const int b = l & 1;
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
+    // a second card's homes out to the bounce first, on its own link, once the copies in of this half before have landed
+    int card = -1;
+    for (const Staged& x : ram_[(size_t) l]) {
+        if (x.host) continue;
+        if (card < 0) {
+            card = x.card;
+            cudaSetDevice(m_.tier()->peers()[(size_t) card]->device());
+            cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0);
+        }
+        cudaMemcpyAsync(bounce_slot(b, x.bk), x.peer, x.bytes, cudaMemcpyDeviceToHost, bounce_.st[(size_t) card]);
+    }
+    if (card >= 0) {
+        cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
+        cudaSetDevice(m_.device());
+    }
     for (const Staged& x : ram_[(size_t) l])
-        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+        if (x.host) cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+    if (card >= 0) {
+        cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0);
+        for (const Staged& x : ram_[(size_t) l])
+            if (!x.host)
+                cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, bounce_slot(b, x.bk), x.bytes,
+                                cudaMemcpyHostToDevice, copy_);
+    }
     cudaEventRecord(copied_[b], copy_);
 }
 

@@ -377,6 +377,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         err = "cannot pin the experts' host rows";
         return false;
     }
+    core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
     res.copies = res.homes = res.beside_homes = need;

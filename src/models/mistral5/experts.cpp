@@ -35,6 +35,7 @@ struct TierExperts::Impl {
     unsigned long long* d_tab = nullptr;
     unsigned long long* h_tab = nullptr;
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
+    std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
     bool tables = false;
     // the windows' choices: device [layer][pairs] and pinned host; the rows of the window whose log is pending
@@ -57,6 +58,8 @@ struct TierExperts::Impl {
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
+    kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
+    std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
     std::atomic<uint32_t> wakes{0};
@@ -99,12 +102,27 @@ struct TierExperts::Impl {
     void run(int layer, int rows) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
+        // the second card's pairs first: it computes them from the same rows while the pool does the RAM ones
+        core::PeerExperts* peer = tier->peer_for(layer);
+        bool peer_on = false;
+        if (peer) {
+            for (int p = 0; p < n; ++p) {
+                const int e = ids_m[p];
+                kind[p] = e >= 0 && e < n_expert && on_peer[base + e] ? 2 : 0;
+                peer_on = peer_on || kind[p] == 2;
+            }
+            std::string err;
+            if (peer_on && !peer->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+                fail("the second card: " + err);
+                return;
+            }
+        }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
         int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
-            if (e < 0 || e >= n_expert || on_card[base + e]) continue;
+            if (e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
@@ -119,9 +137,12 @@ struct TierExperts::Impl {
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-        if (nj == 0) return;
-        tier->pool()->start_split_multi_native(f, jobs.data(), nj);
-        tier->pool()->finish_split_multi_native();
+        if (nj > 0) {
+            tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+            tier->pool()->finish_split_multi_native();
+        }
+        std::string err;
+        if (peer_on && !peer->finish(out_m, err)) fail("the second card: " + err);
     }
 
     void serve() {
@@ -174,13 +195,14 @@ struct TierExperts::Impl {
                 unsigned long long t = 0;
                 const uint8_t* hb = nullptr;
                 if (s.dev) t = (unsigned long long) s.dev;
-                else if (!(hb = tier->host_blob(l, e))) {
+                else if (!s.peer && !(hb = tier->host_blob(l, e))) {
                     err = "mistral5: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
                     return false;
                 }
                 changed = changed || h_tab[base + e] != t;
                 h_tab[base + e] = t;
                 on_card[base + e] = t != 0;
+                on_peer[base + e] = !s.dev && s.peer;
                 blob[base + e] = hb;
             }
         }
@@ -244,9 +266,13 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.rows_cap = rows_cap;
     p.pairs = rows_cap * g.n_used;
     p.quant.assign((size_t) rows_cap, 0);
+    p.kind.assign((size_t) p.pairs, 0);
     p.uniq.assign((size_t) p.pairs, 0);
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
+    p.on_peer.assign(tab_n, 0);
+    p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
+    kernels::native_expert_gateless(p.layout, g.clamp);
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
@@ -286,8 +312,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.learn_layers = g.n_moe;
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
-        basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
-                          tier.pool()->workers());
+        basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
+                          tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
     }
     return out;
 }

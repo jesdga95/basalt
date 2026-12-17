@@ -127,9 +127,22 @@ private:
     int stage_n_ = 0;
     struct Staged {
         int k;
-        const uint8_t* host;
+        const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
         uint64_t bytes;
+        const uint8_t* peer = nullptr;
+        int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
     };
+    // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
+    // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
+    // host runs one leg after the other, slower). Pinned at init for two layers of the most homes a card holds.
+    struct Bounce {
+        std::vector<cudaStream_t> st;   // [card] on that card
+        std::vector<cudaEvent_t> out;   // [card * 2 + layer parity] its copies out landed
+        uint8_t* host = nullptr;        // [2][n] slots
+        int n = 0;
+    } bounce_;
+    bool open_bounce(std::string& err);
+    uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
 };
 
