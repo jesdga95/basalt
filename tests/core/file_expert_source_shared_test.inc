@@ -63,8 +63,7 @@ void test_shared_complement_pool() {
     require(sl == 0 && cache.fill_slot(sl, owner.blob(0, 0), nullptr, err, (int64_t) f24.bytes),
             "ExpertCache::fill_slot failed: " + err);
 
-    // Owner creates shared complement; spares must be cleared to keep shared memory immutable.
-    owner.set_spares(1);
+    // Static owner creates an immutable shared complement.
     require(owner.pin_cache_complement(cache, err, /*pin=*/false, {}, -1, 0),
             "owner pin_cache_complement failed: " + err);
     require(owner.complement_shared() && !owner.complement_shared_attached(),
@@ -75,7 +74,6 @@ void test_shared_complement_pool() {
     require(!owner.spare_release(0, 1), "spare_release must refuse shared read-only complement slot");
 
     // Attacher attaches to the same shared complement without re-reading the file.
-    attacher.set_spares(1);
     require(attacher.pin_cache_complement(cache, err, /*pin=*/false, {}, -1, 0),
             "attacher pin_cache_complement failed: " + err);
     require(attacher.complement_shared() && attacher.complement_shared_attached(),
@@ -85,6 +83,20 @@ void test_shared_complement_pool() {
             "attacher shared complement bytes mismatch");
     require(!attacher.spare_release(0, 2), "attacher spare_release must refuse shared read-only complement slot");
 
+    // A replica with adaptive swap places still needs a private, mutable complement.
+    FileExpertSource adaptive;
+    require(adaptive.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "adaptive FileExpertSource::open failed: " + err);
+    adaptive.set_spares(1);
+    require(adaptive.pin_cache_complement(cache, err, /*pin=*/false, {}, -1, 0),
+            "adaptive pin_cache_complement failed: " + err);
+    require(!adaptive.complement_shared() && adaptive.spares_free() > 0,
+            "adaptive complement must keep its private spare places");
+    require(adaptive.spare_release(0, 1), "adaptive replica must be able to release its private slot");
+    require(owner.blob(0, 1)[0] == 'B' && attacher.blob(0, 1)[0] == 'B',
+            "adaptive replica must leave the shared bytes untouched");
+
+    adaptive.close();
     attacher.close();
     owner.close();
     cache.close();
