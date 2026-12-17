@@ -755,7 +755,7 @@ public:
         if (limit == 0) {   // the slot tier is not kept: the idle slots' own conversations leave, the incoming one with them
             while (slot_count_ > 0 && evict_oldest(true, recycle_limit)) {}
             if (spill_) spilled_.push_back(std::move(image));
-            return;
+            return {};
         }
         // Over the count limit the idle slots' own oldest leaves; over the global budget once this park is added,
         // the oldest parked conversation leaves, the budgeted ones before the slots', to the tier below when spilling.
