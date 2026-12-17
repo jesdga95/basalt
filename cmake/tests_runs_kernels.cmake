@@ -116,7 +116,8 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
 endif()
 
 # a sampled window queues its head sampling after the host serves its rings: with the stream's queue nearly full, a
-# launch before that blocked in the driver while the window waited for the host (#1806)
+# launch before that blocked in the driver while the window waited for the host (#1806). The test's fill (FILL=1019) is
+# tuned to the ~1021-entry queue measured on Windows; BASALT_WINDOW_FILL sets another driver's
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME window_fill_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/window_fill_test.py

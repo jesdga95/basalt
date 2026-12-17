@@ -170,12 +170,15 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
-    // --exp window_fill=N (a test's): N no-op copies queued behind the window, as other work can fill the stream's
+    // --exp window_fill=N (a test's): N no-op memsets queued behind the window, as other work can fill the stream's
     // hardware queue; a launch then blocks in the driver until the window moves (window_fill_test.py)
     static const int fill = (int) basalt::core::exp_flag("window_fill", 0);
     static void* fill_word = nullptr;
     if (fill > 0 && fill_word == nullptr && cudaMalloc(&fill_word, 4) != cudaSuccess) {
+        fill_word = nullptr;
+        (void) cudaGetLastError();
         err = "verify: the window_fill word could not be allocated";
+        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
@@ -407,6 +410,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     const bool sampled = fl_.sampled, biased = fl_.biased, early_sample = fl_.early_sample, probe = fl_.probe;
     std::string head_err;   // a failed head pass still waits for the window below, as every other failure does
     if (early_sample) {   // every ring is served: the picks' launches queue behind the window's tail, before the wait
+        progress_at("verify window: queueing the head's sampling", (int64_t) T);
         SamplerParams sp = sampling_;
         if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
         sp.counter = (uint64_t) pos0;
