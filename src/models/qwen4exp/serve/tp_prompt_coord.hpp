@@ -57,7 +57,13 @@ bool run_tp_prompt_pair(const std::function<bool()>& stop_fn, SpawnR1&& spawn_r1
                         RunR1&& run_r1, AbortPle&& abort_ple, AbortLink&& abort_link, DrainBoth&& drain_both,
                         std::string& e) {
     TpChunkBarrier barrier;
-    auto sync_stop = [&barrier, &stop_fn] { return barrier.check(stop_fn); };
+    // Aborting the per-call stack-local PLE share when a coordinated stop fires ensures a rank that already
+    // opportunistically launched the next chunk's PLE gather cannot deadlock in ~Run() waiting on the peer.
+    auto sync_stop = [&barrier, &stop_fn, &abort_ple] {
+        const bool stop = barrier.check(stop_fn);
+        if (stop) abort_ple();
+        return stop;
+    };
 
     bool ok1 = false;
     std::string e1;

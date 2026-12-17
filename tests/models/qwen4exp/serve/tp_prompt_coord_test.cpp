@@ -51,9 +51,9 @@ bool sim_prefill(int steps, const std::atomic<bool>& link_aborted, const std::fu
 
 void test_coordinated_cancel_and_reuse() {
     std::atomic<bool> link_aborted{false};
-    int abort_calls = 0;
+    std::atomic<int> abort_calls{0};
     int drain_calls = 0;
-    int ple_aborts = 0;
+    std::atomic<int> ple_aborts{0};
 
     // Three rounds of mid-prompt cancel followed by full prompt reads (issue #2765).
     for (int round = 0; round < 3; ++round) {
@@ -66,9 +66,9 @@ void test_coordinated_cancel_and_reuse() {
             [&] { runner.join(); },
             [&](const auto& stop, std::string& e0) { return sim_prefill(8, link_aborted, stop, e0); },
             [&](const auto& stop, std::string& e1) { return sim_prefill(8, link_aborted, stop, e1); },
-            [&] { ++ple_aborts; },
+            [&] { ple_aborts.fetch_add(1); },
             [&](int) {
-                ++abort_calls;
+                abort_calls.fetch_add(1);
                 link_aborted.store(true);
             },
             [&](std::string&) {
@@ -79,8 +79,8 @@ void test_coordinated_cancel_and_reuse() {
         check(!ok_cancel, "coordinated cancel must return false");
         check(err == "cancelled", "coordinated cancel must report cancelled");
         check(!link_aborted.load(), "coordinated cancel must not abort persistent pf_sync link");
-        check(abort_calls == 0, "coordinated cancel must not call abort_link");
-        check(ple_aborts == 0, "coordinated cancel must not abort ple_share");
+        check(abort_calls.load() == 0, "coordinated cancel must not call abort_link");
+        check(ple_aborts.load() >= round + 1, "coordinated cancel must abort stack-local ple_share to avoid async PLE deadlock");
         check(drain_calls == round + 1, "coordinated cancel must drain both devices before reuse");
 
         // Subsequent prompt read succeeds on the same live link without recovery.
@@ -91,9 +91,9 @@ void test_coordinated_cancel_and_reuse() {
             [&] { runner.join(); },
             [&](const auto& stop, std::string& e0) { return sim_prefill(6, link_aborted, stop, e0); },
             [&](const auto& stop, std::string& e1) { return sim_prefill(6, link_aborted, stop, e1); },
-            [&] { ++ple_aborts; },
+            [&] { ple_aborts.fetch_add(1); },
             [&](int) {
-                ++abort_calls;
+                abort_calls.fetch_add(1);
                 link_aborted.store(true);
             },
             [&](std::string&) {
@@ -103,6 +103,40 @@ void test_coordinated_cancel_and_reuse() {
             err_next);
         check(ok_next && err_next.empty(), "subsequent prompt after coordinated cancel must succeed");
     }
+}
+
+void test_coordinated_cancel_wakes_asymmetric_ple_wait() {
+    std::atomic<bool> link_aborted{false};
+    std::mutex ple_mu;
+    std::condition_variable ple_cv;
+    bool ple_aborted = false;
+    FakeRunner runner;
+    std::string err;
+    const bool ok = run_tp_prompt_pair(
+        [] { return true; },
+        [&](auto&& fn) { runner.run(std::forward<decltype(fn)>(fn)); },
+        [&] { runner.join(); },
+        [&](const auto& stop, std::string& e0) { return sim_prefill(4, link_aborted, stop, e0); },
+        [&](const auto& stop, std::string& e1) {
+            // Simulate rank 1 having launched an opportunistic async next-chunk PLE wait that ~Run() must join.
+            std::thread async_ple([&] {
+                std::unique_lock<std::mutex> lk(ple_mu);
+                ple_cv.wait(lk, [&] { return ple_aborted; });
+            });
+            const bool r = sim_prefill(4, link_aborted, stop, e1);
+            async_ple.join();
+            return r;
+        },
+        [&] {
+            std::lock_guard<std::mutex> lk(ple_mu);
+            ple_aborted = true;
+            ple_cv.notify_all();
+        },
+        [&](int) { link_aborted.store(true); },
+        [](std::string&) { return true; },
+        err);
+    check(!ok && err == "cancelled", "asymmetric PLE wait on coordinated cancel must exit cleanly as cancelled");
+    check(!link_aborted.load(), "asymmetric PLE wait on coordinated cancel must not abort persistent link");
 }
 
 void test_cancel_drain_failure_aborts_link() {
@@ -185,6 +219,7 @@ void test_rank1_drain_error_during_cancel_not_masked() {
 
 int main() {
     test_coordinated_cancel_and_reuse();
+    test_coordinated_cancel_wakes_asymmetric_ple_wait();
     test_cancel_drain_failure_aborts_link();
     test_one_sided_failure_aborts_and_wakes_peer();
     test_rank1_drain_error_during_cancel_not_masked();
