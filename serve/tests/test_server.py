@@ -136,6 +136,23 @@ class MaxTokens(unittest.TestCase):
                 self.assertEqual(status, 200, answer)
                 self.assertEqual(counted["input_tokens"], answer["usage"]["input_tokens"])
 
+    def test_count_tokens_counts_a_forced_call_opening(self):
+        # A forced tool_choice ends the prompt with the call's opening when thinking is off, so the count counts
+        # it: a count is the prompt /v1/messages reads, with or without media in the messages
+        tools = [{"name": "get_weather", "description": "the weather",
+                  "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+        choice = {"type": "tool", "name": "get_weather"}
+        msgs = [{"role": "user", "content": "what is the weather?"}]
+        for thinking in ({"type": "disabled"}, {"type": "enabled", "budget_tokens": 128}):
+            body = {"model": "basalt", "messages": msgs, "tools": tools, "tool_choice": choice,
+                    "thinking": thinking}
+            s, counted = self.post("/v1/messages/count_tokens", body)
+            self.assertEqual(s, 200, counted)
+            s2, _, n_in, _ = self.call("anthropic", "what is the weather?", tools=tools, tool_choice=choice,
+                                       thinking=thinking, max_tokens=8)
+            self.assertEqual(s2, 200)
+            self.assertEqual(counted["input_tokens"], n_in)
+
     def test_unset_budget_is_the_rest_of_the_context(self):
         cases = {"openai": [{"max_tokens": -1}, {"max_tokens": 0}, {}, {"max_tokens": None},
                             {"max_completion_tokens": -1}, {"max_completion_tokens": None, "max_tokens": None}],
