@@ -876,6 +876,11 @@ def main() -> int:
             else:
                 first.start_load()                      # the page and the API are up; requests wait for the load
         if a.open:
+            if shared.api_key:
+                # the page the browser is about to open carries its one-time token in the address: the exchange
+                # is loopback-only and single-use (serve/handler.py's /api/bootstrap)
+                shared.bootstrap.arm(secrets.token_urlsafe(24))
+                page += "#bootstrap=" + shared.bootstrap.token
             open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
 
     def refuse(index: int, why: str) -> None:

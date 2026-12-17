@@ -18,7 +18,7 @@ from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerStarting)
-from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
+from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, loopback_peer, origin_allowed, page_origin,
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
@@ -101,6 +101,7 @@ WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+    "/api/bootstrap",
     "/load", "/unload", "/sleep", "/wake", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -539,6 +540,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 for k in ("started", "first_token"):
                     s.pop(k, None)
                 self._json(200, s)
+            elif path == "/api/bootstrap":                  # the page --open opened: its one-time token for the key
+                token = (parse_qs(urlsplit(self.path).query).get("t") or [None])[0]
+                if (shared.api_key and loopback_peer(peer_of(self.client_address))
+                        and shared.bootstrap.take(token)):
+                    return self._json(200, {"key": shared.api_key})
+                return self._json(404, {"error": {"message": "not found"}})
             elif path == "/api/extra/version":
                 self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
             elif path in ("/v1/models", "/models"):

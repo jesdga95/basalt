@@ -81,7 +81,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `allowed-host` | server | string, repeatable | none | Also answer to this `Host` name; `"*"` turns the check off. |
 | `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
 | `fit-max-tokens` | entry or engine | switch | off | Clamp `max_tokens` to the remaining context instead of a 400. |
-| `open` | server | switch | off | Open the web page when ready. |
+| `open` | server | switch | off | Open the web page when ready. With `api-key`, the page arrives with a one-time token in its address and connects itself: the exchange is loopback-only and spent on one use, and a spent or expired token leaves the key form as it was. [console](../console.md) |
 | `lazy` | server | switch | off | Start unloaded; load on the first request. Drops a sidecar encoder. |
 | `idle-unload` | entry or engine | seconds | off | Unload after this long idle. Frees VRAM for other programs. |
 | `idle-sleep` | entry or engine | seconds | off | Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep) |

@@ -5,6 +5,7 @@ A slot is one configured model: `starting` until its checks finish, then `ready`
 `failed` (the reason is kept). A request for a model that is not registered yet waits for its slot, bounded."""
 from __future__ import annotations
 
+import hmac
 import threading
 import time
 from dataclasses import dataclass, field
@@ -14,7 +15,34 @@ from serve.security import LOOPBACK_NAMES
 
 REGISTER_WAIT_S = 60.0      # how long a request waits for its model's registration before a 503
 RETRY_AFTER_S = 5           # the Retry-After of that 503
+BOOTSTRAP_TTL_S = 600       # how long the --open page's one-time token lives
 STARTING, READY, FAILED = "starting", "ready", "failed"
+
+
+class Bootstrap:
+    """The --open page's one-time exchange: the browser that the server opened gets a token in its address, and
+    trades it once, from this machine, for the API key, so the lock screen never asks what the server already
+    told the browser. Single-use and short-lived; a spent or expired token leaves the key form as it was."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.token = ""
+        self.deadline = 0.0
+        self.used = True
+
+    def arm(self, token: str, ttl: float = BOOTSTRAP_TTL_S) -> None:
+        with self.lock:
+            self.token, self.used, self.deadline = token, False, time.monotonic() + ttl
+
+    def take(self, token: str | None) -> bool:
+        if not token:
+            return False
+        with self.lock:
+            if not hmac.compare_digest(token.encode(), self.token.encode()) or self.used or \
+                    time.monotonic() >= self.deadline:
+                return False
+            self.used = True
+            return True
 
 
 class Shared:
@@ -31,6 +59,7 @@ class Shared:
         self.trusted_origins: list[str] = []
         self.allowed_hosts: list[str] = []
         self.health_loading_503 = False               # --health-loading 503: /health answers 503 while a model loads
+        self.bootstrap = Bootstrap()                  # the --open page's one-time token for the key
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.telemetry = None
         self.settings_view: dict = {}                 # the --config file and command line, secrets dropped, for /api/salty/config

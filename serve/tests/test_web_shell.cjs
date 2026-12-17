@@ -7,11 +7,11 @@ const vm = require("node:vm");
 
 const web = f => fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8");
 
-function boot(url) {
-  const log = [], listeners = {}, els = {};
+function boot(url, fetchImpl) {
+  const log = [], listeners = {}, els = {}, fetchCalls = [], kept = [];
   const mkEl = id => ({ id, hidden: id.startsWith("view-requests") || id.startsWith("foot-requests"), focused: 0, focus() { this.focused++; log.push("focus " + id); } });
-  const loc = { href: "", pathname: "" };
-  const setUrl = u => { const x = new URL(u, "http://h/"); loc.href = x.href; loc.pathname = x.pathname; };
+  const loc = { href: "", pathname: "", search: "" };
+  const setUrl = u => { const x = new URL(u, "http://h/"); loc.href = x.href; loc.pathname = x.pathname; loc.search = x.search; loc.hash = x.hash; };
   setUrl(url);
   const doc = {
     title: "", getElementById: id => els[id] || (els[id] = mkEl(id)),
@@ -20,14 +20,17 @@ function boot(url) {
   const count = () => ({ console: { start: 0, stop: 0 }, requests: { start: 0, stop: 0 } });
   const n = count();
   const view = name => ({ start() { n[name].start++; log.push("start " + name); }, stop() { n[name].stop++; log.push("stop " + name); } });
+  const fetch_ = fetchImpl || (u => { fetchCalls.push(u); return Promise.resolve({ ok: true, json: () => Promise.resolve({ key: "k3y" }) }); });
   const ctx = {
     document: doc, location: loc, console,
-    history: { pushState(_s, _t, href) { setUrl(href); log.push("push " + loc.pathname); } },
+    history: { pushState(_s, _t, href) { setUrl(href); log.push("push " + loc.pathname); },
+               replaceState(_s, _t, href) { setUrl(href); } },
     window: { addEventListener: (t, f) => { listeners[t] = f; } },
+    fetch: u => { log.push("fetch"); return fetch_(u); },
     BTViews: { console: view("console"), requests: view("requests") },
     BTI18N: { t: k => k === "static.monitor.basaltRequests" ? "Basalt requests" : k, onChange(fn) { ctx.onLang = fn; } },
     BTBar: { page: null, init(_el, p) { this.page = p; log.push("bar " + p); }, setPage(p) { this.page = p; }, follow(cb) { ctx.onState = cb; return () => log.push("reconnect"); } },
-    BTLock: { init(cb) { ctx.onKey = cb; } },
+    BTLock: { init(cb) { ctx.onKey = cb; }, keep(k) { kept.push(k); } },
   };
   vm.runInNewContext(web("shell.js") + "\nglobalThis.BTShell = BTShell;", ctx);
   const click = (name, mods = {}) => {
@@ -36,7 +39,7 @@ function boot(url) {
     listeners.click(e);
     return e;
   };
-  return { ctx, log, n, els, doc, loc, listeners, click, setUrl };
+  return { ctx, log, n, els, doc, loc, listeners, click, setUrl, fetchCalls, kept };
 }
 
 // the URL to view map: both pages, the trailing slash, anything else is the Console
@@ -140,4 +143,28 @@ for (const [file, name] of [["app.js", "console"], ["monitor.js", "requests"]]) 
   assert.equal(b.doc.title, "Solicitudes de Basalt");
 }
 
-console.log("Web shell: passed");
+// The page --open opened: its hash token is exchanged for the key before the bar and the stream start, and the
+// token leaves the address; a spent or refused token leaves the shell as it was
+const pending = [];
+{
+  const t = boot("/#bootstrap=tok123");
+  pending.push(t.ctx.BTShell.ready().then(() => {
+    assert.deepEqual(t.fetchCalls, ["api/bootstrap?t=tok123"]);
+    assert.deepEqual(t.kept, ["k3y"]);
+    assert.equal(t.ctx.BTBar.page, "console");
+    assert.equal(t.loc.hash, "");
+    assert.equal(t.doc.title, "Basalt");
+    assert.equal(t.log[0], "fetch");            // the exchange starts before the bar and the first stream
+  }));
+}
+{
+  const spent = [];
+  const t = boot("/#bootstrap=spent", u => { spent.push(u); return Promise.resolve({ ok: false }); });
+  pending.push(t.ctx.BTShell.ready().then(() => {
+    assert.deepEqual(spent, ["api/bootstrap?t=spent"]);
+    assert.deepEqual(t.kept, []);
+    assert.equal(t.ctx.BTBar.page, "console");
+    assert.equal(t.loc.hash, "");
+  }));
+}
+Promise.all(pending).then(() => console.log("Web shell: passed"));

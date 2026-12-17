@@ -519,8 +519,8 @@ tokenizer.flag = {default = "{root}/pack/full/tokenizer", path = true}
 tokenizer.help = "tokenizer directory for the mock engine (a byte tokenizer if absent)"
 tokenizer.doc = {type = "directory", default = "`pack/full/tokenizer`", text = "The mock engine's tokenizer (a byte tokenizer if absent)."}
 open.flag = {action = "switch"}
-open.help = "open the local page in the browser once the model is ready"
-open.doc = {type = "switch", default = "off", text = "Open the web page when ready."}
+open.help = "open the local page in the browser once the model is ready; with an API key the page arrives with a one-time token and connects itself"
+open.doc = {type = "switch", default = "off", text = "Open the web page when ready. With `api-key`, the page arrives with a one-time token in its address and connects itself: the exchange is loopback-only and spent on one use, and a spent or expired token leaves the key form as it was. [console](../console.md)"}
 fit-max-tokens.flag = {action = "switch", scope = "entry"}
 fit-max-tokens.help = "clamp max_tokens to the remaining context instead of rejecting the request with 400"
 fit-max-tokens.doc = {type = "switch", default = "off", text = "Clamp `max_tokens` to the remaining context instead of a 400."}

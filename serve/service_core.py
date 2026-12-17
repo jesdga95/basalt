@@ -17,6 +17,7 @@ from serve.engine.image_source import ImageSources
 from serve.engine.vision import VIDEO_MAX_TOKENS, Vision
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
+from serve.startup import Bootstrap
 
 
 # trailing effort turn (effort_end): sentences for the non-default efforts
@@ -332,6 +333,7 @@ class ServiceCore:
         self.stopping = threading.Event()               # set at shutdown: nothing starts the engine again
         self.embeddings = threading.local()           # this request's image embeddings file
         self.api_key = ""                              # when set, /v1/* requires it
+        self.bootstrap = Bootstrap()                   # the --open page's one-time token for the key
         self.image_sources = ImageSources()             # --image-url-host and --image-dir; remote, as is any default
         self.images_lock = threading.Lock()
         self.images_waiting = 0                         # bytes of read images waiting for their turn to encode
