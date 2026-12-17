@@ -199,6 +199,20 @@ bool only_objects(const JsonValue* ps, const JsonValue* root, int depth = 0) {
     return false;
 }
 
+std::string text_literal(std::string value) {
+    const auto& form = tool_form();
+    if (!form.text_reopen.empty() && !form.text_end.empty()) {
+        const std::string boundary = form.text_end + form.text_reopen;
+        size_t pos = 0;
+        while ((pos = value.find(form.text_end, pos)) != std::string::npos) {
+            pos += form.text_end.size() - 1;
+            value.insert(pos, boundary);
+            pos += boundary.size() + 1;
+        }
+    }
+    return literal(value);
+}
+
 // A union of finite string literal branches takes the same raw form as an all-string enum.
 std::vector<std::string> string_choice_union(const JsonValue& schema) {
     const JsonValue* one = schema.get("oneOf");
@@ -227,7 +241,7 @@ std::vector<std::string> string_choice_union(const JsonValue& schema) {
                     return c < ' ' || c == 127 || c == '<';
                 })) return false;
             if (!seen.insert(v.s).second) return !one;
-            choices.push_back(literal(v.s));
+            choices.push_back(text_literal(v.s));
             return true;
         };
         if (en) {
@@ -584,7 +598,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                                [](const JsonValue& v) { return v.is(Type::String); });
                     if (all_str) {
                         std::vector<std::string> vals;
-                        for (const JsonValue& v : en->items) vals.push_back(literal(v.s));
+                        for (const JsonValue& v : en->items) vals.push_back(text_literal(v.s));
                         value = c.add_rule(fn_id + "-" + m.first + "-enum", "(" + join(vals, " | ") + ")");
                         raw = true;
                     }

@@ -218,6 +218,22 @@ int main(int argc, char** argv) {
                   rf.header.empty() && rf.answer_open.empty(),
               "ernie55 reply_form uses <ernie:think> / </ernie:think>");
     }
+    if (const model::ModelAdapter* k = model::find_adapter("minicpm5")) {
+        namespace gr = program::grammar;
+        const gr::ToolForm saved = gr::tool_form();
+        gr::set_tool_form(k->tool_form());
+        std::string err;
+        const auto g = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"search","parameters":{"type":"object","properties":{"query":{"type":"string"},"num_results":{"type":"integer"}},"required":["query"]}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        bool takes = false;
+        if (g) {
+            gr::GrammarState s(g);
+            takes = s.accept(R"(<function name="search"><param name="query"><![CDATA[x]]]]><![CDATA[> </param> </function>]]></param></function>)") && s.accepting();
+        }
+        check(takes, "minicpm5 accepts the template's function and param tags");
+        gr::set_tool_form(saved);
+    }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;
         const gr::ToolForm saved = gr::tool_form();
