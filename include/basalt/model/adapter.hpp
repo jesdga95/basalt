@@ -11,6 +11,7 @@
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/prefill_yield.hpp"
@@ -43,7 +44,6 @@ class ModelFile;
 }
 namespace basalt::program {
 struct CommonOptions;
-struct ProbeEnv;
 }
 
 namespace basalt::model {
@@ -106,7 +106,8 @@ struct LoadRequest {
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
-    int peer_reserve_mib = 600;       ///< VRAM a second card leaves free
+    int peer_reserve_mib = 600;       ///< default reserve per peer
+    std::vector<int> peer_reserves_mib; ///< reserves in peer order
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
@@ -121,7 +122,7 @@ struct LoadRequest {
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
-    bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
+    int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };
@@ -211,6 +212,9 @@ public:
     virtual int prefill_mixed_chunk_rows() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
+    /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
+    /// a round's planning and its window returns the larger one here.
+    virtual int batch_capacity() const { return batch_rows(); }
     /// The rows a round of `slots` running windows fills at most: a model whose rows cost more than drafts return when many
     /// slots run returns fewer (with one row a slot, no slot drafts). Past batch_rows() the round runs several windows of at
     /// most batch_rows() rows each.
@@ -286,6 +290,8 @@ public:
     }
     /// Takes the memory the session will hold (expert tiers), so the first request does not wait for it.
     virtual Result prepare() { return {}; }
+    /// Called once on the first session when a request finishes with no slot still decoding.
+    virtual void between_requests() {}
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
@@ -416,11 +422,6 @@ public:
     virtual Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv, int64_t positions) { (void) shapes; (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
-    /// A PROBE verb of the model's own (`PROBE adapt ...`, or a `PROBE set` key the engine does not know: `line` is the whole
-    /// command), between requests. The model writes its own `PROBE end ...` reply line; a failure's message is the ERR.
-    virtual Result probe_command(const std::string& line) { (void) line; return {Status::NotImplemented, "PROBE: expected PROBE rates or PROBE set"}; }
-    /// What `PROBE rates` measures this model's paths with (after prepare).
-    virtual Result probe_env(program::ProbeEnv& env) { (void) env; return {Status::NotImplemented, "this model has no probe"}; }
     /// Conversations shorter than this are cheaper to read again than to keep on disk.
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
@@ -435,11 +436,22 @@ public:
     virtual std::vector<CardExperts> experts_by_card() const { return {}; }
     /// Share of routed experts currently off all GPUs (0 when every expert is on a card).
     virtual double off_card_expert_share() const { return 0.0; }
-    /// The VRAM the session's KV cache takes on its card now; -1 when the session does not say.
-    virtual int64_t kv_bytes() const { return -1; }
-    /// The server's expert map (core/expert_map.hpp): the sample's pairs of `total`, each one's home (core::ExpertHome) and its
+    /// The VRAM the session's KV cache maps now on each card it uses (CUDA ordinal, bytes); empty when the session does
+    /// not say.
+    struct CardKv { int device = 0; uint64_t bytes = 0; };
+    virtual std::vector<CardKv> kv_by_card() const { return {}; }
+    /// The KV pages each card holds that no session maps: a --kv-pool floor's free pages (core::KvReservoir::free_bytes).
+    /// The model's whole count, the same from any of its sessions; empty without a floor.
+    virtual std::vector<CardKv> kv_unmapped_by_card() const { return {}; }
+    /// The server's expert map (core/expert_map.hpp): the 576 cells over `total` pairs (core/expert_map.hpp), each one's home (core::ExpertHome) and its
     /// decode lookups since the last call; the first call starts the counting. False without routed experts.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+        (void) total; (void) homes; (void) routed;
+        return false;
+    }
+    /// A dense model's weights as the server's map (core::weight_map_build): `total` bytes of its layers, kExpertMapCells
+    /// cells each with its home (core::ExpertHome) and a count of 0. False for a model with routed experts.
+    virtual bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
         (void) total; (void) homes; (void) routed;
         return false;
     }
@@ -542,6 +554,10 @@ struct TokenNames {
 };
 
 class FlagArgs;
+struct FlagRow;     // flag_table.hpp
+struct MemoryAsk;   // memory_plan.hpp
+struct MemoryPlan;
+struct FlagValue;
 
 class ModelAdapter {
 public:
@@ -567,6 +583,9 @@ public:
         (void) o; (void) cards;
         return std::nullopt;
     }
+    /// The KV cache formats --kv takes, default first, experimental ones marked: the one list the model's flag check, the
+    /// plan answer and the bench read. Empty for a model that takes no --kv.
+    virtual KvFormats kv_formats() const { return {}; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
@@ -578,7 +597,7 @@ public:
     virtual int max_slots() const = 0;
     /// Whether a served start with these flags backs its slots from the model's KV pool (continuous.md): it then runs every
     /// request in a slot, --max-running of them (vLLM's max_num_seqs, 1 when unset). False: a start whose sessions hold
-    /// their own cells (--kv-pool off, --kv-resident, a layer split), which serves one request at a time in its solo
+    /// their own cells (--kv-resident, a layer split), which serves one request at a time in its solo
     /// session unless --max-running asks for more slots.
     virtual bool pooled_slots(const program::CommonOptions& o) const {
         (void) o;
@@ -623,18 +642,26 @@ public:
     virtual program::grammar::ReplyForm reply_form(const core::ModelFile& /*file*/) const { return reply_form(); }
     /// The options object of this model: the common flags and its own.
     virtual std::unique_ptr<program::CommonOptions> make_options() const;
-    /// Takes a flag outside the common set; false when this model has no such flag. `code`: an exit code for a bad value.
-    virtual bool parse_flag(const std::string& name, FlagArgs& args, program::CommonOptions& o, int& code) const {
-        (void) name; (void) args; (void) o; (void) code;
+    /// Stores a flag of this model's own (the flag table says which models take a flag; the program stores the ones the
+    /// common options hold). `value` is what the table read for it; a Custom flag reads its own from `args`. False
+    /// when the flag is not this model's to store. `code`: an exit code for a bad value.
+    virtual bool apply_flag(const FlagRow& row, const FlagValue& value, FlagArgs& args, program::CommonOptions& o, int& code) const {
+        (void) row; (void) value; (void) args; (void) o; (void) code;
         return false;
     }
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
     virtual std::optional<int> finish_flags(program::CommonOptions& o) const { (void) o; return std::nullopt; }
+    /// The dry run of the start `ask` describes (memory_plan.hpp): every byte it would place on each card and in host RAM,
+    /// sized by the rules the start sizes by, from the pack's meta and index sections alone. A model without one sets
+    /// `out.reason` (the default).
+    virtual void plan_memory(const MemoryAsk& ask, MemoryPlan& out) const;
 };
 
 /// Registry of adapters by architecture name. Registration is explicit (`models::register_builtin_models()`
-/// from the program's main), so linking order never decides what exists.
-void register_adapter(std::unique_ptr<ModelAdapter> a);
+/// from the program's main), so linking order never decides what exists. `file_arch`: the name the adapter is found
+/// by when it is not its own arch() - a pack converted from another tool's file keeps that file's architecture name;
+/// the adapter still reports its own, which the flag table, the plans and the start key by.
+void register_adapter(std::unique_ptr<ModelAdapter> a, const char* file_arch = nullptr);
 /// Null when no adapter has that architecture.
 const ModelAdapter* find_adapter(const std::string& arch);
 std::vector<std::string> adapter_names();

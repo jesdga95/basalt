@@ -95,10 +95,10 @@ with tempfile.TemporaryDirectory() as d:
     odd = os.path.join(d, "odd.json")
     cb.write_text(odd, cb.canonical_row(row(True)))
     files = real_files + [odd]
-    ran = subprocess.run([exe, "--ids", *files], capture_output=True, text=True)
+    ran = subprocess.run([exe, "--ids", "-"], input="\n".join(files) + "\n", capture_output=True, text=True, encoding="utf-8")
     want = [cb.row_id(json.loads(cb.read_text(f))) for f in files]
     report(f"ids of {len(files)} files match row_id", ran.returncode == 0 and ran.stdout.split() == want, ran.stdout[:200], ran.stderr)
-    ran = subprocess.run([exe, "--dup", *real_files], capture_output=True, text=True)
+    ran = subprocess.run([exe, "--dup", "-"], input="\n".join(real_files) + "\n", capture_output=True, text=True, encoding="utf-8")
     report("the real runs hold no duplicate setup", ran.returncode == 0 and ran.stdout.strip() == "" and check(os.path.join(root, "docs", "community"))[0] == 0, ran.stdout)
 
     # the setup rule: (name, change, same setup?); C++ and Python agree on each, and the checker refuses the pairs that

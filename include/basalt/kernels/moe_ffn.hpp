@@ -10,6 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace basalt::kernels {
+struct NativeExpertLayout;
+}
+
 namespace basalt::kernels::moe {
 
 /// The expert tables of one layer: `n_expert` blobs `blob` bytes apart from `base` (device). `type`: the blobs' format,
@@ -58,6 +62,27 @@ struct TilePlan {
 };
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);
+
+
+/// The peer tier's tile products: a layer whose layout is NVFP4 or MXFP8 (gate, up and down one type, the SwiGLU as the
+/// layout names it) at a width the launcher is built for takes them in place of native_expert_grouped. The activations
+/// come as rows_xh's f16 (NVFP4) or bf16 (MXFP8) rows at xt::xh_pos; an entry's bits are those of gate_up_tile /
+/// down_tile on the same rows (expert_tile.cuh), whatever the card, the tile shape or the pairs beside it.
+bool tile_layout_ok(const NativeExpertLayout& L);
+/// Bytes of one activation row (rows_xh's) of n_embd values.
+size_t tile_row_bytes(int64_t n_embd);
+/// xh [rows][n_embd] from the FP32 rows x (null with rows 0: none), and in the same launch `n_words` 32-bit words from
+/// `src` to `dst` (the plan block of a host-planned share; null with 0: none). Every pointer may be mapped host memory.
+void rows_xh(const NativeExpertLayout& L, const float* x, int rows, uint16_t* xh, const void* src, void* dst, int n_words,
+             void* stream);
+/// gate_up_tile / down_tile for a layout `tile_layout_ok` accepts, on rows already in xh: h [entry][n_ff] then y
+/// [pair][n_embd] (FP32, at the plan's dst). `n_expert` bounds the groups; p.pairs the entries (the grid's size: a plan
+/// whose counts are read on the device may hold fewer).
+void gate_up_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h, void* stream);
+void down_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y, void* stream);
+/// Runs every tile shape the layout's launches can choose once over `p` (a plan holding no group), so a kernel is loaded
+/// before the first window needs it.
+void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, uint16_t* xh, uint16_t* h, float* y, void* stream);
 
 /// resid[t][c] (BF16) = resid[t][c] + sum_k wgt[t][k] y[t * n_used + k][c] + sigmoid(sgate[t * ld]) shared[t][c], in fp32,
 /// rounded once.

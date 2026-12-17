@@ -18,7 +18,6 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/program/expert_spill.hpp"
-#include "basalt/program/probe_rates.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -72,6 +71,20 @@ struct ExpertTierSpec {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
+    /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
+    /// the whole context there. Without a floor a conversation's caches map into the room the base placement leaves for them
+    /// (Reserve::caches), so that placement counts the floor free up to one conversation and that room: a floor that fits
+    /// leaves the homes or copies as without one, a larger one shrinks them by the rest. The prompt workspaces' room, the
+    /// kernel modules' room and the VRAM reserve never count it, and the slots beside the base arena are sized from what
+    /// the card has free with the floor held.
+    uint64_t kv_floor_bytes = 0, kv_floor_one_conv = 0;
+    /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
+    /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
+    uint64_t peer_prefill_reserve_bytes = 0;
+    std::vector<int> peer_reserves_mib;
+    int peer_reserve_for(size_t peer) const {
+        return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
+    }
     int expert_cache = 0;
     uint64_t resident_budget = 0;
     int pool_workers = 0;
@@ -198,9 +211,19 @@ public:
     struct Reserve {
         uint64_t copies = 0;       ///< beside slots that are all copies, which a long prompt borrows
         uint64_t homes = 0;        ///< beside homes, which stay through a prompt at the full context
+        /// ... and this much more for each expert a layer leaves off the main card (a keep_homes prompt's staging of it), so
+        /// the homes and the staging's room come from one reading of the free memory
+        uint64_t per_off = 0;
         uint64_t beside_homes = 0; ///< beside homes and the copies next to them, where a short prompt's workspaces fit
         uint64_t modules = 0;      ///< ... until a first token has loaded the kernel modules
+        /// Of `copies` and `homes`, the caches of one whole-context conversation, which grow into that room: what a KV floor
+        /// held before the tier stands for (0: the reserves are workspaces alone and the caches grow into the tier's slots).
+        uint64_t caches = 0;
     };
+    /// The free device memory open() needs on the main card for its least placement: a copy for each of a token's routed
+    /// experts in every layer beside `reserve.copies` and the VRAM reserve (more room never opens fewer). What a KV floor held
+    /// before the tier opens leaves it (core::kv_floor_room).
+    static uint64_t least_free(const ExpertTierSpec& spec, const Reserve& reserve);
     /// Sizes the tiers and queues their experts' reads in `reads` (the start's one pass places them). `h_rows`: the mapped
     /// rows a second card shares with the CPU pool.
     bool open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err);
@@ -311,6 +334,8 @@ public:
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
+    /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
+    const uint8_t* pinned_blob(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
@@ -319,12 +344,27 @@ public:
     }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
+    /// Index into `peers()` for `layer`, or -1 without peers.
+    int peer_card_index(int layer) const { return peers_.empty() ? -1 : layer_card_[(size_t) layer]; }
+    /// Measured PCIe/SM rates for `layer`'s peer card, or null when no peer owns `layer`.
+    const prefill::ShareRates* share_rates_for(int layer) const {
+        return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
+    }
+    /// Peer-card VRAM reserve in bytes (`peer_reserve_mib`).
+    uint64_t peer_reserve_bytes() const { return (uint64_t) s_.peer_reserve_mib << 20; }
+    /// Number of peer homes per layer (0 without peers) and whether v8 compact per-expert peer slots are active.
+    int peer_homes() const { return homes_.peer; }
+    /// Main card homes per layer (the same in every layer).
+    int main_card_homes() const { return homes_.main; }
+    bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
     prefill::PeerShare* share_for(int layer) const {
         return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
     }
+    /// Releases any temporary peer-side prompt reduction buffers across all second cards.
+    void release_peer_reduce();
     /// Of a prompt layer's experts in pinned RAM (`ram_rows`, in the order the second card takes them), how many the second
     /// card computes beside its own experts' `peer_rows`, against the main card's `main_rows` and bus bytes `main_bytes`, at
     /// the layer's prices (prefill::peer_take). In a ringed chunk of `tokens` rows the main card's link reads ahead while
@@ -374,11 +414,9 @@ public:
     bool all_on_main() const;
     /// The experts only the file holds.
     program::ExpertSpill spill() const;
-    /// The server's expert map: the sample's pairs of all, each one's home and its lookups since the last call (the first
-    /// call starts counting them).
-    void expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
-    /// What `PROBE rates` measures: this tier's pool, RAM blobs, formats and second card.
-    void probe_env(program::ProbeEnv& env);
+    /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
+    /// call starts counting them): what core::tier_map joins over a session's tiers into the server's one map.
+    void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
 
 private:
     bool plan_ext(std::string& err);
@@ -481,17 +519,25 @@ private:
     /// Plans a multi-class VRAM slot split for a v8 mixed-rate layer with `N` slots; falls back to uniform {{max_b, N}}.
     void plan_layer_classes(int layer, int64_t N, std::vector<SlotClass>& out) const;
     /// Total 256B-aligned VRAM bytes of a multi-class base arena with `per_layer` average slots per layer.
-    uint64_t tiered_base_bytes(int64_t per_layer) const;
+    uint64_t tiered_base_bytes(int64_t per_layer, bool allow_weighted = true) const;
     /// True iff any layer in this tier has per-expert v8 sizes.
     bool any_per_expert() const;
     /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
-    int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
+    int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap,
+                             bool allow_weighted = true) const;
+    /// Plans a multi-class slot split for `N` ext_ slots of a v8 mixed-rate layer (over the experts beyond homes_.main).
+    void plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& out) const;
+    /// Total 256B-aligned VRAM bytes of a multi-class ext_ arena with `ext_per_layer` slots per layer (plus kReadPast).
+    uint64_t tiered_ext_bytes(int64_t ext_per_layer) const;
+    /// Maximum ext_ slots per layer fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
+    int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);
 
     const ExpertTierSpec s_;
     core::ExpertCache cache_;
+    int device_ = -1;                       ///< CUDA device open() bound this tier's primary cache to (-1 before open)
     int n_layers_ = 0, n_expert_ = 0;
     int64_t per_layer_ = 0;                 ///< VRAM slots per layer in the base arena (their mean, with layer_weights)
     std::vector<int64_t> base_lo_;          ///< [layer] its first base arena slot; [n_layers] the arena's size
@@ -515,6 +561,8 @@ private:
     void keep_hottest(const std::vector<int64_t>& keep);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
+    std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
@@ -539,6 +587,10 @@ private:
     /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus(es) and the CPU experts
     /// split a window, learned without a sync from finish_cpu's non-blocking query of fetch_ev_ (and peer fetch_ev_)
     std::atomic<float> bus_share_[core::policy::kBusRegimes] = {{core::policy::kBusShareInit}, {core::policy::kBusShareInit}};
+    /// [bus_regime] paired CPU+bus observations the share has learned from (the fast ramp's first kBusShareFastObs).
+    std::atomic<uint32_t> bus_obs_[core::policy::kBusRegimes]{};
+    /// Multi-miss layers that sent every miss over the bus, counted to re-probe the split every 32nd one.
+    std::atomic<uint32_t> bus_probe_tick_{0};
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
     core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
@@ -582,6 +634,12 @@ private:
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
+    std::vector<uint64_t> peer_init_room_;                    ///< [card] free peer VRAM before open_slots
+    bool peer_compact_ = false;                               ///< true when peer slots use exact v8 per-expert sizes
+    uint64_t peer_prefill_keep(uint64_t room) const {
+        if (s_.peer_prefill_reserve_bytes == 0) return 0;
+        return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);
+    }
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
@@ -608,7 +666,7 @@ private:
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 
-    core::ExpertMapTally map_;              ///< the expert map's sample, counted from the first expert_map()
+    core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };
 

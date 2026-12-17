@@ -76,6 +76,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     const float cum_th = cum_th_ >= 0.0f ? cum_th_ : draft_cum_base();
     std::memcpy(&h_row_[3], &cum_th, sizeof(float));   // the window's threshold, read by the conditional graph
     std::memcpy(&h_row_[4], &rule_, sizeof(DraftRule));   // and the rule that replaces it when on
+    h_row_[4 + kDraftRuleWords] = draft_cap_ > 0 ? draft_cap_ : 0;   // then the chain's draft cap (0: none)
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
@@ -132,8 +133,9 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
             const auto keep = [&](const float* q, int j) {
                 return rule_.on > 0.5f ? draft_rule_keep(q, j, rule_) : draft_keep(DraftCumTable::Mtp, q, j, host_th);
             };
-            chain_steps_ = max_steps;
-            for (int j = 1; j < max_steps && keep(pr, j - 1); ++j) {
+            const int lim = draft_cap_ > 0 ? std::min(max_steps, draft_cap_) : max_steps;   // the device stops there too
+            chain_steps_ = lim;
+            for (int j = 1; j < lim && keep(pr, j - 1); ++j) {
                 if (!cond) {   // the conditional graph runs step j on the device by the same comparison
                     if (cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess) {
                         cs_busy_ = true;
@@ -240,21 +242,5 @@ bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, i
     }
     return draft_rows(T, tokens, p, a, drafts, err, probs, n_drafts);
 }
-
-bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
-                             float* probs, int* n_drafts) {
-    const OnDevice on_device(device_);
-    // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
-    const int64_t HCN = g_->hc * g_->n_embd;
-    for (int t = 0; t < T; ++t)
-        if (basalt::core::device_copy((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
-                       cudaMemcpyDeviceToDevice) != cudaSuccess) {
-            err = "mtp: staging the first residual failed";
-            return false;
-        }
-    std::vector<int32_t> toks((size_t) T, token);
-    return draft_rows(T, toks.data(), cell, 0, drafts, err, probs, n_drafts);
-}
-
 
 }  // namespace basalt::core

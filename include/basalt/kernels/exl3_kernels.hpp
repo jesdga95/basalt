@@ -54,6 +54,29 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
                             float swiglu_limit = 0.f);
 
+/// Per-expert device descriptor for CUDA-graph-compatible v8 PAIR1 grouped dispatch (`exl3_expert_grouped_v8_dev`).
+struct Exl3ExpertDesc {
+    uint32_t vec_off = 0;    ///< byte offset of [suh/svh] vectors inside expert blob
+    uint32_t up_off = 0;     ///< byte offset of up matrix inside expert blob
+    uint32_t down_off = 0;   ///< byte offset of down matrix inside expert blob
+    uint16_t gu_n = 0;       ///< PAIR1 rate N in 24..64 (even) for gate & up
+    uint16_t d_n = 0;        ///< PAIR1 rate N in 24..64 (even) for down
+    uint32_t gu_mult = 0, gu_mask0 = 0, gu_mask1 = 0;
+    uint32_t d_mult = 0, d_mask0 = 0, d_mask1 = 0;
+};
+
+/// Build one `Exl3ExpertDesc` for a PAIR1 (gu_type, d_type) expert at geometry `(n_embd, n_ff)`.
+Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+
+/// Device-planned, CUDA-graph-capturable multi-rate v8 PAIR1 grouped dispatch: reads each active group's
+/// descriptor via `expert_descs[ent_expert_ids[ent_dst[grp_start[g]]]]` with no host sync and block-uniform rate dispatch.
+void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
+                                const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
+                                const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
+                                void* scratch, float* out, void* stream, int64_t grid_groups = 0,
+                                float swiglu_limit = 0.f);
+
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
 /// gate row r, row 2r+1 = up row r, n_embd values each.
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);
