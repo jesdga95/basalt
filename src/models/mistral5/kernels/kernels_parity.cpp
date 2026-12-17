@@ -132,6 +132,18 @@ void test_residual() {
             }
     expect(rel_err(host(d_st, rs.size()), rs, 1e-2) < 1e-5, "write_streams");
 
+    // Two reads of the same streams in one launch are each the read_norm of its own, bit for bit.
+    {
+        auto lg2 = rnd(kStreams, -2, 2, 21), w2 = rnd(W, 0.5f, 1.5f, 22);
+        float *d_lg2 = dev(lg2), *d_w2 = dev(w2);
+        float *ra = zeros<float>((size_t) R * W), *rb = zeros<float>((size_t) R * W);
+        float *oa = zeros<float>((size_t) R * W), *ob = zeros<float>((size_t) R * W);
+        read_norm(d_st, d_lg, d_w, eps, R, W, ra, nullptr);
+        read_norm(d_st, d_lg2, d_w2, eps, R, W, rb, nullptr);
+        read_norm2(d_st, d_lg, d_w, oa, d_lg2, d_w2, ob, eps, R, W, nullptr);
+        expect(host(oa, (size_t) R * W) == host(ra, (size_t) R * W), "read_norm2 first read is bitwise read_norm");
+        expect(host(ob, (size_t) R * W) == host(rb, (size_t) R * W), "read_norm2 second read is bitwise read_norm");
+    }
     // a row that is not a multiple of the block's width has every column updated once
     {
         const int Wn = 1000;
@@ -146,6 +158,17 @@ void test_residual() {
                     rn[at] = sn[at] * (1 - mf * sig(-rl[s])) + 2 * sig(wl[s]) * un[(size_t) r * Wn + i];
                 }
         expect(rel_err(host(d_sn, rn.size()), rn, 1e-2) < 1e-5, "write_streams a row not a multiple of the block");
+    }
+
+    // write_streams with an addend is the add followed by the write_streams, bit for bit
+    {
+        auto ad = rnd((size_t) R * W, -1, 1, 25);
+        auto st2 = rnd((size_t) R * kStreams * W, -2, 2, 26);
+        float *d_ad = dev(ad), *d_s1 = dev(st2), *d_s2 = dev(st2), *d_sum = zeros<float>((size_t) R * W);
+        add(d_ad, d_up, d_sum, (int64_t) R * W, nullptr);
+        write_streams(d_s1, d_sum, d_wl, d_rl, mf, R, W, nullptr);
+        write_streams(d_s2, d_up, d_wl, d_rl, mf, R, W, nullptr, d_ad);
+        expect(host(d_s2, st2.size()) == host(d_s1, st2.size()), "write_streams with an addend is bitwise the add then the write");
     }
 
     // relu2

@@ -234,10 +234,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
             continue;
         }
         if (b.moe.layer >= 0) {
-            read_norm(w.streams, b.moe.read, b.moe.norm, eps, rows, E, w.xr, stream_);
+            // the routed experts' input and the mixer's are two reads of the same streams: one launch for both
+            read_norm2(w.streams, b.moe.read, b.moe.norm, w.xr, b.attn.read, b.attn_norm, w.xa, eps, rows, E, stream_);
             moe_start(w, b.moe, w.xr, rows, true);
+        } else {
+            read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_);
         }
-        read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_);
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd);
         write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
@@ -245,8 +247,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
         shared_expert(w, b.moe, w.xf, rows, w.upd);
         moe_finish(w, b.moe, rows, true, w.routed);
-        add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
-        write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
+        write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_, w.routed);
     }
     read_norm(w.streams, m_.readout(), m_.output_norm(), eps, rows, E, w.hn, stream_);
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);

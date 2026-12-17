@@ -70,9 +70,10 @@ __global__ void __launch_bounds__(kThreads) replicate_kernel(const float* __rest
     }
 }
 
-__global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __restrict__ streams, const float* __restrict__ logit,
-                                                              const float* __restrict__ w, float eps, int width,
-                                                              float* __restrict__ out) {
+// A read of the streams through its norm: a block a row.
+__device__ __forceinline__ void read_norm_row(const float* __restrict__ streams, const float* __restrict__ logit,
+                                              const float* __restrict__ w, float eps, int width,
+                                              float* __restrict__ out) {
     const int r = blockIdx.x;
     float f[kStreams];
 #pragma unroll
@@ -91,8 +92,20 @@ __global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __rest
     for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * w[i];
 }
 
-// A column of a row a thread, so a row's update is not one block's chain of loads and stores.
+// One or two reads of the same streams: the grid's y picks which, so a block's two reads share a launch. Each side calls
+// the body with the kernel's own pointers, so the compiler keeps knowing the loads and the stores do not alias.
+__global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __restrict__ streams, const float* __restrict__ logit_a,
+                                                              const float* __restrict__ w_a, float* __restrict__ out_a,
+                                                              const float* __restrict__ logit_b, const float* __restrict__ w_b,
+                                                              float* __restrict__ out_b, float eps, int width) {
+    if (blockIdx.y == 0) read_norm_row(streams, logit_a, w_a, eps, width, out_a);
+    else read_norm_row(streams, logit_b, w_b, eps, width, out_b);
+}
+
+// A column of a row a thread, so a row's update is not one block's chain of loads and stores. The update is update[r]
+// (+ addend[r] first, when there is one: the sum a separate add would have stored).
 __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ streams, const float* __restrict__ update,
+                                                          const float* __restrict__ addend,
                                                           const float* __restrict__ wl, const float* __restrict__ rl,
                                                           float max_forget, int width) {
     const int r = blockIdx.y;
@@ -105,7 +118,8 @@ __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ str
         ret[s] = 1.0f - max_forget * sigmoidf(-rl[s]);
     }
     float* x = streams + (size_t) r * kStreams * width;
-    const float v = update[(size_t) r * width + i];
+    const size_t at = (size_t) r * width + i;
+    const float v = addend ? addend[at] + update[at] : update[at];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) x[(size_t) s * width + i] = x[(size_t) s * width + i] * ret[s] + v * wr[s];
 }
@@ -388,15 +402,24 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
 void read_norm(const float* streams, const float* logit, const float* w, float eps, int rows, int width, float* out,
                void* stream) {
     if (rows <= 0) return;
-    read_norm_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, logit, w, eps, width, out);
+    read_norm_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, logit, w, out, nullptr, nullptr, nullptr, eps,
+                                                                  width);
     check("read_norm");
 }
 
+void read_norm2(const float* streams, const float* logit_a, const float* w_a, float* out_a, const float* logit_b,
+                const float* w_b, float* out_b, float eps, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    read_norm_kernel<<<dim3(rows, 2), kThreads, 0, (cudaStream_t) stream>>>(streams, logit_a, w_a, out_a, logit_b, w_b, out_b,
+                                                                           eps, width);
+    check("read_norm2");
+}
+
 void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,
-                   int rows, int width, void* stream) {
+                   int rows, int width, void* stream, const float* addend) {
     if (rows <= 0) return;
     write_kernel<<<dim3((width + kThreads - 1) / kThreads, rows), kThreads, 0, (cudaStream_t) stream>>>(
-        streams, update, write, retain, max_forget, width);
+        streams, update, addend, write, retain, max_forget, width);
     check("write_streams");
 }
 
