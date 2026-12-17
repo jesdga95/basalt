@@ -57,6 +57,8 @@ protected:
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
+    int req_ppl_score{};   ///< ppl_score=0: force the same windows without scoring or writing rows (a timing mode)
+    int req_ppl_force{};   ///< ppl_force=1: draft and size windows as decode does, judged against the chunk's tokens
     long long req_score{};
     int req_score_top{};
     int req_clip{};
@@ -145,6 +147,9 @@ protected:
     int64_t yielded_at{};
     int yielded_slot{};
     int64_t turn_at{};
+    /// The turn checkpoint at `turn_at` becomes the chain's anchor (ConversationCheckpoint::anchor): this request did
+    /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
+    bool turn_anchor{};
     int64_t root_at{};
     int64_t media_at{};
     int64_t media_prefix_at{};

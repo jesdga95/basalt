@@ -579,12 +579,16 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     if (any_dev) {
         if (cudaGetDevice(&prev_device) != cudaSuccess) prev_device = 0;
         // fills made on the legacy stream (zeroed arenas) are ordered before the copies below
-        for (int d : devices)
-            if (cudaSetDevice(d) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
-                err = "cannot select device " + std::to_string(d) + " for the load";
+        for (int d : devices) {
+            const auto fail = [&](const char* call, cudaError_t e) {
+                err = std::string(call) + ": " + cudaGetErrorString(e) + " (code " + std::to_string((int) e) +
+                      "), device " + std::to_string(d) + " for the load";
                 (void) cudaSetDevice(prev_device);
                 return false;
-            }
+            };
+            if (const cudaError_t e = cudaSetDevice(d); e != cudaSuccess) return fail("cudaSetDevice", e);
+            if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return fail("cudaDeviceSynchronize", e);
+        }
     }
 
     // the last device read queued: the bar reads RAM, and the log says when the cards had their share

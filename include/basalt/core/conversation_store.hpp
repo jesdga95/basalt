@@ -139,6 +139,17 @@ public:
     /// makes room for the write.
     bool may_take(uint64_t bytes) const;
 
+    /// What clear() removed: the conversations of this identity (stored or queued) and the bytes the folder held less.
+    struct Cleared {
+        size_t conversations = 0;
+        uint64_t bytes = 0;
+    };
+    /// Drops every conversation of this identity, the queued ones too (they never reach the disk) and the file of one the
+    /// writer is writing (it removes it when it ends), with the block and state files nothing uses any more.  Other
+    /// settings' files stay.  A read of a conversation dropped here finds its match gone and returns false, as after an
+    /// eviction.  Returns at once: the files of a write in progress are removed when the writer ends it.
+    Cleared clear();
+
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
