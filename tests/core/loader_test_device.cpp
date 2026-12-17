@@ -491,6 +491,84 @@ void pinned_fallback(const TestFile& f) {
         }
     }
 
+    {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess) {
+            check(false, "split fallback: query device count");
+            (void) cudaGetLastError();
+        } else if (devices < 2) {
+            std::printf("loader_test: split fallback skipped (fewer than two CUDA devices)\n");
+        } else {
+            const int second = cur_dev == 0 ? 1 : 0;
+            constexpr uint64_t kBytes = 2u << 20, kOff = 16384 + 3;
+            LoadPlan plan;
+            LoadItem main;
+            main.file = plan.file(f.path);
+            main.off = kOff;
+            main.bytes = kBytes;
+            MappedTable first;
+            std::string split_err;
+            auto alloc_vram = [](uint64_t bytes) -> void* {
+                void* p = nullptr;
+                return cudaMalloc(&p, bytes) == cudaSuccess ? p : nullptr;
+            };
+            const bool ready = alloc_mapped_or_vram(kBytes, main, "basalt split test", "the token embedding",
+                                                     alloc_vram, first, split_err, always_fail_pin);
+            check(ready && first.in_vram(), "split fallback: pin failure places embedding in first card VRAM");
+
+            void* other = nullptr;
+            bool second_ready = false;
+            if (ready && first.dev != nullptr) {
+                const bool selected = cudaSetDevice(second) == cudaSuccess;
+                check(selected, "split fallback: select second card");
+                if (selected) {
+                    second_ready = cudaMalloc(&other, kBytes) == cudaSuccess;
+                    check(second_ready, "split fallback: allocate embedding on second card");
+                }
+                check(cudaSetDevice(cur_dev) == cudaSuccess, "split fallback: restore caller card after allocation");
+            }
+
+            bool verified = false;
+            if (ready && first.in_vram() && first.dev != nullptr && second_ready) {
+                plan.add(main);
+                LoadItem copy = main;
+                copy.from = static_cast<const uint8_t*>(first.dev);
+                copy.from_device = cur_dev;
+                copy.dev = other;
+                copy.device = second;
+                copy.count = 0;
+                plan.add(copy);
+                const bool counted_once = plan.counted() == kBytes;
+                check(counted_once, "split fallback: one file read counts both device copies once");
+
+                Loader loader(2);
+                const bool loaded = loader.run(plan, split_err);
+                check(loaded, "split fallback: loader copies to second card");
+                std::vector<uint8_t> back(kBytes);
+                const bool first_bytes = loaded &&
+                    cudaMemcpy(back.data(), first.dev, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    std::memcmp(back.data(), f.bytes.data() + kOff, kBytes) == 0;
+                check(first_bytes, "split fallback: first card retains exact BF16 bytes");
+                const bool selected = cudaSetDevice(second) == cudaSuccess;
+                check(selected, "split fallback: select second card for verification");
+                const bool second_bytes = selected && loaded &&
+                    cudaMemcpy(back.data(), other, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    std::memcmp(back.data(), f.bytes.data() + kOff, kBytes) == 0;
+                check(second_bytes, "split fallback: second card has exact BF16 bytes");
+                const bool restored = cudaSetDevice(cur_dev) == cudaSuccess;
+                check(restored, "split fallback: restore caller card after verification");
+                verified = counted_once && loaded && first_bytes && second_bytes && restored;
+            }
+            if (other) {
+                (void) cudaSetDevice(second);
+                (void) cudaFree(other);
+            }
+            (void) cudaSetDevice(cur_dev);
+            if (first.dev) (void) cudaFree(first.dev);
+            if (verified) std::printf("loader_test: two-device split fallback verified\n");
+        }
+    }
+
     std::fflush(stderr);
     check(std::freopen(after.c_str(), "w", stderr) != nullptr, "pinned fallback: release warning file");
     std::ifstream in(path);
