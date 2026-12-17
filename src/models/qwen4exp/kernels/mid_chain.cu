@@ -16,7 +16,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <array>
 #include <type_traits>
+#include <vector>
 
 using namespace basalt::kernels;
 // the wait helpers of the bound header: this translation unit keeps its own copies
@@ -622,6 +624,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 namespace basalt::kernels {
 #ifndef MID_VARIANT
 void mid_chain_init_a3b();
+void mid_chain_ready_a3b(int n_embd, int type_q, int type_z, int type_o, bool stamps);
 bool mid_chain_supported_a3b(const MidChainArgs& a);
 void mid_chain_a3b(const MidChainArgs& a, void* stream);
 #endif
@@ -633,6 +636,7 @@ struct MidDev {
     int ctas = 0;              // the grid: one CTA per SM, at most kMidCtas
     unsigned* cnt = nullptr;   // [2][NCTR] hand-off counters, then the arrival ticket
     float* abv = nullptr;
+    std::vector<std::array<int, 4>> ready;   // the type triples (and stamping flag) whose instances are loaded
 };
 MidDev g_mid[16];
 MidDev& mid_dev() {
@@ -648,11 +652,16 @@ constexpr int kMidMinCtas = 16;
 using MFn = void (*)(MP);
 bool type_ok(int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
 // Q8_0 has its own instance: all three types Q8_0, not the stamping build; so has the int8-row form
-bool types_ok(const MidChainArgs& a) {
-    if (a.type_q == kNativeI8Row && a.type_z == kNativeI8Row && a.type_o == kNativeI8Row) return I8ROW_FITS && a.stamps == nullptr;
-    if (!type_ok(a.type_q) || !type_ok(a.type_z) || !type_ok(a.type_o)) return false;
-    const int n8 = (a.type_q == 8) + (a.type_z == 8) + (a.type_o == 8);
-    return n8 == 0 || (n8 == 3 && a.stamps == nullptr);
+bool types_ok(int q, int z, int o, bool st) {
+    if (q == kNativeI8Row && z == kNativeI8Row && o == kNativeI8Row) return I8ROW_FITS && !st;
+    if (!type_ok(q) || !type_ok(z) || !type_ok(o)) return false;
+    const int n8 = (q == 8) + (z == 8) + (o == 8);
+    return n8 == 0 || (n8 == 3 && !st);
+}
+bool is_ready(const MidDev& d, int q, int z, int o, bool st) {
+    for (const auto& r : d.ready)
+        if (r[0] == q && r[1] == z && r[2] == o && r[3] == (st ? 1 : 0)) return true;
+    return false;
 }
 
 // One kernel per (window rows, projection types) for the projection type triples of the packs, and the generic one (the
@@ -709,21 +718,29 @@ void MID_FN(mid_chain_init)() {
               cudaMemset(d.cnt, 0, (FLG0 + 2 * NFLG) * 4) == cudaSuccess &&
               cudaMalloc((void**) &d.abv, (size_t) R_HV * 2 * XT * 4) == cudaSuccess &&
               cudaMemcpyToSymbol(mkb_word, &word, sizeof word) == cudaSuccess;
-    for (const int t : {1, 2, 3, 4, 5, 6, 7, XT}) {
-        if (!ok) break;
-        ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 0), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
-        if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 0, true), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
-        if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 14, 14, 14, true), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
-#define X(a, b, c) if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, a, b, c), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
-        MID_TRIPLES
-#undef X
-    }
     cudaDeviceSynchronize();
     d.ok = ok && cudaGetLastError() == cudaSuccess;
     if (!d.ok) {
         basalt::log::error("basalt", "mid_chain: FATAL: kernel initialisation failed on a covered device (%s)", cudaGetErrorString(cudaGetLastError()));
         std::exit(1);
     }
+}
+
+// the instances are loaded per type triple (mid_chain_ready): a module's kernels take device memory once loaded
+void MID_FN(mid_chain_ready)(int n_embd, int type_q, int type_z, int type_o, bool stamps) {
+#ifndef MID_VARIANT
+    if (n_embd == 2048) { mid_chain_ready_a3b(n_embd, type_q, type_z, type_o, stamps); return; }
+#endif
+    MidDev& d = mid_dev();
+    if (!d.ok || n_embd != MID_N || !types_ok(type_q, type_z, type_o, stamps) || is_ready(d, type_q, type_z, type_o, stamps)) return;
+    bool ok = true;
+    for (int t = 1; t <= XT && ok; ++t)
+        ok = cudaFuncSetAttribute((const void*) mid_pick(t, type_q, type_z, type_o, stamps), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
+    if (!ok) {
+        basalt::log::error("basalt", "mid_chain: FATAL: loading the kernel for types %d/%d/%d failed (%s)", type_q, type_z, type_o, cudaGetErrorString(cudaGetLastError()));
+        std::exit(1);
+    }
+    d.ready.push_back({type_q, type_z, type_o, stamps ? 1 : 0});
 }
 
 #ifndef MID_VARIANT
@@ -746,7 +763,8 @@ bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
     if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
 #endif
     const MidDev& d = mid_dev();
-    return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT && types_ok(a) &&
+    return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT &&
+           types_ok(a.type_q, a.type_z, a.type_o, a.stamps != nullptr) && is_ready(d, a.type_q, a.type_z, a.type_o, a.stamps != nullptr) &&
            a.xq != nullptr && a.bo != nullptr && a.rec.yq != nullptr && a.rec.qkv != nullptr && a.rec.z != nullptr &&
            ((uintptr_t) a.wq & 15) == 0 && ((uintptr_t) a.wz & 15) == 0 && ((uintptr_t) a.wo & 15) == 0 &&
            ((uintptr_t) a.rec.state & 15) == 0 && ((uintptr_t) a.xq & 3) == 0 && a.rec.n_embd == MID_N && a.rec.h_v == R_HV &&

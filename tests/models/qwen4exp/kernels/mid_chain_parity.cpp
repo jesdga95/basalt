@@ -156,6 +156,8 @@ static int a3b_bench(int ty) {
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO_IN = ZV, NO = N;
     const int TM = K::kMidChainMaxT, NL = 48, reps = 20;
     K::mid_chain_init();
+    K::mid_chain_ready(N, ty, ty, ty);
+    K::mid_chain_ready(N, ty, ty, ty, true);
     std::mt19937 rng(23);
     auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
     float *qkv = zf((size_t) TM * C), *z = zf((size_t) TM * ZV), *hh = zf((size_t) TM * C), *gate = zf(TM * HV), *beta = zf(TM * HV);
@@ -323,6 +325,7 @@ static int a3b_parity() {
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO = N;
     const int TM = K::kMidChainMaxT;
     K::mid_chain_init();
+    for (const int ty : {14, 8, K::kNativeI8Row}) { K::mid_chain_ready(N, ty, ty, ty); K::mid_chain_ready(N, ty, ty, ty, true); }
     std::mt19937 rng(29);
     auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
     float *qkv = zf((size_t) TM * C), *z = zf((size_t) TM * ZV), *hh = zf((size_t) TM * C), *gate = zf(TM * HV), *beta = zf(TM * HV);
@@ -584,6 +587,8 @@ int main(int argc, char** argv) {
     auto make_layer = [&](int tq, int tz, int to, bool keep) {
         Layer w{};
         w.tq = tq; w.tz = tz; w.to = to;
+        K::mid_chain_ready(N, tq, tz, to);
+        K::mid_chain_ready(N, tq, tz, to, true);
         auto hq = rand_type_host(tq, (size_t) NQ * 10, rng), hz = rand_type_host(tz, (size_t) NZ * 10, rng), ho = rand_type_host(to, (size_t) 2560 * (NO_IN / 256), rng);
         w.wq = upload(hq); w.wz = upload(hz); w.wo = upload(ho);
         if (keep) { w.hq = std::move(hq); w.hz = std::move(hz); w.ho = std::move(ho); }
