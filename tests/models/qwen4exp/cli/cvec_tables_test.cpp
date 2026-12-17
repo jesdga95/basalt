@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
         r = load({{{}, d}, {{}, d}}, {1.0f, -1.0f}, 1);
         check(r.ok && steered_none(r.t), "add, two files that cancel: no layer steered (h + 0 is not run)");
         r = load({{{}, d}}, {0.0f}, 0);
-        check(r.ok && steered_none(r.t), "project, scale 0: loads with no layer steered (was an error)");
+        check(r.ok && steered_none(r.t), "project, scale 0: loads with no layer steered");
         r = load({{{}, d}}, {1.0f}, 0, 4, 4);
         check(!r.ok && r.err.find("no direction in layers 4..4") != std::string::npos, "a layer range with no direction: refused");
     }

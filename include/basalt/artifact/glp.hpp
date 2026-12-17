@@ -5,7 +5,7 @@
 // else is refused, since a direction applied another way runs without an error and is silently wrong.  A key a later
 // spec_version defines (rank-k scales, clamping, stream conventions, probes, biases) changes what a reader computes,
 // so a version 1 file that carries one is inconsistent and refused too.
-// Spec: https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md
+// Spec: https://weightle.ss/spec/
 #pragma once
 
 #include "basalt/artifact/gguf_reader.hpp"
