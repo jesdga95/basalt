@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/cvec.cu - see include/basalt/models/qwen4exp/kernels/cvec.hpp.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/kernels/bf16_round.cuh"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
 #include <cuda_runtime.h>
@@ -46,16 +47,12 @@ bool upload_here(std::string& err) {
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-// The rows are FP32, or BF16 inside a prompt chunk: a BF16 row is read as FP32 and the result rounds to nearest even,
-// as the chunk's own narrowing does, so steering the BF16 rows is bitwise widen, steer, narrow.
+// The rows are FP32, or BF16 inside a prompt chunk: a BF16 row is read as FP32 and the result rounds as the chunk's own
+// narrowing does (chunk_bf16), so steering the BF16 rows is bitwise widen, steer, narrow.
 __device__ __forceinline__ float ld(const float* p) { return *p; }
 __device__ __forceinline__ float ld(const uint16_t* p) { return __uint_as_float((uint32_t) *p << 16); }
 __device__ __forceinline__ void st(float* p, float x) { *p = x; }
-__device__ __forceinline__ void st(uint16_t* p, float x) {
-    uint32_t u = __float_as_uint(x);
-    u += 0x7fffu + ((u >> 16) & 1u);
-    *p = (uint16_t) (u >> 16);
-}
+__device__ __forceinline__ void st(uint16_t* p, float x) { *p = chunk_bf16(x); }
 
 // one block per (token, stream): the pending write, then h . v over the stream, then the update.  The tokens ride the
 // grid's x, whose limit is 2^31 - 1: grid y stops at 65535, a prompt chunk of 65536 rows and more.
