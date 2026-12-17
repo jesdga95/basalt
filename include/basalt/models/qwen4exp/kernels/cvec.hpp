@@ -34,6 +34,7 @@ struct Cvec {
     int first = 0, last = -1;     ///< the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
     bool joint = false;           ///< width n_embd * hc (all streams as one vector), else n_embd (each stream)
+    uint64_t identity = 0;        ///< a hash of the tables, the mode, the layers and the width: what the vector computes
     bool loaded() const { return dir != nullptr; }
     /// Layer l's FFN write is followed by the vector (with a real direction there).  Decided at load time, never
     /// per request: it changes where the residual write happens, so the graphs depend on it.

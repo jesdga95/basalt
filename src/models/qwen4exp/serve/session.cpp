@@ -4,6 +4,8 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include <cstdio>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -92,6 +94,16 @@ int Session::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_
 int Session::prompt_fold_window() const {
     return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec ? e_.S : 1;
 }
+// A loaded control vector steers every conversation that runs with it on: its hash keeps another vector's (or none's)
+// conversations off the disk store.
+std::string Session::disk_state_identity() const {
+    const basalt::kernels::Cvec& c = basalt::kernels::cvec();
+    if (!c.loaded()) return {};
+    char b[40];
+    std::snprintf(b, sizeof b, "control_vector %016llx", (unsigned long long) c.identity);
+    return b;
+}
+
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }
 cudaStream_t Session::batch_stream() const { return e_.ver.stream(); }

@@ -74,6 +74,19 @@ int main() {
     std::string err;
     if (!k::cvec_upload(dir, s, /*project*/ 0, 4, 44, N, HC, /*joint*/ false, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
     check(k::cvec().covers(kLayer) && !k::cvec().covers(kOff) && !k::cvec().covers(45), "covers(): steered layers only");
+    {   // the identity the conversation disk store takes: the same tables give the same, another scale or range another
+        const uint64_t id0 = k::cvec().identity;
+        if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, /*joint*/ false, err)) return 2;
+        const bool same = k::cvec().identity == id0;
+        std::vector<float> s2 = s;
+        s2[(size_t) kLayer] = 1.0f;
+        if (!k::cvec_upload(dir, s2, 0, 4, 44, N, HC, /*joint*/ false, err)) return 2;
+        const bool scale = k::cvec().identity != id0;
+        if (!k::cvec_upload(dir, s, 0, 4, 43, N, HC, /*joint*/ false, err)) return 2;
+        const bool range = k::cvec().identity != id0;
+        if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, /*joint*/ false, err)) return 2;
+        check(id0 != 0 && same && scale && range, "identity: the same tables the same, another scale or layer range another");
+    }
 
     std::vector<float> R((size_t) (T * D)), bo((size_t) (T * N)), inj((size_t) (T * HC));
     for (auto& x : R) x = nd(rng) * 3.0f;
