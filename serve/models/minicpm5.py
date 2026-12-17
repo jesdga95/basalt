@@ -75,8 +75,15 @@ class MiniCPM5Parser(frontend.OutputParser):
             if not match:
                 raise ValueError("invalid function parameter")
             key, value = match.groups()
-            if value.startswith("<![CDATA[") and value.endswith("]]>"):
-                value = value[9:-3].replace("]]><![CDATA[", "")
+            if value.startswith("<![CDATA["):
+                if not value.endswith("]]>"):
+                    raise ValueError("unterminated CDATA parameter")
+                sections = value[9:-3].split("]]>")
+                for i in range(1, len(sections)):
+                    if not sections[i - 1].endswith("]]") or not sections[i].startswith("<![CDATA[>"):
+                        raise ValueError("ambiguous CDATA split")
+                    sections[i] = sections[i][9:]
+                value = "".join(sections)
             args[key] = _decode_param(value, schema.get(key))
             pos = match.end()
         return ToolCall(name=name, arguments=args)

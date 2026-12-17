@@ -73,8 +73,9 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
             size_t k = (std::min)(seen.size(), n);
             while (k > 0 && !std::equal(chars.begin(), chars.begin() + (std::ptrdiff_t) k, seen.end() - (std::ptrdiff_t) k)) --k;
             if (k == n) {
+                // Close and reopen before the final character, as in text_literal.
                 if (!tool_form().text_reopen.empty())
-                    alts.push_back(gbnf_format_literal(a + tool_form().text_reopen) + " free-text-0");
+                    alts.push_back(gbnf_format_literal(tag + tool_form().text_reopen + a) + " free-text-0");
                 continue;
             }
             alts.push_back(gbnf_format_literal(a) + " free-text-" + std::to_string(k));

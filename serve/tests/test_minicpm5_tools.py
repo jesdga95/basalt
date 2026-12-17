@@ -37,3 +37,13 @@ class MiniCPM5Tools(unittest.TestCase):
         parser = model.parser(False, tools)
         events = [e for ch in text for e in parser.feed(ch)] + parser.finish()
         self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"code": code}])
+
+    def test_reject_ambiguous_cdata(self):
+        tools = [{"name": "run", "parameters": {"properties": {"code": {"type": "string"}}}}]
+        for payload in ("x]]><![CDATA[y", "x]]]]><![CDATA[y", "x]]><![CDATA[>y", "x]]>junk"):
+            with self.subTest(payload=payload):
+                parser = MiniCPM5().parser(False, tools)
+                text = f'<function name="run"><param name="code"><![CDATA[{payload}]]></param></function>'
+                events = [e for ch in text for e in parser.feed(ch)] + parser.finish()
+                self.assertFalse(any(e.kind == "tool_call" for e in events))
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), text)
