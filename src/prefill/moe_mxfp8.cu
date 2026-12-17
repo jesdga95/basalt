@@ -235,6 +235,9 @@ struct GemmArgs {
     int n, w_cols, half;
     float gate_softcap, up_softcap;
     bool gelu;
+    uint8_t* mx_codes;   // the plain product's squared-ReLU rows as MXFP8 planes (codes, then scales), in place of dst
+    uint8_t* mx_scales;
+    float relu2_cap;
 };
 
 template <bool SWIGLU>
@@ -430,6 +433,50 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 }
             }
         }
+    } else if (a.mx_codes) {
+        // A warp's 32 columns of a row are one MXFP8 block, spread over the 4 lanes of its group (8 values each):
+        // the block's amax over those lanes, then each lane's codes, and lane 0 of the group the scale (the same
+        // codes and scale as relu2 followed by quantize_tokens).
+        const float cap = a.relu2_cap;
+        const int64_t F = (int64_t) gridDim.x * kBR;
+        const int blk = rb * (kBR / 32) + warp_n;
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int lr = base_m + mt * 16 + h * 8;
+                const bool row_live = first + lr < cnt;
+                float v[8];
+                float amax = 0.0f;
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const float c = fmaxf(cap * tanhf(acc[mt][r][2 * h + e] / cap), 0.0f);
+                        v[2 * r + e] = c * c;
+                        amax = fmaxf(amax, v[2 * r + e]);
+                    }
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                if (!row_live) continue;
+                uint8_t sb = 0u;
+                float inv = 0.0f;
+                if (amax > 0.0f) {
+                    const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+                    int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+                    e = max(-127, min(127, e));
+                    sb = (uint8_t) (e + 127);
+                    inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+                }
+                const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
+                uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    *reinterpret_cast<uint16_t*>(row + r * 8) = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                        make_float2(v[2 * r] * inv, v[2 * r + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+                if (tig == 0) a.mx_scales[out_row * (F >> 5) + blk] = sb;
+            }
+        }
     } else {
 #pragma unroll
         for (int mt = 0; mt < 4; ++mt) {
@@ -610,6 +657,15 @@ void run(const Product& p, void* stream) {
     a.gate_softcap = p.gate_softcap;
     a.up_softcap = p.up_softcap;
     a.gelu = p.gelu;
+    if (p.relu2_act) {
+        if (p.swiglu) {
+            basalt::log::error("basalt", "prefill mxfp8: the squared-ReLU planes take the plain product");
+            std::exit(1);
+        }
+        a.mx_codes = static_cast<uint8_t*>(p.relu2_act);
+        a.mx_scales = a.mx_codes + scale_off(p.relu2_rows, p.w_rows);
+        a.relu2_cap = p.relu2_cap;
+    }
     const dim3 grid((unsigned) (p.w_rows / kBR), (unsigned) p.blocks);
     cudaStream_t s = (cudaStream_t) stream;
     if (p.w_mxfp4) {
