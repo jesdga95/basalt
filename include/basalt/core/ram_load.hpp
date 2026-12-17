@@ -111,7 +111,9 @@ inline uint64_t plan_reserve(uint64_t reserve) { return reserve > 0 ? reserve + 
 /// takes while a top-up locked as ordinary memory is copied through CUDA staging.  A guard that is off still leaves
 /// the watchdog's floor.
 inline uint64_t top_up_reserve(uint64_t reserve) {
-    return plan_reserve(reserve) + (reserve > 0 ? reserve : 0) + platform::kRamHardFloor;
+    if (reserve == 0) return platform::kRamHardFloor;
+    constexpr uint64_t extra = kPostPlanHostBytes + platform::kRamHardFloor;
+    return reserve > (UINT64_MAX - extra) / 2 ? UINT64_MAX : 2 * reserve + extra;
 }
 
 /// The bytes a RAM tier or copy of experts may take with `avail` bytes available: everything above `reserve`, less the

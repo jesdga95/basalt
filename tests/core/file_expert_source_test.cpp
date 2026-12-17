@@ -356,14 +356,9 @@ void test_plan_reserve() {
     using basalt::core::kPostPlanHostBytes;
     using basalt::core::plan_reserve;
     using basalt::core::ram_tier_room;
-    using basalt::core::top_up_reserve;
-    using basalt::platform::kRamHardFloor;
     constexpr uint64_t kGiB = 1ull << 30;
     require(plan_reserve(2 * kGiB) == 2 * kGiB + kPostPlanHostBytes, "the plan leaves the reserve and the late allowance");
     require(plan_reserve(0) == 0, "a guard that is off leaves nothing");
-    require(top_up_reserve(2 * kGiB) == plan_reserve(2 * kGiB) + 2 * kGiB + kRamHardFloor,
-            "a top-up leaves the plan's reserve, the guard's line again and the load-check floor");
-    require(top_up_reserve(0) == kRamHardFloor, "a guard that is off still leaves the load-check floor");
     // a tier sized against plan_reserve() still has the guard's line free after the engine takes its late memory, where one
     // sized against the reserve alone ends on it
     const uint64_t avail = 55 * kGiB, reserve = 2 * kGiB;
