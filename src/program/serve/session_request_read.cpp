@@ -430,6 +430,7 @@ bool SessionRequest::yield_admission() {
     sb.partial_imgs = runtime_.req_imgs;
     sb.checks = runtime_.checks;
     sb.idle_busy = runtime_.busy_now();
+    sb.idle_wall = Clock::now();
     if (b == 0 && runtime_.slot0_solo()) {
         runtime_.live = sb.ids;
         runtime_.live_imgs = sb.imgs;

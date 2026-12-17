@@ -100,7 +100,8 @@ experts are not bit-identical to an x86 build.
 
 - Windows on Arm's quality is not measured.
 - Windows on Arm: with the display off (Modern Standby) the driver moves the GPU's memory out to RAM and the page file, and a
-  running engine stalls. Keep the display on while Basalt serves.
+  running engine stalls. While serving on an integrated GPU under Windows, Basalt holds a system and display wake request to
+  prevent idle display sleep; closing the lid or sleeping the machine manually still interrupts serving.
 - The GPU kernels are the ones of the discrete card, compiled for 12.1; nothing is tuned for the integrated GPU's memory.
 - Output of the NEON kernels is not bit-identical to the x86 kernels: greedy tokens can differ from an x86 build of the same pack
   when experts run on the CPU.
