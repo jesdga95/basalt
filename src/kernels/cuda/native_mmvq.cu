@@ -497,7 +497,11 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
     validate_stream(stream);
-    if (ncols > 3 || n_in % 512 != 0) {   // the tensor-core tiles (or the 8-block steps): the same chain, a launch each
+    if (ncols > 3) {   // the tensor-core tiles: the same chain
+        native_i8row_mmvq_tiles_multi(mats, n, x_q8_1, n_in, ncols, stream);
+        return;
+    }
+    if (n_in % 512 != 0) {   // the 8-block steps: the same chain, a launch each
         for (int i = 0; i < n; ++i) native_i8row_mmvq(mats[i].w, x_q8_1, mats[i].y, n_in, mats[i].n_out, ncols, stream);
         return;
     }
