@@ -53,7 +53,8 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
         basalt::log::error("basalt", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
         std::exit(1);
     }
-    if ((q_norm == nullptr) != (k_norm == nullptr) || (!q_norm && hd != 128)) {
+    // KV-only writes have no query heads and omit the query norm.
+    if ((n_head && (q_norm == nullptr) != (k_norm == nullptr)) || (!k_norm && hd != 128)) {
         basalt::log::error("basalt", "attn_qk_prepare: expected both norms or neither for 128-wide heads");
         std::exit(1);
     }
@@ -65,7 +66,7 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                    pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
                    NoPrepSegs{});
     else {
-        auto kernel = q_norm ? attn_qk_prepare_kernel<128> : attn_qk_prepare_kernel<128, float, float, NoPrepSegs, false>;
+        auto kernel = k_norm ? attn_qk_prepare_kernel<128> : attn_qk_prepare_kernel<128, float, float, NoPrepSegs, false>;
         launch_pdl(kernel, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
                    pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
                    NoPrepSegs{});
