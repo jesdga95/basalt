@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = basalt::kernels;
@@ -483,6 +484,27 @@ int main() {
             check(std::memcmp(down(dRh, Rh.size()).data(), Rh.data(), Rh.size() * 2) == 0, joint ? "bf16 joint, off: rows unchanged" : "bf16 per stream, off: rows unchanged");
             k::cvec_set_enabled(true);
         }
+        // a negative scale (a GLP file's negative alpha) and add mode keep the same bitwise rule
+        for (const int mode : {0, 1})
+            for (const bool joint : {false, true}) {
+                std::vector<float> dv = joint ? jdir : pdir, sv = joint ? js : ps;
+                if (mode == 0) sv[(size_t) kLayer] = -0.75f;
+                else for (float& x : dv) x *= 0.5f;   // add: h + d
+                if (!k::cvec_upload(dv, sv, mode, 4, 44, N, HC, joint, err)) return 2;
+                up(dR, Rw);
+                k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+                ck(cudaDeviceSynchronize(), "fp32 reference");
+                const auto ref = down(dR, Rw.size());
+                up(dRh, Rh);
+                k::cvec_apply_bf16(dRh, kLayer, T, D, nullptr);
+                ck(cudaDeviceSynchronize(), "bf16");
+                const auto got = down(dRh, Rh.size());
+                bool same = true;
+                for (size_t i = 0; i < Rh.size(); ++i) same = same && got[i] == rne(ref[i]);
+                const std::string what = std::string("bf16 ") + (joint ? "joint" : "per stream") +
+                                         (mode == 0 ? ", s = -0.75" : ", add") + ": bitwise widen, steer, round to nearest even";
+                check(same, what.c_str());
+            }
         ck(cudaFree(dRh), "free");
     }
 
