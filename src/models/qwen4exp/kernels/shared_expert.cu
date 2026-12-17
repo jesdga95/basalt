@@ -99,6 +99,9 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
 }
 
 constexpr bool fused_swiglu_q81_enabled() { return true; }
+// windows of 2 and 3 tokens run the wider windows' int8-row products (the 32-row tile blocks, the SwiGLU quantized
+// apart): the same bits as the four-row blocks, and the shared branch ends sooner after the router
+constexpr bool shared_tiles(int n_tok) { return n_tok >= 2 && n_tok <= 3; }
 // rows a shared_expert_multi call runs at once (the products' column cap); a chunk's down input takes its own rows of
 // x's q8_1 (n_ff <= n_embd)
 constexpr int kSharedMultiRows = 320;
@@ -106,6 +109,11 @@ constexpr int kSharedMultiRows = 320;
 // itself, the same bits), else the q8_1 kernel and the projection
 void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* up, float* out, int64_t n_ff,
                  int64_t n_embd, int n_tok, void* stream) {
+    if (nw.down_type == kNativeI8Row && shared_tiles(n_tok)) {
+        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_i8row_mmvq_tiles(nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        return;
+    }
     if (nw.down_type == kNativeI8Row && native_i8row_swiglu_down_supported((int) n_ff, n_tok, nw.down_data)) {
         native_i8row_swiglu_down(gate, up, nw.down_data, out, (int) n_ff, (int) n_embd, n_tok, stream);
         return;
@@ -139,7 +147,10 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     }
     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     const void* x_q8_1 = nw.q8_1;
-    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
+    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row && shared_tiles(n_tok)) {
+        native_i8row_mmvq_tiles(nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        native_i8row_mmvq_tiles(nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    } else if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
         native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
     } else {
@@ -176,7 +187,10 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         (stream2 != nullptr && join == nullptr))
         throw std::invalid_argument("shared_expert_multi_rows: needs tokens, native weights, rows and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
-    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
+    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row && shared_tiles(n_tok)) {
+        native_i8row_mmvq_tiles(nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        native_i8row_mmvq_tiles(nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    } else if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
         native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
     } else {
