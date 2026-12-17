@@ -302,6 +302,13 @@ std::string plan_field(const std::string& plan_answer, const std::string& name) 
     return e == std::string::npos ? std::string() : plan_answer.substr(b, e - b);
 }
 
+bool plan_takes_kv(const std::string& plan_answer, const std::string& format) {
+    const size_t at = plan_answer.find("\"supported\":[");
+    if (at == std::string::npos) return false;
+    const size_t end = plan_answer.find(']', at);
+    return end != std::string::npos && plan_answer.find("\"" + format + "\"", at) < end;
+}
+
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer) {
     const std::string arch = plan_field(plan_answer, "arch");
     if (arch.empty()) return dir;
