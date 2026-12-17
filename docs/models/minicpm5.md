@@ -39,4 +39,21 @@ With testing enabled, build the `minicpm5_checkpoint_round_trip` target and supp
 BASALT_MINICPM5_PACK="$PWD/MiniCPM5.basalt" ctest --test-dir build -R '^minicpm5_checkpoint_round_trip$' --output-on-failure
 ```
 
-The test freezes expert placement and checks exact logit equality across split prompts and KV save, overwrite and restore. It also checks greedy selection, log probabilities, token masks, logit bias and invalid positions. It skips without a pack or GPU. Replay checks consistency within Basalt. Independent reference comparisons and quality benchmarks are still pending.
+The test freezes expert placement and checks exact logit equality across split prompts and KV save, overwrite and restore. It also checks greedy selection, log probabilities, token masks, logit bias and invalid positions. It skips without a pack or GPU. Replay checks consistency within Basalt.
+
+## Compare against the original NVFP4 checkpoint
+
+Use PyTorch with CUDA, NumPy and safetensors. Supply the checkpoint used to create the pack. The diagnostic reads the original tensors independently of the converter and saves raw FP32 logits and engine logs in the output directory.
+
+```sh
+python3 tests/models/minicpm5/forward_parity.py --pack MiniCPM5.basalt \
+    --nvfp4 MiniCPM5-NVFP4 --out build/minicpm5-parity --tiers 100 50 16
+```
+
+Omit `--tiers` for automatic sizing. Each run freezes placement and feeds the same 50 tokens from a two-turn conversation. The report compares all rows and separately reports the seven rows that predict answer tokens and turn endings. PPL uses the 49 known next tokens, including chat markup.
+
+- `direct` divides by the original weight scale in FP64 and runs projections in FP32.
+- `reciprocal` uses an FP32 reciprocal to isolate scale rounding.
+- `rounded` also rounds residuals and dense inputs to BF16, and KV and routed expert inputs to FP16. It approximates GPU arithmetic and leaves out CPU Q8 activation quantization.
+
+The diagnostic reports numerical differences without a pass threshold. The full quality suite is a separate evaluation.
