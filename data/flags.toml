@@ -501,8 +501,8 @@ port.flag = {type = "int", default = 8080}
 port.help = "the TCP port to listen on (default 8080)"
 port.doc = {type = "integer", default = "`8080`", text = "TCP port."}
 listen-fd.flag = {value = "FD", type = "int"}
-listen-fd.help = "serve the client APIs on the listening TCP socket open on descriptor FD (systemd socket activation passes 3) instead of binding --host and --port. --web-port still binds its own port"
-listen-fd.doc = {type = "integer", default = "none", text = "Serve on the listening TCP socket open on this descriptor (systemd socket activation passes `3`) instead of binding `host` and `port`. Anything else stops the start. `web-port` still binds its own port."}
+listen-fd.help = "serve the client APIs on the listening TCP socket open on descriptor FD (Linux; systemd socket activation passes 3) instead of binding --host and --port. --web-port still binds its own port"
+listen-fd.doc = {type = "integer", default = "none", text = "Serve on the listening TCP socket open on this descriptor (systemd socket activation passes `3`) instead of binding `host` and `port`. Anything else stops the start. `web-port` still binds its own port. Linux only."}
 web-host.flag = {}
 web-host.help = "the address the page listens on, with --web-port (default 127.0.0.1: this PC only)"
 web-host.doc = {type = "address", default = "`127.0.0.1`", text = "The page's listen address. Needs `web-port`."}
