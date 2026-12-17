@@ -172,7 +172,7 @@ uint64_t gdn_split_bound(const core::ModelGeometry& g, int nk0) {
 // and the mixer's as an upper bound; 0 when the geometry takes no mixer split.
 uint64_t peer_split_bound(const Options& o, const core::ModelGeometry& g, const core::NativeHead::Form& head,
                           int64_t n_vocab, int dev0, int dev1) {
-    if (dev1 < 0 || dev1 == dev0) return 0;
+    if (dev1 < 0 || dev1 == dev0 || !core::verify_detail::gdn_peer_supported(dev1)) return 0;
     const double bw0 = core::verify_detail::card_bandwidth(dev0), bw1 = core::verify_detail::card_bandwidth(dev1);
     const int nk0 = core::verify_detail::gdn_keep_heads(g, bw0, bw1);
     const int max_t = kernels::verify_window_rows(o.batch, o.spec);

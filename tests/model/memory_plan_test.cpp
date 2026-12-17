@@ -455,11 +455,16 @@ int main() {
     {
         using basalt::core::verify_detail::gdn_keep_heads;
         using basalt::core::verify_detail::gdn_stream_saving;
+        using basalt::core::verify_detail::gdn_peer_cc_supported;
         const basalt::core::ModelGeometry g;
         CHECK(gdn_keep_heads(g, 600e9, 400e9) == 10);
         CHECK(gdn_keep_heads(g, 1000e9, 100e9) == 0);
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 1) > 0.0);
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 8) < 0.0);
+        // the GDN split only on a peer of this build's compute capability
+        CHECK(gdn_peer_cc_supported(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
+        CHECK(!gdn_peer_cc_supported(8, 9) && !gdn_peer_cc_supported(8, 6) && !gdn_peer_cc_supported(8, 0));
+        CHECK(!gdn_peer_cc_supported(0, 0));
         constexpr uint64_t kTier = 512 * kMiB, kPin = 640 * kMiB, kSplit = 300 * kMiB, kPrompt = 200 * kMiB;
         using basalt::models::qwen4exp::engine_local::peer_keep_bytes;
         using basalt::models::qwen4exp::engine_local::PeerKeep;
