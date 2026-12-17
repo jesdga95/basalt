@@ -33,6 +33,8 @@ public:
         int64_t launch_rows = 1024;    ///< rows of one launch; a group with more takes several
         int stage_bufs = 2;            ///< groups staged at once (1 to 3)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
+        bool card_to_card = true;      ///< move rows card to card where both cards reach each other's memory (false:
+                                       ///< always through mapped host memory, as on cards without peer access)
     };
     /// Device bytes on the second card, and pinned host bytes, `open` takes.
     static uint64_t peer_bytes(const Dims& d);
@@ -96,6 +98,9 @@ public:
         float* acc_dst = nullptr;                 ///< main card: [n_tokens, n_embd] reduced sum destination
         bool active = false;                      ///< out: true when this run uses peer-side reduction
     };
+    /// Whether the activations and rows move card to card (both cards reach each other's memory), not through mapped
+    /// host memory.
+    bool direct() const;
     /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
     bool can_reduce(int n_tokens) const;
     /// Frees any temporary peer-side reduction buffer so idle / decode paths retain full free VRAM.
