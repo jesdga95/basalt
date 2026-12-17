@@ -452,6 +452,17 @@ void test_sdsa(KvFmt fmt) {
         same = same && std::equal(one.begin(), one.end(), o.begin() + (size_t) r * heads * D);
     }
     expect(same, "sdsa_attend row alone is bitwise the window");
+    // a prompt chunk's rows: one block a row over all its keys, against the same reference and the chunked kernel
+    {
+        float* d_o2 = zeros<float>((size_t) R * heads * D);
+        sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o2, nullptr);
+        const auto o2 = host(d_o2, (size_t) R * heads * D);
+        const double rerr = rel_err(o2, oref, 1.0);
+        std::vector<double> ow(o.begin(), o.end());
+        const double werr = rel_err(o2, ow, 1.0);
+        std::printf("sdsa_attend_rows %s: max rel err %.2e, against the chunked kernel %.2e\n", tag, rerr, werr);
+        expect(rerr <= aerr * 1.05 + 1e-6 && werr < 1e-5, "sdsa_attend_rows");
+    }
 
     // the indexer: keys and queries prepared, scores against FP64 over the stored codes, the top-k of those scores
     if (fmt == KvFmt::Fp8) {
@@ -527,6 +538,8 @@ void test_sdsa(KvFmt fmt) {
                     time_us([&] { idx_topk(b_sc, BK, d_bp, BR, 2048, BK, b_sel, nullptr); }, 3));
         std::printf("bench sdsa_attend 2048 rows x 2048 keys x 16 heads: %.0f us\n",
                     time_us([&] { sdsa_attend(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, BK, b_scr, b_o, nullptr); }, 3));
+        std::printf("bench sdsa_attend_rows 2048 rows x 2048 keys x 16 heads: %.0f us\n",
+                    time_us([&] { sdsa_attend_rows(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, b_o, nullptr); }, 3));
         for (void* p : {(void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_iq, (void*) d_qf, (void*) d_qw, (void*) d_sc,
                         (void*) d_isel, (void*) bc.kv, (void*) bc.idx, (void*) d_bp, (void*) b_qf, (void*) b_qw,
                         (void*) b_sc, (void*) b_sel, (void*) b_q, (void*) b_o, b_scr})

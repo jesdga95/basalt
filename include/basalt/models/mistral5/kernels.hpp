@@ -172,6 +172,10 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// each a block, merged in order by a second kernel.
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream);
+/// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
+/// no chunk split), no scratch.
+void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                      float scale, const SdsaCache& c, float* out, void* stream);
 
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 

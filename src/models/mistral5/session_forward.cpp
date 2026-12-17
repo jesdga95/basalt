@@ -164,8 +164,12 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, c, keys, w.scores, keys,
                    stream_);
         idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, stream_);
-        sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys, w.attn_scr,
-                    w.att + (size_t) r0 * qd, stream_);
+        if (rows > kRows)   // a prompt chunk: a block per row, no chunk scratch
+            sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c,
+                             w.att + (size_t) r0 * qd, stream_);
+        else
+            sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys, w.attn_scr,
+                        w.att + (size_t) r0 * qd, stream_);
     }
     mx8(w, s.out, w.att, rows, out);
 }
