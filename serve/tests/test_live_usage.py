@@ -110,7 +110,11 @@ class LiveRate(unittest.TestCase):
                                "s3 tg=100/512 50.0t/s | s4 tg=0/512 0.0t/s | total 250t/s")
         self.assertIsNone(self.live([], now))
         # just after the first token: no rate
-        self.assertEqual(self.live([(0, 1, 100, 0.1, 1, 1)], now), "[server] live | s1 tg=1/100 | total 0t/s")
+        self.assertEqual(self.live([(0, 1, 100, 0.1, 1, 1)], now), "[server] live | s1 tg=1/100 | total --")
+        self.assertEqual(self.live([(0, 10, 100, 2.0, 1, 1), (1, 1, 100, 0.1, 1, 1)], now),
+                         "[server] live | s1 tg=10/100 5.0t/s | s2 tg=1/100 | total --")
+        self.assertEqual(self.live([(0, 0, 100, 2.0, 0, 0)], now),
+                         "[server] live | s1 tg=0/100 0.0t/s | total 0t/s")
         self.assertNotIn("acc=", self.live([(0, 454, 2048, 4.0, 150, 454)], now))      # exact figures only on the done line
 
     def test_the_engine_counts_windows_per_thread(self):

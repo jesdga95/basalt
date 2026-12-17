@@ -11,6 +11,8 @@ enum CptFlag : uint16_t {
     kNumber = 0x0002,       // \p{N}
     kLetter = 0x0004,       // \p{L}
     kMark = 0x0010,         // \p{M}
+    kPunctuation = 0x0020,  // \p{P}
+    kSymbol = 0x0040,       // \p{S}
     kWhitespace = 0x0100,   // \s
 };
 
@@ -36,25 +38,56 @@ inline constexpr uint16_t kAsciiFlags[128] = {
     0x0004, 0x0004, 0x0004, 0x0020, 0x0040, 0x0020, 0x0040, 0x0080,   // 0x78..0x7F (x..z, {, |, }, ~, DEL)
 };
 
-inline // A stray or truncated byte stands for U+FFFD and consumes one byte.
-uint32_t decode_cp(const uint8_t* s, size_t n, size_t i, size_t& len) {
+// ASCII punctuation and symbol mask (0x21..0x2F, 0x3A..0x40, 0x5B..0x60, 0x7B..0x7E).
+inline constexpr bool is_ascii_punct(uint32_t c) {
+    return c < 0x80u && (kAsciiFlags[c] & (kPunctuation | kSymbol)) != 0;
+}
+
+inline constexpr bool is_ascii_letter(uint32_t c) { return ((c | 0x20u) - 'a') <= 25u; }
+inline constexpr bool is_ascii_digit(uint32_t c) { return (c - '0') <= 9u; }
+inline constexpr bool is_cjk_kana(uint32_t c) {
+    return (c - 0x4E00u) <= (0x9FA5u - 0x4E00u) || (c - 0x3040u) <= (0x30FFu - 0x3040u);
+}
+
+// A stray or truncated byte stands for U+FFFD and consumes one byte.
+inline uint32_t decode_cp(const uint8_t* s, size_t n, size_t i, size_t& len) {
     const uint8_t c = s[i];
     len = 1;
     if (c < 0x80) return c;
-    int extra = 0;
-    uint32_t v = 0, lo = 0x80;
-    if ((c & 0xE0) == 0xC0) { extra = 1; v = c & 0x1F; }
-    else if ((c & 0xF0) == 0xE0) { extra = 2; v = c & 0x0F; lo = 0x800; }
-    else if ((c & 0xF8) == 0xF0) { extra = 3; v = c & 0x07; lo = 0x10000; }
-    else return 0xFFFD;
-    if (i + (size_t) extra >= n) return 0xFFFD;
-    for (int k = 1; k <= extra; ++k) {
-        if ((s[i + (size_t) k] & 0xC0) != 0x80) return 0xFFFD;
-        v = (v << 6) | (s[i + (size_t) k] & 0x3F);
+    if ((c & 0xE0) == 0xC0) {
+        if (i + 1 < n && (s[i + 1] & 0xC0) == 0x80) {
+            const uint32_t v = ((uint32_t) (c & 0x1F) << 6) | (uint32_t) (s[i + 1] & 0x3F);
+            if (v >= 0x80u) {
+                len = 2;
+                return v;
+            }
+        }
+        return 0xFFFDu;
     }
-    if (v < lo || v > 0x10FFFF) return 0xFFFD;
-    len = (size_t) extra + 1;
-    return v;
+    if ((c & 0xF0) == 0xE0) {
+        if (i + 2 < n && (((uint32_t) (s[i + 1] ^ 0x80) | (uint32_t) (s[i + 2] ^ 0x80)) < 0x40u)) {
+            const uint32_t v = ((uint32_t) (c & 0x0F) << 12) | ((uint32_t) (s[i + 1] & 0x3F) << 6) |
+                               (uint32_t) (s[i + 2] & 0x3F);
+            if (v >= 0x800u) {
+                len = 3;
+                return v;
+            }
+        }
+        return 0xFFFDu;
+    }
+    if ((c & 0xF8) == 0xF0) {
+        if (i + 3 < n &&
+            (((uint32_t) (s[i + 1] ^ 0x80) | (uint32_t) (s[i + 2] ^ 0x80) | (uint32_t) (s[i + 3] ^ 0x80)) < 0x40u)) {
+            const uint32_t v = ((uint32_t) (c & 0x07) << 18) | ((uint32_t) (s[i + 1] & 0x3F) << 12) |
+                               ((uint32_t) (s[i + 2] & 0x3F) << 6) | (uint32_t) (s[i + 3] & 0x3F);
+            if (v >= 0x10000u && v <= 0x10FFFFu) {
+                len = 4;
+                return v;
+            }
+        }
+        return 0xFFFDu;
+    }
+    return 0xFFFDu;
 }
 
 struct DecodedCp {
@@ -94,7 +127,14 @@ inline uint32_t ascii_lower(uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32
 /// (undefined = 1), so "flags == 0" means out of range.
 const uint16_t* cpt_flag_table();
 
-/// The end of the third regex's match at `p` in [p, end); `p` when it does not match there.
-size_t match_words(const std::vector<uint32_t>& cps, const std::vector<uint16_t>& fl, size_t p, size_t end);
+/// Single-pass UTF-8 pre-tokenizer modes for the three-stage number / CJK-kana / word-punct-space rule family:
+/// - `Left3Resplit`: left-aligned \p{N}{1,3}, re-split CJK/kana runs containing non-word kana, coalesce unmatched runs.
+/// - `Right3Direct`: right-aligned \p{N} in groups of 3, emit CJK/kana runs whole, emit unmatched code points singly.
+enum class CjkWordMode {
+    Left3Resplit,
+    Right3Direct,
+};
+
+void pretok_cjk_words(const char* text, size_t size, std::vector<size_t>& ends, CjkWordMode mode);
 
 }  // namespace basalt::program::tokenizer

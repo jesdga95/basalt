@@ -342,8 +342,12 @@ bool SessionRuntime::park_untiered() {
     constexpr size_t segment = basalt::core::ConversationBuffer::segment_bytes;
     const size_t target = std::min(full_segments, est / segment);
     pool.trim(target, /*reclaim_heap=*/false);
+    const size_t before_pool = pool.bytes();
+    const size_t before_slot = conversations->slot_bytes();
     const bool dropped = conversations->drop_untiered_park(target * segment);
-    if (dropped && !pool.bytes()) basalt::platform::release_free_heap();
+    const size_t recycled = pool.bytes() - std::min(pool.bytes(), before_pool);
+    if (dropped && (!pool.bytes() || before_slot - std::min(before_slot, recycled) >= segment))
+        basalt::platform::release_free_heap();
     if ((!pool.bytes() || !capture_admit(est - pool.bytes(), floor)) && !capture_admit_shedding(est, floor)) {
         basalt::platform::release_free_heap();
         if (dropped) report_conversations();

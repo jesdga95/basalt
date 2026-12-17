@@ -57,6 +57,64 @@ inline uint64_t hash_u32_vec(const std::vector<uint32_t>& v) {
     return h ^ (h >> 31);
 }
 
+// Valid multi-byte UTF-8 continuation states:
+//   0: between code points
+//   1: 1 byte left [80..BF] -> 0      2: 2 bytes left [80..BF] -> 1
+//   3: E0 2nd byte [A0..BF] -> 1      4: ED 2nd byte [80..9F] -> 1
+//   5: F0 2nd byte [90..BF] -> 2      6: F1..F3 2nd  [80..BF] -> 2
+//   7: F4 2nd byte [80..8F] -> 2
+inline constexpr uint8_t kUtf8Lead[128] = {
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,  // 80..9F
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,  // A0..BF
+    0,0,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,  // C0..DF
+    3,2,2,2,2,2,2,2, 2,2,2,2,2,4,2,2, 5,6,6,6,7,0,0,0, 0,0,0,0,0,0,0,0,  // E0..FF
+};
+inline constexpr uint8_t kUtf8Lo[8]   = {0, 0x80, 0x80, 0xA0, 0x80, 0x90, 0x80, 0x80};
+inline constexpr uint8_t kUtf8Span[8] = {0, 0x3F, 0x3F, 0x1F, 0x1F, 0x2F, 0x3F, 0x0F};
+inline constexpr uint8_t kUtf8Next[8] = {0, 0, 1, 1, 1, 2, 2, 2};
+
+// Disjoint 7-bucket partition of ASCII 0x00..0x7F for register-only subtree bulk-accept filtering:
+//   0: LOWER      [a-z]
+//   1: UPPER      [A-Z]
+//   2: DIGIT      [0-9]
+//   3: SP_UNDER   ' ', '_'
+//   4: SAFE_PUNCT remaining printable 0x20..0x7E excluding '"', '\\', '<'
+//   5: LT         '<'
+//   6: JSON_STOP  0x00..0x1F, '"', '\\', 0x7F
+inline constexpr uint64_t kCoarseLo[7] = {
+    0ull,                                                   // LOWER
+    0ull,                                                   // UPPER
+    0x03FFull << 48,                                        // DIGIT ('0'..'9')
+    1ull << 32,                                             // SP_UNDER (' ')
+    ~((0x03FFull << 48) | (1ull << 32) | (1ull << 60) |
+      0x00000000FFFFFFFFull | (1ull << 34)),                // SAFE_PUNCT
+    1ull << 60,                                             // LT ('<')
+    0x00000000FFFFFFFFull | (1ull << 34),                   // JSON_STOP (0x00..0x1F, '"')
+};
+inline constexpr uint64_t kCoarseHi[7] = {
+    0x03FFFFFFull << 33,                                    // LOWER ('a'..'z')
+    0x03FFFFFFull << 1,                                     // UPPER ('A'..'Z')
+    0ull,                                                   // DIGIT
+    1ull << 31,                                             // SP_UNDER ('_')
+    ~((0x03FFFFFFull << 33) | (0x03FFFFFFull << 1) |
+      (1ull << 31) | (1ull << 28) | (1ull << 63)),          // SAFE_PUNCT
+    0ull,                                                   // LT
+    (1ull << 28) | (1ull << 63),                            // JSON_STOP ('\\', 0x7F)
+};
+
+static_assert((kCoarseLo[0] | kCoarseLo[1] | kCoarseLo[2] | kCoarseLo[3] | kCoarseLo[4] | kCoarseLo[5] | kCoarseLo[6]) == ~0ull);
+static_assert((kCoarseHi[0] | kCoarseHi[1] | kCoarseHi[2] | kCoarseHi[3] | kCoarseHi[4] | kCoarseHi[5] | kCoarseHi[6]) == ~0ull);
+static_assert((kCoarseLo[0] + kCoarseLo[1] + kCoarseLo[2] + kCoarseLo[3] + kCoarseLo[4] + kCoarseLo[5] + kCoarseLo[6]) == ~0ull);
+static_assert((kCoarseHi[0] + kCoarseHi[1] + kCoarseHi[2] + kCoarseHi[3] + kCoarseHi[4] + kCoarseHi[5] + kCoarseHi[6]) == ~0ull);
+
+inline uint8_t coarse_used_mask(uint64_t lo, uint64_t hi) {
+    uint8_t m = 0;
+    for (int k = 0; k < 7; ++k) {
+        if (((lo & kCoarseLo[k]) | (hi & kCoarseHi[k])) != 0) m |= (uint8_t) (1u << k);
+    }
+    return m;
+}
+
 }  // namespace grammar_arena_detail
 using namespace grammar_arena_detail;
 
@@ -68,15 +126,28 @@ struct GrammarState::Arena {
         uint32_t elem;
         uint32_t parent;
     };
+    struct SelfLoopMask {
+        uint64_t ascii_lo = 0;  // bit b (0..63) set iff set_step_cls(set_id, ascii_cls[b]) == set_id
+        uint64_t ascii_hi = 0;  // bit b-64 (64..127) set iff set_step_cls(set_id, ascii_cls[b]) == set_id
+    };
     static constexpr size_t kMaxFlatEntries = 4u * 1024u * 1024u;
     const Grammar* g;
     uint32_t n_cls = 1;
+    uint32_t wide_base = 0;
     size_t max_flat_nodes = 0;
     size_t max_flat_sets = 0;
+    std::vector<uint64_t> cls_ascii_lo;           // per ASCII class [0, wide_base): bytes 0x00..0x3F
+    std::vector<uint64_t> cls_ascii_hi;           // per ASCII class [0, wide_base): bytes 0x40..0x7F
     std::vector<Node> nodes;
     std::unordered_map<uint64_t, uint32_t> interned;
     std::deque<std::vector<uint32_t>> sets;       // stable references; set 0 is always {}
     std::vector<uint8_t> set_flags;               // bit 0: has token element; bit 1: accepts (front == 0); bit 2: only {0}
+    // Compact per-set coarse self-loop summary (parallel to sets):
+    //   bits  0..7 : coarse_all (bits 0..6 = full ASCII bucket self-loops, bit 7 = wide_cls self-loops)
+    //   bits  8..15: coarse_any (bits 0..6 = any ASCII bucket self-loops, bit 7 = wide_cls self-loops)
+    //   bit  16    : 1 once computed
+    std::vector<uint32_t> self_loop_coarse;
+    std::vector<SelfLoopMask> self_loops;         // parallel to sets; exact 128-bit ASCII self-loop mask
     std::unordered_map<uint64_t, std::vector<int32_t>> set_buckets;
     std::vector<int32_t> closure_set;             // per node, -1 = not computed
     std::vector<int32_t> node_step;               // node * n_cls + cls -> set_id, -1 = not computed
@@ -113,15 +184,25 @@ struct GrammarState::Arena {
     std::vector<WordCache> word_caches;
     uint64_t tick = 0;
 
-    explicit Arena(const Grammar* gr) : g(gr), n_cls(gr ? (std::max)(1u, gr->class_count()) : 1u) {
+    explicit Arena(const Grammar* gr)
+        : g(gr), n_cls(gr ? (std::max)(1u, gr->class_count()) : 1u), wide_base(gr ? gr->wide_base() : 0u) {
         max_flat_nodes = n_cls <= 256 ? kMaxFlatEntries / n_cls : 0;
         max_flat_sets = n_cls <= 256 ? kMaxFlatEntries / n_cls : 0;
+        if (gr && wide_base > 0) {
+            cls_ascii_lo.assign(wide_base, 0ull);
+            cls_ascii_hi.assign(wide_base, 0ull);
+            const uint16_t* acls = gr->ascii_classes();
+            for (uint32_t b = 0; b < 64u; ++b) cls_ascii_lo[acls[b]] |= 1ull << b;
+            for (uint32_t b = 64u; b < 128u; ++b) cls_ascii_hi[acls[b]] |= 1ull << (b - 64u);
+        }
         nodes.push_back({0, 0});
         closure_set.push_back(-1);
         if (max_flat_nodes > 0) node_step.assign(n_cls, -1);
         // set 0 is the empty stack set {}
         sets.emplace_back();
         set_flags.push_back(0);
+        self_loop_coarse.push_back(1u << 16);
+        self_loops.push_back({0ull, 0ull});
         if (max_flat_sets > 0) set_trans.assign(n_cls, 0);
         masks.reserve(kMaskCache);
         word_caches.reserve(kWordCache);
@@ -167,6 +248,8 @@ struct GrammarState::Arena {
         }
         sets.push_back(std::forward<Vec>(s));
         set_flags.push_back(fl);
+        self_loop_coarse.push_back(0u);
+        self_loops.push_back({});
         if (sets.size() <= max_flat_sets) set_trans.resize(sets.size() * n_cls, -1);
         bucket.push_back(id);
         return id;
@@ -355,6 +438,33 @@ struct GrammarState::Arena {
         if (flat) set_trans[(size_t) set_id * n_cls + cls] = next_id;
         else set_trans_overflow[((uint64_t) (uint32_t) set_id << 32) | cls] = next_id;
         return next_id;
+    }
+
+    // Lazily computes the 128-bit ASCII + wide_cls self-loop mask for `set_id` (bounded by wide_base <= 128 classes).
+    // May reallocate `set_trans`, `self_loop_coarse`, and `self_loops` via `set_step_cls`; callers must refresh cached pointers.
+    void compute_self_loop(int32_t set_id) {
+        if (set_id <= 0 || (self_loop_coarse[(size_t) set_id] & (1u << 16)) != 0) return;
+        SelfLoopMask m{};
+        for (uint32_t cls = 0; cls < wide_base; ++cls) {
+            if (set_step_cls(set_id, cls) == set_id) {
+                m.ascii_lo |= cls_ascii_lo[cls];
+                m.ascii_hi |= cls_ascii_hi[cls];
+            }
+        }
+        uint32_t c_all = 0, c_any = 0;
+        if ((m.ascii_lo | m.ascii_hi) != 0) {
+            for (int k = 0; k < 7; ++k) {
+                const uint64_t blo = kCoarseLo[k], bhi = kCoarseHi[k];
+                if (((blo & ~m.ascii_lo) | (bhi & ~m.ascii_hi)) == 0) c_all |= 1u << k;
+                if (((blo & m.ascii_lo) | (bhi & m.ascii_hi)) != 0) c_any |= 1u << k;
+            }
+        }
+        if (g->wide_uniform() && set_step_cls(set_id, wide_base) == set_id) {
+            c_all |= 1u << 7;
+            c_any |= 1u << 7;
+        }
+        self_loops[(size_t) set_id] = m;
+        self_loop_coarse[(size_t) set_id] = (1u << 16) | (c_any << 8) | c_all;
     }
 
     bool partial_ok_set(int32_t set_id, uint32_t value, int n_remain) {

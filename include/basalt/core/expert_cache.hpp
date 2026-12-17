@@ -143,7 +143,8 @@ public:
     /// take it again, while every slot keeps its address (the captured graphs, the verify plan's pointers and the
     /// prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc.  A shrink retires every
     /// residency entry in the tail, so a new admission never takes an unmapped slot and a lookup misses until a grow
-    /// maps the tail again; the caller still removes those experts from its own host table.
+    /// maps the tail again; the caller still removes those experts from its own host table, and after the grow's
+    /// refill names each refilled expert again (`restore`).
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
     /// **THE ELASTIC TAIL.**  With `tail_bytes` set before `open`/`open_sized` (and no segment size), the arena is
     /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
@@ -195,6 +196,10 @@ public:
     /// full - **it never evicts**, because an eviction policy has to be chosen from measurements, and a placeholder policy would set the hit
     /// rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
+
+    /// A grow's refill put `(layer, expert)` back into `slot` (a live slot, the copy completed): the table names it
+    /// again, as the shrink's retirement had cleared it.  False for a bad index or a slot past the live count.
+    bool restore(int64_t layer, int64_t expert, int32_t slot);
 
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
