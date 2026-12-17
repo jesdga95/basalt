@@ -65,7 +65,11 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     // A session's state moves with every window it runs (history a drafter or a recurrent layer keeps), so a window can only
     // be compared with one that had the same history: each session's windows are fixed by its own index, run alone from a
     // fresh start (a prompt read from position 0, as a request starts) and then again in company from a fresh start.
-    const auto rows_of = [&](int i, int k) { return 1 + (k + i) % 3; };
+    std::vector<int> wide_k((size_t) n, -1), wide_rows((size_t) n, 0);
+    const auto rows_of = [&](int i, int k) {
+        if (k == wide_k[(size_t) i]) return wide_rows[(size_t) i];
+        return 1 + (k + i) % 3;
+    };
     std::vector<std::vector<int>> orders;   // which sessions batch, the leader first
     std::vector<int> all((size_t) n);
     for (int i = 0; i < n; ++i) all[(size_t) i] = i;
@@ -100,6 +104,24 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
             }
             plan.push_back(std::move(c));
         }
+    // Exercise 64 rows through the real forward, not just a buffer sized for 64 rows.
+    constexpr int wide = 64;
+    if (cap >= wide && n >= 4) {
+        int rows = 0;
+        for (int i = 0; i < n && rows < wide; ++i) {
+            wide_rows[(size_t) i] = std::clamp(ss[i]->max_verify_window(), 0, std::min(wide / 4, wide - rows));
+            rows += wide_rows[(size_t) i];
+        }
+        if (rows == wide) {
+            Call c{steps, {}};
+            for (int i = 0; i < n; ++i) {
+                if (wide_rows[(size_t) i] == 0) continue;
+                wide_k[(size_t) i] = count[(size_t) i]++;
+                c.parts.push_back({i, wide_k[(size_t) i]});
+            }
+            plan.push_back(std::move(c));
+        }
+    }
     const auto read_prompt = [&](int i, std::vector<int32_t>& seq) -> Result {
         seq.assign(prompt.begin() + (ptrdiff_t) i * skip, prompt.end());
         PrefillRequest p;
@@ -195,13 +217,14 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
             const std::vector<int> ones(peers.size(), 1);
             if (Result e = peers[0]->decode_kept(peers.data(), ones.data(), (int) peers.size()); !e.ok()) return e;
             std::string line = "round " + std::to_string(c.round) + ", session:window x rows:";
-            int bad = 0;
+            int bad = 0, total_rows = 0;
             for (size_t k = 0; k < c.parts.size(); ++k) {
                 const Part& p = c.parts[k];
                 const WinRec& w = ref[(size_t) p.session][(size_t) p.k];
                 const std::string name = "round " + std::to_string(c.round) + " session " + std::to_string(p.session) + ":window " +
                                          std::to_string(p.k);
                 line += " " + std::to_string(p.session) + ":" + std::to_string(p.k) + "x" + std::to_string(w.tokens.size());
+                total_rows += (int) w.tokens.size();
                 ps.picks.push_back(picks[k]);
                 ps.sums.push_back(logits_sum(logits[k]));
                 ps.name.push_back(name);
@@ -216,7 +239,8 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
                     line += std::string("(DIFFERS: ") + (picks[k] != w.picks ? "picks" : "logits only") + ")";
                 }
             }
-            if (vs_alone) out.report += line + (bad ? ": DIFFERS\n" : ": identical\n");
+            if (vs_alone) out.report += line + " (total rows: " + std::to_string(total_rows) + ")" +
+                                       (bad ? ": DIFFERS\n" : ": identical\n");
         }
         return {};
     };
