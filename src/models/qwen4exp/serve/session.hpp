@@ -12,6 +12,8 @@ class Session final : public basalt::model::BatchSession {
 public:
     static constexpr int kBetweenRows = 8192;   ///< a read's chunk while other slots decode (prefill_window_rows)
     static constexpr int kBetweenRowsPeer = 4096;   ///< with a peer card (= Engine::kBesideChunkFloor)
+    static constexpr int kAloneRows = 65536;    ///< a read's part while none does (prefill_alone_rows)
+    static constexpr int kAloneMinRows = 16384; ///< the fewest rows of such a part (prefill_alone_min_rows)
     Session(Engine& e, int b);
     ~Session() override;
     Session(const Session&) = delete;
@@ -23,7 +25,10 @@ public:
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override;
-    int prefill_alone_rows() const override { return 0; }   // alone, a read stays one part (its own chunks)
+    // alone, a read goes in parts of whole chunks, so that it can give way to a shorter request (BYIELD) between two
+    int prefill_alone_rows() const override;
+    // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
+    int prefill_alone_min_rows() const override { return kAloneMinRows; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
     int64_t prefill_between_min_rows() const override {
         const int w = prefill_window_rows();
