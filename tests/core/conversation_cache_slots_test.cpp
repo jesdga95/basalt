@@ -659,6 +659,32 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(cache.locked_bytes() == 0 && g_unlocked == both / 2,
               "clearing the tier hands back every lock it held");
     }
+    {   // what the cap and the OS leave unlocked counts itself instead of vanishing
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;
+        ConversationCache capped(1 << 20, 4);
+        capped.set_lock(&kFakeLock, kv);                  // the cap holds one buffer's worth
+        check(capped.put(kv_image({1, 2}, kv)), "park an image under a tight cap");
+        check(capped.locked_bytes() == kv && capped.lock_skipped_bytes() == kv,
+              "the cap's leftover counts as skipped, not lost");
+        ConversationCache halved(1 << 20, 4);
+        halved.set_lock(&kHalfLock, both);                // the OS takes half of each range
+        check(halved.put(kv_image({3, 4}, kv)), "park an image the OS only half-locks");
+        check(halved.locked_bytes() == kv && halved.lock_skipped_bytes() == kv,
+              "a partial lock's remainder counts as skipped too");
+    }
+    {   // a park reports the lock IT got, not the tier's total moved by the eviction the same park made
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;
+        ConversationCache tight(both + both / 2 - 1, 4);   // room for one park, not for that park and a smaller one
+        tight.set_lock(&kFakeLock, 1 << 20);               // the cap never bites: the older lock goes back by eviction
+        check(tight.put_slot(kv_image({1, 2}, kv), 1).locked == both, "the first park locks all of its own K/V");
+        const auto small = tight.put_slot(kv_image({3}, kv / 2), 1);   // it evicts the locked one on its way in
+        check(small.locked == both / 2 && small.skipped == 0,
+              "the park that handed back a bigger lock still reports only what it locked itself");
+        check(tight.locked_bytes() == both / 2 && tight.lock_skipped_bytes() == 0,
+              "the tier keeps the smaller image's lock after the eviction: its total moved the other way");
+    }
     {   // the ceiling is read for every park: what the machine spares at one instant is not what it spares later
         g_locked = g_unlocked = 0;
         const size_t kv = 64 << 10, both = 2 * kv;

@@ -364,21 +364,21 @@ peer-reserve-mib.help = [
 peer-reserve-mib.doc = {type = "MiB, or a list", default = "600", text = "VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards)"}
 adapt-every.flag = {value = "N", type = "int", default = 4, models = ["qwen4exp"]}
 adapt-every.help = "adaptive expert tier: a round every N decode windows (default 1 for a\nserver, with or without the peer tier; 4 with the layers split over GPUs\nand outside --serve; 0 = the VRAM experts stay as loaded)"
-adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode split` (`0` = off)", text = "Flash-Next only. An adaptive round every N windows. [adaptive](adaptive.md)"}
+adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode split` (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. An adaptive round every N windows. [adaptive](adaptive.md)"}
 adapt-decay.flag = {value = "F", type = "f64", default = 0.7, models = ["qwen4exp"]}
 adapt-decay.help = "factor the routing counts are multiplied by after each round (default\n0.85 on a server with or without the peer tier, 0.7 with the layers\nsplit over GPUs and outside --serve); lower forgets sooner"
-adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Flash-Next only. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
+adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
 prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp"]}
 prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
 prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Flash-Next only. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
 adapt-swaps.flag = {value = "N", type = "int", default = 96, models = ["qwen4exp"]}
 adapt-swaps.help = "most experts a round swaps into the main GPU (default {default}; 0 = off). On a\nserver without a layer split, a round after one that found twice as many\nmisses swaps four times as many, and the RAM copy keeps 4 N free places"
-adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Flash-Next only. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}
+adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}
 peer-adapt-swaps.flag = {value = "N", type = "int", default = -1, models = ["qwen4exp"]}
 peer-adapt-swaps.help = [
   {usage = "--peer-adapt-swaps N", text = "peer cache swaps per adaptation step (default: --adapt-swaps)", pad = 2},
 ]
-peer-adapt-swaps.doc = {type = "integer", default = "`adapt-swaps`", text = "Flash-Next only. Most experts one round swaps into the peer card."}
+peer-adapt-swaps.doc = {type = "integer", default = "`adapt-swaps`", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the peer card."}
 pool-workers.flag = {value = "N", type = "int", default = 0, label = "pool"}
 pool-workers.help = "CPU expert pool worker count.  Auto when not set: every physical core\nexcept the one the host loop spins on (on a hybrid CPU, with --pool-affinity\nauto: P-cores minus 1 plus the E-cores; p-cores: P-cores minus 1),\nlowered so the workers and the host thread fit a cgroup CPU quota\n(container CPU limit).  On a hybrid CPU with neither pool flag set,\nmost models' first decode windows measure that count against the one\nwith half the E-cores and keep the faster of the two (within 2%: the smaller); a count\nbetween them is not measured."
 pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cores", "all"], default = "auto", error = "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", area = "basalt generate"}
