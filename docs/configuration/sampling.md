@@ -132,6 +132,11 @@ GBNF (llama.cpp's syntax), `grammar_schema` a JSON schema. It takes the place of
 asks for, and a request cannot hold both tools and a grammar. Without the flag such a request gets a 400. The grammar
 of tool calls and of `response_format` on the chat APIs is `--grammar`'s.
 
+For tag-delimited tool parameters with one shared value opener, a union of plain text and structured objects accepts
+unquoted text or a schema-checked JSON object. A leading `{` selects the object grammar, even after whitespace;
+a string that starts with a brace can use a quoted JSON string. Other constrained value unions keep their existing
+grammar.
+
 `POST /v1/completions` and the KoboldCpp API (`POST /api/v1/generate`, `POST /api/extra/generate/stream`) continue the
 prompt as plain text: no chat template, no thinking, no tool parsing, so a grammar there is held from the first
 generated token.

@@ -101,7 +101,9 @@ Flow Request::read_prompt() {
         if (flow != Flow::proceed) return flow;
     }
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
-    prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
+    const auto t_end = Clock::now();
+    prompt_ms = std::chrono::duration<double, std::milli>(t_end - r0).count();
+    read_ms = std::chrono::duration<double, std::milli>(t_end - read_t0).count();   // the net read: RESUME to here
     std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
     std::fflush(stdout);
 

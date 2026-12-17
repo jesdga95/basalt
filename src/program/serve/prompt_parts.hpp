@@ -12,6 +12,40 @@
 
 namespace basalt::program::serve {
 
+/// Defer both parts only when another request can share the windows and the first stop of a fresh
+/// prompt is its turn checkpoint. A root, a media checkpoint or a restored prefix stays on the admission path.
+inline bool fold_turn_prefix(int64_t at, int64_t to, int64_t turn, int64_t limit, size_t slots, bool another_request) {
+    return slots > 1 && another_request && at == 0 && to == turn && to > 0 && to <= limit;
+}
+
+/// Forced rows stop exactly at the turn checkpoint, then go on up to the last prompt token.
+inline int folded_prompt_rows(int64_t pos, int64_t pending, int64_t checkpoint, int width) {
+    if (checkpoint > pos) pending = std::min(pending, checkpoint - pos);
+    return (int) std::min<int64_t>(width, pending);
+}
+
+/// Keep a folded turn prefix on the model's single-window plan. Split only groups that include
+/// such a prefix, in their original order, without shortening any slot's forced window.
+template <class SlotAt>
+void limit_turn_groups(std::vector<std::vector<size_t>>& groups, const std::vector<int>& rows, int cap, SlotAt slot_at) {
+    for (size_t g = 0; g < groups.size(); ++g) {
+        auto& group = groups[g];
+        int total = 0;
+        bool prefix = false;
+        for (size_t j = 0; j < group.size(); ++j) {
+            const size_t i = group[j];
+            const auto& sl = slot_at(i);
+            prefix = prefix || (sl.pend_check > sl.p && sl.pend_check - sl.p < (int64_t) sl.pend.size());
+            total += rows[i];
+            if (!prefix || total <= cap || j == 0) continue;
+            std::vector<size_t> tail(group.begin() + j, group.end());
+            group.resize(j);
+            groups.insert(groups.begin() + g + 1, std::move(tail));
+            break;
+        }
+    }
+}
+
 /// The last complete part of a stopped prompt. The session may have advanced past it, so its running state
 /// must be mounted before its tokens can become a live conversation again.
 template <class Checkpoint>
