@@ -91,10 +91,13 @@ __global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __rest
     for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * w[i];
 }
 
+// A column of a row a thread, so a row's update is not one block's chain of loads and stores.
 __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ streams, const float* __restrict__ update,
                                                           const float* __restrict__ wl, const float* __restrict__ rl,
                                                           float max_forget, int width) {
-    const int r = blockIdx.x;
+    const int r = blockIdx.y;
+    const int i = blockIdx.x * kThreads + threadIdx.x;
+    if (i >= width) return;
     float wr[kStreams], ret[kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
@@ -102,12 +105,9 @@ __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ str
         ret[s] = 1.0f - max_forget * sigmoidf(-rl[s]);
     }
     float* x = streams + (size_t) r * kStreams * width;
-    const float* u = update + (size_t) r * width;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
-        const float v = u[i];
+    const float v = update[(size_t) r * width + i];
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) x[(size_t) s * width + i] = x[(size_t) s * width + i] * ret[s] + v * wr[s];
-    }
+    for (int s = 0; s < kStreams; ++s) x[(size_t) s * width + i] = x[(size_t) s * width + i] * ret[s] + v * wr[s];
 }
 
 __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n, float cap) {
@@ -395,7 +395,8 @@ void read_norm(const float* streams, const float* logit, const float* w, float e
 void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,
                    int rows, int width, void* stream) {
     if (rows <= 0) return;
-    write_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, update, write, retain, max_forget, width);
+    write_kernel<<<dim3((width + kThreads - 1) / kThreads, rows), kThreads, 0, (cudaStream_t) stream>>>(
+        streams, update, write, retain, max_forget, width);
     check("write_streams");
 }
 

@@ -132,6 +132,22 @@ void test_residual() {
             }
     expect(rel_err(host(d_st, rs.size()), rs, 1e-2) < 1e-5, "write_streams");
 
+    // a row that is not a multiple of the block's width has every column updated once
+    {
+        const int Wn = 1000;
+        auto sn = rnd((size_t) 3 * kStreams * Wn, -2, 2, 23), un = rnd((size_t) 3 * Wn, -1, 1, 24);
+        float *d_sn = dev(sn), *d_un = dev(un);
+        write_streams(d_sn, d_un, d_wl, d_rl, mf, 3, Wn, nullptr);
+        std::vector<double> rn(sn.size());
+        for (int r = 0; r < 3; ++r)
+            for (int s = 0; s < kStreams; ++s)
+                for (int i = 0; i < Wn; ++i) {
+                    const size_t at = ((size_t) r * kStreams + s) * Wn + i;
+                    rn[at] = sn[at] * (1 - mf * sig(-rl[s])) + 2 * sig(wl[s]) * un[(size_t) r * Wn + i];
+                }
+        expect(rel_err(host(d_sn, rn.size()), rn, 1e-2) < 1e-5, "write_streams a row not a multiple of the block");
+    }
+
     // relu2
     auto x = rnd(4096, -30, 30, 7);
     float *d_x = dev(x), *d_y = zeros<float>(x.size());
