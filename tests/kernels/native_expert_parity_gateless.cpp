@@ -29,17 +29,16 @@ int check_gateless(cudaStream_t s) {
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 0.05f);
     std::vector<uint8_t> blob(f.bytes);
-    const auto* tq = ggml_get_type_traits_cpu((ggml_type) t39);
     const auto* tf = ggml_get_type_traits((ggml_type) t39);
     std::vector<float> U((size_t) GF * GH), D((size_t) GH * GF), row((size_t) std::max(GH, GF));
     for (int64_t r = 0; r < GF; ++r) {
         for (int64_t i = 0; i < GH; ++i) row[i] = nd(rng);
-        tq->from_float(row.data(), blob.data() + r * f.up_row, GH);
+        tf->from_float_ref(row.data(), blob.data() + r * f.up_row, GH);
         tf->to_float(blob.data() + r * f.up_row, U.data() + r * GH, GH);
     }
     for (int64_t r = 0; r < GH; ++r) {
         for (int64_t i = 0; i < GF; ++i) row[i] = nd(rng);
-        tq->from_float(row.data(), blob.data() + f.down_off + r * f.d_row, GF);
+        tf->from_float_ref(row.data(), blob.data() + f.down_off + r * f.d_row, GF);
         tf->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * GF, GF);
     }
     std::normal_distribution<float> xd(0.f, 8.f);   // wide enough that the cap bites on some rows
