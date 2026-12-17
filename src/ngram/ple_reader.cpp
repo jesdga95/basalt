@@ -106,10 +106,82 @@ struct Use {
     uint32_t bytes;        // the whole row, or its part on this page when the row straddles two pages
 };
 
+struct UseList {
+    Use first{};
+    bool has_first = false;
+    std::vector<Use> extra;
+
+    bool empty() const { return !has_first; }
+    size_t size() const { return (has_first ? 1u : 0u) + extra.size(); }
+    void clear() {
+        has_first = false;
+        extra.clear();
+    }
+    void reserve(size_t n) {
+        if (n > 1) extra.reserve(n - 1);
+    }
+    void push_back(const Use& u) {
+        if (!has_first) {
+            first = u;
+            has_first = true;
+        } else {
+            extra.push_back(u);
+        }
+    }
+    const Use& operator[](size_t i) const { return i == 0 ? first : extra[i - 1]; }
+};
+
+template <class T, size_t N>
+struct SmallPod {
+    T fixed[N];
+    std::vector<T> heap;
+    size_t count = 0;
+    bool on_heap = false;
+
+    T* data() { return on_heap ? heap.data() : fixed; }
+    const T* data() const { return on_heap ? heap.data() : fixed; }
+    size_t size() const { return on_heap ? heap.size() : count; }
+    bool empty() const { return size() == 0; }
+    T* begin() { return data(); }
+    T* end() { return data() + size(); }
+    const T* begin() const { return data(); }
+    const T* end() const { return data() + size(); }
+    T& operator[](size_t i) { return data()[i]; }
+    const T& operator[](size_t i) const { return data()[i]; }
+    void spill(size_t cap) {
+        const size_t n = std::min(count, N);
+        heap.reserve(std::max(cap, n));
+        for (size_t i = 0; i < n; ++i) heap.push_back(fixed[i]);
+        on_heap = true;
+    }
+    void reserve(size_t cap) {
+        if (on_heap) heap.reserve(cap);
+        else if (cap > N) spill(cap);
+    }
+    void resize(size_t n) {
+        if (on_heap) {
+            heap.resize(n);
+        } else if (n <= N) {
+            count = n;
+        } else {
+            spill(n);
+            heap.resize(n);
+        }
+    }
+    void push_back(const T& v) {
+        if (!on_heap && count < N) {
+            fixed[count++] = v;
+        } else {
+            if (!on_heap) spill(std::max<size_t>(N * 2, count + 1));
+            heap.push_back(v);
+        }
+    }
+};
+
 struct Job {
     uint64_t offset = 0;   // aligned file offset of one page
     uint32_t ticket = 0;
-    std::vector<Use> uses;
+    UseList uses;
     double issued_us = 0;
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
 };
@@ -166,6 +238,8 @@ struct PleReader::Impl {
         double submit_us;
     };
     std::vector<Sent> sending;            // the worker's batch of slots being submitted
+    std::vector<platform::ReadRequest> batch_reqs;
+    std::vector<size_t> batch_idx;
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
     /// Tells collectors that a ticket may have completed or the reader failed (`mu` held or not).
@@ -205,14 +279,36 @@ struct PleReader::Impl {
         lk.unlock();
         std::string serr;
         bool row_failed = false;
-        for (Sent& x : sending) {
-            if (row_failed) break;                 // the rest stay unsent
-            Job& j = inflight[x.slot];
-            j.issued_us = now_us();
-            std::string kerr;
-            x.ok = file.submit(j.offset, slot_buf(x.slot), PAGE, x.slot, j.keepalive ? kerr : serr);
-            x.submit_us = now_us() - j.issued_us;
-            if (!x.ok && !j.keepalive) row_failed = true;
+        batch_reqs.clear();
+        batch_idx.clear();
+        for (size_t i = 0; i < sending.size(); ++i) {
+            const Job& j = inflight[sending[i].slot];
+            if (!j.keepalive) {
+                batch_reqs.push_back(platform::ReadRequest{j.offset, slot_buf(sending[i].slot), PAGE, sending[i].slot});
+                batch_idx.push_back(i);
+            }
+        }
+        if (!batch_reqs.empty()) {
+            const double t0 = now_us();
+            const size_t ok_n = file.submit_batch(batch_reqs.data(), batch_reqs.size(), serr);
+            const double dt = now_us() - t0;
+            for (size_t i = 0; i < ok_n; ++i) {
+                Sent& x = sending[batch_idx[i]];
+                inflight[x.slot].issued_us = t0;
+                x.ok = true;
+                x.submit_us = (i == 0) ? dt : 0.0;
+            }
+            if (ok_n < batch_reqs.size()) row_failed = true;
+        }
+        if (!row_failed) {
+            for (Sent& x : sending) {
+                Job& j = inflight[x.slot];
+                if (!j.keepalive) continue;
+                j.issued_us = now_us();
+                std::string kerr;
+                x.ok = file.submit(j.offset, slot_buf(x.slot), PAGE, x.slot, kerr);
+                x.submit_us = now_us() - j.issued_us;
+            }
         }
         lk.lock();
         for (const Sent& x : sending) {
@@ -294,7 +390,8 @@ struct PleReader::Impl {
         record_latency(now_us() - j.issued_us);
         stats.bytes += c.bytes;
         const uint8_t* buf = slot_buf(s);
-        for (const Use& u : j.uses) {
+        for (size_t ui = 0; ui < j.uses.size(); ++ui) {
+            const Use& u = j.uses[ui];
             if (u.in_page + u.bytes > c.bytes) {
                 error = "PleReader: short read inside the table";
                 cancel_queued();
@@ -305,7 +402,8 @@ struct PleReader::Impl {
                 return false;
             }
         }
-        for (const Use& u : j.uses) {
+        for (size_t ui = 0; ui < j.uses.size(); ++ui) {
+            const Use& u = j.uses[ui];
             std::memcpy(u.dst, buf + u.in_page, u.bytes);
             if (u.bytes == row_bytes) cache.insert(u.row, buf + u.in_page);
         }
@@ -388,8 +486,8 @@ struct PleReader::Impl {
                 else { timeout = 0; nap_us = earliest; }
             }
             lk.unlock();
-            Completion got[64];
-            const int n = file.wait(got, 64, timeout);
+            Completion got[256];
+            const int n = file.wait(got, 256, timeout);
             if (n == 0 && nap_us > 0.0)
                 std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(50, (int64_t) nap_us)));
             lk.lock();
@@ -578,7 +676,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         uint32_t row;
         uint8_t* dst;
     };
-    std::vector<Miss> miss;
+    SmallPod<Miss, 256> miss;
     std::unique_lock<std::mutex> lk(m.mu);
     const uint32_t id = m.next_ticket++;
     if (m.next_ticket == 0) m.next_ticket = 1;
@@ -617,7 +715,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         uint64_t page;
         Use use;
     };
-    std::vector<Part> parts;
+    SmallPod<Part, 320> parts;
     parts.reserve(miss.size() + miss.size() / 16 + 1);
     std::vector<std::pair<uint32_t, uint8_t*>> split;
     for (const Miss& x : miss) {
@@ -629,7 +727,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
     }
     std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.page < b.page; });
-    std::vector<uint32_t> start;          // the first entry of `parts` for each unique page, then the end
+    SmallPod<uint32_t, 321> start;        // the first entry of `parts` for each unique page, then the end
     start.reserve(parts.size() + 1);
     for (size_t i = 0; i < parts.size(); ++i)
         if (i == 0 || parts[i].page != parts[i - 1].page) start.push_back((uint32_t) i);
@@ -638,7 +736,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     // The reads go out in a pseudo-random order over the whole request: a drive serves scattered pages faster
     // than one ascending sweep, and two adjacent pages read together stall each other. The order depends only
     // on the page count (fixed-seed Fisher-Yates); every row still lands at its own `dst`.
-    std::vector<uint32_t> order(pages);
+    SmallPod<uint32_t, 320> order;
+    order.resize(pages);
     for (size_t i = 0; i < pages; ++i) order[i] = (uint32_t) i;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (size_t i = pages; i > 1; --i) {
@@ -651,11 +750,10 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     }
     // Planned reads go to the worker in batches while the rest are planned, so the drive starts at once.
     constexpr size_t kBatch = 1024;
-    std::vector<Job> jobs;
-    jobs.reserve(std::min(pages, kBatch));
     bool first_batch = true;
     const uint64_t dedup = parts.size() - pages;
-    auto flush = [&](bool last) {
+    auto enqueue_range = [&](size_t p0, size_t p1, bool last) {
+        const size_t n_batch = p1 - p0;
         lk.lock();
         TicketState& ts = m.tickets[id];
         if (first_batch) {
@@ -666,11 +764,20 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         first_batch = false;
         // after a read failed the reader takes no more work: these pages count as done (collect reports it)
         const bool failed = !m.error.empty();
-        if (failed) ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) jobs.size());
-        else for (Job& j : jobs) m.queue.push_back(std::move(j));
-        const bool any = !failed && !jobs.empty();
+        if (failed) {
+            ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) n_batch);
+        } else {
+            for (size_t p = p0; p < p1; ++p) {
+                const uint32_t a = start[order[p]], b = start[order[p] + 1];
+                Job& j = m.queue.emplace_back();
+                j.ticket = id;
+                j.offset = parts[a].page;
+                j.uses.reserve(b - a);
+                for (uint32_t i = a; i < b; ++i) j.uses.push_back(parts[i].use);
+            }
+        }
+        const bool any = !failed && n_batch > 0;
         if (failed) m.signal_done();
-        jobs.clear();
         lk.unlock();
         if (any) {
             m.cv_work.notify_one();
@@ -679,17 +786,14 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             m.signal_done();
         }
     };
-    for (size_t p = 0; p < pages; ++p) {
-        if (jobs.size() == kBatch) flush(false);
-        const uint32_t a = start[order[p]], b = start[order[p] + 1];
-        Job j;
-        j.ticket = id;
-        j.offset = parts[a].page;
-        j.uses.reserve(b - a);
-        for (uint32_t i = a; i < b; ++i) j.uses.push_back(parts[i].use);
-        jobs.push_back(std::move(j));
+    if (pages == 0) {
+        enqueue_range(0, 0, true);
+    } else {
+        for (size_t p0 = 0; p0 < pages; p0 += kBatch) {
+            const size_t p1 = std::min(pages, p0 + kBatch);
+            enqueue_range(p0, p1, p1 == pages);
+        }
     }
-    flush(true);
     return Ticket{id};
 }
 
