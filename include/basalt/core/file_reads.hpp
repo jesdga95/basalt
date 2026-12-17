@@ -12,27 +12,23 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 namespace basalt::core {
 
 class FileReads {
 public:
-    enum class Priority { Demand, Prefetch };
+    enum class State : uint8_t { Pending, Ready, Failed };
+    using ReadState = std::atomic<State>;
 
-    /// `bytes` of the file at `off` go to `dst`.  When `ready` is non-null, it is set to 1 (release) as soon as all
-    /// pieces of this blob have landed (or been dropped as stale).
+    /// `bytes` of the file at `off` go to `dst`. An optional state is published after every piece of the blob lands.
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
-        std::atomic<uint8_t>* ready = nullptr;
-        uint64_t tag = 0;     ///< caller-assigned id for promote()
-        int32_t layer = -1;   ///< layer id for drop_stale()
+        ReadState* state = nullptr;
     };
 
     FileReads() = default;
@@ -50,22 +46,14 @@ public:
     /// are asynchronous either way); a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
 
-    /// Enqueue `blobs` at `prio`.  Demand reads are issued whole when 4096-aligned and preempt Prefetch reads;
-    /// Prefetch reads are split into 512 KiB chunks and capped in flight.
-    void enqueue(const std::vector<Blob>& blobs, Priority prio);
-    /// Convenience wrapper for `enqueue(blobs, Priority::Demand)`.
+    /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
+    /// A caller may consume a destination earlier once its state is Ready (acquire).
     void start(const std::vector<Blob>& blobs);
-    bool busy() const { return demand_pending_.load(std::memory_order_acquire) > 0; }
-    /// Promote any still-queued Prefetch pieces matching `tag` to Demand priority.  Returns true if any moved.
-    bool promote(uint64_t tag);
-    /// Drop any unstarted Prefetch pieces for `layer` (marks their `ready` flag to 1 so slots are released).
-    void drop_stale(int32_t layer);
-
-    /// Wait until all Demand reads have landed; false (with `err`) when a Demand blob could not be read.
+    bool busy() const { return started_; }
+    /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
-    /// Wait until `ready` becomes non-zero (or all Demand reads finish).  Returns false (with `err`) only if a Demand
-    /// read failed.
-    bool wait_one(const std::atomic<uint8_t>& ready, std::string& err);
+    /// Wait until this blob has landed; false if any of its pieces could not be read. Still call `wait` to drain the batch.
+    bool wait_one(const ReadState& state, std::string& err);
 
 private:
     struct Piece {
@@ -75,37 +63,23 @@ private:
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
         bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
-        bool prefetch = false;
-        uint64_t req_id = 0;
-        uint64_t tag = 0;
-        int32_t layer = -1;
+        size_t blob = 0;
     };
-    struct Req {
-        uint32_t rem = 0;
-        std::atomic<uint8_t>* ready = nullptr;
-        uint64_t tag = 0;
-        bool demand = false;
-    };
-
     void run();
-    void run_direct();
-    void run_buffered();
-    void finish_piece(uint64_t req_id, bool ok);
+    bool read_direct(const std::vector<Blob>& blobs);
+    bool read_buffered(const std::vector<Blob>& blobs);
+    void complete(const Blob& blob, bool ok);
 
     platform::DirectFile direct_;
     int fd_ = -1;
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
+    std::vector<Piece> pieces_;
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<Piece> q_demand_;
-    std::deque<Piece> q_prefetch_;
-    std::unordered_map<uint64_t, Req> reqs_;
-    uint64_t next_req_id_ = 1;
-    std::atomic<int> demand_pending_{0};
-    std::atomic<int> waiters_{0};
-    bool demand_ok_ = true;
-    bool quit_ = false;
+    std::vector<Blob> batch_;
+    bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
+    bool started_ = false;        ///< caller side: a batch is out
 };
 
 }  // namespace basalt::core

@@ -276,12 +276,9 @@ public:
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
-    /// Speculatively prefetch predicted `ids[0..k)` for `layer` into the RAM tier at low I/O priority.
-    void prefetch_misses(int layer, const int32_t* ids, int k);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
-    /// Run `lk`'s `reading` experts on the CPU as each expert's read lands from SSD, instead of waiting for the whole
-    /// batch before starting the first one.  `start`/`tok`/`row` are null for single-token decode (`start_cpu`).
+    /// Run the reading experts on the CPU as each blob lands. `start`/`tok`/`row` are null for single-token decode.
     bool run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                          float* rows, std::string& err);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
@@ -637,16 +634,11 @@ private:
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
-    std::vector<core::FileReads::Blob> pf_blobs_; ///< speculative prefetch blobs
-    std::unique_ptr<std::atomic<uint8_t>[]> ram_ready_; ///< [layer * cover_ + slot]: 1 = landed, 0 = reading
-    std::vector<uint64_t> ram_tag_;               ///< [layer * cover_ + slot]: FileReads tag
-    std::vector<uint64_t> ram_named_;             ///< [layer * cover_ + slot]: named_gen_ when protected by lookahead
-    std::vector<uint64_t> ram_pf_gen_;            ///< [layer * cover_ + slot]: nonzero if filled by prefetch
-    uint64_t named_gen_ = 0;
-    uint64_t next_read_tag_ = 0;
-    std::atomic<uint8_t>* read_ready_ptr_[kMaxK] = {};
-    int64_t prefetched_ = 0;
-    int64_t prefetch_hits_ = 0;
+    FileReads::ReadState read_states_[kMaxK] = {};
+    int read_index_[kMaxK] = {};                 ///< lookup entry -> blob in the current batch (duplicate picks share a blob)
+    int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
+    int read_layer_ = 0;
+    std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took

@@ -390,30 +390,38 @@ void ExpertTier::finish_cpu() {
 bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok,
                                  const int* row, float* rows, std::string& err) {
     bool dispatched[kMaxK] = {};
+    Lookup sub = lk;
     for (;;) {
-        int first_pending = -1;
+        const FileReads::ReadState* first_pending = nullptr;
         bool any_ready = false;
-        Lookup sub = lk;
         for (int i = 0; i < lk.k; ++i) {
             sub.reading[i] = false;
             if (!lk.reading[i] || dispatched[i]) continue;
-            if (first_pending < 0) first_pending = i;
-            const std::atomic<uint8_t>* rp = read_ready_ptr_[i];
-            const bool ready = rp == nullptr || rp->load(std::memory_order_acquire) != 0;
-            if (ready) {
-                sub.reading[i] = true;
-                any_ready = true;
+            const auto& state = read_states_[read_index_[i]];
+            switch (state.load(std::memory_order_acquire)) {
+                case FileReads::State::Pending:
+                    if (!first_pending) first_pending = &state;
+                    break;
+                case FileReads::State::Ready:
+                    sub.reading[i] = true;
+                    any_ready = true;
+                    break;
+                case FileReads::State::Failed:
+                    (void) await_reads(err);
+                    return false;
             }
         }
-        if (first_pending < 0) break;
         if (!any_ready) {
-            const std::atomic<uint8_t>* rp = read_ready_ptr_[first_pending];
-            if (!reads_.wait_one(*rp, err)) return false;
+            if (!first_pending) break;
+            if (!reads_.wait_one(*first_pending, err)) {
+                (void) await_reads(err);
+                return false;
+            }
             continue;
         }
         for (int i = 0; i < lk.k; ++i)
             if (sub.reading[i]) dispatched[i] = true;
-        if (start != nullptr) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
+        if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
         else start_cpu(layer, x, sub, rows, /*reading=*/true);
         finish_cpu();
     }

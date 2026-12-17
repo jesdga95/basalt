@@ -1,181 +1,7 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 
-#include <cmath>
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
-
 namespace basalt::models::deepseek41 {
-
-void KernelOps::init_lookahead() {
-    if (lookahead_init_) return;
-    lookahead_init_ = true;
-    const char* env_no = std::getenv("BASALT_NO_PREFETCH");
-    if (env_no && std::atoi(env_no) != 0) return;
-    if (!tier_ || tier_->spill().experts <= 0) return;
-    const int nl = g_.n_layers - tier_lo_;
-    const int NE = g_.n_expert;
-    const int H = g_.n_embd;
-    if (nl <= 0 || NE <= 0 || H <= 0) return;
-    lookahead_.resize((size_t) nl);
-    for (int tl = 0; tl < nl; ++tl) {
-        const int il = tier_lo_ + tl;
-        const DevTensor* wt = m_.tensor(il, "ffn_gate_inp.weight");
-        if (wt == nullptr || wt->ptr == nullptr || wt->type != 0 ||
-            wt->bytes != (uint64_t) NE * (uint64_t) H * sizeof(float))
-            continue;
-        LookaheadLayer& L = lookahead_[(size_t) tl];
-        L.w.resize((size_t) NE * (size_t) H);
-        if (core::device_copy(L.w.data(), wt->ptr, wt->bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-            L.w.clear();
-            continue;
-        }
-        const DevTensor* bt = m_.tensor(il, "exp_probs_b.bias");
-        if (bt != nullptr && bt->ptr != nullptr && bt->type == 0 && bt->bytes == (uint64_t) NE * sizeof(float)) {
-            L.bias.resize((size_t) NE);
-            if (core::device_copy(L.bias.data(), bt->ptr, bt->bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
-                L.bias.clear();
-        }
-        L.ready = true;
-    }
-}
-
-void KernelOps::update_lookahead(int il, int T, const int32_t* real_ids) {
-    const int tl = il - tier_lo_;
-    if (tl < 0 || tl >= (int) lookahead_.size()) return;
-    LookaheadLayer& L = lookahead_[(size_t) tl];
-    if (!L.ready || L.last_T <= 0 || L.last_x.empty() || L.last_pred.empty()) return;
-    const int NE = g_.n_expert;
-    const int H = g_.n_embd;
-    const int K = g_.n_used;
-    // Use the first token's saved x_prev to nudge missed real experts up and false-positive guesses down.
-    const float* x = L.last_x.data();
-    float norm2 = 0.0f;
-#if defined(__AVX2__) && defined(__FMA__)
-    __m256 nacc = _mm256_setzero_ps();
-    int c0 = 0;
-    for (; c0 + 8 <= H; c0 += 8) {
-        __m256 vx = _mm256_loadu_ps(x + c0);
-        nacc = _mm256_fmadd_ps(vx, vx, nacc);
-    }
-    __m128 nv = _mm_add_ps(_mm256_castps256_ps128(nacc), _mm256_extractf128_ps(nacc, 1));
-    nv = _mm_add_ps(nv, _mm_movehl_ps(nv, nv));
-    nv = _mm_add_ss(nv, _mm_shuffle_ps(nv, nv, 1));
-    norm2 = _mm_cvtss_f32(nv);
-    for (; c0 < H; ++c0) norm2 += x[c0] * x[c0];
-#else
-    for (int c = 0; c < H; ++c) norm2 += x[c] * x[c];
-#endif
-    if (norm2 <= 1e-8f) {
-        L.last_T = 0;
-        return;
-    }
-    const float lr = 0.05f / std::sqrt(norm2);
-    const int n_real = std::min(T * K, K);
-    auto update_row = [&](int e, float delta) {
-        if (e < 0 || e >= NE) return;
-        float* w = L.w.data() + (size_t) e * (size_t) H;
-#if defined(__AVX2__) && defined(__FMA__)
-        const __m256 vd = _mm256_set1_ps(delta);
-        int c = 0;
-        for (; c + 8 <= H; c += 8)
-            _mm256_storeu_ps(w + c, _mm256_fmadd_ps(vd, _mm256_loadu_ps(x + c), _mm256_loadu_ps(w + c)));
-        for (; c < H; ++c) w[c] += delta * x[c];
-#else
-        for (int c = 0; c < H; ++c) w[c] += delta * x[c];
-#endif
-    };
-    for (int i = 0; i < n_real; ++i) {
-        const int e = real_ids[i];
-        if (e < 0 || e >= NE) continue;
-        bool hit = false;
-        for (int32_t p : L.last_pred)
-            if (p == e) { hit = true; break; }
-        if (!hit) update_row(e, +lr);
-    }
-    for (int32_t p : L.last_pred) {
-        bool hit = false;
-        for (int i = 0; i < n_real; ++i)
-            if (real_ids[i] == p) { hit = true; break; }
-        if (!hit) update_row(p, -lr);
-    }
-    L.last_T = 0;
-}
-
-void KernelOps::prefetch_next_layer(int il, int T, const float* x) {
-    if (T > 1) {
-        const char* env_win = std::getenv("BASALT_PREFETCH_WINDOW");
-        if (!env_win || std::atoi(env_win) == 0) return;
-    }
-    if (!lookahead_init_) init_lookahead();
-    if (lookahead_.empty() || x == nullptr || T <= 0) return;
-    const int next_tl = (il + 1) - tier_lo_;
-    if (next_tl < 0 || next_tl >= (int) lookahead_.size()) return;
-    LookaheadLayer& L = lookahead_[(size_t) next_tl];
-    if (!L.ready) return;
-    const int NE = g_.n_expert;
-    const int H = g_.n_embd;
-    const int K = std::min(g_.n_used, (int) core::ExpertTier::kMaxK);
-    const bool has_bias = (int) L.bias.size() == NE;
-
-    // Score across all tokens in the window and keep the highest-confidence distinct experts.
-    float best_sc[512];
-    if (NE > 512) return;
-    for (int e = 0; e < NE; ++e) best_sc[e] = -1e30f;
-
-    for (int t = 0; t < T; ++t) {
-        const float* xt = x + (size_t) t * (size_t) H;
-        for (int e = 0; e < NE; ++e) {
-            const float* w = L.w.data() + (size_t) e * (size_t) H;
-            float dot = 0.0f;
-#if defined(__AVX2__) && defined(__FMA__)
-            __m256 acc0 = _mm256_setzero_ps();
-            __m256 acc1 = _mm256_setzero_ps();
-            int c = 0;
-            for (; c + 16 <= H; c += 16) {
-                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + c), _mm256_loadu_ps(xt + c), acc0);
-                acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + c + 8), _mm256_loadu_ps(xt + c + 8), acc1);
-            }
-            const __m256 sum = _mm256_add_ps(acc0, acc1);
-            const __m128 v = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
-            const __m128 v2 = _mm_add_ps(v, _mm_movehl_ps(v, v));
-            const __m128 v3 = _mm_add_ss(v2, _mm_shuffle_ps(v2, v2, 1));
-            dot = _mm_cvtss_f32(v3);
-            for (; c < H; ++c) dot += w[c] * xt[c];
-#else
-            for (int c = 0; c < H; ++c) dot += w[c] * xt[c];
-#endif
-            const float sig = 1.0f / (1.0f + std::exp(-dot));
-            const float sc = has_bias ? sig + L.bias[(size_t) e] : sig;
-            if (sc > best_sc[e]) best_sc[e] = sc;
-        }
-    }
-    int cap = K;
-    if (const char* env_cap = std::getenv("BASALT_PREFETCH_CAP")) {
-        int c = std::atoi(env_cap);
-        if (c > 0 && c <= (int) core::ExpertTier::kMaxK) cap = c;
-    }
-    int32_t pred[core::ExpertTier::kMaxK];
-    float pred_sc[core::ExpertTier::kMaxK];
-    int n_pred = 0;
-    for (int e = 0; e < NE; ++e) {
-        const float sc = best_sc[e];
-        if (n_pred == cap && sc <= pred_sc[cap - 1]) continue;
-        int j = n_pred < cap ? n_pred++ : cap - 1;
-        while (j > 0 && pred_sc[j - 1] < sc) {
-            pred_sc[j] = pred_sc[j - 1];
-            pred[j] = pred[j - 1];
-            --j;
-        }
-        pred_sc[j] = sc;
-        pred[j] = e;
-    }
-    L.last_x.assign(x, x + (size_t) H);
-    L.last_T = T;
-    L.last_pred.assign(pred, pred + n_pred);
-    if (n_pred > 0) tier_->prefetch_misses(next_tl, pred, n_pred);
-}
 
 // The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
 // over every row that routed to it, the CPU does the same for the rest.
@@ -237,7 +63,6 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    update_lookahead(il, T, h_ids_);
     const int n_fetched = tier_->fetch_rows(tl, lk, start);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
@@ -260,7 +85,6 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
         join.tier = tier_.get();
     }
-    prefetch_next_layer(il, T, h_x_);
 
     // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed
     const auto gpu_share_L = [&](const kernels::NativeExpertLayout& lay, const WindowPlan& pl, void* dev_plan, int ng,
@@ -524,7 +348,6 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     else core::window_sync::host_sync(st);
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
-    update_lookahead(il, 1, h_ids_);
     const int n_fetched = tier_->fetch(tl, lk);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
@@ -547,7 +370,6 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         tier_->start_cpu(tl, h_x_, lk, h_rows_);
         join.tier = tier_.get();
     }
-    prefetch_next_layer(il, 1, h_x_);
 
     // the GPU's share: the experts the VRAM tier holds, one group each, writing the row of their router index; the
     // fetched ones in a second plan, once their copies landed, so the hits and the shared expert do not wait for them

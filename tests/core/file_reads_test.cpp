@@ -67,6 +67,24 @@ int main() {
     CHECK(std::memcmp(again.data(), data.data() + 10, 5000) == 0);
     CHECK(reads.wait(err));   // nothing out: returns at once
 
+    // Each state belongs to one entire blob. A multi-piece short read fails without poisoning a successful sibling.
+    FileReads::ReadState good_state{}, bad_state{}, empty_state{};
+    std::vector<uint8_t> short_blob((2u << 20) + 1), good_blob((2u << 20) + 1);
+    reads.start({{1, good_blob.size(), good_blob.data(), &good_state},
+                 {kBytes - (2u << 20), short_blob.size(), short_blob.data(), &bad_state},
+                 {0, 0, nullptr, &empty_state}});
+    CHECK(reads.wait_one(empty_state, err));
+    CHECK(reads.wait_one(good_state, err));
+    CHECK(std::memcmp(good_blob.data(), data.data() + 1, good_blob.size()) == 0);
+    CHECK(!reads.wait_one(bad_state, err));
+    CHECK(bad_state.load() == FileReads::State::Failed);
+    CHECK(!reads.wait(err));
+    reads.start({{10, again.size(), again.data(), &bad_state}});
+    CHECK(reads.wait_one(bad_state, err));
+    CHECK(bad_state.load() == FileReads::State::Ready);
+    CHECK(reads.wait(err));
+    CHECK(std::memcmp(again.data(), data.data() + 10, again.size()) == 0);
+
     // the same blobs read around the file cache, as a split stage or a peer tier sized by itself refills them (on
     // Windows too): the misaligned pieces go through the staging buffer and the last one is a short read at the end of
     // the file
@@ -112,7 +130,8 @@ int main() {
     }
     // a direct candidate past the end of the file fails the batch, and the next batch works again
     uint8_t* past_al = (uint8_t*) basalt::platform::alloc_aligned(8192, 4096);
-    areads.start({{kABytes - 4096, 8192, past_al}});
+    areads.start({{kABytes - 4096, 8192, past_al, &bad_state}});
+    CHECK(!areads.wait_one(bad_state, err));
     CHECK(!areads.wait(err));
     basalt::platform::free_aligned(past_al);
     uint8_t* again_al = (uint8_t*) basalt::platform::alloc_aligned(4096, 4096);
