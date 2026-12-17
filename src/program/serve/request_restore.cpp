@@ -61,6 +61,9 @@ void Request::respell_prompt() {
     runtime_.conversations->each_live_ids(want_cvec, [&](const std::vector<int32_t>& held) {
         offer(held, [] { return std::string("a conversation parked in RAM"); });
     });
+    runtime_.vram_each_live_ids(want_cvec, [&](const std::vector<int32_t>& held) {
+        offer(held, [] { return std::string("a conversation detached in the KV pool"); });
+    });
     std::vector<int32_t> stored;
     if (runtime_.disk.enabled())
         runtime_.disk.each_live_ids(want_cvec, [&](const std::vector<int32_t>& held) {
@@ -522,8 +525,8 @@ Flow Request::restore() {
             runtime_.live_imgs = std::move(vram_in->imgs);
             runtime_.cvec_cached = vram_in->cvec;
             runtime_.checks = std::move(vram_in->checks);
-            resume = (int64_t) runtime_.live.size();
-            from_live = true;
+            resume = vram_tokens;
+            from_live = vram_tokens == (int64_t) runtime_.live.size();
         }
         vram_hold.v = nullptr;
         vram_in.reset();

@@ -519,7 +519,7 @@ uint64_t Dflash2Hook::release_cells(core::VramCells& in, size_t& at) {
 }
 
 void Dflash2Hook::trim(int64_t positions) {
-    const uint64_t keep = (uint64_t) ring_cells_for(std::max<int64_t>(positions, 1)) * kDf2KV * 2;
+    const uint64_t keep = positions > 0 ? (uint64_t) ring_cells_for(positions) * kDf2KV * 2 : 0;
     for (const auto& a : rings_) a->trim(keep);
     count_cells();
 }

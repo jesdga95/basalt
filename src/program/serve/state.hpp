@@ -239,6 +239,10 @@ public:
         (void) ids; (void) imgs; (void) cvec; (void) index; (void) tokens;
         return false;
     }
+    /// Each detached VRAM conversation's live tokens with no pictures and the wanted control vector.
+    virtual void vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const {
+        (void) cvec; (void) f;
+    }
     virtual bool vram_take(size_t index, VramConversation& out) { (void) index; (void) out; return false; }
     virtual bool vram_restore(VramConversation& v, std::string& e) { (void) v; (void) e; return false; }
     virtual void vram_discard(VramConversation& v) { (void) v; }

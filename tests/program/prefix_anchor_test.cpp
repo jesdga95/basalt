@@ -144,6 +144,21 @@ int run_prefix_anchor_test() {
         splice_held(turn.ids.data(), m, prompt.data(), (int64_t) prompt.size(), out);
         check(basalt::core::conversation_prefix(turn, out, {}) == 6, "respelled, the fork resumes at the turn checkpoint");
     }
+    {   // A detached VRAM conversation's live end carries its reply's thinking; the next prompt omits it.
+        using basalt::core::ConversationCheckpoint;
+        using basalt::core::conversation_prefix_ids;
+        const Ids parked_live = {10, 11, 3, 13, 14, 6};     // prompt + thinking + content
+        const Ids prompt = {10, 11, 3, 6, 13, 14, 6, 5};    // content only, then the next turn
+        ConversationCheckpoint turn;
+        turn.source = ConversationCheckpoint::kTurnEnd;
+        turn.ids = {10, 11, 3};
+        check(conversation_prefix_ids(parked_live.data(), parked_live.size(), {}, prompt, {}) == 0,
+              "the parked live end does not meet a prompt that omits its thinking");
+        check(basalt::core::conversation_prefix(turn, prompt, {}) == 3,
+              "the turn checkpoint of the parked conversation meets it");
+        check(basalt::core::conversation_prefix(turn, turn.ids, {}) == 0,
+              "a checkpoint never stands for the prompt's last token");
+    }
     {   // the slot that holds the conversation is told from one that does not
         const Ids prompt = {10, 11, 3, 4, 5, 6};
         const Ids slot_a = {10, 11, 1, 2}, slot_b = {10, 99, 1, 2};

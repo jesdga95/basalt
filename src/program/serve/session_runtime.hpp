@@ -94,6 +94,7 @@ public:
     bool vram_park_live(int64_t kept, int64_t need_positions);
     bool vram_match(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, bool cvec, size_t& index,
                     int64_t& tokens) const override;
+    void vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const override;
     bool vram_take(size_t index, VramConversation& out) override;
     bool vram_restore(VramConversation& v, std::string& e) override;
     void vram_discard(VramConversation& v) override;

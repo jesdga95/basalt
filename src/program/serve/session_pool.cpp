@@ -453,27 +453,32 @@ bool SessionRuntime::vram_match(const std::vector<int32_t>& ids, const std::vect
                                 int64_t& tokens) const {
     bool found = false;
     int64_t best = 0;
+    uint64_t best_tick = 0;
     for (size_t i = 0; i < vram_convs.size(); ++i) {
         const VramConversation& v = vram_convs[i];
         if (v.cvec != cvec || v.cells.empty() || v.ids.empty()) continue;
-        const int64_t L = (int64_t) v.ids.size();
-        if (L >= (int64_t) ids.size() || L > (int64_t) o.max_context) continue;
-        if (!basalt::core::conversation_ids_equal(v.ids.data(), v.ids.size(), ids.data())) continue;
-        size_t j = 0;
-        bool images_ok = true;
-        for (const ImgKey& k : imgs) {
-            if (k.start >= L) continue;
-            if (j >= v.imgs.size() || !(v.imgs[j++] == k)) { images_ok = false; break; }
+        // The live end continues an unchanged reply as it was written; the chain's checkpoints continue a turn
+        // whose reply the client sent without its thinking, or a retry of the conversation's prompt.
+        int64_t L = basalt::core::conversation_prefix_ids(v.ids.data(), v.ids.size(), v.imgs, ids, imgs);
+        for (const ConvCheckpoint& c : v.checks) {
+            const int64_t p = basalt::core::conversation_prefix(c, ids, imgs);
+            if (p > L) L = p;
         }
-        if (!images_ok || j != v.imgs.size()) continue;
-        if (!found || L > best) {
+        if (L <= 0 || L > (int64_t) o.max_context) continue;
+        if (!found || L > best || (L == best && v.tick > best_tick)) {
             found = true;
             best = L;
+            best_tick = v.tick;
             index = i;
         }
     }
     if (found) tokens = best;
     return found;
+}
+
+void SessionRuntime::vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const {
+    for (const VramConversation& v : vram_convs)
+        if (v.cvec == cvec && v.imgs.empty() && !v.ids.empty()) f(v.ids);
 }
 
 bool SessionRuntime::vram_take(size_t index, VramConversation& out) {
