@@ -763,6 +763,10 @@ void check_mxfp4_cpasync_envelope(cudaStream_t s, std::mt19937& rng) {
         const Case cases[] = {
             {"ng=0", {}, 8, 0, true},
             {"ng=1", {1}, 8, 0, true},
+            {"ng=1_hot", {4}, 1, 0, true},
+            {"ng=2_hot", {4, 4}, 2, 0, true},
+            {"ng=3_hot", {4, 4, 4}, 3, 0, true},
+            {"ng=4_hot", {4, 4, 4, 4}, 4, 0, true},
             {"ng=16_gy=48_pdl", {1, 2, 1, 0, 3, 1, 7, 1, 2, 1, 6, 1, 1, 2, 1, 4}, kCapG, 0, true},
             {"ng=16_gy=48_nopdl", {1, 2, 1, 0, 3, 1, 7, 1, 2, 1, 6, 1, 1, 2, 1, 4}, kCapG, 0, false},
             {"ng=12_stride4", {1, 2, 3, 1, 0, 6, 7, 1, 2, 1, 4, 2}, 12, 4, true},
