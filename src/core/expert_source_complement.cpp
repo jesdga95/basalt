@@ -397,12 +397,11 @@ bool FileExpertSource::plan_cache_complement(
         }
     }
 
-    const std::string share_group = SharedRamRegion::env_group();
+    // Adaptive swaps mutate the complement. Keep their private backing and free places intact.
+    const std::string share_group = spares_want_ == 0 && xstage_cap_ == 0
+                                        ? SharedRamRegion::env_group() : std::string{};
     const uint64_t spare_at = bytes;
-    if (!share_group.empty() && bytes > 0) {
-        // Keep the shared cache complement 100% immutable read-only across pool replicas.
-        spare_sizes.clear();
-    } else if (bytes == 0 || bytes + spare_bytes > budget) {   // no room: an evicted expert has nowhere to go
+    if (bytes == 0 || bytes + spare_bytes > budget) {   // no room: an evicted expert has nowhere to go
         if (spares_want_ > 0 && bytes > 0)
             basalt::log::warn("basalt", "FileExpertSource: the adaptive swaps have no free place: the %.2f GiB of experts "
                                         "leave no room in the RAM budget for the %.2f GiB of places",
