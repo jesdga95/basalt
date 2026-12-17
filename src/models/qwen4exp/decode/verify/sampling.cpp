@@ -21,28 +21,6 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
-    if (next_ && !next_->set_logit_bias(bias, err)) return false;
-    if (next_) return true;   // an earlier stage: the head, and so the sampling, is on the last one
-    const OnDevice on_device(device_);
-    if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
-        err = "logit_bias: the vocabulary size does not match";
-        return false;
-    }
-    if (bias != logit_bias_host_ && !bias.empty()) {
-        const size_t bytes = bias.size() * sizeof(float);
-        if ((!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) ||
-            // on cs_, the stream the draws run on: a plain cudaMemcpy does not order against it
-            cudaMemcpyAsync(logit_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "logit_bias: the upload failed";
-            return false;
-        }
-    }
-    logit_bias_host_ = bias;
-    sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
-    return true;
-}
-
 int Verifier::head_keep() const {
     using namespace basalt::kernels;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
