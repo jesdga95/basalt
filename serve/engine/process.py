@@ -81,7 +81,7 @@ from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_f
                                         info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
                                         stamped_writer)
 from serve.engine.process_lines import request_err  # noqa: F401
-from serve.engine.process_control import EngineControl
+from serve.engine.process_control import EngineControl, slot_progress
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
 from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
@@ -518,7 +518,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
                     prompt_q.put(line)
                     continue
-                if slot_q and self.proc is proc:
+                if slot_q and self.proc is proc and slot_progress(line):
+                    # only a real slot window (BT with tokens) or a completion (BDONE) is shared progress; BP and an
+                    # empty BT are not, so a waiting request cannot be kept alive by them
                     self.batch_progress = time.monotonic()
                 if line.startswith(("BT ", "BP ", "BDONE ")) and slot_q:   # a batch slot's own lines (BT <slot> <id> [<id> ..])
                     try:
