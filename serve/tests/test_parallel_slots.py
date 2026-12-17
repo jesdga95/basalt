@@ -44,7 +44,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         nxt = a + first[:-1] + [10, 11]
         handle, n = self.engine._hold_prompt(nxt, None)
         with self.engine.ctl:
-            meet = self.engine._meet(handle, self.engine.gen)
+            meet, _ = self.engine._meet(handle, self.engine.gen)
         self.engine._send(f"PFREE {handle}")
         self.assertEqual(n, len(nxt))
         covered = [b for b, m in enumerate(meet) if m]
@@ -89,7 +89,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         handle, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
         try:
             with e.ctl:
-                match = e._meet(handle, e.gen)
+                match, _ = e._meet(handle, e.gen)
         finally:
             e._send(f"PFREE {handle}")
         self.assertEqual(match[slot], len(prompt) + len(b"ok, done."))
@@ -209,6 +209,16 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.assertEqual((e.last["drafts_accepted"], e.last["drafts_offered"]), (20, 40))
         e._bdone_last("BDONE 0 30 stop 9.0 20 40".split())                           # an older engine: no windows
         self.assertNotIn("windows", e.last)
+
+    def test_bdone_carries_the_ssd_lookups(self):
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.batch = 2
+        e._parse_done("DONE 1 10 1.0 2.0 length 0 0 0 0 0 0 5 0.0 10 0 1")
+        self.assertEqual(e.last["file_reads"], 5)
+        e._bdone_last("BDONE 0 30 stop 9.0 20 40 6 100 200 10 37".split())          # the slot's own lookups
+        self.assertEqual((e.last["lookups"], e.last["offloaded"], e.last["file_reads"]), (200, 10, 37))
+        e._bdone_last("BDONE 0 30 stop 9.0 20 40 6 100 200 10".split())             # an older engine: none, never the admission's
+        self.assertNotIn("file_reads", e.last)
 
     def timed_chats(self, texts, gap=0.05, max_tokens=200):
         """Each text as a streamed request started `gap` s after the previous; the `timings` of every reply."""
@@ -574,7 +584,7 @@ class ParallelSlots(test_parallel.ParallelCase):
     def test_the_prompt_time_of_a_request_that_moves_between_solo_and_slots_is_its_read_not_the_last_run(self):
         """A request that goes solo -> slot -> solo again reads its prompt once; the runs after the first re-read one
         token, and their ~0 ms must not become the request's prompt time (a huge tok/s in the done line)."""
-        from serve.service import done_line
+        from serve.service_core import done_line
         self.start(2, counts=True, slot_cache=True, pms=True)
         got = self.timed_chats(["blocker LONGREPLY", "second one"], gap=0.1, max_tokens=400)
         kinds = [l.split()[0] for l in self.log.read_text().splitlines()]
@@ -606,3 +616,92 @@ class ParallelSlots(test_parallel.ParallelCase):
             self.chat("long " * 1100)
         self.assertEqual(cm.exception.code, 400)
         self.assertIn("(1024)", cm.exception.read().decode())
+
+    def test_slot_drafts_snapshots_are_thread_safe(self):
+        """Concurrent _note_bdone writers and get_slot_drafts readers: no torn snapshot, no lost update."""
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        writers, rounds = 4, 300
+        errors, seen = [], {"snapshots": 0, "nonempty": 0}
+        gate = threading.Barrier(writers + 1)  # the reader starts only once every writer landed its first round
+        stop = threading.Event()
+
+        def write(slot: int):
+            try:
+                for n in range(1, rounds + 1):
+                    e._note_bdone(slot, ["BDONE", str(slot), "9", "stop", "1.0", str(n), str(3 * n)])
+                    if n == 1:
+                        gate.wait(10)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def read():
+            try:
+                gate.wait(10)
+                while not stop.is_set():
+                    snap = e.get_slot_drafts()
+                    if not isinstance(snap, dict) or any(
+                        not isinstance(v, tuple) or len(v) != 3 for v in snap.values()
+                    ):
+                        errors.append(AssertionError(f"torn snapshot: {snap!r}"))
+                        return
+                    seen["snapshots"] += 1
+                    seen["nonempty"] += bool(snap)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=write, args=(s,)) for s in range(writers)]
+        reader = threading.Thread(target=read)
+        for t in threads + [reader]:
+            t.start()
+        for t in threads:
+            t.join(10)
+            self.assertFalse(t.is_alive())
+        stop.set()
+        reader.join(10)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(errors, [])
+        drafts = e.get_slot_drafts()
+        self.assertEqual(set(drafts), set(range(writers)))  # no lost update: every slot survived
+        for s in range(writers):
+            self.assertEqual(drafts[s][0], rounds)          # the slot's last write wins
+            self.assertEqual(drafts[s][1], 3 * rounds)
+        self.assertGreater(seen["nonempty"], 0)
+
+    def test_slot_drafts_lazy_fallback_without_lock(self):
+        """A ProcessEngine built via __new__ (no __init__, no drafts lock): writes and snapshots work unlocked."""
+        e = ProcessEngine.__new__(ProcessEngine)
+        e.slot_drafts = {}                                  # an instance dict: the class default stays untouched
+        self.assertNotIn("_slot_drafts_lock", e.__dict__)
+        writers, rounds = 4, 200
+        errors, stop = [], threading.Event()
+
+        def write(slot: int):
+            try:
+                for n in range(1, rounds + 1):
+                    e._note_bdone(slot, ["BDONE", str(slot), "9", "stop", "1.0", str(n), str(3 * n)])
+            except BaseException as exc:
+                errors.append(exc)
+
+        def read():
+            try:
+                while not stop.is_set():
+                    e.get_slot_drafts()
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=write, args=(s,)) for s in range(writers)]
+        reader = threading.Thread(target=read)
+        for t in threads + [reader]:
+            t.start()
+        for t in threads:
+            t.join(10)
+            self.assertFalse(t.is_alive())
+        stop.set()
+        reader.join(10)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(errors, [])                        # the lazy getattr fallback covers the write and the read path
+        drafts = e.get_slot_drafts()
+        self.assertEqual(set(drafts), set(range(writers)))
+        for s in range(writers):
+            self.assertEqual(drafts[s][0], rounds)
+        self.assertEqual(ProcessEngine.slot_drafts, {})

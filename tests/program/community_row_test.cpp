@@ -3,9 +3,9 @@
 //   community_row_test                    the built-in cases
 //   community_row_test --apply DIR CASE   writes the case row's run file under DIR and prints its path (community_row_fix_test.py
 //                                         compares the file and its path with what tools/check_benchmarks.py spells)
-//   community_row_test --ids FILE...      prints the id of each row file (the checker's row_id must agree)
+//   community_row_test --ids FILE...      prints the id of each row file (the checker's row_id must agree); "-" reads paths from stdin
 //   community_row_test --dup FILE...      prints "I J" for each row file I that has the setup of an earlier one J (the first such J),
-//                                         for community_row_fix_test.py to compare with the checker
+//                                         for community_row_fix_test.py to compare with the checker; "-" reads paths from stdin
 #include "basalt/program/community_row.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/host_rates.hpp"
@@ -65,12 +65,23 @@ bool read_all(const char* path, std::string& s) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::strcmp(argv[1], "--dup") == 0 || std::strcmp(argv[1], "--ids") == 0)) {
+        std::vector<std::string> paths;
+        if (argc == 3 && std::strcmp(argv[2], "-") == 0) {
+            char line[4096];
+            while (std::fgets(line, sizeof line, stdin)) {
+                size_t len = std::strlen(line);
+                while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) --len;
+                if (len > 0) paths.emplace_back(line, len);
+            }
+        } else {
+            for (int k = 2; k < argc; ++k) paths.emplace_back(argv[k]);
+        }
         std::vector<CommunityRow> rows;
-        for (int k = 2; k < argc; ++k) {
+        for (const std::string& path : paths) {
             std::string text, err;
             rows.emplace_back();
-            if (!read_all(argv[k], text) || !community_parse_row(text, rows.back(), err)) {
-                std::printf("community_row: %s: %s\n", argv[k], err.c_str());
+            if (!read_all(path.c_str(), text) || !community_parse_row(text, rows.back(), err)) {
+                std::printf("community_row: %s: %s\n", path.c_str(), err.c_str());
                 return 1;
             }
         }
@@ -209,6 +220,36 @@ int main(int argc, char** argv) {
     const auto links = parse_link_rates("noise\npcie_h2d 0000:01:00.0 55.3\npcie_h2d 0000:02:00.0 bad\npcie_h2d 0000:03:00.0 27.9\n");
     check(links.size() == 2 && links[0].second == 55.3 && normalize_bus_id(links[1].first) == normalize_bus_id("00000000:03:00.0"),
           "parse_link_rates keeps the good lines, bus ids compare across domain widths");
+    {
+        const std::string mixed =
+            "noise\n"
+            "integrated 0000:0A:00.0\r\n"
+            "pcie_h2d 0000:0A:00.0 59.3\n"
+            "integrated 00000000:0a:00.0\n"
+            "integrated 01:00.0\n"
+            "integrated\n"
+            "integrated   \n"
+            "integrated notabus\n"
+            "integrated 0000\n"
+            "integrated :\n"
+            "integrated ::\n"
+            "integrated 0000:\n"
+            "integrated :00\n"
+            "integrated 0000:02:00.0 extra\n"
+            "integrat 0000:03:00.0\n"
+            "pcie_h2d 0000:04:00.0 27.9\n"
+            "integrated 0000:04:00.0\n";
+        const auto mixed_links = parse_link_rates(mixed);
+        check(mixed_links.size() == 2 && mixed_links[0].second == 59.3 && mixed_links[1].second == 27.9,
+              "parse_link_rates ignores integrated lines");
+        const auto integ = parse_integrated_devices(mixed);
+        check(integ.size() == 3 && integ[0] == normalize_bus_id("0000:0a:00.0") &&
+                  integ[1] == normalize_bus_id("01:00.0") && integ[2] == normalize_bus_id("0000:04:00.0"),
+              "parse_integrated_devices normalizes, deduplicates and skips malformed lines");
+        check(parse_integrated_devices("pcie_h2d 0000:01:00.0 55.3\npcie_h2d 0000:02:00.0 27.9\n").empty(),
+              "parse_integrated_devices is empty on discrete-only output");
+        check(parse_integrated_devices("").empty(), "parse_integrated_devices is empty on empty input");
+    }
 
     // the setup rule: a row with no figure of its own matches (an old row lacks cpu), a different system does not
     {

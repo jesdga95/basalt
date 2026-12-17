@@ -414,6 +414,9 @@ void Session::close_prompt_path(bool reset_prompt) {
     if (!t) return;
     if (short_prompt_) {
         if (prefill_) prefill_->close_split_shares();
+        for (int c = 0; c < nc_; ++c) {
+            if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->release_peer_reduce();
+        }
         return;
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
@@ -422,6 +425,7 @@ void Session::close_prompt_path(bool reset_prompt) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
         if (!tc) continue;
+        tc->release_peer_reduce();
         if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         tc->grow();
     }

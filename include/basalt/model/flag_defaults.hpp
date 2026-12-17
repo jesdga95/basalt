@@ -36,6 +36,7 @@ inline constexpr int conversation_cache_slots = 4;
 inline constexpr int64_t conversation_cache_min_free_mib = 2560;
 inline constexpr int64_t ram_reserve_mib = 2048;
 inline constexpr int conversation_cache_min_tokens = 0;
+inline constexpr int conversation_idle_seconds = 0;
 inline constexpr int conversation_cache_disk_min_tokens = -1;
 inline constexpr int64_t conversation_cache_disk_mib = 0;
 inline constexpr int64_t conversation_cache_disk_queue_mib = 4096;

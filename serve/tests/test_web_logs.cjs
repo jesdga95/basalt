@@ -157,4 +157,156 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
   }
 }
 
+// Hidden tabs skip Console redraws and drop Experts map CSS transitions so background updates do not pile up unfinished transitions,
+// then snap to the latest state and re-enable easing when visible again.
+{
+  const listeners = new Map();
+  const visEls = new Map();
+  const mapMutations = { cls: 0, op: 0 };
+  const cancelledAnims = [];
+  let rafId = 0, rafQueue = [], cancelledRafs = [];
+  const canvasStub = {
+    width: 0, height: 0, isConnected: true,
+    getContext: () => ({ setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {}, stroke() {} }),
+  };
+  function makePolygon() {
+    let cls = null, fillOpacity = "";
+    return {
+      getAttribute: k => k === "class" ? cls : null,
+      setAttribute(k, v) { if (k === "class") { cls = v; mapMutations.cls++; } },
+      style: {
+        get fillOpacity() { return fillOpacity; },
+        set fillOpacity(v) { fillOpacity = v; mapMutations.op++; },
+      },
+    };
+  }
+  const makeVisEl = sel => {
+    const el = makeEl();
+    if (sel === "#tabs") el.lastElementChild = makeEl();
+    if (sel === "#exp-map") {
+      el.clientWidth = 480;
+      el.clientHeight = 200;
+      el.polygons = [];
+      el.lastElementChild = canvasStub;
+      el.fakeAnims = [];
+      let rawHtml = "";
+      Object.defineProperty(el, "innerHTML", {
+        get: () => rawHtml,
+        set(v) {
+          rawHtml = v;
+          const count = (v.match(/<polygon\b/g) || []).length;
+          el.polygons = Array.from({ length: count }, makePolygon);
+        },
+      });
+      el.querySelectorAll = q => q === "polygon" ? el.polygons : [];
+      el.getAnimations = opts => {
+        assert.equal(opts && opts.subtree, true);
+        return el.fakeAnims;
+      };
+    }
+    return el;
+  };
+  const getVisEl = sel => { if (!visEls.has(sel)) visEls.set(sel, makeVisEl(sel)); return visEls.get(sel); };
+  const doc = {
+    querySelector: getVisEl,
+    createElement: makeEl,
+    hidden: false,
+    addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); },
+    removeEventListener(ev, fn) { listeners.get(ev)?.delete(fn); },
+  };
+  const fire = ev => { for (const fn of [...(listeners.get(ev) || [])]) fn(); };
+  const flushRafs = (rounds = 1) => {
+    for (let r = 0; r < rounds; r++) {
+      const batch = rafQueue;
+      rafQueue = [];
+      for (const item of batch) if (!item.cancelled) item.fn(100 * (r + 1));
+    }
+  };
+  const visCtx = vm.createContext({
+    ...ctx,
+    document: doc,
+    matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: fn => { const item = { id: ++rafId, fn, cancelled: false }; rafQueue.push(item); return item.id; },
+    cancelAnimationFrame: id => { cancelledRafs.push(id); for (const item of rafQueue) if (item.id === id) item.cancelled = true; },
+  });
+  for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "app.js"])
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), visCtx, { filename: f });
+
+  const makeSnap = (id, tiers, recent, routed) => ({
+    live: { state: "generating", queued: 0, tok_s: 80, elapsed_s: 1, queue: [], slots: { total: 1, active: 1 } },
+    engine: { model: "MoE", version: "0.7.3", commit: "abc", expert_slots: 4, expert_total: 8 },
+    models: [{ id: "MoE", status: { value: "loaded" }, parked_mib: null }],
+    slots: [{ id: 0, n_ctx: 8192, ctx_used: 100, is_processing: true, state: "generation", api: "openai", tok_s: 80, generated: 10, prompt_tokens: 50, reused: 0, max_tokens: 256 }],
+    requests: [{ id, slot: 0, t: 5, time: 5, api: "openai", path: "/v1/chat/completions", prompt_tokens: 50, reused: 0, output_tokens: 10, decode_tok_s: 80, prompt_ms: 50, duration_s: 0.5, finish: "stop" }],
+    best: {}, history: { tok_s: [80], prefill_tok_s_mean: [0], slot_tok_s: [[80]], gpus: [] },
+    conversation: { parked: 0, bytes: 0, evictions: 0 },
+    totals: { requests: 1, prompt: 50, written: 10, reused: 0, prompt_ms: 50, decode_ms: 100, since: 1 },
+    hardware: { cpu: 10, ram_used: 1024, ram_total: 4096, gpus: [] },
+    hardware_static: { cpu_name: "CPU", gpus: [] },
+    experts_map: { total: 64, tier: tiers, recent, routed },
+  });
+
+  const expMap = getVisEl("#exp-map");
+  visCtx.BTViews.console.start();
+  visCtx.BTViews.console.state(makeSnap("r_1", [0, 2, 0, 2], [10, 50, 20, 40], [5, 10, 2, 8]));
+  assert.equal(expMap.polygons.length, 4);
+  assert.deepEqual(expMap.polygons.map(p => p.getAttribute("class")), ["t0", "t2", "t0", "t2"]);
+  assert.equal(expMap.classList.contains("eased"), false, "initial build paints before enabling transitions");
+  flushRafs(1);
+  assert.equal(expMap.classList.contains("eased"), false, "transitions wait for two frames");
+  flushRafs(1);
+  assert.equal(expMap.classList.contains("eased"), true, "transitions enable once visible map settles");
+
+  // Hiding the tab drops .eased, cancels in-flight map animations and pauses the canvas rAF loop.
+  expMap.fakeAnims = [{ cancel: () => cancelledAnims.push("a1") }, { cancel: () => cancelledAnims.push("a2") }];
+  const reqBeforeHide = getVisEl("#p-req").innerHTML;
+  doc.hidden = true;
+  fire("visibilitychange");
+  assert.equal(expMap.classList.contains("eased"), false, "hiding removes .eased");
+  assert.deepEqual(cancelledAnims, ["a1", "a2"], "hiding cancels in-flight Experts map animations");
+  assert.ok(cancelledRafs.length > 0, "hiding cancels the activity canvas animation frame");
+
+  // State updates arriving while hidden do not mutate map polygons, re-enable .eased, or redraw panes.
+  const clsBefore = mapMutations.cls, opBefore = mapMutations.op, rafsBefore = rafId;
+  visCtx.BTViews.console.state(makeSnap("r_2", [2, 0, 2, 0], [90, 5, 80, 10], [1, 20, 4, 15]));
+  visCtx.BTViews.console.state(makeSnap("r_3", [2, 2, 0, 0], [100, 120, 5, 10], [30, 25, 0, 0]));
+  flushRafs(3);
+  assert.equal(mapMutations.cls, clsBefore, "hidden updates do not mutate polygon classes");
+  assert.equal(mapMutations.op, opBefore, "hidden updates do not mutate polygon opacities");
+  assert.equal(expMap.classList.contains("eased"), false, "hidden tab stays un-eased");
+  assert.equal(rafId, rafsBefore, "hidden updates do not schedule new animation frames");
+  assert.equal(getVisEl("#p-req").innerHTML, reqBeforeHide, "hidden updates do not churn panes");
+
+  // Returning to the tab snaps immediately to the latest snapshot without transitions, then re-enables .eased after two frames.
+  doc.hidden = false;
+  fire("visibilitychange");
+  assert.equal(expMap.classList.contains("eased"), false, "catch-up draw snaps before re-enabling transitions");
+  assert.deepEqual(expMap.polygons.map(p => p.getAttribute("class")), ["t2", "t2", "t0", "t0"]);
+  assert.ok(getVisEl("#p-req").innerHTML.includes("r_3"), "returning redraws the active pane from the latest state");
+  assert.ok(rafId > rafsBefore, "returning restarts animation scheduling");
+  flushRafs(1);
+  assert.equal(expMap.classList.contains("eased"), false);
+  flushRafs(1);
+  assert.equal(expMap.classList.contains("eased"), true, "easing returns after the catch-up frame commits");
+
+  // Hiding again before the double-rAF completes cancels the pending re-enable.
+  doc.hidden = true;
+  fire("visibilitychange");
+  doc.hidden = false;
+  fire("visibilitychange");
+  doc.hidden = true;
+  fire("visibilitychange");
+  flushRafs(3);
+  assert.equal(expMap.classList.contains("eased"), false, "stale rAF from brief visibility does not re-enable .eased");
+
+  // stop() removes the visibilitychange listener and snaps the map cleanly.
+  doc.hidden = false;
+  fire("visibilitychange");
+  flushRafs(2);
+  assert.equal(expMap.classList.contains("eased"), true);
+  visCtx.BTViews.console.stop();
+  assert.equal(expMap.classList.contains("eased"), false);
+  assert.equal((listeners.get("visibilitychange") || new Set()).size, 0, "stop() unregisters visibilitychange");
+}
+
 console.log("Log SSE parser and web log handler: passed");
