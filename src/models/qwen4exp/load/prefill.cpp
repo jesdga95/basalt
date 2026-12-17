@@ -84,7 +84,7 @@ int prefill(Context& context) {
                 // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
                 std::vector<int32_t> nxt((size_t) T);
                 for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (p0 + t + 1)];
-                if (prefill.draft_kv(mtp, R_rows, nxt.data(), T, p0, e)) return true;   // the draft layer's K/V from the batched prompt path
+                if (prefill.draft_kv(mtp, mtp.main_store(), mtp.first_needed(), R_rows, nxt.data(), T, p0, e)) return true;
                 return e.empty() && mtp.prefill(R_rows, nxt.data(), T, p0, e);
             };
         }

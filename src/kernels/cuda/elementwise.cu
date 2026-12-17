@@ -302,9 +302,69 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
         std::exit(1);
     }
     const int64_t n4 = n / 4;
-    const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
+    const int blocks = (int) ((n4 + 255) / 256 < 16 ? (n4 + 255) / 256 : 16);
     copy_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
     check_launch("copy_from_mapped");
+}
+
+__device__ __forceinline__ void accum_weighted_row_stage(float4* __restrict__ acc, const float4* __restrict__ rows,
+                                                         const int32_t* __restrict__ tok, const float* __restrict__ w,
+                                                         const int32_t* __restrict__ pair, int64_t width4, int64_t r,
+                                                         int64_t c) {
+    const float wt = w[pair[r]];
+    const int64_t dst_i = (int64_t) tok[r] * width4 + c;
+    const float4 a = acc[dst_i];
+    const float4 v = rows[r * width4 + c];
+    acc[dst_i] = make_float4(a.x + wt * v.x, a.y + wt * v.y, a.z + wt * v.z, a.w + wt * v.w);
+}
+
+__global__ void accum_weighted_rows_kernel(float4* __restrict__ acc, const float4* __restrict__ rows,
+                                           const int32_t* __restrict__ tok, const float* __restrict__ w,
+                                           const int32_t* __restrict__ pair, int64_t rows_n, int64_t width4) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t r = (int64_t) blockIdx.y;
+    if (r < rows_n && c < width4) accum_weighted_row_stage(acc, rows, tok, w, pair, width4, r, c);
+}
+
+void accum_weighted_rows(float* acc, const float* rows, const int32_t* tok, const float* w, const int32_t* pair,
+                         int64_t rows_n, int64_t width, void* stream) {
+    if (rows_n <= 0 || width <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) acc & 15) != 0 || ((uintptr_t) rows & 15) != 0) {
+        basalt::log::error("basalt", "accum_weighted_rows: width must be a multiple of 4 and buffers 16-byte aligned");
+        std::exit(1);
+    }
+    const int64_t width4 = width / 4;
+    accum_weighted_rows_kernel<<<dim3((unsigned) ((width4 + 255) / 256), (unsigned) rows_n), 256, 0,
+                                 (cudaStream_t) stream>>>(
+        (float4*) acc, (const float4*) rows, tok, w, pair, rows_n, width4);
+    check_launch("accum_weighted_rows");
+}
+
+__global__ void copy_2d_to_mapped_kernel(float4* __restrict__ dst, const float4* __restrict__ src,
+                                         int64_t dst_ld4, int64_t cols4, int64_t total_f4) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total_f4; i += stride) {
+        const int64_t r = i / cols4;
+        const int64_t c4 = i - r * cols4;
+        dst[r * dst_ld4 + c4] = src[i];
+    }
+}
+
+void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 3) != 0 || (dst_ld & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "copy_2d_to_mapped: cols and dst_ld must be multiples of 4 and both pointers 16-byte aligned");
+        std::exit(1);
+    }
+    const int64_t cols4 = cols / 4;
+    const int64_t dst_ld4 = dst_ld / 4;
+    const int64_t total_f4 = rows * cols4;
+    int64_t blocks = (total_f4 + 255) / 256;
+    if (blocks > 64) blocks = 64;
+    if (blocks < 1) blocks = 1;
+    copy_2d_to_mapped_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const float4*) src, dst_ld4, cols4, total_f4);
+    check_launch("copy_2d_to_mapped");
 }
 
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,

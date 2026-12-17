@@ -1,11 +1,21 @@
 # `.basalt` file format changelog
 
-The version is the `u32` after the magic in the file's header. The engine reads one version; the
+The version is the `u32` after the magic in the file's header. The engine reads versions 2 and 3; the
 [model file](model-file.md) page describes the current one.
+
+## Version 3
+
+The current version, written for every pack, in one file or in parts. Its sections are version 2's.
+
+- **Parts:** a pack may come in files `NAME-01.basalt`, `NAME-02.basalt`, ...; the header's reserved bytes hold the file's
+  part number, the number of later parts and the pack id, a section entry names the part that holds it, and part 1's index
+  lists the later parts' sizes. Zero in those fields is a one-file pack. Version 2 packs are always one file; parts under
+  version 2 are refused. An engine that reads version 2 only refuses any version 3 pack as a newer format. See
+  [packs in parts](model-file.md#packs-in-parts).
 
 ## Version 2
 
-The current version. The engine refuses version 1 files and names
+Still read (a pack of one file). The engine refuses version 1 files and names
 [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), which writes a version 2 file from a version 1 file without a
 download or any re-quantizing.
 
