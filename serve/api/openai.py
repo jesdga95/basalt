@@ -56,7 +56,7 @@ def finish_reason(finish: str) -> str:
 
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None, live=None,
-                  include_usage: bool = False, pin_session: bool = False):
+                  include_usage: bool = False, pin_session: bool = False, prev_msg: dict | None = None):
     cid, created = live.id if live else "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model
 
@@ -101,6 +101,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came
+    rec_reasoning: list[str] = []                  # cached for multi-turn OpenAI clients that omit reasoning_content
+    rec_content: list[str] = []
+    rec_calls: list[tuple[str, object]] = []
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
                            pin_session=pin_session,
                            stream_tools=bool(req.get("stream"))):
@@ -125,8 +128,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
+                rec_reasoning.append(ev.text)
                 yield chunk({"reasoning_content": ev.text})
             elif ev.kind == "content" and ev.text:
+                rec_content.append(ev.text)
                 yield chunk({"content": ev.text})
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
@@ -137,12 +142,16 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
+                rec_calls.append((ev.call.name, ev.call.arguments))
             elif ev.kind == "tool_call":
+                rec_calls.append((ev.call.name, ev.call.arguments))
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
                                                           "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
                 calls += 1
         else:
+            if rec_reasoning and x.get("finish") != "cancel" and hasattr(svc, "remember_reasoning"):
+                svc.remember_reasoning(prev_msg, "".join(rec_content), rec_calls, "".join(rec_reasoning))
             # a call whose final tool_call never came was cut off: not "tool_calls"
             if lps or lps_reasoning or lps_tools:  # tokens whose text a stop string or the end held back
                 yield chunk({})
