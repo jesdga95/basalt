@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <regex>
 #include <stdexcept>
 
@@ -18,72 +19,232 @@ Vocab::Vocab(std::vector<std::string> bytes, std::vector<int32_t> end_ids)
     : bytes_(std::move(bytes)), end_ids_(std::move(end_ids)) {
     static std::atomic<uint64_t> next_id{1};
     id_ = next_id.fetch_add(1);
-    struct BuildNode {
-        uint32_t first_child = 0;
-        uint32_t next_sibling = 0;
-        int32_t first_token = -1;
-        uint8_t byte = 0;
-    };
-    std::vector<BuildNode> build(1);
-    next_token_.assign(bytes_.size(), -1);
+
     std::vector<uint8_t> is_end(bytes_.size(), 0);
-    for (int32_t e : end_ids_) if (e >= 0 && (size_t) e < bytes_.size()) is_end[(size_t) e] = 1;
+    for (int32_t e : end_ids_) {
+        if (e >= 0 && (size_t) e < bytes_.size()) is_end[(size_t) e] = 1;
+    }
+
+    // Bucket non-empty, non-end tokens by their first byte (O(N)) and pack bytes [1..8] into a big-endian prefix key
+    // alongside length so per-bucket sorting compares register integers without touching token strings for <= 9-byte
+    // tokens, then build the DFS-preorder trie in a single linear pass with bottom-up subtree byte masks.
+    uint32_t bucket_cnt[256] = {};
+    size_t active_count = 0;
     for (size_t t = 0; t < bytes_.size(); ++t) {
         if (bytes_[t].empty() || is_end[t]) continue;
-        uint32_t cur = 0;
-        for (unsigned char b : bytes_[t]) {
-            uint32_t c = build[cur].first_child;
-            while (c != 0 && build[c].byte != b) c = build[c].next_sibling;
-            if (c == 0) {
-                c = (uint32_t) build.size();
-                BuildNode n;
-                n.byte = b;
-                n.next_sibling = build[cur].first_child;
-                build.push_back(n);
-                build[cur].first_child = c;
-            }
-            cur = c;
-        }
-        next_token_[t] = build[cur].first_token;
-        build[cur].first_token = (int32_t) t;
+        ++bucket_cnt[(uint8_t) bytes_[t][0]];
+        ++active_count;
     }
-    // Compact the trie into DFS preorder with children ordered by byte value so walks scan linearly and skip dead
-    // subtrees in O(1).
-    nodes_.reserve(build.size());
-    nodes_.push_back({(uint32_t) build.size(), -1, 0});
-    struct Frame {
-        uint32_t idx;
-        uint32_t depth;
-        bool exit;
+
+    struct SortKey {
+        uint64_t prefix;  // bytes [1..8] packed big-endian (zero-padded)
+        uint32_t id;
+        uint32_t len;
     };
-    std::vector<Frame> stk;
-    std::vector<uint32_t> kids;
-    auto push_children = [&](uint32_t parent, uint32_t depth) {
-        kids.clear();
-        for (uint32_t c = build[parent].first_child; c != 0; c = build[c].next_sibling) kids.push_back(c);
-        std::sort(kids.begin(), kids.end(), [&](uint32_t a, uint32_t b) { return build[a].byte > build[b].byte; });
-        for (uint32_t c : kids) stk.push_back({c, depth, false});
+    uint32_t bucket_off[257];
+    bucket_off[0] = 0;
+    for (size_t b = 0; b < 256; ++b) bucket_off[b + 1] = bucket_off[b] + bucket_cnt[b];
+
+    std::vector<SortKey> keys(active_count);
+    uint32_t cursor[256];
+    for (size_t b = 0; b < 256; ++b) cursor[b] = bucket_off[b];
+    for (size_t t = 0; t < bytes_.size(); ++t) {
+        if (bytes_[t].empty() || is_end[t]) continue;
+        const std::string& s = bytes_[t];
+        const uint8_t b0 = (uint8_t) s[0];
+        uint64_t pfx = 0;
+        const size_t rem = s.size() - 1;
+        const size_t n_pfx = rem < 8 ? rem : 8;
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data() + 1);
+        for (size_t k = 0; k < n_pfx; ++k) pfx |= (uint64_t) p[k] << (56 - 8 * k);
+        keys[cursor[b0]++] = {pfx, (uint32_t) t, (uint32_t) s.size()};
+    }
+
+    auto key_less = [&](const SortKey& a, const SortKey& b) {
+        if (a.prefix != b.prefix) return a.prefix < b.prefix;
+        if (a.len <= 9u && b.len <= 9u) {
+            return a.len != b.len ? a.len < b.len : a.id > b.id;
+        }
+        const int cmp = bytes_[a.id].compare(bytes_[b.id]);
+        if (cmp != 0) return cmp < 0;
+        // Larger token id first so duplicate-text nodes match insertion order in longest_match.
+        return a.id > b.id;
     };
-    push_children(0, 1);
-    while (!stk.empty()) {
-        const Frame f = stk.back();
-        stk.pop_back();
-        if (f.exit) {
-            nodes_[f.idx].skip = (uint32_t) nodes_.size();
+    std::vector<SortKey> radix_buf;
+    for (size_t b = 0; b < 256; ++b) {
+        const uint32_t lo = bucket_off[b];
+        const uint32_t hi = bucket_off[b + 1];
+        const uint32_t cnt = hi - lo;
+        if (cnt <= 1) continue;
+        if (cnt <= 512) {
+            std::sort(keys.data() + lo, keys.data() + hi, key_less);
             continue;
         }
-        const uint32_t flat_idx = (uint32_t) nodes_.size();
-        nodes_.push_back({0, build[f.idx].first_token, (f.depth << 8) | build[f.idx].byte});
-        if (f.depth > max_depth_) max_depth_ = f.depth;
-        stk.push_back({flat_idx, 0, true});
-        push_children(f.idx, f.depth + 1);
+        // Second-byte radix pass keeps large buckets (e.g. space-prefixed words) L1-resident before final sort.
+        uint32_t sub_cnt[256] = {};
+        SortKey* base = keys.data() + lo;
+        for (uint32_t k = 0; k < cnt; ++k) ++sub_cnt[base[k].prefix >> 56];
+        uint32_t sub_off[257];
+        sub_off[0] = 0;
+        for (size_t s = 0; s < 256; ++s) sub_off[s + 1] = sub_off[s] + sub_cnt[s];
+        radix_buf.resize(cnt);
+        uint32_t sub_cur[256];
+        for (size_t s = 0; s < 256; ++s) sub_cur[s] = sub_off[s];
+        for (uint32_t k = 0; k < cnt; ++k) radix_buf[sub_cur[base[k].prefix >> 56]++] = base[k];
+        std::copy(radix_buf.begin(), radix_buf.end(), base);
+        for (size_t s = 0; s < 256; ++s) {
+            const uint32_t slo = sub_off[s];
+            const uint32_t shi = sub_off[s + 1];
+            if (shi - slo > 1) std::sort(base + slo, base + shi, key_less);
+        }
     }
-    nodes_[0].skip = (uint32_t) nodes_.size();
+
+    constexpr uint32_t kMinBulkNodes = 4u;
+    constexpr uint32_t kMaskOverflow = 0x000FFFFFu;
+    struct OpenNode {
+        uint32_t node_idx;
+        uint8_t byte;
+        uint8_t canon_st;       // canonical UTF-8 state (0..7) from root, or 8 when invalid
+        uint8_t sub_flags;      // bit 0: invalid UTF-8 descendant; bit 1: non-ASCII lead step in descendants
+        uint64_t sub_ascii_lo;  // ASCII 0x00..0x3F on strict-descendant edges from st == 0
+        uint64_t sub_ascii_hi;  // ASCII 0x40..0x7F on strict-descendant edges from st == 0
+    };
+
+    nodes_.reserve(active_count * 3 + active_count / 2 + 2);
+    trie_tokens_.reserve(active_count);
+    sub_masks_.reserve(active_count + 1);
+    sub_masks_.push_back({0ull, 0ull});
+    nodes_.push_back({0u, 0u, 0u, 0u});
+
+    OpenNode stack_path[256];
+    std::vector<OpenNode> heap_path;
+    OpenNode* path_ptr = stack_path;
+    size_t path_cap = 256;
+    size_t path_len = 1;
+    path_ptr[0] = {0u, 0u, 0u, 0u, 0ull, 0ull};
+
+    auto ensure_path_cap = [&](size_t need) {
+        if (need <= path_cap) return;
+        if (heap_path.empty()) {
+            heap_path.assign(stack_path, stack_path + path_len);
+        }
+        heap_path.resize(need);
+        path_ptr = heap_path.data();
+        path_cap = heap_path.size();
+    };
+
+    auto close_top = [&]() {
+        const OpenNode child = path_ptr[--path_len];
+        const uint32_t end_idx = (uint32_t) nodes_.size();
+        Node& nd = nodes_[child.node_idx];
+        nd.skip = end_idx;
+        if (end_idx - child.node_idx >= kMinBulkNodes && child.canon_st < 8u && (child.sub_flags & 1u) == 0u) {
+            uint32_t mask_idx = 0;
+            uint32_t coarse = 0;
+            if ((child.sub_ascii_lo | child.sub_ascii_hi) != 0) {
+                coarse = coarse_used_mask(child.sub_ascii_lo, child.sub_ascii_hi);
+                if (sub_masks_.size() < kMaskOverflow) {
+                    mask_idx = (uint32_t) sub_masks_.size();
+                    sub_masks_.push_back({child.sub_ascii_lo, child.sub_ascii_hi});
+                } else {
+                    mask_idx = kMaskOverflow;
+                }
+            }
+            const uint32_t wide_bit = (child.sub_flags & 2u) ? (1u << 27) : 0u;
+            nd.sub_meta = (((uint32_t) child.canon_st + 1u) << 28) | wide_bit | (coarse << 20) | mask_idx;
+        }
+        if (path_len > 0) {
+            OpenNode& par = path_ptr[path_len - 1];
+            if (child.canon_st == 8u) {
+                par.sub_flags |= 1u;
+            } else if (par.canon_st == 0u) {
+                if (child.byte < 0x80u) {
+                    if (child.byte < 64u) par.sub_ascii_lo |= 1ull << child.byte;
+                    else par.sub_ascii_hi |= 1ull << (child.byte - 64u);
+                } else {
+                    par.sub_flags |= 2u;
+                }
+            }
+            par.sub_flags |= child.sub_flags;
+            par.sub_ascii_lo |= child.sub_ascii_lo;
+            par.sub_ascii_hi |= child.sub_ascii_hi;
+        }
+    };
+
+    for (size_t b0 = 0; b0 < 256; ++b0) {
+        const uint32_t lo = bucket_off[b0];
+        const uint32_t hi = bucket_off[b0 + 1];
+        if (lo == hi) continue;
+        uint32_t prev_id = 0;
+        uint64_t prev_pfx = 0;
+        uint32_t prev_len = 0;
+        for (uint32_t ki = lo; ki < hi; ++ki) {
+            const SortKey& key = keys[ki];
+            const uint32_t cur_len = key.len;
+            size_t lcp = 0;
+            if (prev_len > 0) {
+                const uint32_t min_len = prev_len < cur_len ? prev_len : cur_len;
+                const uint64_t diff = prev_pfx ^ key.prefix;
+                if (diff != 0) {
+                    const uint32_t dpos = 1u + ((uint32_t) std::countl_zero(diff) >> 3);
+                    lcp = dpos < min_len ? dpos : min_len;
+                } else if (min_len <= 9u) {
+                    lcp = min_len;
+                } else {
+                    const std::string& ps = bytes_[prev_id];
+                    const std::string& cs = bytes_[key.id];
+                    lcp = 9u;
+                    while (lcp < min_len && ps[lcp] == cs[lcp]) ++lcp;
+                }
+            }
+            while (path_len - 1 > lcp) close_top();
+            if ((size_t) cur_len + 1 > path_cap) ensure_path_cap((size_t) cur_len + 1);
+            const char* sdata = cur_len > 9u ? bytes_[key.id].data() : nullptr;
+            for (size_t d = lcp; d < cur_len; ++d) {
+                uint8_t b;
+                if (sdata) {
+                    b = (uint8_t) sdata[d];
+                } else if (d == 0) {
+                    b = (uint8_t) b0;
+                } else {
+                    b = (uint8_t) (key.prefix >> (56u - 8u * (uint32_t) (d - 1)));
+                }
+                const uint8_t pst = path_ptr[path_len - 1].canon_st;
+                uint8_t nst = 8u;
+                if (pst == 0u) {
+                    if (b < 0x80u) {
+                        nst = 0u;
+                    } else {
+                        const uint8_t lead = kUtf8Lead[b - 0x80u];
+                        if (lead != 0u) nst = lead;
+                    }
+                } else if (pst < 8u) {
+                    if ((uint32_t) b - (uint32_t) kUtf8Lo[pst] <= (uint32_t) kUtf8Span[pst]) {
+                        nst = kUtf8Next[pst];
+                    }
+                }
+                const uint32_t idx = (uint32_t) nodes_.size();
+                const uint32_t depth = (uint32_t) (d + 1);
+                nodes_.push_back({0u, (uint32_t) trie_tokens_.size(), (depth << 8) | b, 0u});
+                if (depth > max_depth_) max_depth_ = depth;
+                path_ptr[path_len++] = {idx, b, nst, 0u, 0ull, 0ull};
+            }
+            trie_tokens_.push_back(key.id);
+            prev_id = key.id;
+            prev_pfx = key.prefix;
+            prev_len = cur_len;
+        }
+    }
+    while (path_len > 0) close_top();
+
+    // Trailing sentinel node makes `nodes_[i + 1].tok_begin` and `nodes_[skip].tok_begin` valid for all nodes.
+    const uint32_t n_nodes = (uint32_t) nodes_.size();
+    nodes_.push_back({n_nodes, (uint32_t) trie_tokens_.size(), 0u, 0u});
 }
 
 int32_t Vocab::longest_match(std::string_view text, size_t& len) const {
     len = 0;
-    if (nodes_.empty() || text.empty()) return -1;
+    if (nodes_.size() <= 2 || text.empty()) return -1;
     uint32_t cur = 0;
     int32_t best = -1;
     size_t best_len = 0;
@@ -101,8 +262,8 @@ int32_t Vocab::longest_match(std::string_view text, size_t& len) const {
         }
         if (child == 0) break;
         cur = child;
-        if (nodes_[cur].first_token >= 0) {
-            best = nodes_[cur].first_token;
+        if (nodes_[cur].tok_begin < nodes_[cur + 1].tok_begin) {
+            best = (int32_t) trie_tokens_[nodes_[cur].tok_begin];
             best_len = pos + 1;
         }
     }

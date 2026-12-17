@@ -540,9 +540,12 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     };
     // the K/V blocks below the tail
     job.blocks.clear();
+    const uint64_t prefix_seed = img.cvec ? 1 : 2;
+    Xxh64Stream prefix_stream(prefix_seed);
     for (int64_t b = 0; b < nb; ++b) {
         Srcs srcs;
         const int64_t c0 = b * kBlockCells;
+        prefix_stream.update(ids.data() + c0, (size_t) kBlockCells * sizeof(int32_t));
         for (size_t i = 0; i < img.kv.size(); ++i) {
             const ConversationKvSource& kv = img.kv[i];
             for (int k = 0; k < 5; ++k) {
@@ -555,7 +558,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kBlockFile;
-        h.prefix_key = key_of(ids.data(), (size_t) (c0 + kBlockCells), imgs, img.cvec);
+        h.prefix_key = key_from_ids_hash(prefix_stream.digest(), (size_t) (c0 + kBlockCells), imgs);
         h.n_kv = (int64_t) img.kv.size();
         h.block_cells = kBlockCells;
         h.position = b;
@@ -565,13 +568,21 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     }
     // the checkpoints' states
     job.check_keys.clear();
+    Xxh64Stream ck_stream(prefix_seed);
+    size_t ck_hashed = 0;
     for (const ConversationCheckpoint* c : img.checkpoints) {
         Srcs srcs;
         add_state(srcs, state_bytes(*c), 0);
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kStateFile;
-        h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.cvec);
+        if (c->ids.size() >= ck_hashed) {
+            ck_stream.update(ids.data() + ck_hashed, (c->ids.size() - ck_hashed) * sizeof(int32_t));
+            ck_hashed = c->ids.size();
+            h.prefix_key = key_from_ids_hash(ck_stream.digest(), ck_hashed, imgs);
+        } else {
+            h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.cvec);
+        }
         h.n_ids = 0;
         h.position = (int64_t) c->ids.size();
         uint64_t key = 0;
