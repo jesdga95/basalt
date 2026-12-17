@@ -21,9 +21,9 @@ namespace basalt::kernels::cpu {
 /// activation is n_embd floats and can be larger: size a per-token row with `native_act_stride()`.
 inline constexpr size_t kNativeActBytes = 6144;
 /// The widest expert intermediate a native layer may have (the float buffers between gate/up and down).
-inline constexpr int kNativeMaxFF = 2304;
-/// Bytes of the largest down activation (2304 values as float for STQ/EXL3, or Q8_K / Q8_0).
-inline constexpr size_t kNativeHBytes = 9216;
+inline constexpr int kNativeMaxFF = 4096;
+/// Bytes of the largest down activation (kNativeMaxFF values as float for STQ/EXL3, or Q8_K / Q8_0).
+inline constexpr size_t kNativeHBytes = 4 * (size_t) kNativeMaxFF;
 /// `NativeFmt::gu_act` / `d_act` of a layer whose activation is the floats themselves (ggml F32).
 inline constexpr int kNativeActF32 = 0;
 
@@ -47,12 +47,17 @@ struct NativeFmt {
     float swiglu_limit = 0.f;           ///< > 0: gate capped at it and up clamped to +-it before the product
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
     bool gelu = false;                  ///< the GELU gate (swiglu.hpp); the caller sets it
+    float relu2_cap = 0.f;              ///< > 0: no gate rows, h = relu(c tanh(u / c))^2 (native_fmt_gateless)
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
 /// gu_type's); false (with a reason) when there is no dot product for a type or gate and up need different activations.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit = 0.f, int up_type = -1);
+
+/// `f` (from native_fmt) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h = relu(cap tanh(u /
+/// cap))^2.
+void native_fmt_gateless(NativeFmt& f, float cap);
 
 /// The bytes between two tokens' activations where the loaded expert layout (expert_layout.hpp) decides them: kNativeActBytes,
 /// or the widest `act_bytes` of the layout's layers when that is more (EXL3), rounded up to 64.  Valid once the layout is loaded.

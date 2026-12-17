@@ -402,6 +402,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     L.gate_softcap = f.gate_softcap;
     L.up_softcap = f.up_softcap;
     L.gelu = f.gelu;
+    if (f.relu2_cap > 0.f) basalt::kernels::native_expert_gateless(L, f.relu2_cap);
     return launch_layout(layer, L, x, ids, n_tok, k, kind, err, out);
 }
 bool PeerExperts::idle(std::string& err) {
