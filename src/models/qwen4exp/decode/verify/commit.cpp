@@ -68,7 +68,7 @@ bool Verifier::settle_commit(std::string& err) {
     const OnDevice on_device(device_);
     try {
         // the finisher a window of the same graphs would have started with: nothing is left to claim, it marks the epoch
-        basalt::kernels::gdn_commit_finish(commit_gdn_args(), commit_ctl_, cs_, fin_blocks_, commit_bucket(last_keep_));
+        basalt::kernels::gdn_commit_finish(commit_gdn_args(), commit_ctl_, cs_, fin_blocks_, last_keep_);
     } catch (const std::exception& e) {
         err = std::string("verify: settling the commit: ") + e.what();
         return false;
@@ -96,7 +96,7 @@ void Verifier::apply_lazy() {
     if (!lz_pending_) return;
     lz_pending_ = false;
     const basalt::kernels::GdnCommitLayers la = commit_gdn_lazy_args();
-    basalt::kernels::gdn_commit_lazy(la, commit_ctl_, la.n_layers, nullptr, 0, cm_, fin_blocks_, nullptr, commit_bucket(last_keep_));
+    basalt::kernels::gdn_commit_lazy(la, commit_ctl_, la.n_layers, nullptr, 0, cm_, fin_blocks_, nullptr, last_keep_);
     cudaEventRecord(commit_done_, cm_);
     commit_pending_ = true;
 }

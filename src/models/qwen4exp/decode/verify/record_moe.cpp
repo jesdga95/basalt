@@ -228,7 +228,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
                             v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf,
-                            Verifier::commit_bucket(v_.last_keep_));
+                            v_.solo_max_t());
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
