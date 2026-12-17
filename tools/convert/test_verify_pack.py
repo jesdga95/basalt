@@ -518,9 +518,11 @@ class BoundedPathTest(unittest.TestCase):
                     calls.append(raw.size)
                 return real_convert(n, ty, raw, *args)
 
-            # Force several conversion chunks for both float and quantized source tensors.
+            # Force several conversion chunks for both float and quantized source tensors. Patch with the plain
+            # function, not a Mock: a Mock keeps every call's arguments, and in the stock path `raw` is a view of the
+            # shard's memmap, which then stays open and Windows cannot delete the temp folder in tearDown.
             with mock.patch.object(verify_pack, "CONVERT_VALUES", 8), \
-                    mock.patch.object(verify_pack.S, "convert_tensor", side_effect=tracked):
+                    mock.patch.object(verify_pack.S, "convert_tensor", tracked):
                 ok, out = self.both(pack, str(gguf))
             self.assertTrue(ok, out)
             self.assertGreater(len(calls), 2)
