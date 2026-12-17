@@ -138,11 +138,12 @@ with drafting on or off. The converter gives the drafter a draft vocabulary (`da
 lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
 head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
 
-`--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). With KV streaming enabled
-(`--kv-resident` above 0), a window shorter than the configured context can keep the draft KV in a GPU ring backed by
-pinned host RAM. If Basalt cannot pin the host copy, it keeps the draft KV in VRAM.
+`--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). A window shorter than the
+configured context can keep the draft KV in a GPU ring backed by pinned host RAM, independent of the target's
+`--kv-resident` setting. The ring also holds the cells written ahead of the current token and, with per-slot stores,
+rollback history. If Basalt cannot pin the host copy, it keeps the draft KV in VRAM.
 
-The working draft KV can grow elastically when the session supports elastic KV and there are no per-slot draft stores.
+A whole working draft KV can grow elastically when the session supports elastic KV and there are no per-slot draft stores.
 With per-slot stores the working KV is backed at startup, even when the stores and the target KV start smaller. When
 the full int8 draft KV is backed, budget about 1.2 kB per configured cell (about 1.16 GiB at 1,048,576 cells). The
 startup line beginning with `load: kv draft` reports the draft bytes backed at load.
