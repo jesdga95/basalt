@@ -131,6 +131,19 @@ int run_prefix_anchor_test() {
         prompt.pop_back();
         check(meet(prompt, held).held == 0, "the held ids ending at the prompt's end leave no prompt token to start a window");
     }
+    {   // A fork shares an earlier respelled turn checkpoint, even when the live conversation goes on differently.
+        const Ids live = {10, 11, 1, 2, 13, 6, 13, 1, 1};
+        basalt::core::ConversationCheckpoint turn;
+        turn.ids = {10, 11, 1, 2, 13, 6};
+        const Ids prompt = {10, 11, 3, 13, 6, 13, 2, 4};
+        check(meet(prompt, live).held == 0, "a fork: the live ids past the fork do not meet");
+        check(basalt::core::conversation_prefix(turn, prompt, {}) == 0, "unrespelled, the fork misses the turn checkpoint");
+        const HeldMeet m = meet(prompt, turn.ids);
+        check(m.held == 6 && m.resume == 5 && m.respelled(), "the turn checkpoint before the fork meets it");
+        Ids out;
+        splice_held(turn.ids.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(basalt::core::conversation_prefix(turn, out, {}) == 6, "respelled, the fork resumes at the turn checkpoint");
+    }
     {   // the slot that holds the conversation is told from one that does not
         const Ids prompt = {10, 11, 3, 4, 5, 6};
         const Ids slot_a = {10, 11, 1, 2}, slot_b = {10, 99, 1, 2};

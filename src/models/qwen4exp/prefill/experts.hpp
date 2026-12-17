@@ -119,10 +119,8 @@ struct Prefill::Run::Chunk::Experts {
     const bool mx8_l = mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
     const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
-    // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
-    // reads on_cpu, so the future (which waits for the thread) is declared after it
+    // CPU results form the last rows_cpu rows of Dm.
     std::vector<char> on_cpu;
-    double cpu_ms = 0;
     std::future<bool> cpu_fut;
     int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0;
 };
@@ -131,10 +129,9 @@ struct Prefill::Run::Chunk::Experts::Group {
     Group(Experts& experts) : experts(experts) {}
     bool execute();
     bool group();
-    bool cpu_download();
     void cpu_select();
     bool cpu_start();
-    void prepare_products();
+    bool prepare_products();
     bool peer_experts();
     bool start_staging();
     const uint8_t* other_card(int32_t e);
@@ -217,7 +214,6 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
     decltype(Experts::peer_now)& peer_now = experts.peer_now;
     decltype(Experts::on_cpu)& on_cpu = experts.on_cpu;
-    decltype(Experts::cpu_ms)& cpu_ms = experts.cpu_ms;
     decltype(Experts::cpu_fut)& cpu_fut = experts.cpu_fut;
     decltype(Experts::rows_cpu)& rows_cpu = experts.rows_cpu;
     decltype(Experts::n_cpu)& n_cpu = experts.n_cpu;
