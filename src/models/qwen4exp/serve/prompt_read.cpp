@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
+#include "tp_prompt_coord.hpp"
 
 #include <system_error>
 
@@ -634,46 +635,10 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     if (rt_.tp.active) {
         rt_.tp_recover(true);
         // Run Rank 0 and Rank 1 concurrently over the FULL prompt [a0, b0) so async next-chunk PLE prefetching
-        // overlaps GPU compute, while synchronizing cancellation at every chunk boundary via `TpChunkBarrier`
+        // overlaps GPU compute, while synchronizing cancellation at every chunk/layer boundary via `TpChunkBarrier`
         // and sharing Rank 0's gathered PLE rows with Rank 1 via `TpPleShare` (zero duplicate SSD reads).
-        struct TpChunkBarrier {
-            std::mutex mu;
-            std::condition_variable cv;
-            int arrived = 0;
-            int epoch = 0;
-            bool stop = false;
-            bool aborted = false;
-
-            bool check(const std::function<bool()>& fn) {
-                std::unique_lock<std::mutex> lk(mu);
-                if (aborted) return true;
-                const int my_ep = epoch;
-                if (++arrived == 2) {
-                    stop = fn ? fn() : false;
-                    arrived = 0;
-                    ++epoch;
-                    cv.notify_all();
-                    return stop;
-                }
-                cv.wait(lk, [&] { return aborted || epoch != my_ep; });
-                return aborted ? true : stop;
-            }
-            bool coordinated_stop() {
-                std::lock_guard<std::mutex> lk(mu);
-                return stop && !aborted;
-            }
-            void abort() {
-                std::lock_guard<std::mutex> lk(mu);
-                aborted = true;
-                cv.notify_all();
-            }
-        } barrier;
         basalt::prefill::TpPleShare ple_share;
-
         const auto stop_fn = rt_.sp.should_stop;
-        auto sync_stop = [&barrier, &stop_fn] { return barrier.check(stop_fn); };
-        rt_.sp.should_stop = sync_stop;
-        rt_.tp.sp.should_stop = sync_stop;
         rt_.sp.set_tp_ple_share(&ple_share);
         rt_.tp.sp.set_tp_ple_share(&ple_share);
         rt_.tp.sp.embd_rows = rt_.sp.embd_rows;
@@ -692,45 +657,37 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
             }
         } restore{rt_.sp, rt_.tp.sp, stop_fn};
 
-        bool ok1 = false;
-        std::string e1;
         const int64_t total = b0 - a0;
-        rt_.tp.pf_runner.run([this, a0, total, &ok1, &e1, &barrier, &ple_share] {
-            const basalt::core::OnDevice on1(rt_.tp.dev);
-            ok1 = rt_.tp.sp.run(ids + a0, total, a0, e1);
-            if (!ok1 && !(barrier.coordinated_stop() && e1 == "cancelled")) {
-                ple_share.abort();
-                barrier.abort();
-                basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[0]);
-            }
-        });
-        const bool ok0 = rt_.sp.run(ids + a0, total, a0, e);
-        if (!ok0 && !(barrier.coordinated_stop() && e == "cancelled")) {
-            ple_share.abort();
-            barrier.abort();
-            basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[1]);
-        }
-        rt_.tp.pf_runner.join();
-        if ((!ok0 || !ok1) && barrier.coordinated_stop() && e == "cancelled" && e1 == "cancelled") {
-            // Both ranks stopped together at the chunk barrier; drain both cards (including sliced-AR
-            // helper streams) before reusing pf_sync without tripping the permanent abort flag.
-            const cudaError_t s0 = cudaDeviceSynchronize();
-            cudaError_t s1 = cudaSuccess;
-            {
+        return run_tp_prompt_pair(
+            stop_fn,
+            [this](auto&& fn) { rt_.tp.pf_runner.run(std::forward<decltype(fn)>(fn)); },
+            [this] { rt_.tp.pf_runner.join(); },
+            [this, a0, total](const std::function<bool()>& sync_stop, std::string& e0) {
+                rt_.sp.should_stop = sync_stop;
+                return rt_.sp.run(ids + a0, total, a0, e0);
+            },
+            [this, a0, total](const std::function<bool()>& sync_stop, std::string& e1) {
                 const basalt::core::OnDevice on1(rt_.tp.dev);
-                s1 = cudaDeviceSynchronize();
-            }
-            if (s0 != cudaSuccess || s1 != cudaSuccess) {
-                basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[0]);
-                basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[1]);
-                e = std::string("TP=2 prefill cancel drain: ") +
-                    cudaGetErrorString(s0 != cudaSuccess ? s0 : s1);
-            }
-            return false;
-        }
-        if (!ok0) return false;
-        if (!ok1) { e = e1.empty() ? "TP=2 rank 1 prefill failed" : e1; return false; }
-        return true;
+                rt_.tp.sp.should_stop = sync_stop;
+                return rt_.tp.sp.run(ids + a0, total, a0, e1);
+            },
+            [&ple_share] { ple_share.abort(); },
+            [this](int rank) { basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[rank]); },
+            [this](std::string& drain_err) {
+                const cudaError_t s0 = cudaDeviceSynchronize();
+                cudaError_t s1 = cudaSuccess;
+                {
+                    const basalt::core::OnDevice on1(rt_.tp.dev);
+                    s1 = cudaDeviceSynchronize();
+                }
+                if (s0 != cudaSuccess || s1 != cudaSuccess) {
+                    drain_err = std::string("TP=2 prefill cancel drain: ") +
+                                cudaGetErrorString(s0 != cudaSuccess ? s0 : s1);
+                    return false;
+                }
+                return true;
+            },
+            e);
     }
     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;

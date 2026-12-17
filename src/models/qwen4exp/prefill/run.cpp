@@ -26,7 +26,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         auto drain = [&](cudaStream_t stream) {
             const cudaError_t st = cudaStreamSynchronize(stream);
             if (st != cudaSuccess) {
-                if (err.empty()) err = std::string("prefill: ") + cudaGetErrorString(st);
+                if (err.empty() || err == "cancelled") err = std::string("prefill: ") + cudaGetErrorString(st);
                 (void) cudaGetLastError();
             }
         };
@@ -45,6 +45,10 @@ bool Prefill::Run::execute() {
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
+    if (m.tp_sync != nullptr && basalt::kernels::tp_sync_timed_out(*m.tp_sync)) {
+        err = "tensor mode: prefill link is aborted and must be recovered before reuse";
+        return false;
+    }
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
