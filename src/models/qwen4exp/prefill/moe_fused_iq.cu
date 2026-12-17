@@ -20,7 +20,7 @@
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 //
-// v2 (IQ3_XXS gate/up, IQ4_NL down).  The kernels above decode a stage's weights into shared
+// v2 (IQ2/IQ3/IQ4_XS/Q4_K/Q8_0 gate/up, Q2_0/IQ4_NL/Q4_K/Q8_0 down).  The kernels above decode a stage's weights into shared
 // memory for 64 routed rows, read each weight from global memory with 16-bit loads that touch one line per row, and
 // pay three float operations per output and 32 values.  v2 instead:
 //   - copies each weight row's raw GGUF bytes with 16-byte cp.async (from the 16-byte aligned chunks around them;
@@ -108,8 +108,6 @@ template <int WT, bool GU> bool setup_v2(int& occ) {
             cudaSuccess || o < 1)
         return false;
     occ = std::min(occ, o);
-    basalt::log::info("basalt", "prompt experts, v2 %s kernel (type %d): %d registers, %zu bytes local, %d bytes shared",
-                 GU ? "gate/up" : "down", WT, fa.numRegs, (size_t) fa.localSizeBytes, V2<WT, GU>::SMEM);
     return true;
 }
 
@@ -156,8 +154,9 @@ int v2_occ() {
         d.v2 = 0;
         int occ = 1 << 20;
         if (setup_v2<T_IQ2_XXS, true>(occ) && setup_v2<T_IQ2_XS, true>(occ) && setup_v2<T_IQ2_S, true>(occ) &&
-            setup_v2<T_IQ3_XXS, true>(occ) && setup_v2<T_IQ3_S, true>(occ) && setup_v2<T_Q2_0, false>(occ) &&
-            setup_v2<T_IQ4_NL, false>(occ)) {
+            setup_v2<T_IQ3_XXS, true>(occ) && setup_v2<T_IQ3_S, true>(occ) && setup_v2<T_IQ4_XS, true>(occ) &&
+            setup_v2<T_Q4_K, true>(occ) && setup_v2<T_Q8_0, true>(occ) && setup_v2<T_Q2_0, false>(occ) &&
+            setup_v2<T_IQ4_NL, false>(occ) && setup_v2<T_Q4_K, false>(occ) && setup_v2<T_Q8_0, false>(occ)) {
             d.v2 = 1;
             d.v2_occ = occ;
         } else {
@@ -174,10 +173,12 @@ int* v2_counters(const void* scratch, int64_t n, int n_expert) {
     return (int*) ((uint8_t*) const_cast<void*>(scratch) + at);
 }
 
-bool gu_covered(int t) {
+bool v1_gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
 }
-bool d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL; }
+bool v1_d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL; }
+bool gu_covered(int t) { return v1_gu_covered(t) || t == T_Q4_K || t == T_Q8_0; }
+bool d_covered(int t) { return v1_d_covered(t) || t == T_Q4_K || t == T_Q8_0; }
 
 template <int T, bool GU, int TU = T>
 void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
@@ -204,9 +205,13 @@ void launch_v2(unsigned grid, const Batch& b, const NativeGeom& g, const Tables&
                                                                    dm, ctr);
 }
 bool v2_gu_covered(int t) {
-    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S;
+    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS ||
+           t == T_Q4_K || t == T_Q8_0;
 }
-bool v2_d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL; }
+bool v2_d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q4_K || t == T_Q8_0; }
+bool shape_supported(int n_embd, int n_ff) {
+    return (n_embd == 2560 && n_ff == 640) || (n_embd == 2048 && n_ff == 512);
+}
 
 // The work item's shape for a layer of `n` routed rows over `n_expert` experts: 128 routed rows when an expert has
 // about one such tile (56 to 112 rows on average), else 64.
@@ -217,16 +222,32 @@ int pick_ww(int64_t n, int n_expert) {
 
 }  // namespace
 
-bool native_supported(int gu_type, int d_type, int up_type) {
-    if (up_type >= 0 && up_type != gu_type)
-        return requested() && mix_covered(gu_type, up_type) && d_covered(d_type) && dev_info().mix_ok;
-    return requested() && gu_covered(gu_type) && d_covered(d_type) && dev_info().ok;
+bool native_supported(int gu_type, int d_type, int up_type, int n_embd, int n_ff) {
+    if (!requested() || !shape_supported(n_embd, n_ff)) return false;
+    const int ut = up_type < 0 ? gu_type : up_type;
+    if (!d_covered(d_type) || n_embd % block_qk(gu_type) != 0 || n_embd % block_qk(ut) != 0 ||
+        n_ff % block_qk(d_type) != 0)
+        return false;
+    const bool flash = (n_embd == 2560 && n_ff == 640);
+    if (ut != gu_type) {
+        if (!flash || !mix_covered(gu_type, ut) || !dev_info().mix_ok) return false;
+        return v1_d_covered(d_type) || (v2_d_covered(d_type) && v2_occ() > 0);
+    }
+    if (!gu_covered(gu_type)) return false;
+    const bool need_v2 = !flash || !v1_gu_covered(gu_type) || !v1_d_covered(d_type);
+    if (need_v2) return v2_gu_covered(gu_type) && v2_d_covered(d_type) && v2_occ() > 0;
+    return dev_info().ok;
 }
 
 void native_v2_override(int mode) { g_v2_override.store(mode); }
 bool native_v2_ready() { return v2_occ() > 0; }
-bool native_v2_covers(int gu_type, int d_type, int up_type) {
-    return ((up_type < 0 || up_type == gu_type) && v2_gu_covered(gu_type)) || v2_d_covered(d_type);
+bool native_v2_covers(int gu_type, int d_type, int up_type, int n_embd, int n_ff) {
+    if (!shape_supported(n_embd, n_ff)) return false;
+    const int ut = up_type < 0 ? gu_type : up_type;
+    if (n_embd % block_qk(gu_type) != 0 || n_embd % block_qk(ut) != 0 || n_ff % block_qk(d_type) != 0) return false;
+    const bool gu = (ut == gu_type) && v2_gu_covered(gu_type);
+    const bool d = v2_d_covered(d_type);
+    return (n_embd == 2560 && n_ff == 640) ? (gu || d) : (gu && d);
 }
 
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
@@ -246,9 +267,16 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         g.up_row = g.gu_row;
     }
     const bool mix = g.up_type != g.gu_type;
-    if (!d.ok || !(mix ? d.mix_ok && mix_covered(g.gu_type, g.up_type) : gu_covered(g.gu_type)) || !d_covered(g.d_type)) {
-        basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d are not covered here", g.gu_type,
-                           g.up_type, g.d_type);
+    const bool flash = (g.n_embd == 2560 && g.n_ff == 640);
+    const int occ2 = ((v2_gu_covered(g.gu_type) && !mix) || v2_d_covered(g.d_type)) ? v2_occ() : 0;
+    const bool v2_gu = occ2 > 0 && v2_gu_covered(g.gu_type) && !mix;
+    const bool v2_d = occ2 > 0 && v2_d_covered(g.d_type);
+    const bool gu_ok = v2_gu || (flash && (mix ? d.mix_ok && mix_covered(g.gu_type, g.up_type) : d.ok && v1_gu_covered(g.gu_type)));
+    const bool d_ok = v2_d || (flash && d.ok && v1_d_covered(g.d_type));
+    if (!shape_supported(g.n_embd, g.n_ff) || !gu_ok || !d_ok ||
+        g.n_embd % block_qk(g.gu_type) != 0 || g.n_embd % block_qk(g.up_type) != 0 || g.n_ff % block_qk(g.d_type) != 0) {
+        basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d at %d x %d are not covered here",
+                           g.gu_type, g.up_type, g.d_type, g.n_embd, g.n_ff);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -257,13 +285,11 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
     // ones inside a larger item end at once
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / weight_rows(ww)), (int64_t) d.sms * (mix ? d.mix_occ : d.occ));
-    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (2560 / weight_rows(ww)), (int64_t) d.sms * d.occ);
+    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * ((2 * g.n_ff) / weight_rows(ww)), (int64_t) d.sms * (mix ? d.mix_occ : d.occ));
+    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (g.n_embd / weight_rows(ww)), (int64_t) d.sms * d.occ);
     // v2: gate/up and down each on its own where it covers the format (H is the same either way)
-    const int occ2 = ((v2_gu_covered(g.gu_type) && !mix) || v2_d_covered(g.d_type)) ? v2_occ() : 0;
-    const bool v2_gu = occ2 > 0 && v2_gu_covered(g.gu_type) && !mix, v2_d = occ2 > 0 && v2_d_covered(g.d_type);
     int* ctr = nullptr;
-    if (occ2 > 0) {
+    if (v2_gu || v2_d) {
         ctr = v2_counters(scratch, n, n_expert);
         ck(cudaMemsetAsync(ctr, 0, 2 * sizeof(int), s), "v2 counters");
         static std::atomic<bool> said{false};
@@ -271,12 +297,15 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
             basalt::log::info("basalt", "prompt experts on the v2 native kernels");
     }
     if (v2_gu) {
-        const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<T_IQ3_XXS, true>::NFB, (int64_t) d.sms * occ2);
+        const unsigned gr = (unsigned) std::min<int64_t>(tiles * ((2 * g.n_ff) / V2_WR), (int64_t) d.sms * occ2);
         switch (g.gu_type) {
             case T_IQ2_XXS: launch_v2<T_IQ2_XXS, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
             case T_IQ2_XS: launch_v2<T_IQ2_XS, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
             case T_IQ2_S: launch_v2<T_IQ2_S, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
             case T_IQ3_S: launch_v2<T_IQ3_S, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
+            case T_IQ4_XS: launch_v2<T_IQ4_XS, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
+            case T_Q4_K: launch_v2<T_Q4_K, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
+            case T_Q8_0: launch_v2<T_Q8_0, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
             default: launch_v2<T_IQ3_XXS, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
         }
     } else if (mix) {
@@ -295,9 +324,13 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         default: launch<T_IQ4_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
     }
     if (v2_d) {
-        const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<T_IQ4_NL, false>::NFB, (int64_t) d.sms * occ2);
-        if (g.d_type == T_Q2_0) launch_v2<T_Q2_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
-        else launch_v2<T_IQ4_NL, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
+        const unsigned gr = (unsigned) std::min<int64_t>(tiles * (g.n_embd / V2_WR), (int64_t) d.sms * occ2);
+        switch (g.d_type) {
+            case T_Q2_0: launch_v2<T_Q2_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_Q4_K: launch_v2<T_Q4_K, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_Q8_0: launch_v2<T_Q8_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            default: launch_v2<T_IQ4_NL, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+        }
     } else if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     else launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     ck(cudaGetLastError(), "experts_native");
