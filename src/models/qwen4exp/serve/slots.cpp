@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "pool_floor_room.hpp"
 #include "prompt_read.hpp"
+#include "regrow_refill.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 
@@ -189,7 +190,15 @@ void Engine::trims_due_apply() {
 void Engine::room_take() {
     if (loan_return_.state.active()) return;   // keep the return's slot addresses fixed until it lands
     if (!stages.empty() && !pending.empty()) return;   // a swap in flight owns its slot: regrow after it lands (regrow_due_ stays set)
-    if (!regrow_due_) return;
+    if (!regrow_due_) {
+        // one card: an earlier regrow fell short of the evicted experts (no room then). Try again now and then, and only
+        // with no read open and no loan out, so the retry never moves the cache under a prompt's layout.
+        if (!regrow_short_ || --regrow_wait_ > 0) return;
+        regrow_wait_ = kRegrowRetryRounds;
+        if (!reading_claims.empty()) return;
+        for (const PfPart& p : pf_parts)
+            if (!p.lent.empty()) return;
+    }
     // a prompt's loan is out between its parts: its experts are not home yet, so regrow waits (regrow_due_ stays set)
     for (const PfPart& p : pf_parts)
         if (!stages.empty() && !p.lent.empty()) return;
@@ -202,6 +211,14 @@ void Engine::room_take() {
         }
     }
     regrow_due_ = !stages.empty() && !all;   // a split side that failed stays due, so the next room_take retries it
+    // A single card retries while its slots still need their experts, including failed refills after a successful map.
+    const bool was_short = regrow_short_;
+    regrow_short_ = stages.empty() && xcache.segmented() && !vram_evicted.empty() &&
+                    (xcache.mapped_bytes() < xcache.full_bytes() || regrow_refill_due(vram_evicted, xcache.slots()));
+    if (regrow_short_ && (!was_short || regrow_wait_ <= 0)) regrow_wait_ = kRegrowRetryRounds;
+    if (was_short && !regrow_short_)
+        basalt::log::info("basalt serve", "elastic KV: the expert cache is whole again after a deferred regrow (%lld slots)",
+                          (long long) xcache.slots());
 }
 
 // the most VRAM any one side's device is short of for slot b's grow (each device has its own room, so the sides do not add up)

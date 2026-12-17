@@ -19,7 +19,7 @@ TYPES = {
 FLAG_KEYS = {
     "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
                "models", "except", "label", "short", "command"},
-    "bench": {"value", "form", "type", "choices", "default", "error", "forward", "section"},
+    "bench": {"value", "form", "eq", "type", "choices", "default", "error", "forward", "section"},
     "launcher": {"value", "eq", "type", "path", "forward"},
     "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "scope", "path",
                "hidden", "forward"},

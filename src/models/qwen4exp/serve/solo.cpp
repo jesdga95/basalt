@@ -311,6 +311,14 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
+    // The commit has advanced the bound slot's history. Only the anchor is certain
+    // before the draft completes; verify checks the keys and appends the chosen tail.
+    auto* state = solo_bound_ ? solo_bound_ : &ss;
+    if (state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct) {
+        uint32_t rows[basalt::kernels::PLE_N_HEADS];
+        basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
+        state->ple.table->prefetch_batch(rows, 1);
+    }
     if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
         clear_solo_proposal();
         return {Status::Error, e};
