@@ -59,7 +59,9 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         for (size_t q = 0; q < blobs.size(); ++q) {
             const uint8_t* bd = blobs[q].first;
             if (!blobs[q].second) {   // in pinned host memory: over the peer's own link first
-                cudaMemcpyAsync(raw, bd, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+                // PeerShare checks the runtime's last error immediately after this callback.
+                if (cudaMemcpyAsync(raw, bd, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess)
+                    return;
                 bd = raw;
             }
             if (native)
