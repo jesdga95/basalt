@@ -2,8 +2,11 @@
 // the copy's end: only the pages its ring still keeps, refused once the window at the end has left it, also after the
 // sequence rolled back to the copy's end (host only).
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
 
 #include <cstdio>
+#include <string>
 
 namespace {
 int failures = 0;
@@ -98,6 +101,40 @@ int main() {
     check(basalt::core::split_bounce_first_row(1000, 1000, 256, G) == 0, "a chunk starting at the window's first row: r0 = 0");
     const int64_t r = basalt::core::split_bounce_first_row(150, 0, 256, G);
     check(r == 128 && r % G == 0 && r <= 150, "a straddling chunk: a whole group, never past first_needed - p0");
+
+    const int64_t page = basalt::kernels::qsa_real_shapes().page_size;
+    constexpr int64_t group = basalt::kernels::kVerifySegMaxT;
+    constexpr int64_t reach = window + 64;
+    check(page == 4, "production draft page size");
+    check(MtpDrafter::prompt_first_needed(cells, 0) == 0 &&
+          MtpDrafter::prompt_first_needed(reach - 1, window) == 0 &&
+          MtpDrafter::prompt_first_needed(reach, window) == 0 &&
+          MtpDrafter::prompt_first_needed(reach + 1, window) == 1, "prompt trimming starts just beyond the draft reach");
+    const int64_t end = reach + 3 * page;
+    const int64_t first = MtpDrafter::prompt_first_needed(end, window);
+    const int64_t keep = reach / page;
+    const int64_t held = MtpDrafter::held_from(0, 0, end, keep, keep + 4, page);
+    s = MtpDrafter::store_span(end, held, page, window, keep);
+    check(first == held && s.ok && s.first == 3, "the first needed cell is on the oldest retained page");
+    check(!MtpDrafter::store_span(end, held + 1, page, window, keep).ok, "losing the first needed cell refuses the copy");
+    using basalt::core::split_bounce_first_row;
+    check(split_bounce_first_row(0, page, 2 * group, group) == 0, "catch-up keeps every group");
+    check(split_bounce_first_row(first, page, group, group) == group, "a group ending at the boundary is skipped");
+    check(split_bounce_first_row(first - 1, page, group, group) == 0, "a group crossing the boundary is kept");
+    const int64_t skip = split_bounce_first_row(first + 1, page, group + 3, group);
+    check(skip == group && MtpDrafter::held_from(end, page + skip, page + group + 3, keep, keep, page) == first,
+          "a partial last group is held from its start");
+
+    MtpDrafter mtp;
+    std::string err;
+    check(mtp.prefill_store(0, nullptr, nullptr, 0, page, err) &&
+          mtp.prefill_store(0, nullptr, nullptr, group - 1, page, err, first) && err.empty(),
+          "empty and fully trimmed chunks need no residual or token rows");
+    basalt::prefill::Prefill sp;
+    check(!sp.draft_kv(mtp, -1, 0, nullptr, nullptr, 63, 0, err) && err.empty(),
+          "an ineligible writer declines before trying to select an invalid store");
+    basalt::core::QsaState* state = nullptr;
+    check(!mtp.kv_state_for_store(-1, state, err) && !err.empty() && !state, "a store selection error reaches the writer");
     std::printf("mtp_store_span_test: %s\n", failures ? "FAIL" : "OK");
     return failures ? 1 : 0;
 }
