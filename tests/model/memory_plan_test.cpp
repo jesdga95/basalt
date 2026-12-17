@@ -4,6 +4,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
 #include "peer_keep.hpp"
 
 #include <algorithm>
@@ -452,6 +453,13 @@ int main() {
     // figure and over the plan's idle figure hold the same experts; the keep that left the mappings and the split rows
     // out dealt more than the start's room holds
     {
+        using basalt::core::verify_detail::gdn_keep_heads;
+        using basalt::core::verify_detail::gdn_stream_saving;
+        const basalt::core::ModelGeometry g;
+        CHECK(gdn_keep_heads(g, 600e9, 400e9) == 10);
+        CHECK(gdn_keep_heads(g, 1000e9, 100e9) == 0);
+        CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 1) > 0.0);
+        CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 8) < 0.0);
         constexpr uint64_t kTier = 512 * kMiB, kPin = 640 * kMiB, kSplit = 300 * kMiB, kPrompt = 200 * kMiB;
         using basalt::models::qwen4exp::engine_local::peer_keep_bytes;
         using basalt::models::qwen4exp::engine_local::PeerKeep;
