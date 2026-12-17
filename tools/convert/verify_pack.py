@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import re
 import sys
 import threading
@@ -92,14 +93,17 @@ def parse_size(text: str) -> int:
     t = str(text).strip().upper().removesuffix("IB").removesuffix("B")
     mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}.get(t[-1:], 1)
     n = float(t[:-1] if mult > 1 else t)
-    if n <= 0:
+    if not math.isfinite(n) or n <= 0 or not math.isfinite(n * mult):
         raise ValueError(f"not a positive size: {text!r}")
-    return int(n * mult)
+    size = int(n * mult)
+    if not 1 <= size <= sys.maxsize:
+        raise ValueError(f"size out of range: {text!r}")
+    return size
 
 
-# Per worker the bounded path holds two CMP_CHUNK read buffers and the arrays made from them; 64 MiB a worker
-# leaves room for numpy temporaries and the interpreter.
+# The memory budget covers worker buffers and conversion temporaries. Interpreter, metadata and OS cache are extra.
 RAM_PER_WORKER = 64 << 20
+CONVERT_VALUES = 1 << 18
 
 
 class _Reader:
@@ -122,7 +126,13 @@ class _Reader:
                 self._all.append(f)
         buf = bytearray(n)
         f.seek(off)
-        got = f.readinto(buf)
+        got = 0
+        view = memoryview(buf)
+        while got < n:
+            count = f.readinto(view[got:])
+            if not count:
+                break
+            got += count
         return np.frombuffer(buf, dtype=np.uint8)[:got]
 
     def equal(self, a, b, n: int) -> bool:
@@ -131,7 +141,7 @@ class _Reader:
             k = min(CMP_CHUNK, n - i)
             sa = a[i:i + k] if isinstance(a, np.ndarray) else self.read(a[0], a[1] + i, k)
             sb = b[i:i + k] if isinstance(b, np.ndarray) else self.read(b[0], b[1] + i, k)
-            if not _bytes_equal(sa, sb):
+            if sa.size != k or sb.size != k or not _bytes_equal(sa, sb):
                 return False
         return True
 
@@ -157,17 +167,18 @@ def _working_set_cap(max_bytes):
     k32.SetProcessWorkingSetSizeEx.argtypes = [wintypes.HANDLE, size_t, size_t, wintypes.DWORD]
     h = k32.GetCurrentProcess()
     lo, hi, flags = size_t(), size_t(), wintypes.DWORD()
-    have_old = k32.GetProcessWorkingSetSizeEx(h, ctypes.byref(lo), ctypes.byref(hi), ctypes.byref(flags))
-    MIN_DISABLE, MAX_ENABLE, MAX_DISABLE = 0x2, 0x4, 0x8
-    capped = k32.SetProcessWorkingSetSizeEx(h, min(16 << 20, max_bytes // 2), max_bytes, MIN_DISABLE | MAX_ENABLE)
-    if not capped:
-        print(f"verify_pack: could not cap the working set (error {ctypes.get_last_error()}); "
-              "reads stay bounded", file=sys.stderr)
+    if not k32.GetProcessWorkingSetSizeEx(h, ctypes.byref(lo), ctypes.byref(hi), ctypes.byref(flags)):
+        raise S.ConvertError(f"could not read the current Windows working-set limits (error {ctypes.get_last_error()})")
+    MIN_ENABLE, MIN_DISABLE, MAX_ENABLE, MAX_DISABLE = 0x1, 0x2, 0x4, 0x8
+    restore = (MIN_ENABLE if flags.value & MIN_ENABLE else MIN_DISABLE) | \
+              (MAX_ENABLE if flags.value & MAX_ENABLE else MAX_DISABLE)
+    if not k32.SetProcessWorkingSetSizeEx(h, min(16 << 20, max_bytes // 2), max_bytes, MIN_DISABLE | MAX_ENABLE):
+        raise S.ConvertError(f"could not cap the Windows working set (error {ctypes.get_last_error()})")
     try:
         yield
     finally:
-        if capped and have_old:
-            k32.SetProcessWorkingSetSizeEx(h, lo.value, hi.value, MIN_DISABLE | MAX_DISABLE)
+        if not k32.SetProcessWorkingSetSizeEx(h, lo.value, hi.value, restore):
+            raise S.ConvertError(f"could not restore the Windows working-set limits (error {ctypes.get_last_error()})")
 
 
 def parse_layout(text: bytes):
@@ -195,31 +206,34 @@ def parse_index(text: bytes) -> dict:
 
 
 def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None) -> bool:
-    """`max_ram` (bytes): bound the memory the byte comparison holds. The tensors are then read in CMP_CHUNK slices
-    with plain file reads instead of mapping the pack and the shards whole, the thread count is lowered to fit
-    (RAM_PER_WORKER each), and on Windows the process working set gets the same hard maximum. The checks and what
-    they print are the same either way."""
-    with _working_set_cap(max_ram):
-        return _verify(pack, first_gguf, workers, max_ram)
-
-
-def _verify(pack: str, first_gguf, workers: int, max_ram: int | None) -> bool:
-    if "quantized_from" in json.loads(ModelFile(pack).read("meta")):
+    """`max_ram` (bytes): budget the standard verifier's worker buffers, besides interpreter and metadata overhead.
+    With this option, ordinary reads replace file mappings, dense conversions run in chunks, and worker count is
+    lowered to fit (RAM_PER_WORKER each). On Windows the process working set also gets that hard maximum."""
+    if max_ram is not None and max_ram < RAM_PER_WORKER:
+        raise S.ConvertError("--max-ram must be at least 64 MiB (64M)")
+    m = ModelFile(pack)
+    meta = json.loads(m.read("meta"))
+    if "quantized_from" in meta:
+        if max_ram is not None:
+            raise S.ConvertError("--max-ram is not supported by the BF16-source quantized-pack verifier; omit it to verify this pack")
         import hy4flash_bf16
         return hy4flash_bf16.verify(pack, first_gguf, workers)
+    with _working_set_cap(max_ram):
+        return _verify(pack, first_gguf, workers, max_ram, m, meta)
+
+
+def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -> bool:
     t0 = time.time()
     w = max(1, int(workers))
     bounded = max_ram is not None
     if bounded:
-        w = min(w, max(1, int(max_ram) // RAM_PER_WORKER))
+        w = min(w, int(max_ram) // RAM_PER_WORKER)
     problems: list[str] = []
 
     def bad(msg):
         problems.append(msg)
         print("  FAIL", msg, flush=True)
 
-    m = ModelFile(pack)
-    meta = json.loads(m.read("meta"))
     if isinstance(first_gguf, (str, Path)):
         paths = S.expand_shards(Path(first_gguf))
     else:
@@ -251,7 +265,7 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None) -> bool:
     # sections: alignment and checksums
     print("sections:")
     with ThreadPoolExecutor(max(1, min(len(m.names()), w))) as ex:
-        sums = dict(zip(m.names(), ex.map(m.verify, m.names())))
+        sums = dict(zip(m.names(), ex.map(lambda n: m.verify(n, CMP_CHUNK) if bounded else m.verify(n), m.names())))
     for name in m.names():
         off, size = m.section(name)
         ok = sums[name] and off % SECTION_ALIGN == 0
@@ -390,11 +404,9 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None) -> bool:
         return p, a, max(0, min(n, file_size[p] - a))
 
     def pack_range_equal(raw, loc) -> bool:
-        """pack_bytes_equal for the bounded path, with the same checks: `raw` is the source's (shard, offset, size) or
-        an array (a converted tensor); the pack side is read from its part file."""
+        """Compare the source's (shard, offset, size) with the corresponding pack range."""
         q, sec_off, sec_size = m.at(loc[0])
-        raw_size = raw.size if isinstance(raw, np.ndarray) else raw[2]
-        a_src = raw if isinstance(raw, np.ndarray) else (raw[0], raw[1])
+        raw_size = raw[2]
         if loc[0] in ("experts", "mtp/experts"):
             _, off, blob, n_exp, ro, per = loc
             if off < 0 or blob < 0 or n_exp < 0 or ro < 0 or per < 0 or raw_size != n_exp * per:
@@ -406,43 +418,64 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None) -> bool:
                 for e0 in range(0, n_exp, step):
                     k = min(step, n_exp - e0)
                     pk = reader.read(q, sec_off + off + e0 * blob, k * blob)
-                    sk = a_src[e0 * per:(e0 + k) * per] if isinstance(raw, np.ndarray) else \
-                        reader.read(raw[0], raw[1] + e0 * per, k * per)
+                    sk = reader.read(raw[0], raw[1] + e0 * per, k * per)
                     if pk.size != k * blob or sk.size != k * per or \
                             not _bytes_equal_2d(sk.reshape(k, per), pk.reshape(k, blob)[:, ro:ro + per]):
                         return False
                 return True
             for e in range(n_exp):
                 a = off + e * blob + ro
-                src_e = a_src[e * per:] if isinstance(raw, np.ndarray) else (raw[0], raw[1] + e * per)
+                src_e = (raw[0], raw[1] + e * per)
                 if a + per > sec_size or not reader.equal(src_e, (q, sec_off + a), per):
                     return False
             return True
         off, n = loc[1], loc[2]
         if off < 0 or n < 0 or raw_size != n or off + n > sec_size:
             return False
-        return reader.equal(a_src, (q, sec_off + off), n)
+        return reader.equal((raw[0], raw[1]), (q, sec_off + off), n)
 
     def one_bounded(name):
         if name in src.short:
             return name, None
         rng = source_range(name)
         t = src.where[name][1]
-        raw = None                 # the whole tensor, read only for a converted entry
+        converted_locs = []
         for loc in where[name]:
             if loc[0] in ("dense", "mtp/dense") and name in converted:
-                if raw is None:
-                    raw = reader.read(*rng)
-                    got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
-                    if isinstance(got, str):
-                        return name, False
-                    exp_k, exp_len, exp_bytes = got[0], len(got[1]), np.frombuffer(got[1], dtype=np.uint8)
-                if loc[3] != exp_k or loc[2] != exp_len or not pack_range_equal(exp_bytes, loc):
+                q, sec_off, sec_size = m.at(loc[0])
+                if loc[1] < 0 or loc[2] < 0 or loc[1] + loc[2] > sec_size:
                     return name, False
-                src_sha = converted[name].get("source_sha256")
-                if src_sha is not None and src_sha != sha(raw):
-                    return name, False
+                converted_locs.append((q, sec_off + loc[1], loc[2], loc[3]))
             elif not pack_range_equal(rng, loc):
+                return name, False
+        if converted_locs:
+            # Dense conversions operate on independent values/quantization blocks. Bound the dequantized value
+            # count as well as input bytes, since quantized sources expand substantially in the existing converter.
+            block_values, block_bytes = S.ggufq.GGML_QUANT_SIZES[S.ggufq.GGMLQuantizationType[t.type_name]]
+            chunk = max(1, CONVERT_VALUES // block_values) * block_bytes
+            path, offset, size = rng
+            if size % block_bytes:
+                return name, False
+            source_hash = hashlib.sha256()
+            out_at = 0
+            for i in range(0, max(1, size), chunk):
+                n = min(chunk, size - i)
+                raw = reader.read(path, offset + i, n)
+                if raw.size != n:
+                    return name, False
+                source_hash.update(raw)
+                got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
+                if isinstance(got, str):
+                    return name, False
+                exp_k, exp_bytes = got[0], np.frombuffer(got[1], dtype=np.uint8)
+                for q, at, length, kind in converted_locs:
+                    if kind != exp_k or out_at + exp_bytes.size > length or \
+                            not reader.equal(exp_bytes, (q, at + out_at), exp_bytes.size):
+                        return name, False
+                out_at += exp_bytes.size
+            src_sha = converted[name].get("source_sha256")
+            if any(out_at != length for _, _, length, _ in converted_locs) or \
+                    (src_sha is not None and src_sha != source_hash.hexdigest()):
                 return name, False
         return name, True
 
@@ -478,19 +511,21 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None) -> bool:
     todo = [n for n in where if n in src.where]
     done = 0
     mism, skipped = [], []
-    with ThreadPoolExecutor(w) as ex:
-        for name, ok in ex.map(one, todo):
-            done += 1
-            if ok is None:
-                skipped.append(name)
-                print(f"  {name}: copied from --sections-from; bytes not compared", flush=True)
-            elif not ok:
-                mism.append(name)
-                bad(f"{name}: bytes differ from the source")
-            if done % 200 == 0:
-                print(f"  {done}/{len(todo)} tensors checked", flush=True)
-    if reader is not None:
-        reader.close()
+    try:
+        with ThreadPoolExecutor(w) as ex:
+            for name, ok in ex.map(one, todo):
+                done += 1
+                if ok is None:
+                    skipped.append(name)
+                    print(f"  {name}: copied from --sections-from; bytes not compared", flush=True)
+                elif not ok:
+                    mism.append(name)
+                    bad(f"{name}: bytes differ from the source")
+                if done % 200 == 0:
+                    print(f"  {done}/{len(todo)} tensors checked", flush=True)
+    finally:
+        if reader is not None:
+            reader.close()
     print(f"tensors: {len(todo)} checked, {len(mism)} differ, {len(skipped)} copied from --sections-from")
 
     # summary by role
@@ -550,9 +585,9 @@ def _main(argv=None) -> int:
                          "tensor at a time). Without --max-ram the pack and the source GGUFs are mapped whole, and on "
                          "Windows the pages read stay in the process's memory until the run ends")
     ap.add_argument("--max-ram", type=parse_size, metavar="SIZE",
-                    help="bound the memory the check holds, e.g. 4G: tensors are read in 8 MiB slices instead of "
-                         "mapped, --workers is lowered to at most one per 64 MiB, and on Windows the working set "
-                         "gets this as a hard maximum. Same checks and output")
+                    help="comparison-buffer budget, e.g. 4G (minimum 64M): read tensors in slices, with at most "
+                         "one worker per 64 MiB. Metadata and interpreter overhead are additional; on Windows "
+                         "also cap the process working set. Not supported for BF16-source quantized packs")
     a = ap.parse_args(argv)
     try:
         ok = verify(a.pack, a.gguf, a.workers, a.max_ram)

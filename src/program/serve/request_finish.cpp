@@ -87,6 +87,7 @@ Flow Request::complete() {
     //      [offloaded]   (the decode's routed experts the GPU read over PCIe or another GPU computed;
     //                    not in [lookups])
     //      [windows]   (the decode windows of this run; a window's tokens are the server's tokens per window)
+    //      [read ms]   (the net prompt read: from the RESUME to the read's end, without the restore's time)
     ram_out = runtime_.ram_stop.load() || !kv_stop.empty();
     if (!kv_stop.empty()) {
         basalt::log::warn("basalt serve", "request stopped after %lld tokens: %s", (long long) produced_n,
@@ -113,12 +114,12 @@ Flow Request::complete() {
     if (yielded_at < 0 && runtime_.admit_slot < 0)
         if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld\n",
+    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %.1f\n",
                 (long long) produced_n,
                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                 (long long) resume, (long long) dc.hits, (long long) dc.lookups,
                 (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
-                (long long) dc.offloaded, (long long) windows);
+                (long long) dc.offloaded, (long long) windows, read_ms);
     std::fflush(stdout);
     // Drain the main adaptive pipeline once the reply is out. A peer refill can still own an unpublished slot.
     if (!tiers_settle()) {
@@ -130,9 +131,11 @@ Flow Request::complete() {
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
     else
         std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
-    char prompt_txt[192];
-    std::snprintf(prompt_txt, sizeof prompt_txt, "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s)", (long long) n,
-                  (long long) resume, read_txt, prompt_ms, prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0);
+    char prompt_txt[256];
+    std::snprintf(prompt_txt, sizeof prompt_txt,
+                  "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), net read in %.0f ms (%.1f tok/s)",
+                  (long long) n, (long long) resume, read_txt, prompt_ms, prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0,
+                  read_ms, read_ms > 0 ? 1000.0 * read_n / read_ms : 0.0);
     bool in_batch = false;
     if (runtime_.admit_slot >= 0) {   // the slots: BADM <slot> <1 = continues in the batch windows | 0 = done>
         bool cont = ram_out ? false : batch_first ? !cancelled && (int64_t) runtime_.live.size() == p
@@ -167,10 +170,10 @@ Flow Request::complete() {
             slot_init(sl);
             sl.x = x;
             sl.p = p;
-            if (defer_read >= 0) {   // the slot reads the rest of the prompt in its windows, then takes the turn checkpoint
+            if (defer_read >= 0) {   // the slot takes any turn checkpoint still ahead of the deferred read
                 sl.pend.assign(ids32.begin() + defer_read + 1, ids32.begin() + n);
-                sl.pend_check = part_checkpoint(n - 1);
-                sl.pend_anchor = sl.pend_check && n - 1 == turn_at && turn_anchor;
+                if (turn_at > defer_read) sl.pend_check = turn_at;
+                sl.pend_anchor = sl.pend_check >= 0 && turn_anchor;
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();

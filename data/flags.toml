@@ -168,13 +168,13 @@ checkpoint-pool-mib.help = "--serve: page-locked RAM every slot's checkpoints sh
 checkpoint-pool-mib.doc = {type = "MiB", default = "4096", text = "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."}
 conversation-cache-mib.flag = {value = "N", type = "count", limit = "mib", default = 0, label = "ram-cache"}
 conversation-cache-mib.help = "--serve: RAM budget for parked conversations, held page-locked\nwhile they stay parked (default {default} = off)"
-conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, not counting the idle slots' own (below), held page-locked while they stay parked."}
+conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked."}
 conversation-cache-prefault-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
 conversation-cache-prefault-mib.help = "--serve: background RAM buffer budget for parking (default {default})"
 conversation-cache-prefault-mib.doc = {type = "MiB", default = "0 (off)", text = "Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled."}
 conversation-cache-slots.flag = {value = "N", type = "count", limit = "i32", default = 4}
 conversation-cache-slots.help = "--serve: at most N parked conversations (default {default})"
-conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most parked conversations, not counting the idle slots' own."}
+conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most ordinary parked conversations; idle slots have their own count limit within the same RAM budget."}
 conversation-cache-min-free-mib.flag = {value = "N", type = "count", limit = "mib", default = 2560}
 conversation-cache-min-free-mib.help = "--serve: physical RAM floor when parking (default {default})"
 conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "Physical RAM kept free when parking."}
@@ -194,8 +194,8 @@ conversation-cache-disk-mib.flag = {value = "N", type = "count", limit = "mib", 
 conversation-cache-disk-mib.help = "--serve: park conversations on disk, at most N MiB, and read them back\nwhen a prompt starts with one, also after a restart (default {default} = off)"
 conversation-cache-disk-mib.doc = {type = "MiB", default = "0 (off)", text = "Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
 conversation-cache-disk-queue-mib.flag = {value = "N", type = "count", limit = "mib", default = 4096}
-conversation-cache-disk-queue-mib.help = "--serve: the conversations on their way to the disk hold at\nmost N MiB of RAM at one time (default {default}); a larger one is not written"
-conversation-cache-disk-queue-mib.doc = {type = "MiB", default = "4096", text = "Most RAM the conversations on their way to the disk hold at one time; a conversation larger than this is not stored. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
+conversation-cache-disk-queue-mib.help = "--serve: at most N MiB of RAM for queued conversation writes\n(default {default}). Direct writes from a session bypass the queue"
+conversation-cache-disk-queue-mib.doc = {type = "MiB", default = "4096", text = "RAM limit for queued snapshots, including the one being written. Direct writes from a session bypass this limit. Set `conversation-cache-disk-mib` to 0 to disable disk caching. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
 conversation-cache-eviction.flag = {value = "NAME", type = "choice", choices = ["lru", "value"], default = "lru", error = "--conversation-cache-eviction: lru or value"}
 conversation-cache-eviction.help = "--serve: which parked conversation leaves the RAM cache first when\nit is under pressure: lru (default, the oldest) or value (the least expected\nprefill saved per MiB of RAM kept)"
 conversation-cache-eviction.doc = {type = "`lru` or `value`", default = "`lru`", text = "Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept."}
@@ -738,6 +738,9 @@ hardware.help = "measure and print this machine's CPU, RAM read speed and, per G
 hardware.doc = {default = "", text = "Measure CPU, RAM and each GPU's link, then exit."}
 model.flag = {value = "FILE", type = "string", section = "engine"}
 model.help = "a .basalt model file"
+config.flag = {value = "FILE", eq = true, type = "string", section = "engine"}
+config.help = "read the model, GPUs and engine flags from a single-model serve config (needs Python).\nCommand-line flags win. Cannot be used with --model, --community or --hardware"
+config.doc = {default = "", text = "Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`."}
 gpu.flag = {value = "A,B,..|all", type = "string", forward = true, section = "engine"}
 gpu.help = "the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n--gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\nother --flag is an engine flag, passed on as given (same names as `basalt`; the engine\nrejects a bad one at startup); --print-command shows the command and exits"
 gpu-mode.flag = {value = "MODE", type = "string", forward = true, section = "engine"}
