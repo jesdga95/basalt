@@ -252,6 +252,7 @@ int main(int argc, char** argv) {
         {"ernie55", {"fp8", "fp16"}, {}},
         {"gemma4", {"fp16", "fp8"}, {}},
         {"glm5next", {}, {}},
+        {"minicpm5", {"fp16", "int8"}, {"int8"}},
     };
     const auto names_of = [](const model::KvFormats& f, bool experimental_only) {
         std::vector<std::string> out;
@@ -316,7 +317,7 @@ int main(int argc, char** argv) {
         const std::map<std::string, std::string> doc_arch = {
             {"Flash-Next", "qwen4exp"}, {"Qwen4-35B-A3B", "qwen4exp"}, {"DeepSeek", "deepseek41"}, {"Qwen3.8-27B", "qwen35"},
             {"Qwen3.6-35B-A3B", "qwen35moe"}, {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
-            {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}};
+            {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}, {"MiniCPM5", "minicpm5"}};
         const auto trim = [](std::string t) {
             const size_t b = t.find_first_not_of(' '), e = t.find_last_not_of(' ');
             return b == std::string::npos ? std::string() : t.substr(b, e - b + 1);

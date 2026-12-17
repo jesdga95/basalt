@@ -5,6 +5,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/program/glm_forms.hpp"
+#include "basalt/program/options.hpp"
 
 namespace basalt::models::minicpm5 {
 
@@ -52,6 +53,12 @@ public:
     }
     model::ModelDesc describe(const GgufFile&) const override { return description(); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Model>(); }
+    model::KvFormats kv_formats() const override { return cache_formats(); }
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (auto code = model::check_kv(kv_formats(), o.kv, "basalt minicpm5")) return code;
+        if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
+        return std::nullopt;
+    }
     int max_slots() const override { return 1; }
     program::GpuModes gpu_modes() const override { return {1, 0, 0, false}; }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", arch()}; }

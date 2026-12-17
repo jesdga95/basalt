@@ -59,8 +59,10 @@ void* Model::take(size_t bytes) {
 }
 
 Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&) try {
-    if (r.paths.size() != 1 || r.sessions > 1 || r.vision || r.spec > VerifyRows || (r.kv != "" && r.kv != "fp16"))
-        return error("expected one native text pack, one session and FP16 KV and at most eight verify rows");
+    if (r.paths.size() != 1 || r.sessions > 1 || r.vision || r.spec > VerifyRows)
+        return error("expected one native text pack, one session and at most eight verify rows");
+    if (!r.kv.empty() && !model::kv_accepts(cache_formats(), r.kv)) return error(model::kv_refusal(cache_formats(), r.kv));
+    int8_kv = r.kv == "int8";
     if (r.max_context <= 0 || r.max_context > MaxContext) return error("context outside the model range");
     capacity = (int) r.max_context;
     verify_rows = std::max(1, r.spec);
@@ -76,7 +78,6 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     if (fd < 0) return error("cannot open " + file.path());
     const int source = reads.file_fd(fd);
     const auto dense = file.range("gguf");
-    int device;
     check(cudaGetDevice(&device));
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     std::vector<std::pair<uint64_t,uint64_t>> spans;
@@ -174,11 +175,20 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
         gate = alloc<float>(glu_size);
         up = alloc<float>(glu_size);
     }
+    auto allocate_cache = [&](Layer& l) {
+        const size_t values = size_t(capacity) * KV;
+        if (int8_kv) {
+            const size_t scales = scale_bytes(capacity) / sizeof(uint16_t);
+            l.q8 = {alloc<int8_t>(values), alloc<int8_t>(values), alloc<uint16_t>(scales), alloc<uint16_t>(scales)};
+        } else {
+            l.keys = alloc<uint16_t>(values);
+            l.values = alloc<uint16_t>(values);
+        }
+    };
     for (int i = 0; i < Layers; ++i) {
         auto& l = layers[i];
         const std::string b = "blk." + std::to_string(i) + ".";
-        l.keys = alloc<uint16_t>((size_t) capacity * KV);
-        l.values = alloc<uint16_t>((size_t) capacity * KV);
+        allocate_cache(l);
         l.attn_norm = norm(b + "attn_norm");
         l.ffn_norm = norm(b + "ffn_norm");
         product(l.qkv, H, 30, wg::Epilogue::Store);
@@ -229,8 +239,7 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
             auto& l = ds.layers[i];
             const std::string b = "dspark.layers." + std::to_string(i) + ".";
             if (active) {
-                l.keys = alloc<uint16_t>((size_t) capacity * KV);
-                l.values = alloc<uint16_t>((size_t) capacity * KV);
+                allocate_cache(l);
             }
             l.attn_norm = norm(b + "input_layernorm");
             l.ffn_norm = norm(b + "post_attention_layernorm");

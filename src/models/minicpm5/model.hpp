@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/tier_reports.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/adapter.hpp"
 
@@ -28,11 +29,16 @@ inline void check(cudaError_t rc) {
 }
 inline Result error(const std::string& msg) { return {Status::Error, "minicpm5: " + msg}; }
 
+inline model::KvFormats cache_formats() { return {{"fp16"}, {"int8", true}}; }
+
 struct Layer {
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *bias = nullptr;
     const uint16_t* router = nullptr;
     wg::Call qkv, output, gate_up, down;
     uint16_t *keys = nullptr, *values = nullptr;
+    kernels::KvInt8 q8;
+    void* key_data() const { return q8.k ? (void*) q8.k : (void*) keys; }
+    void* value_data() const { return q8.v ? (void*) q8.v : (void*) values; }
 };
 
 constexpr int Block = 7, VerifyRows = Block + 1, Stages = 5, Rank = 256;
@@ -90,6 +96,10 @@ public:
 
     cudaStream_t stream = nullptr;
     std::unique_ptr<core::ExpertTier> tier;
+    int device = 0;
+    bool int8_kv = false;
+    size_t data_bytes(size_t n) const { return n * KV * (int8_kv ? 1 : sizeof(uint16_t)); }
+    size_t scale_bytes(size_t n) const { return int8_kv ? kernels::kv_scale_bytes(n * KV, false) : 0; }
     int capacity = 0;
     int verify_rows = 1;
     float *logits = nullptr, *lp_scratch = nullptr, *lp_out = nullptr;
@@ -129,7 +139,10 @@ public:
     size_t running_bytes() const override { return 2 * sizeof(int64_t); }
     Result running_state(int64_t, bool, core::RunningState&) override;
     Result running_restored(int64_t, const uint8_t*) override;
-    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * m.cache_layers() * KV * 2 * sizeof(uint16_t); }
+    size_t cells_bytes(int64_t positions) const override {
+        return 2 * m.cache_layers() * (m.data_bytes(positions) + m.scale_bytes(positions));
+    }
+    std::vector<CardKv> kv_by_card() const override { return {{m.device, cells_bytes(m.capacity)}}; }
     Result save_cells(std::vector<core::ConversationKv>&, int64_t) override;
     Result restore_cells(const std::vector<core::ConversationKv>&, int64_t) override;
     Result set_logit_bias(const float*) override;
@@ -142,7 +155,7 @@ public:
     bool expert_map(int64_t& n, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         return core::tier_map(tiers, n, homes, routed);
     }
-    std::string info_words() const override { return core::tier_info_words(tiers, "kv=fp16"); }
+    std::string info_words() const override { return core::tier_info_words(tiers, m.int8_kv ? "kv=int8" : "kv=fp16"); }
 private:
     Model& m;
     core::ExpertTier* tiers[1];
