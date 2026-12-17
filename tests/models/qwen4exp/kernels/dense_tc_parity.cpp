@@ -564,9 +564,10 @@ void bench_pair(cudaStream_t s, bool warm) {
 
 }  // namespace
 
-// The shared expert's down projection: native_i8row_swiglu_down (1 to 3 columns, one launch) against the unfused
-// native_swiglu_quantize_q8_1 + native_mmvq of the same rows inside windows of 1, 3, 4, 8 and 32 columns: every column
-// has the same bits at every window width.
+// The shared expert's down projection: native_i8row_swiglu_down (1 to 3 columns, one launch) and the unfused
+// native_swiglu_quantize_q8_1 + native_i8row_mmvq_tiles (1 to 3 columns) against the unfused native_swiglu_quantize_q8_1 +
+// native_mmvq of the same rows inside windows of 1, 3, 4, 8 and 32 columns: every column has the same bits at every
+// window width.
 bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
     constexpr int TM = 32;
     std::mt19937 rng(99u + (unsigned) n_ff);
@@ -604,16 +605,21 @@ bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
             for (int j = 0; j < T; ++j)
                 diff += std::memcmp(&win[(std::size_t) j * n_embd], &ref[(std::size_t) j * n_embd], 4 * n_embd) != 0;
     }
-    // the fused launch's columns against the same rows of the widest window
-    for (const int T : {1, 2, 3}) {
-        basalt::kernels::native_i8row_swiglu_down(dg, du, dw, y, n_ff, n_embd, T, s);
+    // the fused launch's columns, then the tile blocks', against the same rows of the widest window
+    for (int k = 0; k < 6; ++k) {
+        const int T = k % 3 + 1;
+        if (k < 3) basalt::kernels::native_i8row_swiglu_down(dg, du, dw, y, n_ff, n_embd, T, s);
+        else {
+            basalt::kernels::native_swiglu_quantize_q8_1(dg, du, xq, n_ff, T, s);
+            basalt::kernels::native_i8row_mmvq_tiles(dw, xq, y, n_ff, n_embd, T, s);
+        }
         cudaStreamSynchronize(s);
         cudaMemcpy(got.data(), y, (std::size_t) T * n_embd * 4, cudaMemcpyDeviceToHost);
         for (int j = 0; j < T; ++j)
             diff += std::memcmp(&got[(std::size_t) j * n_embd], &ref[(std::size_t) j * n_embd], 4 * n_embd) != 0;
     }
     cudaFree(dw); cudaFree(xq); cudaFree(dg); cudaFree(du); cudaFree(y);
-    std::printf("swiglu-down %d -> %d  fused T=1..3 and unfused T=1,3,4,8 vs the T=32 window: %lld columns differ  %s\n", n_ff,
+    std::printf("swiglu-down %d -> %d  fused and tiles T=1..3, unfused T=1,3,4,8 vs the T=32 window: %lld columns differ  %s\n", n_ff,
                 n_embd, diff, diff == 0 ? "PASS" : "FAIL");
     return diff == 0;
 }

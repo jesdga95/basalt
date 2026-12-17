@@ -280,7 +280,7 @@ void test_invariance_and_segmented(std::mt19937& rng) {
 
 // The int8-row products (the shared expert's gate/up and down at the Qwen4 shapes) at wide windows: every column's rows are
 // bitwise the one-column launch's (native_i8row_mmvq's one-column path is the gemv kernel), for windows up to the
-// column cap.
+// column cap; native_i8row_mmvq_tiles (the tile blocks at every width) at 1 to 8 columns the same.
 void test_i8row_window_invariance(std::mt19937& rng) {
     namespace bk = basalt::kernels;
     cudaStream_t st = nullptr;
@@ -323,7 +323,18 @@ void test_i8row_window_invariance(std::mt19937& rng) {
                 std::exit(1);
             }
         }
-        std::printf("PASS native_i8row_mmvq %s T up to %d: bitwise one column each\n", s.name, TMAX);
+        for (int T = 1; T <= 8; ++T) {
+            ck(cudaMemsetAsync(y1, 0xff, (size_t) TMAX * s.M * 4, st), "i8 clear");
+            bk::native_i8row_mmvq_tiles(dw, dxq, y1, s.K, s.M, T, st);
+            ck(cudaMemcpyAsync(got.data(), y1, (size_t) T * s.M * 4, cudaMemcpyDeviceToHost, st), "i8 got");
+            ck(cudaStreamSynchronize(st), "i8 sync");
+            if (std::memcmp(ref.data(), got.data(), (size_t) T * s.M * 4) != 0) {
+                std::printf("FAIL native_i8row_mmvq_tiles %s T=%d: not bitwise the one-column launches\n", s.name, T);
+                std::exit(1);
+            }
+        }
+        std::printf("PASS native_i8row_mmvq %s T up to %d, native_i8row_mmvq_tiles T 1..8: bitwise one column each\n", s.name,
+                    TMAX);
         cudaFree(dw); cudaFree(dxq); cudaFree(dx); cudaFree(y1);
     }
     cudaStreamDestroy(st);
