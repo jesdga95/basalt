@@ -1,6 +1,6 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 ace9b847cb0e5c34e9af11381c6f163593e4a4657196e836bcd95571a3dc7bf2
-// models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
+// table sha256 aeff917e7ddaf6e6f2d99665cf30d252dfce8768d6eeddfa5e07377e7cac6379
+// models sha256 07b84d7bde3cf4d378a42facbf63ed9f6c1d6783f0d9753b34d1108363313e39
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
 //   models      a bit per model, in the order of BASALT_BUILTIN_MODELS (cmake/models.cmake)
@@ -85,11 +85,11 @@ BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", ""
 BASALT_FLAG_COMMAND(list_flags, "--list-flags")
 BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(max_running, "--max-running", Int, true, false, 0x140, 0x1ff, 0, "", "", "basalt")
+BASALT_FLAG(max_running, "--max-running", Int, true, false, 0x340, 0x3ff, 0, "", "", "basalt")
 BASALT_FLAG(mmap_experts, "--mmap-experts", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(model, "--model", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(more_samplers, "--more-samplers", Choice, true, false, 0x0, 0x0, 0, "on|off", "--more-samplers: on or off", "basalt")
-BASALT_FLAG(mtp_max_t, "--mtp-max-t", Int, false, false, 0x1, 0x1ff, 0, "", "", "basalt")
+BASALT_FLAG(mtp_max_t, "--mtp-max-t", Int, false, false, 0x1, 0x3ff, 0, "", "", "basalt")
 BASALT_FLAG(mtp_window, "--mtp-window", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_capture, "--no-capture", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_pool, "--no-pool", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
@@ -111,9 +111,9 @@ BASALT_FLAG(prefill, "--prefill", Custom, false, false, 0x1, 0x0, 0, "", "", "ba
 BASALT_FLAG(prefill_cpu_share, "--prefill-cpu-share", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prefill_until, "--prefill-until", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(profile, "--profile", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(prompt_cache, "--prompt-cache", Int, true, false, 0x0, 0x1ff, 0, "", "", "basalt")
-BASALT_FLAG(prompt_cache_every, "--prompt-cache-every", I64, false, false, 0x1, 0x1ff, 0, "", "", "basalt")
-BASALT_FLAG(prompt_cache_root, "--prompt-cache-root", I64, true, false, 0x0, 0x1ff, 0, "", "", "basalt")
+BASALT_FLAG(prompt_cache, "--prompt-cache", Int, true, false, 0x0, 0x3ff, 0, "", "", "basalt")
+BASALT_FLAG(prompt_cache_every, "--prompt-cache-every", I64, false, false, 0x1, 0x3ff, 0, "", "", "basalt")
+BASALT_FLAG(prompt_cache_root, "--prompt-cache-root", I64, true, false, 0x0, 0x3ff, 0, "", "", "basalt")
 BASALT_FLAG(ram_reserve_mib, "--ram-reserve-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(relaxed_drafting, "--relaxed-drafting", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(reproducible, "--reproducible", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -130,7 +130,7 @@ BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, 
 BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(serve, "--serve", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(shared_expert_arena, "--shared-expert-arena", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(short_read, "--short-read", I64, false, false, 0x1, 0x1ff, 0, "", "", "basalt")
+BASALT_FLAG(short_read, "--short-read", I64, false, false, 0x1, 0x3ff, 0, "", "", "basalt")
 BASALT_FLAG(spec, "--spec", Int, false, false, 0x1ff, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(spec_corrupt, "--spec-corrupt", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(spec_oracle, "--spec-oracle", String, false, false, 0x113, 0x0, 0, "", "", "basalt")

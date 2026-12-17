@@ -1,0 +1,96 @@
+#include "models/minicpm5/model.hpp"
+#include "basalt/core/conversation_cache.hpp"
+#include "basalt/kernels/logprobs.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+using namespace basalt;
+
+static void require(model::Result result) {
+    if (!result.ok()) {
+        std::fprintf(stderr, "%s\n", result.message.c_str());
+        std::exit(1);
+    }
+}
+
+int main(int argc, char** argv) {
+    const char* pack = argc > 1 ? argv[1] : std::getenv("BASALT_MINICPM5_PACK");
+    int devices = 0;
+    if (!pack || !*pack || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = 8192;
+    req.diag_tier_frozen = true;  // Keep each expert on the same backend across replays.
+    model::Started started;
+    require(models::minicpm5::make_adapter()->start(req, started));
+    auto& session = *started.sessions.at(0);
+    const int32_t prompt[] = {0, 130072, 8448, 220, 2928, 357, 285, 4894, 304, 6918, 52, 130073};
+    constexpr int n = (int) std::size(prompt) - 1;
+    model::PrefillRequest pre;
+    pre.tokens = prompt;
+    pre.n_tokens = n;
+    require(session.prefill_chunk(pre));
+    core::RunningState state;
+    std::vector<core::ConversationKv> kv;
+    require(session.running_state(n, true, state));
+    require(session.save_cells(kv, n));
+    auto decode = [&] {
+        std::vector<float> logits(started.model->desc().n_vocab);
+        model::DecodeRequest row;
+        row.tokens = prompt + n;
+        row.n_tokens = 1;
+        row.pos = n;
+        row.logits = logits.data();
+        int32_t pick = -1;
+        row.next_token = &pick;
+        require(session.decode_window(row));
+        if (!std::all_of(logits.begin(), logits.end(), [](float f) { return std::isfinite(f); }) ||
+            pick != std::max_element(logits.begin(), logits.end()) - logits.begin()) std::exit(1);
+        return logits;
+    };
+    const auto before = decode();
+    int32_t pick = (int32_t) (std::max_element(before.begin(), before.end()) - before.begin());
+    float lp[kernels::kLogprobStride];
+    require(session.row_logprobs(0, 1, &pick, 1, lp));
+    if (!std::isfinite(lp[0]) || lp[0] > 0 || std::bit_cast<int32_t>(lp[2]) != pick || lp[0] != lp[3]) return 1;
+    const int32_t forced = pick == 1 ? 2 : 1;
+    std::vector<uint32_t> mask((before.size() + 31) / 32);
+    mask[0] = 1u << forced;
+    require(session.resample_row(0, mask.data(), nullptr, pick));
+    if (pick != forced) return 1;
+    std::vector<float> bias(before.size());
+    bias[forced] = 1000.f;
+    require(session.set_logit_bias(bias.data()));
+    require(session.resample_row(0, nullptr, nullptr, pick));
+    if (pick != forced) return 1;
+    require(session.set_logit_bias(nullptr));
+    pre.tokens = prompt + 1;
+    require(session.prefill_chunk(pre));
+    if (decode() == before) return 1;
+    if (session.running_restored(n + 1, state.head.data()).ok() || session.restore_cells(kv, n + 1).ok()) return 1;
+    require(session.restore_cells(kv, n));
+    require(session.running_restored(n, state.head.data()));
+    if (decode() != before) {
+        std::fprintf(stderr, "MiniCPM5 logits changed after KV restore\n");
+        return 1;
+    }
+    pre.tokens = prompt;
+    pre.n_tokens = 4;
+    require(session.prefill_chunk(pre));
+    pre.pos = 5;
+    if (session.prefill_chunk(pre).ok()) return 1;
+    pre.pos = 4;
+    pre.tokens = prompt + 4;
+    pre.n_tokens = n - 4;
+    require(session.prefill_chunk(pre));
+    if (decode() != before) return 1;
+    pre.pos = n;
+    pre.n_tokens = (int) req.max_context;
+    if (session.prefill_chunk(pre).ok()) return 1;
+    return 0;
+}
