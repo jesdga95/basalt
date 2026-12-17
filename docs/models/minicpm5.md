@@ -30,7 +30,16 @@ The server stops the Markov chain once its window policy rules out the next prop
 
 With `--spec 0` or `--spec 1` the engine skips the drafter weights and its five KV layers. A pack without DSpark can still verify prompt lookup proposals with `--spec 2` through `--spec 8`.
 
+### Benchmark fixtures
+
+`basalt-bench` selects `data/bench/minicpm5` automatically. Omit `--fixtures` to use the standard prompts.
+Each prompt includes one BOS token and the assistant header with thinking disabled. The 40,000-character prefill
+document encodes to 15,459 tokens at the default prefill depth.
+
 ### Decode and memory measurement
+
+The measurements below used a separate local fixture without the initial BOS token. Use fresh measurements
+with the standard fixtures for comparisons.
 
 On 2026-12-17, an RTX 5060 Laptop (8 GiB, 50 W limit) ran the NVFP4 DSpark pack with an 8192-token FP16 context, 13 CPU workers, automatic expert placement, and prompt lookup disabled. The `conv` fixture was run in ABBA order (`--spec 0`, `8`, `8`, `0`) for each seed. These are single-request server-path decode results, in tokens/s:
 
