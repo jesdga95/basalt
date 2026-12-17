@@ -465,6 +465,19 @@ int main() {
         CHECK(gdn_peer_cc_supported(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
         CHECK(!gdn_peer_cc_supported(8, 9) && !gdn_peer_cc_supported(8, 6) && !gdn_peer_cc_supported(8, 0));
         CHECK(!gdn_peer_cc_supported(0, 0));
+        // compiled peer cubins follow PEER_ADA / PEER_AMPERE build options
+        CHECK(basalt::core::cuda_cc_peer_compiled(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
+        CHECK(!basalt::core::cuda_cc_peer_compiled(7, 5) && !basalt::core::cuda_cc_peer_compiled(0, 0));
+#ifdef BASALT_PEER_ADA
+        CHECK(basalt::core::cuda_cc_peer_compiled(8, 9));
+#else
+        CHECK(!basalt::core::cuda_cc_peer_compiled(8, 9));
+#endif
+#ifdef BASALT_PEER_AMPERE
+        CHECK(basalt::core::cuda_cc_peer_compiled(8, 6) && basalt::core::cuda_cc_peer_compiled(8, 0));
+#else
+        CHECK(!basalt::core::cuda_cc_peer_compiled(8, 6) && !basalt::core::cuda_cc_peer_compiled(8, 0));
+#endif
         constexpr uint64_t kTier = 512 * kMiB, kPin = 640 * kMiB, kSplit = 300 * kMiB, kPrompt = 200 * kMiB;
         using basalt::models::qwen4exp::engine_local::peer_keep_bytes;
         using basalt::models::qwen4exp::engine_local::PeerKeep;
