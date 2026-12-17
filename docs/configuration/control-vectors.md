@@ -5,8 +5,9 @@ each steered layer's FFN write. Its settings are in the [configuration reference
 
 ## Switching it per request
 
-The server's `sampling.experimental_speed_projection` switches the vector for its requests: `false` runs them as the
-stock model, bit for bit. One engine has one switch, which every running slot shares. A split or a peer's prompt stage
+The server's `sampling.experimental_speed_projection` switches the vector for its requests: `false` runs a request as
+the stock model, bit for bit when it runs alone or with drafting off (`spec` 0); in shared windows with drafting on,
+its tokens can differ slightly. One engine has one switch, which every running slot shares. A split or a peer's prompt stage
 keeps it on every card: each stage applies the vector to the steered layers it reads.
 
 ## Width
