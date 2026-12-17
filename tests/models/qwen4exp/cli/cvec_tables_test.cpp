@@ -129,6 +129,19 @@ int main(int argc, char** argv) {
         check(!r.ok && r.err.find("--cvec-mode project") != std::string::npos, "a project file under --cvec-mode add: refused");
     }
 
+    std::printf("--cvec-dir single:L\n");
+    {
+        Run r = load({{glp_keys(d, 0.5f), d}}, {kNone}, 0, -1, -1, 1, kEmbd, 2);
+        check(!r.ok && r.err.find("applies at layer N only") != std::string::npos, "a GLP file under single:2: refused");
+        r = load({{{}, d}}, {1.0f}, 0, -1, -1, 1, kEmbd, 2);
+        bool same = r.ok && r.t.steered == 4;
+        for (int l = 1; same && l <= 4; ++l)
+            for (int j = 0; j < kEmbd; ++j)
+                same = same && r.t.dir[(size_t) (l * kEmbd + j)] == r.t.dir[(size_t) (kEmbd + j)] &&
+                       std::fabs(r.t.dir[(size_t) (l * kEmbd + j)] - d[1].v[(size_t) j]) < 1e-6f;
+        check(same, "a plain file under single:2: layer 2's direction on layers 1-4, as before");
+    }
+
     std::printf("the model a file names\n");
     {
         auto keys = glp_keys(d, 1.0f);

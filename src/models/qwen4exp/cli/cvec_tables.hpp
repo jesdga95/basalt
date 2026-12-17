@@ -71,6 +71,11 @@ inline bool build_cvec_tables(const CvecRequest& q, CvecTables& out, std::string
                 out.warnings.push_back(path + " was made for '" + hint->s + "', not " + (q.model.empty() ? "qwen4exp" : q.model));
             basalt::GlpInfo glp;
             if (!basalt::glp_check(f, q.mode == 0 ? "project" : "add", glp, err)) { err = path + ": " + err; return false; }
+            if (glp.glp && q.single >= 0) {
+                err = path + ": --cvec-dir single:" + std::to_string(q.single) + " puts one layer's direction on every layer, "
+                             "and a GLP file's direction.N applies at layer N only";
+                return false;
+            }
             if (glp.glp && glp.mode == "project" && q.files.size() > 1) {
                 err = path + ": a GLP project file is not merged with another control vector";
                 return false;
