@@ -1,7 +1,9 @@
 // include/basalt/prefill/moe_mxfp8.hpp - the prompt path's native MXFP8 experts on the Blackwell FP8 block-scaled
 // tensor cores (mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32).
 // Weights stay in the pack's block_mxfp8 blocks (128 values = 4 UE8M0 scales + 128 E4M3 codes = 132 bytes, read in
-// place from each expert's blob); activations are rounded per 32-value block to E4M3 codes + UE8M0 scales.
+// place from each expert's blob), or its MXFP4 blocks (32 values = a UE8M0 scale + 16 bytes of E2M1 pairs, widened to
+// E4M3 in shared memory: the same values, W4A8); activations are rounded per 32-value block to E4M3 codes + UE8M0
+// scales.
 #pragma once
 
 #include <cstddef>
@@ -66,6 +68,7 @@ struct Product {
     bool gelu = false;                  ///< with swiglu: the GELU (tanh form) gate, h = gelu(g) u (not with the softcaps)
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
+    bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
 };
 
 void run(const Product& p, void* stream);
