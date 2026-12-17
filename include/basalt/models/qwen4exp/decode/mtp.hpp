@@ -186,7 +186,7 @@ public:
     /// BATCH WINDOWS: one draft K/V per sequence.  `n` stores for the slots (set before `load`); the working state
     /// `st_` the graphs address holds one sequence at a time, `use_store` swaps another in (the old one's written
     /// cells go to its store).  Store `n` is the main sequence, so `use_main`
-    /// must precede anything that reads or writes it.  The working K/V is whole in VRAM or, with KV streaming, a ring
+    /// must precede anything that reads or writes it.  The working K/V is whole in VRAM or, with a finite window, a ring
     /// as long as a store's over a host copy that every sequence's appends share.
     /// `cells[i]` (optional) is slot i's context, the main store's the full state's.  With a draft window a store
     /// keeps only its sequence's last cells (the window and a turn's roll-back), as a ring.
@@ -195,8 +195,10 @@ public:
     void set_stores(int n, std::vector<int64_t> cells = {}, bool lazy = false) { n_stores_ = n; store_cells_ = std::move(cells); lazy_stores_ = lazy; }
     /// store_floor_bytes of store `id` (a slot's, or main_store()) as load laid it out: 0 for a store it did not make.
     uint64_t store_floor_bytes(int id, uint64_t gran, int64_t positions) const;
-    /// What the elastic working K/V (no stores) maps for `positions` cells (qsa_kv_floor_bytes of the draft state): 0 when
-    /// load made it whole or made stores.
+    /// The elastic working K/V without stores, sized from the flags before load (0 for a nonelastic ring).
+    static uint64_t working_floor_bytes(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, uint64_t gran,
+                                        int64_t positions);
+    /// The corresponding bytes from the loaded state (0 without an elastic working K/V).
     uint64_t working_floor_bytes(uint64_t gran, int64_t positions) const;
     KvArena* store_arena(int id) const { return id >= 0 && (size_t) id < store_arena_.size() ? store_arena_[(size_t) id] : nullptr; }
     int main_store() const { return n_stores_; }

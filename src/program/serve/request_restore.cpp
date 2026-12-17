@@ -261,9 +261,10 @@ Flow Request::restore() {
                 basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
                                   waited() / 1000.0);
                 basalt::log::info("basalt serve", "prompt %lld tokens = 0 reused + 0 of %lld read in 0 ms "
-                                  "(0.0 tok/s), 0 generated in 0 ms (0.0 tok/s), drafts accepted 0 of 0, %zu "
-                                  "checkpoints (cancelled)", (long long) n, (long long) n, runtime_.checks.size());
-                std::printf("DONE 0 %lld 0.0 0.0 cancel 0 0 0 0 0 0 0 0.0 0 0 0\n", (long long) n);
+                                  "(0.0 tok/s), net read in 0 ms (0.0 tok/s), 0 generated in 0 ms (0.0 tok/s), "
+                                  "drafts accepted 0 of 0, %zu checkpoints (cancelled)",
+                                  (long long) n, (long long) n, runtime_.checks.size());
+                std::printf("DONE 0 %lld 0.0 0.0 cancel 0 0 0 0 0 0 0 0.0 0 0 0 0.0\n", (long long) n);
                 std::fflush(stdout);
                 return Flow::next;
             }
@@ -533,6 +534,7 @@ Flow Request::restore() {
         return Flow::error;
     }
     const long long eff_cap = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new;
+    read_t0 = Clock::now();   // the net prompt read runs from here: the RESUME says the read starts
     std::printf("RESUME %lld %lld %lld\n", (long long) resume, (long long) n, eff_cap);   // reused, effective prompt, effective cap
     basalt::core::progress_at("reading the prompt, from token", read_from);
     std::fflush(stdout);

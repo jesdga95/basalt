@@ -290,12 +290,11 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// The same with the elastic KV on (`elastic_kv`, where the state's layout allows it) or off, whatever is set now.
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool elastic_kv);
 /// The page-locked host memory such a state takes, in the format set now: every cell's K/V when the state streams it or
-/// keeps a ring (--kv-resident), else 0.
+/// keeps a ring, else 0.
 uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells = 0);
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
-/// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
-/// resident state).
+/// An explicit `ring_cells` to qsa_state_bytes/init instead takes precedence (-1 forces a fully resident state).
 void qsa_set_kv_resident(int64_t cells);
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
@@ -305,9 +304,10 @@ uint64_t qsa_kv_host_bytes();
 /// What the elastic K/V of `states` QSA layers of a session of `max_cells` cells maps to back `cells` cells, as their
 /// arenas lay it out in the format set now (its pool arrays, pooled keys and, for the session that owns it, the rope
 /// table; whole pages and granules of `gran` bytes): a pure function of the geometry, for the KV floor. 0 when such a
-/// state is not elastic. `draft`: the MTP drafter's one state (its format, its own ranges).
+/// state is not elastic. `draft`: the MTP drafter's one state (its format, its own ranges); `ring_cells` as in
+/// qsa_state_bytes.
 uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t states, bool owns_rope, uint64_t gran, int64_t cells,
-                            bool draft = false);
+                            bool draft = false, int64_t ring_cells = 0);
 /// Store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and initializing the
 /// session; default off.
 void qsa_set_kv_int8(bool enabled);
