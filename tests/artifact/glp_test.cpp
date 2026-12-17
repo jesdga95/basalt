@@ -115,8 +115,10 @@ int main(int argc, char** argv) {
             "glp.alpha_default without glp.spec_version");
     refused("the engine's mode is not the file's", [](auto&, auto&) {}, "needs --cvec-mode project", "add");
     refused("an absent mode means add", [](auto& k, auto&) { drop(k, "glp.mode"); }, "needs --cvec-mode add");
+    refused("a mode this reader does not know", [](auto& k, auto&) { set(k, "glp.mode", kv_s("", "ablate")); }, "unknown mode 'ablate'");
     refused("a mode that is not a string", [](auto& k, auto&) { set(k, "glp.mode", kv_u("", 0)); }, "glp.mode is not a string");
     refused("another hook point", [](auto& k, auto&) { set(k, "glp.hook_point", kv_s("", "attn_out")); }, "hook point");
+    refused("no hook point", [](auto& k, auto&) { drop(k, "glp.hook_point"); }, "is not residual_stream_post_layer");
     refused("rank 2", [](auto& k, auto&) { set(k, "glp.rank", kv_u("", 2)); }, "rank");
     refused("alpha_default as a string", [](auto& k, auto&) { set(k, "glp.alpha_default", kv_s("", "4.0")); }, "alpha_default");
     refused("alpha_default as a bool", [](auto& k, auto&) { set(k, "glp.alpha_default", kv_b("", true)); }, "alpha_default");

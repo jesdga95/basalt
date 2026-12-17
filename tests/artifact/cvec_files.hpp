@@ -28,15 +28,17 @@ inline void put_str(std::vector<uint8_t>& b, const std::string& s) {
 
 struct Kv {
     std::string key;
-    int type;          // 4 = u32, 6 = f32, 7 = bool, 8 = string
+    int type;          // 4 = u32, 6 = f32, 7 = bool, 8 = string, 12 = f64
     uint32_t u = 0;
     float f = 0;
     std::string s;
+    double d = 0;
 };
 inline Kv kv_u(const std::string& key, uint32_t u) { Kv k{key, 4, u, 0.0f, std::string()}; return k; }
 inline Kv kv_f(const std::string& key, float f) { Kv k{key, 6, 0, f, std::string()}; return k; }
 inline Kv kv_b(const std::string& key, bool b) { Kv k{key, 7, b ? 1u : 0u, 0.0f, std::string()}; return k; }
 inline Kv kv_s(const std::string& key, const std::string& v) { Kv k{key, 8, 0, 0.0f, v}; return k; }
+inline Kv kv_d(const std::string& key, double d) { Kv k{key, 12, 0, 0.0f, std::string(), d}; return k; }
 struct Dir {
     std::string name;
     std::vector<float> v;
@@ -75,6 +77,7 @@ inline std::filesystem::path write_gguf(const std::vector<Kv>& kvs, const std::v
         if (k.type == 4) put<uint32_t>(b, k.u);
         else if (k.type == 6) put<float>(b, k.f);
         else if (k.type == 7) put<uint8_t>(b, (uint8_t) k.u);
+        else if (k.type == 12) put<double>(b, k.d);
         else put_str(b, k.s);
     }
     uint64_t off = 0;

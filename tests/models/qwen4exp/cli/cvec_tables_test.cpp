@@ -127,6 +127,14 @@ int main(int argc, char** argv) {
         check(!r.ok && r.err.find("finite") != std::string::npos, "an infinite scale: refused");
         r = load({{glp_keys(d, 0.5f), d}}, {kNone}, 1);
         check(!r.ok && r.err.find("--cvec-mode project") != std::string::npos, "a project file under --cvec-mode add: refused");
+        const std::vector<Dir> past{{"direction.1", unit(kEmbd, 1)}, {"direction.5", unit(kEmbd, 5)}};
+        r = load({{glp_keys(past, 0.5f), past}}, {kNone}, 0);
+        check(!r.ok && r.err.find("direction.5 is past the model's 5 layers") != std::string::npos,
+              "a GLP direction past the model's layers: refused");
+        auto huge = glp_keys(d, 1.0f);
+        for (Kv& k : huge) if (k.key == "glp.alpha_default") k = kv_d("glp.alpha_default", 1e300);
+        r = load({{huge, d}}, {kNone}, 0);
+        check(!r.ok && r.err.find("does not fit a float") != std::string::npos, "an alpha_default (F64) beyond a float: refused");
     }
 
     std::printf("--cvec-dir single:L\n");
