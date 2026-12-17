@@ -142,6 +142,11 @@ modes it runs.
   sub-chunks of whole 1,024-row attention blocks: the second card computes one sub-chunk's experts while the main card reads the
   other's attention, and each staged group of the main card's experts serves both. The drafter's features come from the second
   sub-chunk; the layers past the skip layer run the chunk whole.
+- A peer pair balances the plain layers of a long chunk: once a layer is routed, the main card also computes the second card's
+  experts with the most rows, until it carries its share of the rows at the cards' product rates. It does so only while the
+  main card is bound by its products, not by the experts it reads over its link. Once every expert outside the second card has a
+  main-card copy, the main card's still empty slots take copies of the second card's busiest experts (`peer copies:` at the
+  start), and a moved expert runs on its copy in place; decode keeps reading those experts on the second card.
 - Under `--gpu A,B --gpu-mode split`, prompts of at least 128 tokens automatically open temporary split-mode `PeerShare` helpers
   borrowing the idle partner GPU (`2048`-row / 3-buf, falling back to `1024`-row / 2-buf or off when free VRAM is tight) and close
   them at prompt end so decode retains full VRAM. No extra flag is required. Prefill gains scale with host DRAM and PCIe

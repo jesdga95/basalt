@@ -230,6 +230,22 @@ private:
     int run_layers_ = 0;
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
+    // The balance (routed_ahead): the second card's experts the main card takes in a long chunk, copied here unless the
+    // main card holds a copy. kBalanceRows: the main card's rows per second card row the balance aims for between two
+    // cards of the same product rate (measured on such a pair); the cards' rates scale it.
+    static constexpr double kBalanceRows = 1.6;
+    static constexpr int kBalMax = 96;
+    uint8_t* bal_buf_ = nullptr;
+    int bal_n_ = 0, bal_dev_ = 0, bal_src_dev_ = 1;
+    bool bal_off_ = false;
+    cudaStream_t bal_st_ = nullptr;
+    cudaEvent_t bal_ev_[kBalMax] = {}, bal_done_ = nullptr;
+    bool bal_buffers();
+    const void** bal_ptrs_ = nullptr;   // [2 kBalMax] gate/up then down pointers of the moved experts' main card copies
+    std::vector<const void*> bal_h_ptrs_;
+    std::vector<int> bal_wait_;   // [moved] the staged blob its launch waits for, -1 none
+    bool bal_ptrs();
+    void bal_release();
     int64_t issued_ = 0, consumed_ = 0;
     Stage dstage_[prefillp::kAheadSlots];
     int32_t *tok_all_ = nullptr, *bnd_all_ = nullptr;

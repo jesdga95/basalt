@@ -103,6 +103,8 @@ public:
     bool direct() const;
     /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
     bool can_reduce(int n_tokens) const;
+    /// The experts the last `prepare` started staging: the next `run` must list them first, in that order.
+    size_t prepared() const;
     /// Frees any temporary peer-side reduction buffer so idle / decode paths retain full free VRAM.
     void release_reduce();
     /// Starts staging the first groups of the next `run`, whose experts (in that order) are known before its routing:

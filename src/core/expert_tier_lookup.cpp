@@ -145,8 +145,10 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         stamp_[idx] = now;
         map_.note(layer, e);
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
-        const int32_t s = res_[idx];
+        int32_t s = res_[idx];
         lk.peer[i] = nullptr;
+        // a token keeps the second card's home of an expert both cards hold: the main card's copy serves prompts
+        if (s >= 0 && peer_copies_ && !pinned(layer, e) && peer_for(layer)->slot_ptr(layer, e)) s = -1;
         if (s >= 0) {
             lk.dev[i] = slot_ptr(s);
             lk.host[i] = nullptr;
@@ -209,6 +211,12 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
     Source r;
     const int32_t s = res_[(size_t) layer * n_expert_ + e];
     if (s >= 0) {
+        if (peer_copies_ && !peers_.empty())
+            if (const uint8_t* home = peer_for(layer)->slot_ptr(layer, e)) {
+                r.peer = home;
+                r.main_copy = slot_ptr(s);
+                return r;
+            }
         r.dev = slot_ptr(s);
         return r;
     }
@@ -515,7 +523,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         return slot;
     }
     if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
-    pieces(dst, src, bytes, cudaMemcpyHostToDevice);
+    pieces(dst, src, bytes, claim_kind_);
     cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
     return slot;

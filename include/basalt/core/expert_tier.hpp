@@ -141,6 +141,9 @@ struct ExpertTierSpec {
     int ring_pieces = 0;
     uint64_t share_stride = 0;   ///< bytes between experts in a second card's prompt staging (the largest layer's)
     int share_max_tokens = 0;    ///< most tokens of a prompt chunk
+    /// Main card slots that RAM-homed experts leave empty take copies of the second card's homes (seed_peer_copies),
+    /// for a model whose prompt path can run a second card's expert on the main card.
+    bool peer_copies = false;
     /// --route-tail-skip R and --route-prior LAMBDA (basalt/model/route_flags.hpp; 0 = off): the tier keeps the device
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
@@ -329,6 +332,9 @@ public:
         const uint8_t* dev = nullptr;
         const uint8_t* peer = nullptr;
         const uint8_t* pinned = nullptr;
+        /// A second card's home that the main card also holds a copy of (ExpertTierSpec::peer_copies) comes back as
+        /// `peer`, with the main card's copy here, so a prompt can run it on either card.
+        const uint8_t* main_copy = nullptr;
     };
     Source locate(int layer, int e) const;
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
@@ -350,6 +356,8 @@ public:
     const prefill::ShareRates* share_rates_for(int layer) const {
         return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
     }
+    /// Whether the main card holds copies of second card homes (ExpertTierSpec::peer_copies, Source::main_copy).
+    bool has_peer_copies() const { return peer_copies_; }
     /// Peer-card VRAM reserve in bytes (`peer_reserve_mib`).
     uint64_t peer_reserve_bytes() const { return (uint64_t) s_.peer_reserve_mib << 20; }
     /// Number of peer homes per layer (0 without peers) and whether v8 compact per-expert peer slots are active.
@@ -469,6 +477,13 @@ private:
     bool load_rank(std::string& err);
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
     void seed_copies(int64_t n, bool base_shares = false);
+    /// With ExpertTierSpec::peer_copies, once every RAM-homed expert has its main card copy: fills the main card's
+    /// still empty slots with copies of the second card's homes, the profile's busiest first, card to card, at most
+    /// kPeerCopies a layer. While a RAM-homed expert has no copy the slots stay for it.
+    void seed_peer_copies();
+    static constexpr int64_t kPeerCopies = 100;
+    bool peer_copies_ = false;   ///< copies of the second card's homes were placed: a token keeps their homes
+    cudaMemcpyKind claim_kind_ = cudaMemcpyHostToDevice;   ///< of claim()'s source; card to card while seeding
     /// [layer] the experts a shrink, lend or lend_all took off the card that no restore has put back, the most recently used
     /// first; `recall` adds the owners of slots [lo, lo + n) of `layer` (call before they are cleared).
     std::vector<std::vector<int32_t>> recall_;

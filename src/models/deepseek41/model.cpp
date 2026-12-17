@@ -293,6 +293,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
+    s.peer_copies = true;   // a long chunk's balance runs a second card's expert on its main card copy in place
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
     uint64_t max_stq_blob = 0;

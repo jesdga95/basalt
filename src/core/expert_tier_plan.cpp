@@ -464,6 +464,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
                               (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                               ok ? "" : ": ", e.c_str());
         if (restore_lent) restore(false);
+        seed_peer_copies();
         return true;
     }
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
@@ -501,6 +502,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     if (!reopen_base(n, err)) return false;
     open_fetch_scratch(/*after_reclaim=*/true);
     if (restore_lent) restore(false);
+    seed_peer_copies();
     if (n < want)
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
                           (long long) want, (long long) (free_b >> 20));
@@ -610,10 +612,14 @@ void ExpertTier::grow() {
     cudaDeviceSynchronize();   // the arena's zeroing is not ordered against the copy stream
     if (recalled()) {   // what a shrink or lend took off the card goes back first
         restore(true);
+        const int64_t promoted = promoted_;
+        seed_peer_copies();
+        promoted_ = promoted;
         return;
     }
     const int64_t promoted = promoted_;
     seed_copies(n);
+    seed_peer_copies();
     promoted_ = promoted;
 }
 
