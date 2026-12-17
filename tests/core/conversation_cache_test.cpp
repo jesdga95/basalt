@@ -483,20 +483,19 @@ int run_conversation_cache_test() {
         check(!cache.make_room(0, one*2+1), "held larger than budget cannot underflow");
     }
     {
-        // Why a park cannot enter the budgeted tier decides how it reaches the disk tier: an image over the
-        // budget has no RAM home at all, a momentary shortage does, and the two must not read the same.
+        // The park's admission verdict is whether the RAM tier could hold the image at all: a momentary
+        // shortage and a never-can-fit read the same to the park route, eviction being the tier's job.
         const size_t one = image({1,2,3}).bytes();
         ConversationCache off(0, 4);
-        check(off.room_for(one) == ConversationCache::Room::TierOff, "a tier of no budget holds nothing");
+        check(!off.holds(one), "a tier of no budget holds nothing");
         ConversationCache half(one, 4);
-        check(half.room_for(one) == ConversationCache::Room::None, "an image of the whole budget fits the tier");
-        check(half.room_for(one+1) == ConversationCache::Room::LargerThanTier, "an image over the budget cannot be held");
-        check(half.room_for(one, one/2) == ConversationCache::Room::LargerThanTier, "an in-flight image takes the tier's room");
-        check(half.room_for(0, one*2) == ConversationCache::Room::HeldByOthers, "held over the budget is its own verdict");
-        check(!half.holds(one+1) && half.holds(one), "holds agrees with room_for");
+        check(half.holds(one), "an image of the whole budget fits the tier");
+        check(!half.holds(one+1), "an image over the budget cannot be held");
+        check(!half.holds(one, one/2), "an in-flight image takes the tier's room");
+        check(!half.holds(0, one*2), "held over the budget admits nothing");
         ConversationCache full(one*2, 4);
         check(full.put(image({1,2,3})), "half the tier filled");
-        check(full.room_for(one) == ConversationCache::Room::None, "room one eviction away is still room");
+        check(full.holds(one), "room one eviction away is still room");
     }
     {
         // MAIN -> SUB (9 turns) -> MAIN with 4 slots.  Every SUB turn parks the previous turn's live state

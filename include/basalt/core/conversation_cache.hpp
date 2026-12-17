@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/conversation_buffer.hpp"
+#include "basalt/core/conversation_budget.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -697,31 +698,10 @@ public:
         return std::nullopt;
     }
 
-    /// Why the budgeted tier cannot take an image of `incoming` bytes. `None` means it can. The
-    /// reason matters: an image the tier could never hold has a different way to the disk tier than
-    /// one RAM is momentarily short of. The idle slots' parks are outside the budget, so they are
-    /// not what these verdicts speak of.
-    enum class Room : unsigned char { None, TierOff, HeldByOthers, LargerThanTier };
-
-    /// What the tier must leave for others: `held` (an incoming image still alive during an
-    /// exchange) plus the prefault reserve beyond the `warm_credit` bytes of it already accounted.
-    size_t room_held(size_t held, size_t warm_credit) const {
-        const size_t warm = prefault_bytes();
-        const size_t extra = warm - std::min(warm, warm_credit);
-        return extra > SIZE_MAX - held ? SIZE_MAX : held + extra;
-    }
-
-    /// Whether the budgeted tier has room for `incoming` bytes beside `held`, before any eviction.
-    Room room_for(size_t incoming, size_t held = 0, size_t warm_credit = 0) const {
-        const size_t net = room_held(held, warm_credit);
-        if (!enabled()) return Room::TierOff;
-        if (net > budget_) return Room::HeldByOthers;
-        return incoming > budget_ - net ? Room::LargerThanTier : Room::None;
-    }
-
-    /// Whether the budgeted tier could hold this image at all, eviction aside.
+    /// Whether the budgeted tier could take an image of `incoming` bytes beside `held` at all,
+    /// eviction aside.
     bool holds(size_t incoming, size_t held = 0, size_t warm_credit = 0) const {
-        return room_for(incoming, held, warm_credit) == Room::None;
+        return budget_holds(enabled(), budget_, prefault_bytes(), incoming, held, warm_credit);
     }
 
     // Reserve before allocating a snapshot. held is an incoming image removed
@@ -729,7 +709,7 @@ public:
     // Every parked conversation counts toward the budget, idle slots' included: over it, the oldest leaves
     // first across both kinds (the budgeted ones before the slots'), to the tier below when spilling.
     bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0) {
-        held = room_held(held, warm_credit);   // saturates; the budget test below refuses the overflow
+        held = budget_room_held(held, warm_credit, prefault_bytes());   // saturates; the budget test below refuses the overflow
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         // Retained K/V is optional active storage: dropped FIRST, before any parked conversation is evicted (the
         // RAM-shed contract). Eviction then runs on the same currency admission uses - accounted_bytes(), retained
@@ -753,7 +733,7 @@ public:
     /// Whether the RAM tier could hold this slot image after evicting other parks. Warm bytes used by the capture
     /// are already counted as part of the image.
     bool can_fit_slot(size_t incoming, size_t warm_credit = 0) const {
-        return !enabled() || room_for(incoming, 0, warm_credit) == Room::None;
+        return !enabled() || holds(incoming, 0, warm_credit);
     }
 
     /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots when the cache is disabled (the caller

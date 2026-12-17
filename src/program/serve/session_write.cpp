@@ -271,8 +271,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // What decides here is whether the RAM tier could hold this image at all, not whether it is empty: an image
     // larger than the tier's budget has no RAM home to make room for, so a whole-image copy of it would only sit in
     // the writer's queue until it is written.
-    const bool tier_refuses = conversations->room_for(estimate, held, warm_credit) !=
-                              basalt::core::ConversationCache::Room::None;
+    const bool tier_refuses = !conversations->holds(estimate, held, warm_credit);
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
     if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses, capture_admit(estimate, floor)) ==
