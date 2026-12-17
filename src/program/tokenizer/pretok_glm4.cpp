@@ -16,7 +16,8 @@
 
 namespace basalt::program::tokenizer {
 
-void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
+template<bool IsolateNumbers>
+static void split_words(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (size == 0) return;
     if (ends.capacity() < size / 4 + 16) ends.reserve(size / 4 + 16);
@@ -37,6 +38,12 @@ void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
 
         // (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
         if (cur.cp == '\'' && cur.next < size) {
+            // Unicode case-insensitive 's also matches U+017F (long s).
+            if (IsolateNumbers && cur.next + 1 < size && s[cur.next] == 0xc5 && s[cur.next + 1] == 0xbf) {
+                pos = cur.next + 2;
+                add(pos);
+                continue;
+            }
             const uint32_t c1 = ascii_lower(s[cur.next]);
             if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
                 pos = cur.next + 1;
@@ -124,7 +131,7 @@ void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
         }
 
         // \s+(?!\S)
-        if (num_ws > 1 && ws_pos < size) {
+        if (num_ws > 1 && ws_pos < size && !(IsolateNumbers && (peek_cp(s, size, table, ws_pos).fl & kNumber))) {
             pos = prev_ws_pos;
             add(pos);
             continue;
@@ -140,6 +147,14 @@ void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
         pos = cur.next;
         add(pos);
     }
+}
+
+void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
+    split_words<false>(text, size, ends);
+}
+
+void pretok_isolated_numbers(const char* text, size_t size, std::vector<size_t>& ends) {
+    split_words<true>(text, size, ends);
 }
 
 }  // namespace basalt::program::tokenizer
