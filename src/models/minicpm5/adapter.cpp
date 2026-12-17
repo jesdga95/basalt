@@ -1,4 +1,4 @@
-#include "model.hpp"
+#include "memory_plan.hpp"
 
 #include <algorithm>
 
@@ -59,6 +59,7 @@ public:
         if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
         return std::nullopt;
     }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { minicpm5::plan_memory(ask, out); }
     int max_slots() const override { return 1; }
     program::GpuModes gpu_modes() const override { return {1, 0, 0, false}; }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", arch()}; }
