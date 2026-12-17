@@ -36,10 +36,11 @@ template <class T> T* dev(size_t n) {
 inline float h2f(uint16_t h) { return basalt::kernels::f32_from_f16(h); }
 
 // out[h][d] for one query row at `visible` cells
+template <int Heads = NH, int KvHeads = NKV, int Width = HD>
 inline void ref_attn(const float* q, const std::vector<uint16_t>& kc, const std::vector<uint16_t>& vc, int64_t visible, double* out,
               uint32_t tree_mask = ~0u, int64_t tree_start = -1) {
-    for (int h = 0; h < NH; ++h) {
-        const int kvh = h / (NH / NKV);
+    for (int h = 0; h < Heads; ++h) {
+        const int kvh = h / (Heads / KvHeads);
         std::vector<double> s((size_t) visible);
         double mx = -1e300;
         for (int64_t c = 0; c < visible; ++c) {
@@ -48,16 +49,16 @@ inline void ref_attn(const float* q, const std::vector<uint16_t>& kc, const std:
                 continue;
             }
             double d = 0;
-            for (int i = 0; i < HD; ++i) d += (double) q[h * HD + i] * h2f(kc[((size_t) c * NKV + kvh) * HD + i]);
-            s[(size_t) c] = d / 16.0;
+            for (int i = 0; i < Width; ++i) d += (double) q[h * Width + i] * h2f(kc[((size_t) c * KvHeads + kvh) * Width + i]);
+            s[(size_t) c] = d / std::sqrt((double) Width);
             mx = std::max(mx, s[(size_t) c]);
         }
         double l = 0;
         for (auto& x : s) { x = std::exp(x - mx); l += x; }
-        for (int i = 0; i < HD; ++i) {
+        for (int i = 0; i < Width; ++i) {
             double a = 0;
-            for (int64_t c = 0; c < visible; ++c) a += s[(size_t) c] * h2f(vc[((size_t) c * NKV + kvh) * HD + i]);
-            out[h * HD + i] = a / l;
+            for (int64_t c = 0; c < visible; ++c) a += s[(size_t) c] * h2f(vc[((size_t) c * KvHeads + kvh) * Width + i]);
+            out[h * Width + i] = a / l;
         }
     }
 }

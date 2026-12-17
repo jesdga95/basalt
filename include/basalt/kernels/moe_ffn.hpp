@@ -85,11 +85,11 @@ void down_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, c
 void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, uint16_t* xh, uint16_t* h, float* y, void* stream);
 
 /// resid[t][c] (BF16) = resid[t][c] + sum_k wgt[t][k] y[t * n_used + k][c] + sigmoid(sgate[t * ld]) shared[t][c], in fp32,
-/// rounded once.
+/// rounded once. A null sgate adds the shared branch with multiplier one.
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,
              int hidden, void* stream);
 
-/// combine with y as FP16 (rows rounded to FP16 by the prompt path's down product).
+/// Gated combine with y as FP16 (rows rounded to FP16 by the prompt path's down product).
 void combine_f16(uint16_t* resid, const uint16_t* y, const float* wgt, const float* sgate, int ld, const float* shared, int T,
                  int n_used, int hidden, void* stream);
 
