@@ -16,7 +16,6 @@
 // copy streams are made before the start sizes anything (prepare).
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -64,18 +63,6 @@ struct LoadItem {
     const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives
                                      ///< the plan), instead of its destination's: `n-gram table`
 };
-
-/// The bytes a plan reads past what the bar counts — `bytes - min(count, bytes)` each — over its file reads that
-/// land in host memory: a card's read counts on the card's share, and a memory source is no file read.  A start's
-/// uncounted tail.
-inline uint64_t uncounted_tail_bytes(const std::vector<LoadItem>& items) {
-    uint64_t tail = 0;
-    for (const LoadItem& it : items) {
-        if (it.from != nullptr || it.dev != nullptr) continue;
-        tail += it.bytes - std::min(it.count, it.bytes);
-    }
-    return tail;
-}
 
 /// An ordered list of items over a set of files.
 class LoadPlan {

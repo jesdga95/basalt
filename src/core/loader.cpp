@@ -807,10 +807,6 @@ bool place_start(Loader& loader, const LoadPlan& plan, std::string& err) {
     int main_card = 0;
     if (cudaGetDevice(&main_card) != cudaSuccess) main_card = 0;
     LoadProgress::shares(plan.counted_by_target(main_card));
-    // the pass's tail: the bytes the bar does not count, read in the same pass past the total.  Announced once, per
-    // announced start, before the pass; a load outside an announcement (an expert top-up) says nothing
-    const uint64_t tail = uncounted_tail_bytes(plan.items());
-    if (tail > 0) LoadProgress::copy(tail);
     const bool ok = loader.run(plan, err);
     loader.release_staging();
     return ok;
