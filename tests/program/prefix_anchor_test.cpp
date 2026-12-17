@@ -1,6 +1,7 @@
 // tests/program/prefix_anchor_test.cpp - a held conversation met against a prompt: the model's own pieces stand for
 // the bytes the prompt spells (header-only, CPU).
 #include "program/serve/prefix_anchor.hpp"
+#include "basalt/core/conversation_cache.hpp"
 
 #include <climits>
 #include <cstdio>
@@ -147,6 +148,56 @@ int run_prefix_anchor_test() {
         check(cover({3, 4, 5}, {1, 2}) == 0, "another conversation covers nothing");
         check(cover({10, 11, 1, 6, 5, 4}, {10, 11, 1, 2}, false) == 0, "without a tokenizer table only a whole prefix continues");
     }
+    {   // a conversation parked in the RAM cache with a reply in the model's pieces: the cache matches by ids, so the
+        // canonical prompt reaches it only through the root; respelled against the parked live ids it reaches them all
+        using basalt::core::ConversationCache;
+        using basalt::core::ConversationCheckpoint;
+        using basalt::core::SavedConversation;
+        const auto parked = [](const Ids& live, bool cvec) {
+            SavedConversation s;
+            s.live.ids = live;
+            s.live.state_a.resize(64, 7);
+            s.cvec = cvec;
+            ConversationCheckpoint root;
+            root.source = ConversationCheckpoint::kRoot;
+            root.ids = {10, 11};
+            root.state_a.resize(64, 7);
+            ConversationCheckpoint turn;   // past the respelled reply, as a turn end is
+            turn.source = ConversationCheckpoint::kTurnEnd;
+            turn.ids = Ids(live.begin(), live.end() - 1);
+            turn.state_a.resize(64, 7);
+            s.checkpoints = {root, turn};
+            return s;
+        };
+        const Ids held = {10, 11, 1, 2, 4, 6, 6};          // the model wrote a, b; the client sends back ab
+        const Ids prompt = {10, 11, 3, 4, 6, 6, 5, 6};     // canonical: ab is one token
+        ConversationCache cache(1 << 20, 4);
+        cache.put(parked(held, true));
+        auto other = parked({10, 11, 1, 2, 4, 6, 6, 6}, false);   // another control-vector state: not a source
+        cache.put(std::move(other));
+        const auto before = cache.best(prompt, {}, true);
+        check(before.tokens == 2 && !before.live, "unrespelled, the parked conversation is reached only through its root");
+        int offered = 0;
+        HeldMeet m;
+        Ids from;
+        cache.each_live_ids(true, [&](const std::vector<int32_t>& ids) {
+            ++offered;
+            const HeldMeet k = meet(prompt, ids);
+            if (k.held > m.held) { m = k; from = ids; }
+        });
+        check(offered == 1, "each_live_ids offers only the entries of the wanted control-vector state");
+        check(m.held == 7 && m.resume == 6 && m.respelled(), "the parked live ids meet the canonical prompt");
+        Ids out;
+        splice_held(from.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        const auto after = cache.best(out, {}, true);
+        check(after.tokens == 7 && after.live, "respelled, the prompt reaches the parked conversation's live end");
+        SavedConversation pictured = parked({10, 11, 6, 6, 6}, true);   // another conversation, with a picture
+        pictured.live.imgs = {{2, 99}};
+        cache.put(std::move(pictured));
+        offered = 0;
+        cache.each_live_ids(true, [&](const std::vector<int32_t>&) { ++offered; });
+        check(offered == 1, "a parked conversation with pictures is not offered");
+    }
     constexpr int64_t ctx = 8 + 6 + 16;
     check(respell_cap(7, 6, 16, ctx + 1, false) == 16, "a longer prompt that leaves max_new room is taken");
     check(respell_cap(7, 6, 16, ctx, false) == 0, "a fixed answer that filled the context keeps the original prompt");
@@ -158,5 +209,15 @@ int run_prefix_anchor_test() {
     check(respell_cap(6, 6, 16, ctx, false) == 16, "the same length keeps the admitted cap");
     check(respell_cap(7, 6, LLONG_MAX, 1024, true) == 0, "a large cap does not overflow the fit check");
     check(respell_cap(7, 6, 1, 4, true) == 0, "the eight free context positions stay free");
+    {   // A longer parked spelling must not hide a shorter one that fits the admitted answer.
+        HeldMeet best;
+        int64_t cap = 0;
+        const HeldMeet live{101, 100, false}, parked{102, 100, false};
+        check(respell_offer(live, 262125, 10, 262144, false, -1, best, cap), "live spelling fits");
+        check(!respell_offer(parked, 262125, 10, 262144, false, -1, best, cap) && best.held == 101 && cap == 10,
+              "over-cap parked spelling leaves the qualified live spelling");
+        check(respell_offer(parked, 262125, 10, 262145, false, -1, best, cap) && best.held == 102 && cap == 10,
+              "the longer spelling wins when it fits");
+    }
     return failures == 0 ? 0 : 1;
 }

@@ -555,6 +555,9 @@ endif()
 add_executable(quantize_act_parity tests/kernels/quantize_act_parity.cpp)
 target_include_directories(quantize_act_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(quantize_act_parity PRIVATE kernels ${_gpu_runtime_target})
+# its host transcription of ggml's Q8_K reference rounds through nearest_int as ggml does: no FMA contraction (see
+# ggml_quants in cpu_prefill_libs.cmake), which C++ applies by default whenever the flags carry FMA
+target_compile_options(quantize_act_parity PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
 basalt_gpu_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
 
 if(BASALT_MODEL_QWEN4EXP)

@@ -161,6 +161,9 @@ int main() {
     check(sized.checkpoint == core::conversation_checkpoint_bytes(g, 0, g.n_layers) + core::kRunningHeadBytes, "the spare running state");
     check(sized.pin_map == core::pin_mapping_bytes(la.pinned), "the locked memory's mapping");
     check(generate::batch_graph_budget(32, 1ll << 40, false) == 0, "no batch windows, no graph budget");
+    la.peer_prompt = 5ull << 20;
+    check(generate::late_bytes(la, 32, budget, false).held() == sized.held() + la.peer_prompt,
+          "the peer prompt's main-card allocation is reserved before the cache");
 
     // ---- what a batch start without the elastic KV's tail leaves out of its cache for the slots' first use
     const uint64_t counts = (uint64_t) core::Verifier::batch_graph_count(32), per = 8ull << 20;
@@ -195,8 +198,31 @@ int main() {
     check(core::MtpDrafter::host_bytes(g, 262144, 8, 32768, 4) > 0 && core::MtpDrafter::host_bytes(g, 32768, 8, 32768, 4) == 0,
           "the drafter's K/V copy is pinned only when its window is a ring");
     core::qsa_set_kv_resident(0);
-    check(core::session_host_bytes(g, 262144) == 0, "without --kv-resident nothing is pinned");
+    check(core::session_host_bytes(g, 262144) == 0, "without --kv-resident the target pins no K/V");
+    for (const int stores : {0, 4}) {
+        const uint64_t host = core::MtpDrafter::host_bytes(g, 262144, 8, 8192, stores);
+        const uint64_t whole = core::MtpDrafter::working_bytes(g, g.n_expert_used, 262144, 8, 0, stores);
+        const uint64_t window = core::MtpDrafter::working_bytes(g, g.n_expert_used, 262144, 8, 8192, stores);
+        check(host > 0 && window < whole, "a finite draft window bounds its working K/V independently of the target");
+        core::qsa_set_kv_resident(65536);
+        check(host == core::MtpDrafter::host_bytes(g, 262144, 8, 8192, stores) &&
+                  window == core::MtpDrafter::working_bytes(g, g.n_expert_used, 262144, 8, 8192, stores),
+              "a target residency setting does not change the draft ring");
+        core::qsa_set_kv_resident(0);
+        check(core::MtpDrafter::host_bytes(g, 262144, 8, 0, stores) == 0 &&
+                  core::MtpDrafter::host_bytes(g, 262144, 8, 262143, stores) == 0,
+              "an unbounded or full-context draft window does not pin a copy");
+    }
+    check(core::MtpDrafter::working_floor_bytes(g, 262144, 8, 8192, gran, 65536) == 0 &&
+              core::MtpDrafter::working_floor_bytes(g, 262144, 8, 0, gran, 65536) > 0 &&
+              core::MtpDrafter::working_floor_bytes(g, 262144, 8, 262143, gran, 65536) > 0,
+          "the elastic KV floor counts a whole draft state but not a resident ring");
     core::qsa_set_kv_int8(false);
+    core::qsa_set_kv_fp4(true);
+    check(core::qsa_state_bytes(g, 262144, false, 8192, false) < core::qsa_state_bytes(g, 262144, false, -1, false) &&
+              core::MtpDrafter::host_bytes(g, 262144, 8, 8192, 0) > 0,
+          "NVFP4 draft K/V allocates a smaller GPU ring without target streaming");
+    core::qsa_set_kv_fp4(false);
     if (failures) std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }
