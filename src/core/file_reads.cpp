@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <limits>
 
 namespace basalt::core {
 namespace {
@@ -122,8 +121,8 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     return ok;
 }
 
-// An aligned blob lands directly in its RAM place in one read. Others land in aligned pieces; a landed piece's wanted
-// bytes are copied to their place and its buffer takes the next piece. A blob is ready only if all its pieces land.
+// Each blob in aligned pieces; a landed piece's wanted bytes are copied to their place and its buffer takes the next piece.
+// A blob is ready only if all its pieces land.
 // A piece the unbuffered read fails goes through the file cache.
 bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     struct Progress {
@@ -135,13 +134,6 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     for (size_t i = 0; i < blobs.size(); ++i) {
         const Blob& b = blobs[i];
         if (b.bytes == 0) { complete(b, true); continue; }
-        if (b.off % kAlign == 0 && b.bytes % kAlign == 0 && reinterpret_cast<uintptr_t>(b.dst) % kAlign == 0 &&
-            b.bytes <= std::numeric_limits<uint32_t>::max()) {
-            const auto n = (uint32_t) b.bytes;
-            pieces_.push_back({b.off, n, 0, n, b.dst, true, i});
-            progress[i].pending = 1;
-            continue;
-        }
         const uint64_t end = b.off + b.bytes;
         for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
             const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
