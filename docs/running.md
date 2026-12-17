@@ -128,7 +128,11 @@ The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one
 taken from the file); `[server] engine log: PATH` names it at start. A log of 10 MiB or more moves to `engine.log.1` at the
 next start. Each line starts with the local time the server received it, `MM-DD HH:MM:SS`. When RAM admission closes, the engine says so once
 at warn level with the free RAM, the amount it needed and which tier closed, and again when it opens, with the count of refusals; the
-stats page and `/metrics` (`basalt_conversation_parking_refused_total`) carry the count since startup. An engine that dies of a fault or an unhandled exception writes a `basalt crash: error: ...` line (the fault, the stage
+stats page and `/metrics` (`basalt_conversation_parking_refused_total`) carry the count since startup, and
+`basalt_conversation_parking_decisions_total{decision=...}` names which gate turned each park away, in the words the
+engine's own `CONV` line prints. `/metrics` also carries the page-lock: `basalt_conversation_cache_locked_bytes` what
+the tier holds locked now, and `basalt_conversation_cache_lock_skipped_bytes_total` what the cap or the OS left
+unlocked since startup - a park whose lock was refused still parked, only slower to bring back. An engine that dies of a fault or an unhandled exception writes a `basalt crash: error: ...` line (the fault, the stage
 it was in) and the server's warning quotes it with the exit status. The folder also holds the conversation
 cache. Nothing is unpacked from the model file: the server reads the tokenizer from its sections, and the engine and `basalt-vision`
 read the vision projector inside it.
