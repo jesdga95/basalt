@@ -278,7 +278,7 @@ public:
                 std::string te;
                 if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer()) continue;
                 const int p = 1 - c;
-                // Phase 1 keeps prompt-chunk expert rows off an sm_75 peer (docs/models/deepseek41.md). StqPeerPrefill's
+                // Prompt-chunk expert rows stay off a card below sm_80 (docs/models/deepseek41.md). StqPeerPrefill's
                 // exl3 kernels do build for sm_75, but the peer path refuses it too so both split paths agree; a failed
                 // query counts as unsupported.
                 int major = 0, minor = 0;

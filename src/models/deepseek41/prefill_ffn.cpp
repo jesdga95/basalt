@@ -176,7 +176,7 @@ bool PrefillFfnImpl::init(std::string& err) {
         stq_peers_.resize(tier_->peers().size());
         for (size_t c = 0; c < tier_->peers().size(); ++c) {
             const int peer_dev = tier_->peers()[c]->device();
-            // Phase 1 keeps prompt-chunk expert rows off an sm_75 peer (docs/models/deepseek41.md): the main card stages
+            // Prompt-chunk expert rows stay off a card below sm_80 (docs/models/deepseek41.md): the main card stages
             // those experts. StqPeerPrefill's kernels do build for sm_75, but the split path refuses it too so both
             // prompt paths agree; a failed query counts as unsupported.
             int major = 0, minor = 0;

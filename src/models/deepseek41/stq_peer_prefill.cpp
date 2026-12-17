@@ -160,8 +160,8 @@ struct StqPeerPrefill::Impl {
         d = dims;
         main_device = d.main_device;
         peer_device = d.peer_device;
-        // Phase 1 keeps EXL3/STQ prompt work off an sm_75 peer: the exl3 dequantizer needs 66048 bytes of shared memory
-        // and Turing allows 65536 per block, and the peer takes no share of a prompt chunk anyway (docs/models/deepseek41.md).
+        // EXL3/STQ prompt work stays off a card below sm_80: the exl3 dequantizer needs 66048 bytes of shared memory
+        // and sm_75 allows 65536 per block, and the peer takes no share of a prompt chunk anyway (docs/models/deepseek41.md).
         int peer_major = 0, peer_minor = 0;
         const bool have_cc = cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, peer_device) == cudaSuccess &&
                              cudaDeviceGetAttribute(&peer_minor, cudaDevAttrComputeCapabilityMinor, peer_device) == cudaSuccess;
