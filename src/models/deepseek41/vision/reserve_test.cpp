@@ -5,8 +5,10 @@
 // Writes a one-layer deepseek41v projector and encodes a small and a large picture with fresh encoders as the reference.
 // Then, with the card filled: the projector upload and the large picture's work buffers are refused with no CUDA error
 // left behind, and the small picture still reserves. With the room given back (what the expert tier's lend does), the
-// same encoder encodes both pictures bit for bit as the fresh ones did. Exit status 77 without a CUDA device, 1 when a
-// check fails.
+// same encoder encodes both pictures bit for bit as the fresh ones did. Exit status 77 without a CUDA device, or when
+// the card stops answering the harness's calls and nothing had failed yet (the operation that said no is printed, and
+// the checks after it are skipped rather than run against a dead context); 1 when any check failed, including one that
+// failed before such a stop.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
@@ -27,10 +29,11 @@ using namespace basalt::models::deepseek41;
 namespace {
 
 constexpr int E = 1024, F = 2816, QKV = 3 * E, MERGED = 9 * E, PROJ = 256;
-int g_fail = 0;
+int g_fail = 0, g_ran = 0;
 
 void check(const std::string& what, bool ok) {
     std::printf("%-72s %s\n", what.c_str(), ok ? "ok" : "FAIL");
+    ++g_ran;
     g_fail += !ok;
 }
 
@@ -144,14 +147,29 @@ Picture picture(int w, int h, uint32_t seed, const basalt::vision::Mmproj& mp) {
 
 // Holds device memory until no more than `left` bytes stay free to allocate: an integrated GPU's driver also hands out
 // the host's RAM, past what gpu_mem_info lets a plan spend.
+//
+// A card that cannot be made scarce is the scenario, not a fault: the loop ends when the room is down to `left` or when
+// the driver starts refusing, whichever comes first. What would make the checks that follow meaningless is a card that
+// does not come back when the hold is given up - a refused release, or a memory query that has stopped answering - so
+// `release` asks the card afterwards and `healthy` reports whether the room came back. `why` names the first operation
+// that said no, which is what a skip has to print to be worth reading.
 struct Fill {
     std::vector<void*> held;
     size_t free_after = 0;
+    const char* failed_op = nullptr;                  // the first CUDA call here that did not succeed
+    cudaError_t failed_code = cudaSuccess;
+    size_t free_before = 0;                           // what the query said before anything was held
+    size_t held_bytes = 0;                            // and what this fill actually managed to hold
+    cudaError_t after_code = cudaSuccess;             // and after the hold was given back
+    size_t free_returned = 0;
+    bool released = false;
+
     explicit Fill(size_t left) {
         size_t chunk = (size_t) 256 << 20;
         for (;;) {
             size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
+            note("cudaMemGetInfo", cudaMemGetInfo(&free_b, &total_b));
+            if (held.empty() && free_before == 0) free_before = free_b;
             if (basalt::core::current_device_integrated())
                 free_b = std::min(total_b, std::max<size_t>(free_b, (size_t) basalt::platform::available_memory()));
             free_after = free_b;
@@ -160,16 +178,59 @@ struct Fill {
             void* p = nullptr;
             if (want >= ((size_t) 1 << 20) && cudaMalloc(&p, want) == cudaSuccess) {
                 held.push_back(p);
+                held_bytes += want;
                 continue;
             }
-            cudaGetLastError();
+            cudaGetLastError();   // out of room is what we came here to create
             if (chunk <= ((size_t) 2 << 20) || want < ((size_t) 1 << 20)) break;
             chunk /= 2;
         }
         cudaGetLastError();
     }
-    ~Fill() {
-        for (void* p : held) cudaFree(p);
+    Fill(const Fill&) = delete;
+    Fill& operator=(const Fill&) = delete;
+    ~Fill() { release(); }
+
+    // Gives the room back and asks the card, in the same words it answered with before, whether it is there.
+    void release() {
+        if (released) return;
+        released = true;
+        for (void* p : held) note("cudaFree", cudaFree(p));
+        held.clear();
+        size_t total_now = 0;
+        after_code = cudaMemGetInfo(&free_returned, &total_now);
+        cudaGetLastError();
+    }
+
+    // The checks that follow a fill assume the card was answering while it was being filled. A query that had already
+    // stopped answering leaves `free_after` reading zero with nothing held, which is how one of these runs came to look
+    // like an emptied card it could not refill.
+    bool engaged() const { return failed_op == nullptr; }
+
+    bool healthy() const {
+        if (failed_op != nullptr) return false;
+        if (after_code != cudaSuccess) return false;
+        return free_returned + ((size_t) 2 << 30) >= free_before;   // a couple of chunks is all a fill took back
+    }
+
+    std::string why() const {
+        char buf[224];
+        if (failed_op != nullptr)
+            std::snprintf(buf, sizeof buf, "%s returned %d (%s)", failed_op, (int) failed_code, cudaGetErrorString(failed_code));
+        else if (after_code != cudaSuccess)
+            std::snprintf(buf, sizeof buf, "cudaMemGetInfo after the release returned %d (%s)", (int) after_code,
+                          cudaGetErrorString(after_code));
+        else
+            std::snprintf(buf, sizeof buf, "the card kept %zu MiB of the %zu MiB it was given back",
+                          free_before > free_returned ? (free_before - free_returned) >> 20 : 0, free_before >> 20);
+        return buf;
+    }
+
+  private:
+    void note(const char* op, cudaError_t e) {
+        if (e == cudaSuccess || failed_op != nullptr) return;
+        failed_op = op;
+        failed_code = e;
     }
 };
 
@@ -179,6 +240,14 @@ bool same(const std::vector<float>& a, const std::vector<float>& b) {
 
 bool finite(const std::vector<float>& a) {
     return !a.empty() && std::all_of(a.begin(), a.end(), [](float x) { return std::isfinite(x); });
+}
+
+// A card that stops talking is neither a pass nor a fail: it means the checks after here would measure a dead context.
+// What already failed still decides, so a real regression can never reach a reader as a skip.
+int skip(const std::string& why, const std::string& rest) {
+    std::printf("%s: %s; %d checks ran, %d failed; %s\n", g_fail ? "STOPPED" : "SKIPPED", why.c_str(), g_ran, g_fail,
+                rest.c_str());
+    return g_fail ? 1 : 77;
 }
 
 }  // namespace
@@ -212,26 +281,42 @@ int main() {
     std::vector<float> out;
     err.clear();
     check("small picture before the card is filled", enc.encode(small.rows, small.plan, out, err) && same(out, ref_small));
-    {
-        const Fill fill((size_t) 64 << 20);   // far below the large picture's buffers, above the small one's
-        std::printf("card filled: %zu MiB free\n", fill.free_after >> 20);
-        err.clear();
-        const bool reserved = enc.reserve(large.plan, err);
-        check("large picture's work buffers are refused" + (reserved ? std::string() : ": " + err),
-              !reserved && err.find("work buffers") != std::string::npos);
-        check("no CUDA error left behind by the refusal", cudaGetLastError() == cudaSuccess);
-        err.clear();
-        check("small picture still reserves in the room left", enc.reserve(small.plan, err));
-        check("no CUDA error left behind", cudaGetLastError() == cudaSuccess);
+    Fill fill((size_t) 64 << 20);   // far below the large picture's buffers, above the small one's
+    std::printf("card filled: %zu MiB free, %zu MiB held\n", fill.free_after >> 20, fill.held_bytes >> 20);
+    if (!fill.engaged()) {
+        std::remove(path);
+        return skip(fill.why(), "the card was never filled, so the refusals below would prove nothing");
+    }
+    err.clear();
+    const bool reserved = enc.reserve(large.plan, err);
+    check("large picture's work buffers are refused" + (reserved ? std::string() : ": " + err),
+          !reserved && err.find("work buffers") != std::string::npos);
+    check("no CUDA error left behind by the refusal", cudaGetLastError() == cudaSuccess);
+    err.clear();
+    check("small picture still reserves in the room left", enc.reserve(small.plan, err));
+    check("no CUDA error left behind", cudaGetLastError() == cudaSuccess);
+    fill.release();
+    if (!fill.healthy()) {
+        std::remove(path);
+        return skip(fill.why(), "the recovery path is not measured");
+    }
+    Fill tight((size_t) 8 << 20);   // below the projector's weights
+    std::printf("card filled: %zu MiB free, %zu MiB held\n", tight.free_after >> 20, tight.held_bytes >> 20);
+    if (!tight.engaged()) {
+        std::remove(path);
+        return skip(tight.why(), "the card was never filled, so the projector refusal would prove nothing");
     }
     {
-        const Fill fill((size_t) 8 << 20);   // below the projector's weights
-        std::printf("card filled: %zu MiB free\n", fill.free_after >> 20);
         VisionEncoder late;
         err.clear();
         const bool loaded = late.init(mp, blas, err);
         check("projector upload is refused" + (loaded ? std::string() : ": " + err), !loaded && !err.empty());
         check("no CUDA error left behind by the refusal", cudaGetLastError() == cudaSuccess);
+    }
+    tight.release();
+    if (!tight.healthy()) {
+        std::remove(path);
+        return skip(tight.why(), "the recovery path is not measured");
     }
     // the room is back: the same encoder grows its buffers again and encodes as a fresh one does
     err.clear();

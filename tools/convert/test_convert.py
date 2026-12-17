@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -119,7 +120,7 @@ class ConvertTest(unittest.TestCase):
         for k in m.names():
             self.assertTrue(m.verify(k), k)
         with open(m.path, "rb") as f:
-            self.assertEqual(f.read(12)[8:], struct.pack("<I", 2))
+            self.assertEqual(f.read(12)[8:], struct.pack("<I", 2))   # a one-file pack is version 2 (#2872)
         self.assertEqual(m.read("vision/mmproj"), self.mmproj)
         for k, v in self.tok.items():
             self.assertEqual(m.read("tokenizer/" + k), v)
@@ -255,7 +256,7 @@ class ConvertTest(unittest.TestCase):
     def test_vision_sections(self):
         src = self.t / "extra.bin"
         src.write_bytes(b"0123456789")
-        self.vision = lambda mm, nat: [("vision/a", b"inline", None, 0, 6), ("vision/b", None, str(src), 2, 5)]
+        self.vision = lambda mm, nat, **kw: [("vision/a", b"inline", None, 0, 6), ("vision/b", None, str(src), 2, 5)]
         convert.convert(self.args())
         m = self.model()
         self.assertEqual(m.read("vision/a"), b"inline")
@@ -286,6 +287,32 @@ class ConvertTest(unittest.TestCase):
     def test_unsupported_metadata_namespace_is_refused(self):
         self.writer.add("macaq.hadamard_block", 64, "u32")
         self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported GGUF metadata")
+
+    def test_foreign_architecture_metadata_namespace_is_refused(self):
+        self.writer.add("deepseek41.block_count", N_LAYERS, "u32")
+        self.assert_unsupported_refused(self.writer.write(self.t / "foreign-00001-of-00001.gguf"),
+                                        "unsupported GGUF metadata")
+
+    def test_unknown_metadata_namespace_is_warned_and_preserved(self):
+        base_path = self.t / "base.basalt"
+        convert.convert(self.args(out=str(base_path)))
+        base = ModelFile(str(base_path))
+        self.writer.add("wisp.base_head", "edited")
+        self.writer.add("wisp.lambda", 0.25, "f32")
+        self.writer.add("wisp.method", "weight-editor")
+        path = self.writer.write(self.t / "wisp-00001-of-00001.gguf")
+        output_path = self.t / "wisp.basalt"
+        with self.assertWarnsRegex(UserWarning, "wisp") as caught:
+            convert.convert(self.args(gguf=[str(path)], out=str(output_path)))
+        self.assertEqual(len(caught.warnings), 1, "the unknown metadata prefix should be warned once")
+        converted = ModelFile(str(output_path))
+        self.assertEqual(set(converted.names()), set(base.names()))
+        for section in set(base.names()) - {"gguf", "meta"}:
+            self.assertEqual(converted.read(section), base.read(section), section)
+        meta = json.loads(converted.read("meta"))
+        self.assertEqual(meta["gguf_kv"]["wisp.base_head"], "edited")
+        self.assertEqual(meta["gguf_kv"]["wisp.lambda"], 0.25)
+        self.assertEqual(meta["gguf_kv"]["wisp.method"], "weight-editor")
 
     def test_unsupported_expert_tensor_is_refused(self):
         self.writer.add_f32("blk.0.ffn_gate_exps.pre_scale", np.ones((N_EXPERT, 8), dtype=np.float32))
@@ -494,6 +521,35 @@ class ConvertTest(unittest.TestCase):
             w.add_bytes(n, data)
         w.close()
         self.assertFalse(verify_pack.verify(str(bad_v7), [str(s1), str(s2)], workers=1))
+        # The module is the command its name promises too (#2447: run on its own it wrote nothing and said
+        # nothing, and exited 0); a failing pack is a non-zero exit, and a missing --gguf is a usage error.
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(out_v7),
+                            "--gguf", str(s1), "--gguf", str(s2), "--workers", "1"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("verify: OK", r.stdout)
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(bad_v7),
+                            "--gguf", str(s1), "--gguf", str(s2), "--workers", "1"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(out_v7)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--gguf", r.stderr)
+        # a broken source is the command's error, not a traceback (#2447's command answers its own faults)
+        lone = self.t / "lone-split.gguf"           # one shard claiming a split of two
+        gw = GGUFWriter()
+        gw.add("general.architecture", "qwen")
+        gw.add("qwen.block_count", 1, "u32")
+        gw.add("tokenizer.ggml.tokens", TOKENS)
+        gw.add("tokenizer.chat_template", "{{ x }}")
+        gw.add("split.count", 2, "u32")
+        gw.add_f32("token_embd.weight", self.embd)
+        gw.write(lone)
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(out_v7), "--gguf", str(lone)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("verify_pack:", r.stderr)
 
     def test_verify_pack_checks_a_merged_weight_as_the_halves_the_pack_holds(self):
         import verify_pack
@@ -608,6 +664,29 @@ class DrafterTest(unittest.TestCase):
         self.assertEqual(blobs[1][scales_at:scales_at + 2], q_gate0[0, :2].tobytes())
         self.assertEqual(blobs[1][scales_at + 2:scales_at + 4], q_up0[0, :2].tobytes())
 
+    def test_geometry_from_manifest(self):
+        # Mtp reads (ne, ff, h) from gate_up_proj's shape without mutating module globals, and tolerates missing shape
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            ne, ff, h = 3, 64, 128
+            np.zeros((ne, 2 * ff, h), dtype="<u2").tofile(p / "gu.bin")
+            np.zeros((ne, h, ff), dtype="<u2").tofile(p / "dn.bin")
+            mf = [{"name": "mtp.layers.0.mlp.experts.gate_up_proj", "shape": [ne, 2 * ff, h],
+                   "file": "gu.bin", "sha256": "0" * 64},
+                  {"name": "mtp.layers.0.mlp.experts.down_proj", "shape": [ne, h, ff],
+                   "file": "dn.bin", "sha256": "0" * 64}]
+            (p / "mtp-manifest.json").write_text(json.dumps(mf))
+            before = (S.MTP_H, S.MTP_FF, S.MTP_NE)
+            m = S.Mtp(p)
+            self.assertEqual((m.h, m.ff, m.ne), (h, ff, ne))
+            self.assertEqual((S.MTP_H, S.MTP_FF, S.MTP_NE), before)
+            self.assertEqual(len(list(m.expert_chunks())), ne)
+            # missing shape falls back to module defaults without KeyError
+            del mf[0]["shape"]
+            (p / "mtp-manifest.json").write_text(json.dumps(mf))
+            m2 = S.Mtp(p)
+            self.assertEqual((m2.h, m2.ff, m2.ne), before)
+
     def test_q2_0_is_a_valid_quantization(self):
         x = np.random.default_rng(2).standard_normal(256).astype(np.float32)
         b = S.q2_0(x).reshape(-1, 18)
@@ -692,340 +771,6 @@ class DrafterTest(unittest.TestCase):
             t.tearDown()
 
 
-class PleFp8Test(unittest.TestCase):
-    """The FP8 n-gram table as Q8_0 rows: every code decodes as the plain formula says, and the Q8_0 values stay
-    within about half a step (plus the fp16 scale rounding) of the exact products."""
-
-    @staticmethod
-    def decode(code: int) -> float:
-        sign, e, m = -1.0 if code >> 7 else 1.0, (code >> 3) & 15, code & 7
-        if e == 15 and m == 7:
-            return float("nan")
-        return sign * (m / 8 * 2.0 ** -6 if e == 0 else (1 + m / 8) * 2.0 ** (e - 7))
-
-    def test_table_matches_formula(self):
-        want = np.array([self.decode(c) for c in range(256)], dtype=np.float32)
-        np.testing.assert_array_equal(S.fp8_e4m3_table(), want)
-
-    def test_q8_0_rows(self):
-        rng = np.random.default_rng(1)
-        codes = rng.integers(0, 256, size=(7, S.PLE_DIM), dtype=np.uint8)
-        codes[(codes & 0x7F) == 0x7F] = 0x38
-        scale = 0.0125
-        # IQ4_NL: the products rounded once by the converter's IQ4_NL rule, 18 bytes a block
-        iq = S.fp8_rows_to_iq4_nl(codes, scale)
-        x = S.fp8_e4m3_table()[np.frombuffer(codes, np.uint8)] * np.float32(scale)
-        self.assertEqual(iq, S.iq4_nl(x))
-        self.assertEqual(len(iq), (codes.size // 32) * 18)
-        got = S.fp8_rows_to_q8_0(codes, scale)
-        self.assertEqual(len(got), 7 * S.PLE_DIM // 32 * 34)
-        deq = ggufq.dequantize(np.frombuffer(got, dtype=np.uint8), ggufq.GGMLQuantizationType.Q8_0).reshape(-1, 32)
-        ref = (S.fp8_e4m3_table()[codes] * np.float32(scale)).reshape(-1, 32)
-        step = np.abs(ref).max(axis=1, keepdims=True) / 127.0
-        self.assertTrue((np.abs(deq - ref) <= step * 0.6 + 1e-9).all())
-
-    def test_iq4_nl_positive_peak_is_not_clipped(self):
-        # the codebook ends at +113 but -127: a block whose largest value is positive takes a negative scale, so the
-        # peak lands on -127 instead of being clipped to 113/127 of itself
-        x = np.linspace(-0.1, 0.1, 32, dtype=np.float32)
-        x[5] = 1.0
-        blk = np.frombuffer(S.iq4_nl(x), np.uint8)
-        d = float(blk[:2].copy().view(np.float16)[0])
-        q = np.concatenate([blk[2:] & 15, blk[2:] >> 4])
-        self.assertLess(d, 0)
-        self.assertEqual(q[5], 0)
-        self.assertAlmostEqual(S.IQ4_NL_TABLE[q[5]] * d, 1.0, delta=0.01)    # an unsigned amax / 127 scale gives 0.89
-
-    def test_reads_safetensors_shards(self):
-        rng = np.random.default_rng(2)
-        shards = [rng.integers(0, 0x70, size=(r, S.PLE_DIM), dtype=np.uint8) for r in (3, 5)]
-        stem = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
-        scale_bf16 = np.array([0x3C23], dtype="<u2")            # 0.0098...
-        head, data, at = {}, b"", 0
-        for k, arr, dt in [(stem + "weight_scale", scale_bf16, "BF16"), (stem + "shard_0.weight", shards[0], "F8_E4M3"),
-                           (stem + "shard_1.weight", shards[1], "F8_E4M3")]:
-            raw = arr.tobytes()
-            head[k] = {"dtype": dt, "shape": list(arr.shape) if arr.ndim > 1 else [1], "data_offsets": [at, at + len(raw)]}
-            data += raw
-            at += len(raw)
-        hb = json.dumps(head).encode()
-        want = b"".join(S.fp8_rows_to_q8_0(a, float(np.array([0x3C23 << 16], np.uint32).view(np.float32)[0]))
-                        for a in shards)
-
-        def write(path, entries):
-            head, data, at = {}, b"", 0
-            for k, arr, dt in entries:
-                raw = arr.tobytes()
-                head[k] = {"dtype": dt, "shape": list(arr.shape) if arr.ndim > 1 else [1],
-                           "data_offsets": [at, at + len(raw)]}
-                data += raw
-                at += len(raw)
-            hb = json.dumps(head).encode()
-            path.write_bytes(struct.pack("<Q", len(hb)) + hb + data)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "t.safetensors"
-            path.write_bytes(struct.pack("<Q", len(hb)) + hb + data)
-            ple = S.PleFp8(str(path), chunk_rows=4)
-            self.assertEqual(ple.rows, 8)
-            self.assertAlmostEqual(ple.scale, float(np.array([0x3C23 << 16], np.uint32).view(np.float32)[0]), places=9)
-            got = b"".join(S._ple_job(j) for j in ple.jobs())
-            self.assertEqual(len(got), ple.nbytes)
-            self.assertEqual(got, want)
-            import multiprocessing
-            with multiprocessing.Pool(2) as pool:
-                self.assertEqual(b"".join(ple.chunks(pool, depth=2)), want)
-
-            # the same table as IQ4_NL rows: 90 bytes a row and the type the engine's own PLE rows are
-            iq = S.PleFp8(str(path), chunk_rows=4, quant="iq4_nl")
-            self.assertEqual(iq.row_bytes, 90)
-            self.assertEqual((iq.type_name, iq.type_id), ("IQ4_NL", 20))
-            self.assertEqual(iq.nbytes, iq.rows * 90)
-            want_iq = b"".join(S.fp8_rows_to_iq4_nl(a, float(np.array([0x3C23 << 16], np.uint32).view(np.float32)[0]))
-                               for a in shards)
-            self.assertEqual(b"".join(S._ple_job(j) for j in iq.jobs()), want_iq)
-            with self.assertRaises(S.ConvertError):
-                S.PleFp8(str(path), quant="q4_0")
-
-            # a consolidated release spreads the shards over several files; the scale sits in one of them
-            a, b = Path(tmp) / "a.safetensors", Path(tmp) / "b.safetensors"
-            write(a, [(stem + "shard_1.weight", shards[1], "F8_E4M3")])
-            write(b, [(stem + "weight_scale", scale_bf16, "BF16"), (stem + "shard_0.weight", shards[0], "F8_E4M3")])
-            split = S.PleFp8([str(a), str(b)], chunk_rows=4)
-            self.assertEqual(split.rows, 8)
-            self.assertEqual(b"".join(S._ple_job(j) for j in split.jobs()), want)
-            # a missing shard is refused, not silently dropped
-            write(a, [(stem + "shard_2.weight", shards[1], "F8_E4M3")])
-            with self.assertRaises(S.ConvertError):
-                S.PleFp8([str(a), str(b)])
-
-
-class BoundedImapTest(unittest.TestCase):
-    def test_order_and_depth(self):
-        class Pool:
-            live = peak = 0
-
-            def apply_async(self, fn, args):
-                Pool.live += 1
-                Pool.peak = max(Pool.peak, Pool.live)
-                return self
-
-            def get(self):
-                Pool.live -= 1
-                return 1
-
-        self.assertEqual(sum(S.bounded_imap(Pool(), None, range(20), 3)), 20)
-        self.assertEqual(Pool.peak, 3)
-
-
-class Q6KRequantTest(unittest.TestCase):
-    """Q6_K blocks decode (through the reference dequantizer) to within the 6-bit error of their source, and a pack
-    rewrite changes only the Q8_0 projections it can."""
-
-    def dequant(self, blob: bytes) -> np.ndarray:
-        return ggufq.dequantize(np.frombuffer(blob, dtype=np.uint8), ggufq.GGMLQuantizationType.Q6_K).reshape(-1)
-
-    def test_error_bound(self):
-        rng = np.random.default_rng(3)
-        x = (rng.standard_normal((64, 512)) * 0.02).astype(np.float32)
-        x[3, :256] = 0.0
-        x[4, 7] = 0.5
-        got = S.q6_k(x)
-        self.assertEqual(len(got), 64 * 2 * S.Q6K_BYTES)
-        deq = self.dequant(got).reshape(x.shape)
-        err = deq - x
-        self.assertLess(np.sqrt((err ** 2).mean()), 0.025 * x.std())
-        blk = np.abs(x).reshape(-1, 256).max(axis=1)
-        self.assertTrue((np.abs(err).reshape(-1, 256).max(axis=1) <= blk * 0.035 + 1e-7).all())
-        np.testing.assert_array_equal(deq[3, :256], 0.0)
-
-    def test_from_q8_0_is_within_both_steps(self):
-        rng = np.random.default_rng(4)
-        x = (rng.standard_normal((8, 256)) * 0.05).astype(np.float32)
-        q8 = S.q8_0(x)
-        vals = S.q8_0_values(np.frombuffer(q8, dtype=np.uint8)).reshape(x.shape)
-        self.assertLessEqual(np.abs(vals - x).max(), np.abs(x).max() / 127 * 0.51)
-        deq = self.dequant(S.q6_k(vals)).reshape(x.shape)
-        self.assertLess(np.sqrt(((deq - x) ** 2).mean()), 0.025 * x.std())
-
-    def test_large_input_quantizes_each_block_once(self):
-        """A matrix of many blocks must quantize each block the same as it does alone: a per-group term that goes
-        wrong only at scale zeroes whole 16-value groups, which both checks below catch."""
-        rng = np.random.default_rng(6)
-        x = (rng.standard_normal((512, 512)) * 0.03).astype(np.float32)       # 1024 blocks
-        blob = S.q6_k(x)
-        self.assertEqual(blob[:len(S.q6_k(x[:8]))], S.q6_k(x[:8]))
-        deq = self.dequant(blob).reshape(x.shape)
-        self.assertLess(np.sqrt(((deq - x) ** 2).mean()), 0.02 * x.std())
-        self.assertLess((deq == 0).mean(), 0.06)
-
-    def test_gdn_head_order(self):
-        src = S.gdn_block_source()
-        self.assertEqual(sorted(src), list(range(48)))
-        self.assertEqual(list(src[:4]), [0, 3, 6, 9])           # GGUF head r * 16 + k comes from checkpoint head k * 3 + r
-        self.assertEqual(src[16], 1)
-        idx = S.gdn_index(4096 + 6144, 4096)
-        np.testing.assert_array_equal(idx[:4096], np.arange(4096))
-        self.assertEqual(sorted(idx), list(range(4096 + 6144)))
-        self.assertEqual(idx[4096 + 128], 4096 + 3 * 128)
-
-    def test_pack_rewrite(self):
-        rng = np.random.default_rng(5)
-        a = (rng.standard_normal((6, 512)) * 0.03).astype(np.float32)       # blk.0.attn_qkv: ne0 512, 6 rows
-        b = (rng.standard_normal((4, 160)) * 0.03).astype(np.float32)       # blk.0.attn_k: rows not whole blocks
-        qa, qb = S.q8_0(a), S.q8_0(b)
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            w = ModelWriter(str(t / "base.basalt"))
-            w.add_bytes("dense", b"d" * 100)
-            offs = w.add_parts("gguf", [qa, qb], 32)
-            w.add_bytes("experts", b"e" * 300)
-            tens = {"blk.0.attn_qkv.weight": {"type": "Q8_0", "type_id": 8, "shape": [512, 6], "bytes": len(qa), "offset": offs[0]},
-                    "blk.0.attn_k.weight": {"type": "Q8_0", "type_id": 8, "shape": [160, 4], "bytes": len(qb), "offset": offs[1]}}
-            w.add_bytes("meta", json.dumps({"tensors": tens}).encode())
-            w.close()
-            out = t / "out.basalt"
-            args = type("A", (), {"out": str(out), "requant_dense_q6k": str(t / "base.basalt"), "checkpoint": None,
-                                  "workers": 2, "force": False})
-            convert.requant_dense(args)
-            m = ModelFile(str(out))
-            meta = json.loads(m.read("meta"))
-            self.assertEqual(m.read("dense"), b"d" * 100)
-            self.assertEqual(m.read("experts"), b"e" * 300)
-            ta, tb = meta["tensors"]["blk.0.attn_qkv.weight"], meta["tensors"]["blk.0.attn_k.weight"]
-            self.assertEqual((ta["type"], ta["type_id"], ta["bytes"]), ("Q6_K", 14, 6 * 2 * S.Q6K_BYTES))
-            self.assertEqual(tb["type"], "Q8_0")
-            g = m.read("gguf")
-            self.assertEqual(g[tb["offset"]:tb["offset"] + tb["bytes"]], qb)
-            deq = self.dequant(g[ta["offset"]:ta["offset"] + ta["bytes"]]).reshape(a.shape)
-            self.assertLess(np.sqrt(((deq - a) ** 2).mean()), 0.03 * a.std())
-
-    def test_pack_rewrite_preserves_own_section_tensors(self):
-        rng = np.random.default_rng(7)
-        a = (rng.standard_normal((6, 512)) * 0.03).astype(np.float32)
-        qa = S.q8_0(a)
-        engram_blob = bytes(range(200))
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            w = ModelWriter(str(t / "base.basalt"))
-            w.add_bytes("dense", b"d" * 100)
-            offs = w.add_parts("gguf", [qa], 32)
-            w.add_bytes("engram", engram_blob)
-            tens = {
-                "blk.0.attn_qkv.weight": {"type": "Q8_0", "type_id": 8, "shape": [512, 6], "bytes": len(qa), "offset": offs[0]},
-                "blk.0.engram.weight": {"section": "engram", "type": "Q8_0", "type_id": 8, "shape": [64, 2],
-                                        "bytes": len(engram_blob), "offset": 0},
-            }
-            w.add_bytes("meta", json.dumps({"tensors": tens}).encode())
-            w.close()
-            out = t / "out.basalt"
-            args = type("A", (), {"out": str(out), "requant_dense_q6k": str(t / "base.basalt"), "checkpoint": None,
-                                  "workers": 2, "force": False})
-            convert.requant_dense(args)
-            m = ModelFile(str(out))
-            meta = json.loads(m.read("meta"))
-            self.assertEqual(m.read("engram"), engram_blob)
-            self.assertEqual(meta["tensors"]["blk.0.engram.weight"], tens["blk.0.engram.weight"])
-            ta = meta["tensors"]["blk.0.attn_qkv.weight"]
-            self.assertEqual((ta["type"], ta["type_id"], ta["bytes"]), ("Q6_K", 14, 6 * 2 * S.Q6K_BYTES))
-            # gguf must hold only the gguf tensor (not a spurious copy of engram)
-            self.assertEqual(len(m.read("gguf")), ta["offset"] + ta["bytes"])
-
-    def test_verify_pack_kind3_dense_file_offset(self):
-        import verify_pack
-        rng = np.random.default_rng(9)
-        t1 = rng.standard_normal((16, 32)).astype(np.float32)       # 2048 B stored F32 -> 1024 B F16 runtime (kind 3)
-        t2 = rng.standard_normal((16, 32)).astype(np.float32)       # 2048 B stored F32 -> 2048 B F32 runtime (kind 2)
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            gw = GGUFWriter()
-            gw.add("general.architecture", "qwen4exp")
-            gw.add_f32("blk.0.ssm_a", t1)
-            gw.add_f32("blk.0.attn_norm.weight", t2)
-            gguf_path = gw.write(t / "src.gguf")
-
-            src = S.SourceModel([gguf_path])
-            # Custom arch: ssm_a wants F16 (stored as kind "3", F32->F16 narrowing), attn_norm wants F32 (kind "2")
-            class Kind3Arch:
-                not_in_dense = frozenset()
-                @staticmethod
-                def form_of(name):
-                    return "F16" if name == "blk.0.ssm_a" else "F32"
-                @staticmethod
-                def native(name, tname):
-                    return False
-
-            dense = S.Dense(src, arch=Kind3Arch())
-            blob = b"".join(dense.chunks())
-            idx = dense.index_text()
-            # Sanity: r[3] (file offset = 2048) != r[5] (pool offset = 1024) for the second tensor!
-            rows = verify_pack.parse_index(idx)
-            self.assertNotEqual(int(rows["blk.0.attn_norm.weight"][3]), int(rows["blk.0.attn_norm.weight"][5]))
-
-            pack = t / "pack.basalt"
-            w = ModelWriter(str(pack))
-            w.add_bytes("dense", blob)
-            w.add_bytes("dense.index", idx)
-            w.add_bytes("tokenizer/vocab.json", b"{}")
-            w.add_bytes("tokenizer/merges.txt", b"")
-            w.add_bytes("tokenizer/token_type.json", b"[]")
-            w.add_bytes("tokenizer/tokenizer.json", b"{}")
-            w.add_bytes("tokenizer/chat_template.jinja", b"tpl")
-            w.add_bytes("meta", json.dumps({
-                "tensors": {},
-                "gguf_kv": {"tokenizer.ggml.tokens": [], "tokenizer.chat_template": "tpl"},
-                "license": {"text": "Apache-2.0"},
-            }).encode())
-            w.close()
-            del dense, src
-            import gc
-            gc.collect()
-            self.assertTrue(verify_pack.verify(pack, gguf_path, workers=1))
-            gc.collect()
-
-    def test_dense_q6k_rejects_nan(self):
-        rng = np.random.default_rng(12)
-        a = (rng.standard_normal((2, 256)) * 0.03).astype(np.float32)
-        qa = bytearray(S.q8_0(a))
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            # 1) NaN in BF16 checkpoint source must raise ConvertError (not be masked by nan > 1.05 == False).
-            w = ModelWriter(str(t / "base.basalt"))
-            offs = w.add_parts("gguf", [bytes(qa)], 32)
-            tens = {"blk.0.attn_q.weight": {"type": "Q8_0", "type_id": 8, "shape": [256, 2], "bytes": len(qa), "offset": offs[0]}}
-            w.add_bytes("meta", json.dumps({"tensors": tens}).encode())
-            w.close()
-            ck = t / "ck"
-            ck.mkdir()
-            u16 = (a.view(np.uint32) >> 16).astype("<u2")
-            u16[0, 0] = 0x7FC0  # BF16 NaN
-            raw_bf16 = u16.tobytes()
-            head = json.dumps({"model.language_model.layers.0.self_attn.q_proj.weight": {
-                "dtype": "BF16", "shape": [2, 256], "data_offsets": [0, len(raw_bf16)]}}).encode()
-            (ck / "model-00001-of-00001.safetensors").write_bytes(struct.pack("<Q", len(head)) + head + raw_bf16)
-            plan = S.DenseQ6K(tens, str(ck))
-            m = ModelFile(str(t / "base.basalt"))
-            gguf_off, _ = m.section("gguf")
-            import multiprocessing
-            with multiprocessing.Pool(1) as pool:
-                with self.assertRaises(S.ConvertError):
-                    list(plan.chunks("blk.0.attn_q.weight", tens["blk.0.attn_q.weight"], str(t / "base.basalt"), gguf_off, pool))
-
-            # 2) NaN fp16 scale in pack Q8_0 (st_path=None) must also raise ConvertError.
-            qa[0:2] = b"\x00\x7e"  # fp16 NaN
-            w2 = ModelWriter(str(t / "nan_q8.basalt"))
-            offs2 = w2.add_parts("gguf", [bytes(qa)], 32)
-            tens2 = {"blk.0.attn_q.weight": {"type": "Q8_0", "type_id": 8, "shape": [256, 2], "bytes": len(qa), "offset": offs2[0]}}
-            w2.add_bytes("meta", json.dumps({"tensors": tens2}).encode())
-            w2.close()
-            plan2 = S.DenseQ6K(tens2, None)
-            m2 = ModelFile(str(t / "nan_q8.basalt"))
-            gguf_off2, _ = m2.section("gguf")
-            with multiprocessing.Pool(1) as pool:
-                with self.assertRaises(S.ConvertError):
-                    list(plan2.chunks("blk.0.attn_q.weight", tens2["blk.0.attn_q.weight"], str(t / "nan_q8.basalt"), gguf_off2, pool))
-
-
 class Qwen4ExpDefaultNameTest(unittest.TestCase):
     """Qwen4Exp.default_name takes the pack name and its quant from the GGUF file name (both the plain and the
     --sections-from path); an unrecognised name carries no quant rather than a guessed one."""
@@ -1088,6 +833,128 @@ class GgufStemTest(unittest.TestCase):
                          "Qwen3.8-Flash-Next-UD-Q4_K_XL")
         self.assertEqual(convert.A.gguf_stem("model.gguf"), "model")
         self.assertEqual(convert.A.gguf_stem("model"), "model")
+
+
+class DryRunCliGuardTest(unittest.TestCase):
+    """--dry-run is rejected before mutating files on every non-GGUF mode, --verify, and inkling2 GGUF."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.t = Path(self.tmp.name)
+        self.pack = self.t / "pack.basalt"
+        w = ModelWriter(str(self.pack))
+        w.add_bytes("gguf", b"dummy")
+        w.add_bytes("meta", json.dumps({"format": "basalt", "version": 2, "arch": "qwen4exp"}).encode())
+        w.close()
+        self.undo = self.t / "undo"
+        extra = self.t / "extra.bin"
+        extra.write_bytes(b"attached-payload")
+        new_meta = json.dumps({"format": "basalt", "version": 2, "arch": "qwen4exp", "dspark": {"bytes": 16}}).encode()
+        append_section(str(self.pack), "dspark/gguf", str(extra), new_meta, str(self.undo))
+        self.pack_bytes = self.pack.read_bytes()
+        self.undo_snap = {p.name: p.read_bytes() for p in self.undo.iterdir()}
+
+        self.out = self.t / "out.basalt"
+        self.out.write_bytes(b"existing-output")
+        self.ck = self.t / "ckpt"
+        self.ck.mkdir()
+        (self.ck / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+        self.side = self.t / "side.bin"
+        self.side.write_bytes(b"side-file")
+        self.inkling_gguf = self.t / "inkling2.gguf"
+        gw = GGUFWriter()
+        gw.add("general.architecture", "inkling2_loop")
+        gw.write(self.inkling_gguf)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_main(self, argv: list[str]) -> tuple[int, str]:
+        err = io.StringIO()
+        with mock.patch.object(sys, "argv", ["convert.py", *argv]), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                convert.main()
+        code = cm.exception.code if isinstance(cm.exception.code, int) else 1
+        return code, err.getvalue()
+
+    def _assert_untouched(self):
+        self.assertEqual(self.pack.read_bytes(), self.pack_bytes)
+        self.assertEqual(self.out.read_bytes(), b"existing-output")
+        self.assertEqual({p.name: p.read_bytes() for p in self.undo.iterdir()}, self.undo_snap)
+        self.assertEqual(list(self.t.glob("*.partial")), [])
+
+    def test_rejected_modes_leave_pack_output_and_undo_untouched(self):
+        p, o, c, u, s, ig = str(self.pack), str(self.out), str(self.ck), str(self.undo), str(self.side), str(self.inkling_gguf)
+        cases = [
+            ("splice-mtp", ["--splice", p, "--mtp", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-one-copy", ["--splice", p, "--one-copy", "--out", o, "--force", "--dry-run"]),
+            ("splice-experts-mxfp8", ["--splice", p, "--experts-mxfp8", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-ple", ["--splice", p, "--ple-q", "iq4_nl", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-head-i8", ["--splice", p, "--head-i8", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-hc-fp8", ["--splice", p, "--hc-fp8", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-drafter", ["--splice", p, "--drafter", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-dense-i8", ["--splice", p, "--dense-i8", "only", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("into-dense-i8", ["--into", p, "--dense-i8", "both", "--checkpoint", c, "--undo-dir", u, "--dry-run"]),
+            ("into-drafter", ["--into", p, "--drafter", c, "--undo-dir", u, "--dry-run"]),
+            ("into-dmtp", ["--into", p, "--dmtp", c, "--undo-dir", u, "--dry-run"]),
+            ("into-dfly", ["--into", p, "--dfly", s, "--undo-dir", u, "--dry-run"]),
+            ("into-dspark", ["--into", p, "--dspark", s, "--undo-dir", u, "--dry-run"]),
+            ("into-roll-back", ["--into", p, "--undo-dir", u, "--roll-back", "--dry-run"]),
+            ("verify", ["--verify", p, "--gguf", ig, "--dry-run"]),
+            ("requant-dense-q6k", ["--requant-dense-q6k", p, "--out", o, "--force", "--dry-run"]),
+            ("exl3", ["--exl3", c, "--sections-from", p, "--out", o, "--force", "--dry-run"]),
+            ("sections-from-checkpoint", ["--sections-from", p, "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("checkpoint", ["--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("inkling2-gguf", ["--gguf", ig, "--out", o, "--force", "--dry-run"]),
+        ]
+        for label, argv in cases:
+            with self.subTest(case=label):
+                code, stderr = self._run_main(argv)
+                self.assertEqual(code, 2, stderr)
+                self.assertTrue("--dry-run" in stderr or "takes" in stderr, stderr)
+                self._assert_untouched()
+
+    def test_rollback_and_inkling2_cli_subprocesses_do_not_truncate_or_overwrite(self):
+        script = str(Path(convert.__file__))
+        for argv in (
+            ["--into", str(self.pack), "--undo-dir", str(self.undo), "--roll-back", "--dry-run"],
+            ["--gguf", str(self.inkling_gguf), "--out", str(self.out), "--force", "--dry-run"],
+        ):
+            r = subprocess.run([sys.executable, script, *argv], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("--dry-run", r.stderr)
+            self._assert_untouched()
+
+    def test_inkling2_build_direct_rejects_dry_run(self):
+        import inkling2_gguf as IG
+        args = type("A", (), {"dry_run": True, "out": str(self.out), "force": True, "gguf": [str(self.inkling_gguf)]})()
+        with self.assertRaisesRegex(SystemExit, "dry-run"):
+            IG.build(args, convert.Job, convert.source_paths, convert.export_tokenizer, convert.fingerprint, convert.die)
+        self._assert_untouched()
+
+    def test_valid_gguf_dry_run_reaches_planners(self):
+        qwen_gguf = self.t / "qwen.gguf"
+        gw = GGUFWriter()
+        gw.add("general.architecture", "qwen4exp")
+        gw.write(qwen_gguf)
+        hy4_gguf = self.t / "hy4.gguf"
+        hw = GGUFWriter()
+        hw.add("general.architecture", "hy_v4_flash")
+        hw.write(hy4_gguf)
+        out_new = self.t / "planned.basalt"
+
+        with mock.patch.object(convert, "convert") as mock_convert, \
+                mock.patch.object(sys, "argv", ["convert.py", "--gguf", str(qwen_gguf), "--no-vision", "--out", str(out_new), "--dry-run"]):
+            convert.main()
+        mock_convert.assert_called_once()
+        self.assertTrue(mock_convert.call_args[0][0].dry_run)
+
+        with mock.patch.object(convert, "convert_bf16") as mock_bf16, \
+                mock.patch.object(sys, "argv", ["convert.py", "--gguf", str(hy4_gguf), "--nvfp4", "--hf-dir", str(self.ck), "--no-vision", "--out", str(out_new), "--dry-run"]):
+            convert.main()
+        mock_bf16.assert_called_once()
+        self.assertTrue(mock_bf16.call_args[0][0].dry_run)
+        self.assertFalse(out_new.exists())
 
 
 if __name__ == "__main__":

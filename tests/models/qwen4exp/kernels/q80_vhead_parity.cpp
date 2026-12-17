@@ -416,15 +416,16 @@ int main(int argc, char** argv) {
                 }
             }
             rescored[(size_t) ki * (kMaxT + 1) + nc] = (double) n_exact / nc;
-            const bool bad = top_bad || below || above_kth || width_bad;
+            const bool no_prune = K > 0 && rows >= 4096 && (double) n_exact / nc >= 0.5 * rows;
+            const bool bad = top_bad || below || above_kth || width_bad || no_prune;
             if (K == 0)
                 std::printf("q80p_vhead K 0 ncols %d: %s (columns not the exact head %ld, column differs from one column %d)\n",
                             nc, bad ? "FAIL" : "ok", top_bad, (int) width_bad);
             else
                 std::printf("q80p_vhead K %2d ncols %d: %s (top-K entries differing %ld, entries below the exact logit %ld, "
                             "inexact entries reaching the K-th %ld, column differs from one column %d; exact entries per "
-                            "column %.0f)\n", K, nc, bad ? "FAIL" : "ok", top_bad, below, above_kth, (int) width_bad,
-                            rescored[(size_t) ki * (kMaxT + 1) + nc]);
+                            "column %.0f%s)\n", K, nc, bad ? "FAIL" : "ok", top_bad, below, above_kth, (int) width_bad,
+                            rescored[(size_t) ki * (kMaxT + 1) + nc], no_prune ? " [NO PRUNING]" : "");
             if (bad) fail = 1;
         }
         if (K == 0) continue;

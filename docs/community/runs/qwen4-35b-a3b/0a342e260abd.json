@@ -1,0 +1,37 @@
+{
+  "submitter": "Lextsy",
+  "date": "2026-12-11",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.5
+    }
+  ],
+  "ram_gib": 76,
+  "cpu": "AMD Ryzen 9 5950X, 16 cores",
+  "ram_gbps": 47.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5029.0,
+  "prefill_64k_tps": 11251.0,
+  "decode_tps": 566.0,
+  "decode_conv_tps": 330.6,
+  "decode_struct_tps": 776.7,
+  "decode_prose_tps": 279.4,
+  "accept_conv_pct": 67.5,
+  "accept_struct_pct": 93.4,
+  "accept_prose_pct": 61.4,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Host-bound prefill: PCIe 4.0 x8, h2d 14.5 GB/s, 47.3 GB/s RAM read (Ryzen 9 5950X) against the 5.0 x16 / 28.9 / 62-125 of the desktop rows. Single card: the preset pins --gpu 0 for this model."
+}

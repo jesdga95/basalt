@@ -11,6 +11,7 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+inline constexpr float kPeerHeldWeight = 0.35f;   // what an expert a peer holds is worth to the main card, against one nothing holds
 inline constexpr float kPromoteMargin = 10.0f;   // extra usage a peer expert needs before moving to the main tier
 
 struct Swap { float gain; int32_t layer, in, out, lout; };

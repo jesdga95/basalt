@@ -17,7 +17,15 @@ namespace {
 
 constexpr int kRows = kAttnGroups * kAttnOutRank;
 
-const char* type_name(int type) { return type == 14 ? "q6_k" : type == 13 ? "q5_k" : "q8_0"; }
+const char* type_name(int type) { return type == 46 ? "mxfp8" : type == 14 ? "q6_k" : type == 13 ? "q5_k" : "q8_0"; }
+
+double e4m3_val(uint8_t b) {
+    const int e = (b >> 3) & 0xF, m = b & 0x7;
+    const double v = e == 0 ? std::ldexp((double) m, -9) : std::ldexp(1.0 + m / 8.0, e - 7);
+    return (b & 0x80) ? -v : v;
+}
+
+double ue8m0_val(uint8_t u) { return u == 255 ? 0.0 : std::ldexp(1.0, (int) u - 127); }
 
 void put_half(uint8_t* p, float v) {
     const __half h = __float2half(v);
@@ -33,14 +41,18 @@ uint64_t fnv(const std::vector<float>& v) {
 cudaStream_t g_stream;
 
 int run(int type, int T, bool bench, dstest::Verdict& v) {
-    const size_t bsz = type == 14 ? 210 : type == 13 ? 176 : 34;
-    const int elems = type == 8 ? 32 : 256, kBlocks = kAttnGroupIn / elems;
+    const size_t bsz = type == 46 ? 132 : type == 14 ? 210 : type == 13 ? 176 : 34;
+    const int elems = type == 46 ? 128 : type == 8 ? 32 : 256, kBlocks = kAttnGroupIn / elems;
     std::vector<uint8_t> w((size_t) kRows * kBlocks * bsz);
     std::mt19937 g(1234 + type);
     for (auto& b : w) b = (uint8_t) g();
     for (size_t i = 0; i < (size_t) kRows * kBlocks; ++i) {
         uint8_t* b = &w[i * bsz];
-        if (type == 14) put_half(b + 208, 0.003f + 0.001f * (float) (g() % 7));
+        if (type == 46) {
+            for (int s = 0; s < 4; ++s) b[s] = (uint8_t) (116 + g() % 8);
+            for (int k = 0; k < 128; ++k)
+                if ((b[4 + k] & 0x7F) == 0x7F) b[4 + k] = 0x38;
+        } else if (type == 14) put_half(b + 208, 0.003f + 0.001f * (float) (g() % 7));
         else if (type == 13) { put_half(b, 0.004f); put_half(b + 2, 0.002f); }
         else put_half(b, 0.0002f + 0.0001f * (float) (g() % 7));
     }
@@ -52,7 +64,7 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
     Dev<uint8_t> xq(xq_bytes);
     Dev<float> oa_new((size_t) T * kAttnGroups * kAttnOutRank), oa_ref((size_t) T * kAttnGroups * kAttnOutRank);
     K::native_quantize_q8_1(da.p, xq.p, kAttnHeads * kAttnHeadDim, T, g_stream);
-    if (!wo_a_grouped(type, dw.p, xq.p, oa_new.p, T, nullptr)) { std::printf("FAIL: type unsupported\n"); return 1; }
+    if (!wo_a_grouped(type, dw.p, xq.p, oa_new.p, T, g_stream)) { std::printf("FAIL: type unsupported\n"); return 1; }
     const size_t col_q8 = K::native_q8_1_bytes(kAttnGroupIn, 1);
     const size_t group_w = K::native_mmvq_weight_bytes(type, kAttnGroupIn, kAttnOutRank);
     for (int t = 0; t < T; ++t)
@@ -73,7 +85,9 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
                 double acc = 0;
                 for (int kb = 0; kb < kBlocks; ++kb) {
                     const uint8_t* b = &w[((size_t) (gi * kAttnOutRank + r) * kBlocks + kb) * bsz];
-                    if (type == 14) basalt::dequantize_q6_K(b, wrow.data());
+                    if (type == 46) {
+                        for (int e = 0; e < 128; ++e) wrow[e] = (float) (e4m3_val(b[4 + e]) * ue8m0_val(b[e / 32]));
+                    } else if (type == 14) basalt::dequantize_q6_K(b, wrow.data());
                     else if (type == 13) basalt::dequantize_q5_K(b, wrow.data());
                     else basalt::dequantize_q8_0(b, wrow.data());
                     for (int e = 0; e < elems; ++e) acc += (double) wrow[e] * attn[(size_t) (t * kAttnGroups + gi) * kAttnGroupIn + kb * elems + e];
@@ -113,8 +127,9 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
 int main() {
     dstest::check(cudaStreamCreate(&g_stream), "stream");
     dstest::Verdict v;
-    for (int type : {14, 13, 8})
-        for (int T : {1, 2, 3, 4, 8}) run(type, T, true, v);
+    for (int type : {14, 13, 8, 46})
+        for (int T : {1, 2, 3, 4, 6, 8}) run(type, T, true, v);
+    run(46, 16, true, v);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }
