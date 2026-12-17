@@ -1,7 +1,7 @@
 // include/basalt/core/expert_map.hpp - a model's routed experts as the server's expert map draws them: where each one
 // lives and how often decode looks it up.
 //
-// Every (layer, expert) pair counts, numbered layer-major (layer * n_expert + expert) over T = n_layers * n_expert
+// Routed (layer, expert) pairs are numbered in layer order over T = routed_layers * n_expert
 // pairs (a split model's tiers in model layer order). The map has kExpertMapCells cells (fewer pairs: one cell each),
 // and cell c holds the pairs [floor(c * T / cells), floor((c + 1) * T / cells)): a cell may span the end of one layer
 // and the start of the next. A cell's lookups are the sum of its pairs'. Its home is where its work costs: the slowest
@@ -119,6 +119,19 @@ public:
     /// The counts since the last take, per pair; they start again from zero.
     void take(std::vector<uint32_t>& lookups) {
         lookups.assign(n_.begin(), n_.end());
+        std::fill(n_.begin(), n_.end(), 0u);
+    }
+    /// Keep physical layer indices for counting, but emit only routed layers in the map.
+    template<class Routed, class Home>
+    void take_routed(std::vector<uint8_t>& homes, std::vector<uint32_t>& lookups, Routed routed, Home home) {
+        homes.clear();
+        lookups.clear();
+        for (int64_t base = 0; base < total_; base += n_expert_) {
+            const int layer = (int) (base / n_expert_);
+            if (!routed(layer)) continue;
+            for (int e = 0; e < n_expert_; ++e) homes.push_back((uint8_t) home(layer, e));
+            lookups.insert(lookups.end(), n_.begin() + base, n_.begin() + base + n_expert_);
+        }
         std::fill(n_.begin(), n_.end(), 0u);
     }
 
