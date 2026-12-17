@@ -25,6 +25,20 @@
 #include <type_traits>
 #include <vector>
 
+namespace basalt::core {
+struct ConversationStoreFixture {
+    static size_t lose_read_buffers(ConversationStore& st) {
+        for (auto& b : st.read_bufs_) {
+            basalt::platform::DirectFile::free_aligned(b->p);
+            b->p = nullptr;
+        }
+        return st.read_bufs_.size();
+    }
+    static std::unique_lock<std::timed_mutex> hold_writer(ConversationStore& st) {
+        return std::unique_lock<std::timed_mutex>(st.write_mu_);
+    }
+};
+}  // namespace basalt::core
 
 namespace conversation_store_test {
 using namespace basalt::core;
@@ -352,6 +366,9 @@ void index_before_name(const std::string& dir, uint64_t id);
 void stale_match(const std::string& dir, uint64_t id);
 void touched_evicted_last(const std::string& dir, uint64_t id);
 void written_within_budget(const std::string& dir, uint64_t id);
+void queued_writes_count_against_budget(const std::string& dir, uint64_t id);
+void read_held_files_count_against_budget(const std::string& dir, uint64_t id);
+void refusal_releases_after_lru_trim(const std::string& dir, uint64_t id);
 void same_name_again(const std::string& dir, uint64_t id);
 void interrupted_write(const std::string& dir, uint64_t id);
 void write_within_a_write(const std::string& dir, uint64_t id);

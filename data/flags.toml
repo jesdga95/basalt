@@ -370,7 +370,7 @@ adapt-decay.help = "factor the routing counts are multiplied by after each round
 adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
 prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp"]}
 prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
-prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Flash-Next only. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
+prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
 adapt-swaps.flag = {value = "N", type = "int", default = 96, models = ["qwen4exp"]}
 adapt-swaps.help = "most experts a round swaps into the main GPU (default {default}; 0 = off). On a\nserver without a layer split, a round after one that found twice as many\nmisses swaps four times as many, and the RAM copy keeps 4 N free places"
 adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}
@@ -385,16 +385,16 @@ pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cor
 pool-affinity.help = "Which cores size the worker pool (workers are not pinned): all (one\nworker per physical core), auto (hybrid CPUs: the P-cores minus the\nhost's, plus the E-cores) or p-cores (the P-cores minus the host's).\nAuto when not set."
 mmap-experts.flag = {models = ["qwen4exp"]}
 mmap-experts.help = "opt OUT of the default resident RAM copy, back to a file mapping.\nThe A/B arm: the mmap's rate depends on the OS page cache holding\nthe experts, so cold and warm runs differ."
-mmap-experts.doc = {type = "switch", default = "off", text = "Flash-Next only. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
+mmap-experts.doc = {type = "switch", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
 shared-expert-arena.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
 shared-expert-arena.help = "back the resident arena with one MAP_SHARED file.\nPut this file on /dev/shm, not ordinary SSD storage.\nA small header binds an existing backing file to the same model."
-shared-expert-arena.doc = {type = "file path", default = "off", text = "Flash-Next only. One shared file for the resident arena across processes (put it on `/dev/shm`)."}
+shared-expert-arena.doc = {type = "file path", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`)."}
 resident-cpu-experts.flag = {models = ["qwen4exp"]}
 resident-cpu-experts.help = "with mmap and a static profile, keep the experts the GPU cache does not\nhold resident in ordinary RAM (and the prompt path's lend region as far as\nRAM allows); adaptive swaps exchange them, so none is read from the file again."
-resident-cpu-experts.doc = {type = "switch", default = "off (implied by `resident-experts`)", text = "Flash-Next only. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."}
+resident-cpu-experts.doc = {type = "switch", default = "off (implied by `resident-experts`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."}
 resident-experts.flag = {models = ["qwen4exp"]}
 resident-experts.help = "(the default with an expert profile) the low-RAM resident mode: --mmap-experts --resident-cpu-experts\nwith the copy page-locked when possible, the RAM floor left free (see\ndocs/running.md, Memory floors), plain mmap if it does not fit.  Same answers as --mmap-experts for the same placement.\nThe copy leaves --ram-reserve-mib free beside what the engine takes after it,\nand the OS file cache's floor while some experts stay in the file."
-resident-experts.doc = {type = "switch", default = "on with a profile", text = "Flash-Next only. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short."}
+resident-experts.doc = {type = "switch", default = "on with a profile", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short."}
 resident-budget-gib.flag = {value = "N", type = "custom"}
 resident-budget-gib.help = "the resident mode with at most N GiB of experts in RAM (hottest first;\nauto when not set: what fits);\na budget that would leave less than the RAM floor free is refused, naming\nthe largest safe value."
 resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}

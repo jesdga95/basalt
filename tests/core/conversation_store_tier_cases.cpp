@@ -136,7 +136,7 @@ void ram_tier_to_store(const std::string& dir, uint64_t id) {
 
 // A read with the K/V left in its files, or in the queued image: the same bytes through the sink as a whole read, at
 // the live end and at every checkpoint.  The files read once; a sink that refuses leaves the conversation stored, a
-// block that fails its hash drops it; a conversation dropped while such a read holds its files keeps them until then.
+// block that fails its hash drops it; the budget cannot evict a conversation until its read finishes.
 void kv_left_in_files(const std::string& dir, uint64_t id) {
     std::string err;
     for (const Shape& c : kShapes) {
@@ -179,15 +179,20 @@ void kv_left_in_files(const std::string& dir, uint64_t id) {
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, whole, err) && st.load(m, part, err, &kv) && kv);
         const std::vector<std::string> xname = files_of(dir, 0);
         CHECK(xname.size() == 1 && files_of(dir, 'b').size() == 2);
-        // Its next turn evicts x while the read holds its files.
-        CHECK(st.put(std::move(later), 1ull << 30));
-        st.flush();
-        uint64_t sz = 0;
-        CHECK(st.stats().evicted == 1 && st.stats().files == 1 && !xname.empty() && basalt::platform::file_size(dir + "/" + xname[0], sz));
-        CHECK(files_of(dir, 'b').size() == 2 + 3);
+        // The read pins x. Its next turn can reclaim that space only once the read finishes.
+        const auto before = st.stats();
+        CHECK(!st.put(SavedConversation(later), 1ull << 30));
+        const auto refused = st.stats();
+        CHECK(refused.refused_budget == 1 && refused.evicted == 0 && refused.files == 1);
+        CHECK(refused.counted == before.counted && refused.counted <= refused.budget);
         std::vector<ConversationKv> got;
         CHECK(kv && read_kv(*kv, part.kv, got, err) && same_kv(got, whole.kv));
         kv.reset();
+        CHECK(st.put(std::move(later), 1ull << 30));
+        st.flush();
+        const auto after = st.stats();
+        CHECK(after.evicted == 1 && after.files == 1 && after.counted <= after.budget);
+        uint64_t sz = 0;
         CHECK(!xname.empty() && !basalt::platform::file_size(dir + "/" + xname[0], sz));
         CHECK(files_of(dir, 0).size() == 1 && files_of(dir, 'b').size() == 3);
         remove_dir(dir);
@@ -226,19 +231,6 @@ void kv_left_in_files(const std::string& dir, uint64_t id) {
 
 }  // namespace conversation_store_test
 
-namespace basalt::core {
-struct ConversationStoreFixture {
-    // the read buffers as an allocation that failed leaves them; how many there were
-    static size_t lose_read_buffers(ConversationStore& st) {
-        for (auto& b : st.read_bufs_) {
-            basalt::platform::DirectFile::free_aligned(b->p);
-            b->p = nullptr;
-        }
-        return st.read_bufs_.size();
-    }
-};
-}  // namespace basalt::core
-
 namespace conversation_store_test {
 
 // A read buffer that could not be allocated is allocated again by the next read, whole or with the K/V left in its
@@ -264,7 +256,7 @@ void read_without_buffers(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
-// A read that finds a bad K/V block after eviction: the block goes, and so does another conversation that shares it.
+// A read that finds a bad K/V block after clear(): the block goes, and so does another conversation that shares it.
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
     std::string err;
     std::vector<int32_t> ids;
@@ -277,25 +269,26 @@ void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
     for (int i = 0; i < 5000; ++i) next.push_back(5 + i);
     SavedConversation later = image(next, {1000, ids.size()});
     Store st;
-    CHECK(st.open(dir, id, y.bytes() + later.bytes() + (1ull << 20), err));
+    CHECK(st.open(dir, id, 1ull << 30, err));
     CHECK(st.put(SavedConversation(x), 1ull << 30));
     st.flush();
     std::vector<std::string> blocks = files_of(dir, 'b');
     std::sort(blocks.begin(), blocks.end());
-    CHECK(st.put(SavedConversation(y), 1ull << 30));
-    st.flush();
-    std::vector<std::string> both = files_of(dir, 'b');
-    std::sort(both.begin(), both.end());
-    CHECK(st.stats().files == 2 && blocks.size() == 2 && both == blocks);   // y uses x's blocks
     const std::vector<int32_t> p = prompt_at(ids, ids.size()), q = prompt_at(y.live.ids, y.live.ids.size());
     const auto m = st.best(p.data(), p.size(), {}, true);
     SavedConversation part;
     std::unique_ptr<ConversationKvRead> kv;
     CHECK(m.tokens == (int64_t) ids.size() && st.load(m, part, err, &kv) && kv);
-    st.touch(st.best(q.data(), q.size(), {}, true));
+    CHECK(st.clear().conversations == 1 && st.stats().files == 0);
+    CHECK(files_of(dir, 'b').size() == 2);   // the read still holds both blocks
+    CHECK(st.put(SavedConversation(y), 1ull << 30));
+    st.flush();
+    std::vector<std::string> both = files_of(dir, 'b');
+    std::sort(both.begin(), both.end());
+    CHECK(st.stats().files == 1 && blocks.size() == 2 && both == blocks);   // y uses x's blocks
     CHECK(st.put(std::move(later), 1ull << 30));
     st.flush();
-    CHECK(st.stats().evicted == 1 && st.stats().files == 2 && st.best(q.data(), q.size(), {}, true).tokens == (int64_t) y.live.ids.size());
+    CHECK(st.stats().files == 2 && st.best(q.data(), q.size(), {}, true).tokens == (int64_t) y.live.ids.size());
     std::FILE* f = blocks.empty() ? nullptr : basalt::platform::open_file_utf8(dir + "/" + blocks[0], "r+b");
     CHECK(f != nullptr);
     if (f) {
