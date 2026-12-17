@@ -22,6 +22,7 @@ class EngineSolo:
         and every token yielded but the last, so a next request that extends them reads only its new tokens.
         `stamps` (a dict): the request's `admitted` time (time.time()) is set in it when the engine first starts reading
         its prompt, and taken back should the KV pool send it back to wait; a later pass keeps the first one."""
+        self.net_read = None
         fallback = getattr(embeddings, "legacy_path", None)
         if fallback is None:
             yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
