@@ -8,6 +8,9 @@
 //   project:  h <- h - s_l (h . v_l) v_l        v_l = d / |d|, s_l = |d|, d = the scaled direction
 //   add:      h <- h + d                        llama.cpp's stock additive control vector
 //
+// except a GLP project file, whose alpha is never folded into the direction: v_l is its stored unit direction and
+// s_l its alpha, sign and all.  A layer of zero strength has s_l = 0 and is not steered at all (`covers` is false,
+// so no kernel runs there); when no layer is, no vector is loaded.
 // for l in [first, last].  A joint vector (n_embd * hc wide) takes h as a token's hc streams together, stream-major
 // (a GLP file's residual_stream_post_layer direction): one dot product over all of them, then the same update.  `d` is the GGUF's `direction.<src>` times the file's scale (summed over files), with
 // src = l (per-layer) or one fixed layer (single:L, project mode only), exactly as llama.cpp's loader places it;

@@ -91,8 +91,9 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             const size_t colon = item.rfind(':');
             char* end = nullptr;
             const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
-            if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
-                basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
+            if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0' ||
+                !std::isfinite(sc)) {
+                basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE (a finite SCALE), got '%s'", item.c_str());
                 { code = 2; return true; }
             }
             o.cvec_files.push_back({item.substr(0, colon), sc});

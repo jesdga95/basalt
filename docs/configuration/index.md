@@ -277,10 +277,14 @@ dot product for the whole token.
 
 A [GLP](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) file (a control vector GGUF with `glp.*` keys,
 spec version 1) is applied only as it says: its `glp.mode` must be the `cvec-mode`, its hook point
-`residual_stream_post_layer`, rank 1, every direction F32, unit length, one width, named `direction.N` with N from 1 and
-matching `glp.layer_ids_zero_based`, and `glp.content_sha256`, when present, must match. `control-vector` without a scale
-takes the file's `glp.alpha_default`. A project file is not merged with another vector, and on Qwen4-35B-A3B a direction
-one stream wide (the streams' mean in GLP) is refused. A file that breaks a rule does not start the engine.
+`residual_stream_post_layer`, rank 1, every direction F32, unit length, one width, named `direction.N` with N from 1 in
+plain decimal (`direction.01` is refused) and matching `glp.layer_ids_zero_based`, and `glp.content_sha256`, when present,
+must match. `glp.*` keys without `glp.spec_version`, and keys of a later spec version (`glp.dir_scales`, `glp.clamp`,
+`glp.stream_convention`, `probe.*` and the others), are refused. `control-vector` without a scale takes the file's
+`glp.alpha_default`, which must be a finite number. A project file's alpha is never folded into its directions: the
+stored unit directions apply as `h -= alpha (h.d) d`, a negative alpha keeps its sign, and alpha 0 steers no layer, so
+the engine runs the stock model bit for bit. A project file is not merged with another vector, and on Qwen4-35B-A3B a
+direction one stream wide (the streams' mean in GLP) is refused. A file that breaks a rule does not start the engine.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
