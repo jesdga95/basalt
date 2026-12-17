@@ -243,11 +243,13 @@ Flow SessionRequest::read_to(int64_t to) {
             // may still have it give way (BYIELD)
             const int cur = rt_.active_slot();
             const bool slot_idle = cur >= 0 && (size_t) cur < rt_.bs.size() && !rt_.bs[(size_t) cur].active;
+            const bool gridded = admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle,
+                                                    runtime_.o.prompt_cache);
+            const bool batch_running = rt_.batch_running();
+            const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
             const PromptGridSlice gs = plan_prompt_grid(
-                at, text_end,
-                admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle, runtime_.o.prompt_cache),
-                rt_.batch_running(), rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
-                rt_.session().prefill_beside_rows(), one_part);
+                at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
+                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
             basalt::model::PrefillRequest pr;
@@ -304,7 +306,10 @@ Flow SessionRequest::read_to(int64_t to) {
                 at = end;
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
-                if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
+                // A lone grid can be withdrawn after its part (for example, if a room check succeeded but the
+                // prompt had to borrow expert slots). In that case finish the read without giving way.
+                if (r.ok() && grid > 0 && at < text_end &&
+                    (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
@@ -336,7 +341,7 @@ Flow SessionRequest::read_to(int64_t to) {
         if (runtime_.halted()) {
             // STOP, EOF and critical RAM are otherwise silent: say which one ended the read
             basalt::log::info("basalt serve", "a prompt read was halted: stop %d, stdin lost %d, ram %d",
-                              (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stop.load());
+                              (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stopped());
             cancelled = true;
             return Flow::quit;
         }
