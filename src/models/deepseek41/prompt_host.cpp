@@ -47,8 +47,10 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     size_t first = 0;
     const auto st = (cudaStream_t) stream;
-    return cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), count, &attr, &first, 1, st) == cudaSuccess &&
-           cudaStreamSynchronize(st) == cudaSuccess;
+    const cudaError_t submitted = cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), count, &attr, &first, 1, st);
+    // Drain even on a failed submission before the caller can reuse the shared pinned rows.
+    const cudaError_t completed = cudaStreamSynchronize(st);
+    return submitted == cudaSuccess && completed == cudaSuccess;
 }
 
 PromptHost::~PromptHost() {
