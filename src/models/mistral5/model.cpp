@@ -29,6 +29,9 @@ namespace {
 
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
+// What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
+// a first window loads): the pool's first pages map after it, above the VRAM reserve.
+constexpr uint64_t kModuleRoom = 256ull << 20;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
@@ -293,10 +296,18 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
+    if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
     slots_ = std::max(1, req.sessions);
     batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
-    const uint64_t need = session_bytes(g, want, kv_, mtp_) * (uint64_t) slots_ + batch_bytes(g, batch_rows_, want) + vision_room;
+    // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
+    // each beside), beside the shared scratch; the tier takes what that leaves
+    const uint64_t cells = cell_bytes(g, kv_, mtp_) * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
+    kv_pool_.pool.set_budget(cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
+    const uint64_t need = cells + (uint64_t) slots_ * slot_bytes(g, mtp_) + batch_bytes(g, batch_rows_, want) + kModuleRoom + vision_room;
     reserve_mib_ = reserve.mib;
+    basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
+                      slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
+                      (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +

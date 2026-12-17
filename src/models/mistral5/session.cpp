@@ -70,31 +70,28 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
-// A session's own buffers beside its window scratch: the caches, the DeltaProduct states and records, the logits.
+// A session's per-position cells, side by side in one range of its KV pool (core::PooledKv::add_cells): each sparse
+// attention layer's key/value row and indexer key, then the MTP block's.
+std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
+    std::vector<uint64_t> per;
+    for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
+    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
+    return per;
+}
+
+// A session's own state, one fixed region of its KV pool (core::PooledKv::add_fixed), backed with its first position: the
+// DeltaProduct states and records, its window's logits and final states, its picks, its drafter's own rows.
 struct Own {
-    std::vector<SdsaCache> caches;
-    SdsaCache mtp;
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
     float *logits = nullptr, *tap = nullptr, *h_last = nullptr;
     int32_t* pick = nullptr;
 };
 
 template <class A>
-void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&& a) {
+void lay_own(Own& o, const Geometry& g, A&& a) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
-    const int ng = g.gdp_layers(), ns = g.sdsa_layers();
+    const int ng = g.gdp_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
-    o.caches.assign((size_t) ns, SdsaCache{});
-    for (SdsaCache& c : o.caches) {
-        c.fmt = kv;
-        c.kv = (uint8_t*) a((size_t) context * kv_row_bytes(kv));
-        c.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
-    }
-    if (mtp) {
-        o.mtp.fmt = KvFmt::Bf16;
-        o.mtp.kv = (uint8_t*) a((size_t) context * kv_row_bytes(KvFmt::Bf16));
-        o.mtp.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
-    }
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
     o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
@@ -102,6 +99,18 @@ void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&&
     o.tap = f(kRows * E), o.h_last = f(E);
     o.pick = (int32_t*) a(4 * 32);
 }
+
+// A bump allocator over a region (null: counting only), 256-byte aligned pieces.
+struct Bump {
+    uint8_t* base = nullptr;
+    uint64_t at = 0;
+    void* operator()(size_t bytes) {
+        alignas(16) static uint8_t mark[16];
+        void* p = base ? (void*) (base + at) : (void*) mark;
+        at += (std::max<size_t>(bytes, 16) + 255) & ~(size_t) 255;
+        return p;
+    }
+};
 
 // The MTP chain's scratch (one row), shared by the sessions.
 template <class A>
@@ -118,6 +127,18 @@ void lay_draft_own(Drafts& d, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
+// The bytes of a session's fixed region.
+uint64_t fixed_bytes(const Geometry& g, bool mtp) {
+    Bump b;
+    Own o;
+    lay_own(o, g, b);
+    if (mtp) {
+        Drafts d;
+        lay_draft_own(d, b);
+    }
+    return b.at;
+}
+
 size_t lp_floats(const Geometry& g) {
     return bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride;
 }
@@ -140,20 +161,14 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector
     return ok;
 }
 
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
-    const auto count = [&](size_t bytes) -> void* {
-        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
-        return mark;
-    };
-    Own o;
-    lay_own(o, g, context, kv, mtp, count);
-    if (mtp) {
-        Drafts d;
-        lay_draft_own(d, count);
-    }
-    return sum + (64ull << 20);   // and its windows' graphs
+    for (const uint64_t b : cell_sizes(g, kv, mtp)) sum += (b + 15) / 16 * 16;
+    return sum;
+}
+
+uint64_t slot_bytes(const Geometry& g, bool mtp) {
+    return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
 }
 
 uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
@@ -233,6 +248,7 @@ bool Mistral5Model::shared_init(std::string& err) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    if (backed_ > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -252,37 +268,30 @@ bool Session::init(std::string& err) {
             return false;
         }
     w_ = m_.batch().solo;
-    bool ok = true;
-    const auto a = [&](size_t b) { return alloc(b, ok); };
+    // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
+    const bool mtp = m_.mtp() != nullptr;
+    std::vector<void*> at;
+    cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err);
+    if (cs_ == 0) return false;
+    cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
+    caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
+    for (size_t i = 0; i < caches_.size(); ++i)
+        caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
+    if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
+    // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
+    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp), err);
+    if (!fixed) return false;
+    Bump b{fixed, 0};
     Own o;
-    lay_own(o, g_, m_.context(), m_.kv_fmt(), m_.mtp() != nullptr, a);
-    if (m_.mtp()) {
+    lay_own(o, g_, b);
+    if (mtp) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr;
-        lay_draft_own(ds_, a);
+        lay_draft_own(ds_, b);
     }
-    if (!ok) {
-        cudaGetLastError();
-        err = "out of device memory for the session's caches";
-        return false;
-    }
-    caches_ = o.caches;
-    mtp_cache_ = o.mtp;
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = m_.batch().lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
-    // every cache zeroed once: a key the indexer scores is always written before it is read, the zeros keep a stray read
-    // finite
-    for (const SdsaCache& c : caches_) {
-        cudaMemsetAsync(c.kv, 0, (size_t) m_.context() * kv_row_bytes(c.fmt), stream_);
-        cudaMemsetAsync(c.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
-    }
-    if (mtp_cache_.kv) {
-        cudaMemsetAsync(mtp_cache_.kv, 0, (size_t) m_.context() * kv_row_bytes(KvFmt::Bf16), stream_);
-        cudaMemsetAsync(mtp_cache_.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
-    }
-    cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
-    cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
     void* h = nullptr;
     if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";

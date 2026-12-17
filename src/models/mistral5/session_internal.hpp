@@ -11,6 +11,7 @@
 
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -19,6 +20,7 @@
 
 #include <cuda_runtime.h>
 
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -27,6 +29,9 @@
 namespace basalt::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+/// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
+/// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
+constexpr int kGridRows = 16384;
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
@@ -114,6 +119,17 @@ public:
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
+
+    // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps
+    model::Result kv_back(int64_t positions) override;
+    void kv_trim(int64_t positions) override;
+    std::string kv_pool_line() const override;
+    size_t running_bytes() const override;
+    model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
+    model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
+    model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
 
     // session_mtp.cpp
@@ -122,6 +138,10 @@ public:
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
+    /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
+    int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
@@ -156,6 +176,11 @@ private:
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
+    /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
+    /// pool or the card is short (nothing changed).
+    bool ensure(int64_t positions, bool& refused, std::string& err);
+    model::Result ensured(int64_t positions);
+    bool take_back(std::string& err);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
@@ -196,6 +221,10 @@ private:
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     Work w_;                                  // a window's (the shared BatchScratch::solo)
+    core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
+    int64_t backed_ = 0;                      // the positions backed
+    int64_t cs_ = 0;                          // the cell stride
+    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories

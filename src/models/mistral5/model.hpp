@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
@@ -124,6 +125,9 @@ public:
     PromptPath& prompt() const { return *prompt_; }
     BatchScratch& batch() const { return *batch_; }
     bool shared_init(std::string& err);
+    /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
+    core::SharedKvPool& kv_pool() const { return kv_pool_; }
+    int reserve_mib() const { return reserve_mib_; }
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -163,12 +167,14 @@ private:
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<BatchScratch> batch_;
+    mutable core::SharedKvPool kv_pool_;
 };
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
-/// The device bytes a session takes for `context` positions beside the weights: its caches, its states and its scratch.
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
+/// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
+uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
+uint64_t slot_bytes(const Geometry& g, bool mtp);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
 

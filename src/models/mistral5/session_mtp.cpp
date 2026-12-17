@@ -72,7 +72,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     ds_.pending = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
-    if (n < 1 || pos < 1 || pos + n > m_.context()) return {};
+    if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) return {};   // unbacked: no drafts
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     if (stale_ || !settle(pos, err)) return {};   // the next window reports what is wrong

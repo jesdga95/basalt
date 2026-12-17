@@ -63,6 +63,7 @@ int Session::chunk_from() const {
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
+    if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
@@ -124,6 +125,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
+    if (model::Result b = ensured(pos + n_rows); !b.ok()) return b;
     std::string err;
     stale_ = true;
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
