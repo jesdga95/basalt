@@ -81,6 +81,10 @@ struct ExpertTierSpec {
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
     uint64_t peer_prefill_reserve_bytes = 0;
+    std::vector<int> peer_reserves_mib;
+    int peer_reserve_for(size_t peer) const {
+        return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
+    }
     int expert_cache = 0;
     uint64_t resident_budget = 0;
     int pool_workers = 0;
@@ -207,6 +211,9 @@ public:
     struct Reserve {
         uint64_t copies = 0;       ///< beside slots that are all copies, which a long prompt borrows
         uint64_t homes = 0;        ///< beside homes, which stay through a prompt at the full context
+        /// ... and this much more for each expert a layer leaves off the main card (a keep_homes prompt's staging of it), so
+        /// the homes and the staging's room come from one reading of the free memory
+        uint64_t per_off = 0;
         uint64_t beside_homes = 0; ///< beside homes and the copies next to them, where a short prompt's workspaces fit
         uint64_t modules = 0;      ///< ... until a first token has loaded the kernel modules
         /// Of `copies` and `homes`, the caches of one whole-context conversation, which grow into that room: what a KV floor
@@ -232,6 +239,9 @@ public:
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
     void shrink();
     void grow();
+    /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
+    void grow_start();
+    bool grow_finish();
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
@@ -327,6 +337,8 @@ public:
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
+    /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
+    const uint8_t* pinned_blob(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
@@ -345,6 +357,8 @@ public:
     uint64_t peer_reserve_bytes() const { return (uint64_t) s_.peer_reserve_mib << 20; }
     /// Number of peer homes per layer (0 without peers) and whether v8 compact per-expert peer slots are active.
     int peer_homes() const { return homes_.peer; }
+    /// Main card homes per layer (the same in every layer).
+    int main_card_homes() const { return homes_.main; }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
@@ -442,6 +456,8 @@ private:
     void land_all();
     void apply(const Pending& p);
     void apply(const PeerMove& m);
+    /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.
+    bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
@@ -457,7 +473,8 @@ private:
     int ranked(int layer, int r) const;
     bool load_rank(std::string& err);
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
-    void seed_copies(int64_t n, bool base_shares = false);
+    bool seed_copies(int64_t n, bool base_shares = false);
+    void seed_copies_enqueue(int64_t n, bool base_shares);
     /// [layer] the experts a shrink, lend or lend_all took off the card that no restore has put back, the most recently used
     /// first; `recall` adds the owners of slots [lo, lo + n) of `layer` (call before they are cleared).
     std::vector<std::vector<int32_t>> recall_;
@@ -465,7 +482,11 @@ private:
     bool recalled() const;
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
-    void restore(bool ranked_too);
+    bool restore(bool ranked_too);
+    void restore_enqueue(bool ranked_too);
+    bool bulk_place(int layer, int e);
+    bool base_ready();
+    bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;
@@ -563,6 +584,16 @@ private:
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
+    struct BulkPending {
+        int layer = 0;
+        int expert = 0;
+        int32_t slot = -1;
+    };
+    std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
+    bool base_zero_pending_ = false;        ///< base arena zeroed on stream 0, not yet synced against copy_stream_
+    bool ext_zero_pending_ = false;         ///< ext_ arena memset queued on copy_stream_ awaiting sync
+    bool bulk_submit_failed_ = false;
+    bool tier_failed_ = false;              ///< a failed zero/drain could not be recovered safely
     std::vector<Pending> pending_;          ///< issued copies not landed yet
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first

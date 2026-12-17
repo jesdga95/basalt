@@ -33,6 +33,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         if (h_done_[i]) cudaEventDestroy(h_done_[i]);
     if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
     if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
+    if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
     for (void* p : dev_) cudaFree(p);
@@ -124,7 +125,8 @@ bool PrefillFfnImpl::init(std::string& err) {
     ok = ok && cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
-         cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess;
+         cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&x_f16_ev_, cudaEventDisableTiming) == cudaSuccess;
     if (!ok) {
         err = "out of memory for the prefill expert buffers";
         return false;
@@ -133,7 +135,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     cudaDeviceSynchronize();
     // every tile the products may pick, on each card that runs them: a tile's first launch in a long chunk would wait
     // for the expert copies queued on the card
-    std::vector<std::pair<int, int64_t>> routed, all;
+    std::vector<std::pair<int, int64_t>> routed, all, pointers;
     auto add = [](std::vector<std::pair<int, int64_t>>& v, int t, int64_t rows) {
         if (std::find(v.begin(), v.end(), std::make_pair(t, rows)) == v.end()) v.emplace_back(t, rows);
     };
@@ -141,6 +143,10 @@ bool PrefillFfnImpl::init(std::string& err) {
         if (layer_is_exl3(e)) continue;
         add(routed, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
         add(routed, e.d_type, g_.n_embd);
+        if (mmq::read_past_bytes(e.gu_type, g_.n_embd) == 0 && mmq::read_past_bytes(e.d_type, g_.n_ff_exp) == 0) {
+            add(pointers, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
+            add(pointers, e.d_type, g_.n_embd);
+        }
     }
     all = routed;
     const int64_t nf = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
@@ -149,11 +155,14 @@ bool PrefillFfnImpl::init(std::string& err) {
     for (int il = 0; il < g_.n_layers; ++il)
         for (const auto& [name, rows] : shexp)
             if (const DevTensor* t = m_.tensor(il, name); t && mmq::fits(t->type, rows)) add(all, t->type, rows);
-    for (const auto& [t, rows] : all) mmq::load(t, rows);
+    auto pointer_weights = [&](int t, int64_t rows) {
+        return std::find(pointers.begin(), pointers.end(), std::make_pair(t, rows)) != pointers.end();
+    };
+    for (const auto& [t, rows] : all) mmq::load(t, rows, pointer_weights(t, rows));
     if (tier_->peer_share())   // every second card runs its block's prompt products
         for (const auto& p : tier_->peers()) {
             const core::OnDevice od(p->device());
-            for (const auto& [t, rows] : routed) mmq::load(t, rows);
+            for (const auto& [t, rows] : routed) mmq::load(t, rows, pointer_weights(t, rows));
         }
     // --gpu-mode peer: every second card computes the STQ/EXL3 experts of the layers it holds beside the main
     // card. In --gpu-mode split the tier has no peer card, so this stays empty and the single-card path is
@@ -175,6 +184,8 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
+            dims.enable_reduce = (tier_->peer_homes() == 0);
+            dims.allow_fp16_x = (x_f16_ != nullptr);
             auto sp = std::make_unique<StqPeerPrefill>();
             std::string pe;
             if (!sp->open(dims, pe)) {
@@ -182,6 +193,11 @@ bool PrefillFfnImpl::init(std::string& err) {
                                   "peer STQ prefill unavailable on card %d (%s): the main card stages those experts",
                                   dims.peer_device, pe.c_str());
                 continue;
+            }
+            if (sp->fp16_x_only()) {
+                basalt::log::info("basalt deepseek41",
+                                  "peer STQ prefill on card %d opened in FP16-activation mode (tight peer VRAM)",
+                                  dims.peer_device);
             }
             stq_peers_[c] = std::move(sp);
         }
@@ -199,14 +215,21 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     layer_tokens_ = tokens;
 }
 
-void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream) {
+void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
     if (ids_staged_layer_ >= 0) cudaEventSynchronize(ids_ev_out_);
+    ids_x_f16_ready_ = false;
     cudaEventRecord(ids_ev_in_, st);
     cudaStreamWaitEvent(ids_st_, ids_ev_in_, 0);
     cudaMemcpyAsync(h_ids_, ids, (size_t) T * (size_t) g_.n_used * 4, cudaMemcpyDeviceToHost, ids_st_);
     cudaEventRecord(ids_ev_out_, ids_st_);
+    if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
+        stq_peer_for(il - tier_lo_) != nullptr) {
+        cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
+        cudaEventRecord(x_f16_ev_, st);
+        ids_x_f16_ready_ = true;
+    }
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
     if (il == tier_lo_) {
@@ -450,6 +473,11 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
 void PrefillFfnImpl::set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) {
     split_share_ = share;
     split_rates_ = rates;
+}
+
+void PrefillFfnImpl::set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) {
+    split_stq_ = peer;
+    split_stq_rates_ = rates;
 }
 
 bool PrefillFfnImpl::dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) {

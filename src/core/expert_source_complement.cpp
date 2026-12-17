@@ -53,8 +53,10 @@ bool FileExpertSource::plan_cache_complement(
     LoadPlan& load_plan, const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
-    bool allow_empty, bool peer_start) {
+    bool allow_empty, bool peer_start, const std::vector<int64_t>* victim_quota,
+    int64_t prompt_lend_from, int64_t prompt_lend_hi) {
     err.clear();
+    complement_reserved_.clear();   // a failed plan's marks must not leak into a quota-free retry
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
     bool budgeted = budget_bytes > 0;   // (a budget clamped to a room of 0 still ranks: it keeps none)
     const auto pin_t0 = std::chrono::steady_clock::now();
@@ -116,10 +118,13 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t budget_room = 0;       // the room a forced budget was sized to reach (total RAM capped by a container)
     bool forced_budget = false;
     bool synthesized_budget = false;   // a budget derived here, not supplied by the caller
-    if (budget_bytes == 0 && pin && rank != nullptr && !rank->empty()) {
-        // A page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not
-        // that bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at
-        // most 45% of total RAM, which stays under the page-lock ceiling on every platform.
+    // Under the Windows driver model (Windows, and WSL2, which reaches the GPU through the Windows driver) a
+    // page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not that
+    // bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at most 45% of
+    // total RAM there, under the page-lock ceiling.  A native Linux driver pins whatever RAM is free and charges no
+    // other limit, so there the pin is bounded by the free RAM above the reserve, as any RAM copy is.
+    const bool wddm_pin = platform::kBoundHostRegistration || platform::gpu_memory_pages();
+    if (wddm_pin && budget_bytes == 0 && pin && rank != nullptr && !rank->empty()) {
         uint64_t physical = 0;
         if (available_memory_bytes(physical, pin)) {
             uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
@@ -301,15 +306,56 @@ bool FileExpertSource::plan_cache_complement(
     // their slots after it, so the ones that fit next to the free places are kept here too (from the last slot down:
     // a short prompt lends only the last few).  The rest keep the mapped-file fallback.
     int64_t keep_from = n_slots;
+    int64_t quota_reserved = 0;   // prompt-lend experts left unbacked as eligible promotion victims (victim_quota)
+    int64_t backed_suffix = -1;   // actual backed primaries in the suffix (quota path only; -1 = slot count)
+    int64_t quota_hi = 0;         // highest reserved slot + 1 (the reclaim floor when the quota is active)
     if (lend) {
+        const int64_t prompt_lo = prompt_lend_from >= 0 ? prompt_lend_from : lend_from_slot;
+        const int64_t prompt_hi = prompt_lend_hi >= 0 ? prompt_lend_hi : n_slots;
         bool spares_fit = false;
         keep_from = detail::choose_resident_room(slot_bytes, bytes, budget, lend_from_slot, spare_bytes, spares_fit);
         if (keep_from < 0) keep_from = n_slots;
+        std::vector<char> reserved(primary_gpu_pairs.size(), 0);
+        if (victim_quota != nullptr && keep_from < n_slots) {
+            // Reserve before charging: select from the first keep_from, drop the reserved slots from the
+            // charge and re-choose, so the freed bytes back more of the suffix; then select finally.
+            std::vector<char> pre(primary_gpu_pairs.size(), 0);
+            detail::select_victim_reserve(primary_gpu_pairs, pair_slot, *victim_quota,
+                                          std::max(keep_from, prompt_lo), prompt_hi, pre);
+            bool any_pre = false;
+            for (char r : pre) any_pre = any_pre || r;
+            if (any_pre) {
+                std::vector<uint64_t> charged = slot_bytes;
+                for (size_t i = 0; i < pre.size(); ++i)
+                    if (pre[i] && pair_slot[i] >= 0 && pair_slot[i] < (int64_t) charged.size())
+                        charged[(size_t) pair_slot[i]] = 0;
+                bool spares_fit2 = false;
+                const int64_t keep2 = detail::choose_resident_room(charged, bytes, budget, lend_from_slot,
+                                                                   spare_bytes, spares_fit2);
+                if (keep2 >= 0) keep_from = keep2;
+            }
+            quota_reserved = detail::select_victim_reserve(primary_gpu_pairs, pair_slot, *victim_quota,
+                                                           std::max(keep_from, prompt_lo), prompt_hi, reserved);
+            if (quota_reserved > 0)
+                basalt::log::info("basalt", "FileExpertSource: victim quota leaves %lld prompt-lend experts "
+                                             "unbacked as eligible promotion victims",
+                                  (long long) quota_reserved);
+        }
         if (keep_from < n_slots) {
             std::vector<std::pair<int32_t, int32_t>> core;
             core.reserve(primary_gpu_pairs.size());
-            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
-                if (pair_slot[i] < keep_from) core.push_back(primary_gpu_pairs[i]);
+            if (victim_quota != nullptr) backed_suffix = 0;
+            if (victim_quota != nullptr)
+                complement_reserved_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);
+            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i) {
+                if (reserved[i]) {
+                    quota_hi = std::max(quota_hi, (int64_t) pair_slot[i] + 1);
+                    complement_reserved_[(size_t) primary_gpu_pairs[i].first * (size_t) n_expert_ +
+                                         primary_gpu_pairs[i].second] = 1;
+                }
+                if (pair_slot[i] < keep_from || reserved[i]) core.push_back(primary_gpu_pairs[i]);
+                else if (backed_suffix >= 0) ++backed_suffix;
+            }
             if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_strides, core,
                                                     additional_gpu_pairs, offsets, bytes, err, plan_expert_strides)) return false;
         }
@@ -429,7 +475,10 @@ bool FileExpertSource::plan_cache_complement(
     complement_partial_ = false;
     complement_locked_ = 0;
     complement_lock_off_ = 0;
-    complement_lent_slots_ = lend ? n_slots - keep_from : 0;
+    complement_lent_slots_ = lend ? (backed_suffix >= 0 ? backed_suffix : n_slots - keep_from) : 0;
+    complement_quota_reserved_ = quota_reserved;
+    complement_quota_hi_ = quota_hi;
+    complement_backed_top_ = quota_reserved > 0 ? n_slots - quota_hi : complement_lent_slots_;
     spare_free_.clear();
     spare_cap_.clear();
     {
@@ -538,11 +587,17 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - pc.pin_t0).count(),
                  note.empty() ? "" : "; ", note.c_str());
-    if (lend)
+    if (lend) {
+        std::string why;
+        if (complement_lent_slots_ < n_slots - lend_from_slot)
+            why = complement_quota_reserved_ > 0
+                      ? " (the others are read from the file when lent; " +
+                            std::to_string(complement_quota_reserved_) + " left unbacked by the victim quota)"
+                      : " (the others are read from the file when lent: not enough RAM for them)";
         basalt::log::info("basalt", "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM "
                              "too%s", (long long) complement_lent_slots_, (long long) (n_slots - lend_from_slot),
-                     complement_lent_slots_ < n_slots - lend_from_slot
-                         ? " (the others are read from the file when lent: not enough RAM for them)" : "");
+                          why.c_str());
+    }
     if (pc.additional_gpu > 0) {
         basalt::log::info("basalt", "FileExpertSource: %zu experts held only by another GPU are not kept here (read from the "
                              "file when needed)",
@@ -559,11 +614,16 @@ void FileExpertSource::repin_join() {
 // Each range registered by itself: the whole arena (as loaded), or the ranges of an earlier WAKE.
 void FileExpertSource::unregister_complement() {
     if (complement_allocation_.allocation_pinned()) return;
-    if (unpinned_ || complement_arena_ == nullptr) return;
+    if (complement_arena_ == nullptr) return;
     if (pin_units_.size() >= 2 && pin_state_) {
         for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
-            if (pin_state_[i].load() == 1) (void) cudaHostUnregister((uint8_t*) complement_arena_ + pin_units_[i]);
-    } else if (!complement_slice_at_.empty()) {
+            if (pin_state_[i].load(std::memory_order_acquire) == 1)
+                (void) cudaHostUnregister((uint8_t*) complement_arena_ + pin_units_[i]);
+        (void) cudaGetLastError();
+        return;
+    }
+    if (unpinned_) return;
+    if (!complement_slice_at_.empty()) {
         for (uint64_t off : complement_slice_at_) (void) cudaHostUnregister((uint8_t*) complement_arena_ + off);
     } else {
         (void) cudaHostUnregister(complement_arena_);
@@ -576,7 +636,13 @@ bool FileExpertSource::unpin_complement(std::string& err) {
         err = "host VMM keeps the expert RAM pinned";
         return false;
     }
-    if (unpinned_) return true;
+    if (unpinned_) {
+        repin_join();
+        unregister_complement();
+        pin_units_.clear();
+        pin_state_.reset();
+        return true;
+    }
     if (!complement_ready_ || complement_arena_ == nullptr || !complement_partial_ ||
         complement_pin_limit_ != complement_bytes_ || complement_device_ == nullptr ||
         complement_device_ != complement_host_) {
@@ -597,15 +663,24 @@ bool FileExpertSource::unpin_complement(std::string& err) {
 }
 
 void FileExpertSource::repin_start(int threads) {
-    if (!unpinned_ || !pin_threads_.empty()) return;
+    if (!unpinned_ || !pin_threads_.empty() || complement_arena_ == nullptr || complement_bytes_ == 0) return;
+    // A failed wake may still have had outstanding peer copies. A later retry runs after those copies are done.
+    if (pin_state_) {
+        unregister_complement();
+        pin_state_.reset();
+        pin_units_.clear();
+    }
     if (pin_units_.empty()) {
         // the ranges end where a blob starts on a page boundary, about 1 GiB apart (a blob never spans two ranges,
         // so every copy from one stays a copy from registered memory); the last one ends where the load registered
-        constexpr uint64_t kPage = 4096, kUnit = 1ull << 30, kHuge = 2ull << 20;
-        const uint64_t end = (complement_bytes_ + kHuge - 1) / kHuge * kHuge;
+        const uint64_t page = std::max<uint64_t>(1, platform::system_page_size());
+        constexpr uint64_t kUnit = 1ull << 30, kHuge = 2ull << 20;
+        const uint64_t end_align = std::max<uint64_t>(kHuge, page);
+        if (complement_bytes_ > std::numeric_limits<uint64_t>::max() - (end_align - 1)) return;
+        const uint64_t end = (complement_bytes_ + end_align - 1) / end_align * end_align;
         std::vector<uint64_t> starts;
         for (uint64_t off : complement_offsets_)
-            if (off != kNoComplement && off < complement_bytes_ && off % kPage == 0) starts.push_back(off);
+            if (off != kNoComplement && off < complement_bytes_ && off % page == 0) starts.push_back(off);
         std::sort(starts.begin(), starts.end());
         pin_units_.push_back(0);
         for (uint64_t s : starts)
@@ -631,10 +706,11 @@ void FileExpertSource::repin_start(int threads) {
 }
 
 bool FileExpertSource::repin_wait(const void* p, uint64_t n) const {
-    if (!unpinned_ || !pin_state_ || pin_units_.size() < 2) return true;
+    if (!unpinned_) return true;
     const uint8_t* base = (const uint8_t*) complement_arena_;
     const uint8_t* q = (const uint8_t*) p;
-    if (q < base || q >= base + pin_units_.back()) return true;   // not in the copy (a RAM home)
+    if (q < base || q >= base + complement_bytes_) return true;   // not in the copy (a RAM home)
+    if (!pin_state_ || pin_units_.size() < 2) return false;
     const uint64_t lo = (uint64_t) (q - base), hi = std::min<uint64_t>(lo + n, pin_units_.back());
     size_t i = (size_t) (std::upper_bound(pin_units_.begin(), pin_units_.end(), lo) - pin_units_.begin()) - 1;
     for (; i + 1 < pin_units_.size() && pin_units_[i] < hi; ++i) {
@@ -648,9 +724,10 @@ bool FileExpertSource::repin_wait(const void* p, uint64_t n) const {
 bool FileExpertSource::repin_finish(std::string& err) {
     if (!unpinned_) return true;
     repin_join();
-    if (!pin_state_) { err = "the RAM copy was not registered again"; return false; }
+    if (!pin_state_ || pin_units_.size() < 2) { err = "the RAM copy was not registered again"; return false; }
     for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
-        if (pin_state_[i].load() != 1) {
+        if (pin_state_[i].load(std::memory_order_acquire) != 1) {
+            // Other cards may still be copying registered ranges. Retain them for unpin, close or a later retry.
             err = "the driver refused to register the RAM copy again";
             return false;
         }

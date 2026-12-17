@@ -5,6 +5,8 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q80_screen.hpp"
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "models/hy4flash/dfly.hpp"
@@ -84,6 +86,59 @@ std::vector<T> download(const T* d, size_t n) {
     std::vector<T> h(n);
     basalt::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
     return h;
+}
+
+// The packed 2-bit screen is a head in its own right. Express its four levels as Q8_0 codes {-3,-1,1,3}
+// with half its stored scale, so the independent CPU MMVQ reference can score it with the same activation.
+Mat screen_head(const Mat& head, const void* screen) {
+    const size_t tiles = (head.rows + 31) / 32, words = head.cols / 64;
+    const size_t scales = tiles * words * 32 * 16;
+    const auto packed = download(static_cast<const uint8_t*>(screen),
+                                 basalt::kernels::q80_screen_bytes((int) head.cols, head.rows));
+    Mat proxy;
+    proxy.rows = head.rows;
+    proxy.cols = head.cols;
+    proxy.q8.resize(head.q8.size());
+    for (size_t r = 0; r < head.rows; ++r)
+        for (size_t g = 0; g < head.cols / 32; ++g) {
+            const size_t block = ((r / 32 * words + g / 2) * 32 + r % 32);
+            uint16_t hs;
+            std::memcpy(&hs, packed.data() + scales + block * 4 + (g % 2) * 2, 2);
+            const uint16_t half_scale = to_f16(from_f16(hs) * 0.5f);
+            CHECK(2 * from_f16(half_scale) == from_f16(hs));
+            uint8_t* dst = proxy.q8.data() + (r * (head.cols / 32) + g) * 34;
+            std::memcpy(dst, &half_scale, 2);
+            for (size_t c = 0; c < 2; ++c) {
+                uint32_t bits;
+                std::memcpy(&bits, packed.data() + block * 16 + (g % 2) * 8 + c * 4, 4);
+                for (size_t i = 0; i < 16; ++i) {
+                    const int level = (bits >> (8 * (i % 4) + 2 * (i / 4))) & 3;
+                    dst[2 + c * 16 + i] = (uint8_t) (int8_t) (2 * level - 3);
+                }
+            }
+        }
+    return proxy;
+}
+
+// The screen keeps four candidates per 32-row tile, within five proxy-score units of the global best,
+// and at most 64 candidates in all. It scores only these rows exactly.
+std::vector<int> screen_candidates(const std::vector<double>& score) {
+    const double cutoff = *std::max_element(score.begin(), score.end()) - 5.0;
+    const auto higher = [&](int a, int b) {
+        return score[(size_t) a] > score[(size_t) b] || (score[(size_t) a] == score[(size_t) b] && a < b);
+    };
+    std::vector<int> out;
+    for (int start = 0; start < (int) score.size(); start += 32) {
+        std::vector<int> tile;
+        for (int r = start; r < std::min(start + 32, (int) score.size()); ++r) tile.push_back(r);
+        std::sort(tile.begin(), tile.end(), higher);
+        for (size_t i = 0; i < std::min<size_t>(4, tile.size()); ++i)
+            if (score[(size_t) tile[i]] >= cutoff) out.push_back(tile[i]);
+    }
+    std::sort(out.begin(), out.end(), higher);
+    if (out.size() > 64) out.resize(64);
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 double max_rel(const std::vector<float>& got, const std::vector<double>& want) {
@@ -291,7 +346,7 @@ struct Ref {
     }
     // a Q8_0 product as MMVQ makes it: x in q8_1 blocks (q = round(x / d), d = amax / 127 kept as fp16), integer dots
     // per block, scaled by both blocks' fp16 d
-    std::vector<double> mvq(const Mat& w, const std::vector<double>& x) const {
+    static std::vector<double> mvq(const Mat& w, const std::vector<double>& x) {
         const uint64_t nb = w.cols / 32;
         std::vector<int> qx(w.cols);
         std::vector<double> dx(nb);
@@ -368,6 +423,69 @@ struct Ref {
     }
 };
 
+void test_screen_miss() {
+    using namespace basalt::kernels;
+    constexpr int E = 3072, rows = 32, nb = E / 32;
+    Mat head;
+    head.rows = rows;
+    head.cols = E;
+    head.q8.resize(rows * nb * 34);
+    const uint16_t scale = to_f16(1.f / 128.f);
+    for (int row = 0; row < rows; ++row)
+        for (int group = 0; group < nb; ++group) {
+            uint8_t* block = head.q8.data() + (row * nb + group) * 34;
+            std::memcpy(block, &scale, 2);
+            block[33] = 1;   // a nonzero group, at an inactive activation position
+        }
+    // The first four rows have a positive proxy score. Row 4's two outliers set its proxy step
+    // high enough that both sets of active weights share a 2-bit level and their scores cancel.
+    for (int row = 0; row < 5; ++row) {
+        uint8_t* code = head.q8.data() + row * nb * 34 + 2;
+        for (int i = 0; i < 15; ++i) {
+            code[i] = row == 4 ? 30 : 7;
+            code[15 + i] = row == 4 ? 5 : (uint8_t) (int8_t) -7;
+        }
+        if (row == 4) {
+            code[30] = 127;
+            code[31] = (uint8_t) (int8_t) -127;
+        }
+    }
+    std::vector<float> act(E);
+    std::fill_n(act.begin(), 15, 1.f);
+    std::fill_n(act.begin() + 15, 15, -1.f);
+    const std::vector<double> ref_act(act.begin(), act.end());
+    void* dhead = upload(head.q8);
+    float* dact = upload(act);
+    int32_t* did = upload(std::vector<int32_t>{-1});
+    void *screen = nullptr, *scratch = nullptr, *xq = nullptr;
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreate(&st) == cudaSuccess);
+    CHECK(cudaMalloc(&screen, q80_screen_bytes(E, rows)) == cudaSuccess);
+    CHECK(cudaMalloc(&scratch, q80_screen_scratch_bytes(rows)) == cudaSuccess);
+    CHECK(cudaMalloc(&xq, native_q8_1_bytes(E)) == cudaSuccess);
+    if (screen && scratch && xq && dhead && dact && did && st) {
+        q80_screen_pack(dhead, E, rows, screen, st);
+        native_quantize_q8_1(dact, xq, E, 1, st);
+        q80_screen_top1(screen, dhead, xq, E, rows, scratch, did, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        const auto exact = Ref::mvq(head, ref_act);
+        const auto approximate = Ref::mvq(screen_head(head, screen), ref_act);
+        const auto candidates = screen_candidates(approximate);
+        const int full_best = (int) (std::max_element(exact.begin(), exact.end()) - exact.begin());
+        const int picked = download(did, 1)[0];
+        CHECK(full_best == 4);
+        CHECK((candidates == std::vector<int>{0, 1, 2, 3}));
+        CHECK(picked == 0);
+        std::printf("screen miss: full winner %d (%.3f), screened winner %d (%.3f)\n",
+                    full_best, exact[4], picked, exact[0]);
+    } else {
+        CHECK(false);
+    }
+    if (st) cudaStreamDestroy(st);
+    cudaFree(xq); cudaFree(scratch); cudaFree(screen);
+    cudaFree(did); cudaFree(dact); cudaFree(dhead);
+}
+
 void test_block() {
     DflyDims d;
     d.layers = 2; d.E = 3072; d.q_lora = 128; d.heads = 8; d.ffn = 192; d.hc_ffn = 96; d.vocab = 300; d.mask_id = 299;
@@ -411,6 +529,7 @@ void test_block() {
     void* dhead_q8 = upload(head.q8);
     w.head_q8 = dhead_q8;
     CHECK(w.pack_screen(nullptr, err));
+    const Mat proxy = screen_head(head, w.head_screen);
     std::vector<float> embed((size_t) d.vocab * E);
     for (float& x : embed) x = gauss(1.f);
     Ref r2{d, std::move(rm), std::move(rf), embed, head};
@@ -565,6 +684,7 @@ void test_block() {
         // the heads, along the device's own tokens
         int32_t prev = anchor;
         double worst_conf = 0;
+        int screen_misses = 0;
         int checked = 0;
         for (int j = 0; j < n; ++j) {
             const auto z = r2.rms(X[(size_t) j + 1], r2.f["final_norm.weight"]);
@@ -580,12 +700,20 @@ void test_block() {
             std::vector<double> hc(E);
             for (int i = 0; i < E; ++i) hc[(size_t) i] = z[(size_t) i] + dn[(size_t) i];
             const auto lg = r2.mv(head, hc);
-            int best = 0, second = -1;
-            for (int v = 1; v < d.vocab; ++v)
+            const auto candidates = screen_candidates(r2.mv(proxy, hc));
+            CHECK(!candidates.empty());
+            if (candidates.empty()) break;
+            const int full_best = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+            screen_misses += std::find(candidates.begin(), candidates.end(), full_best) == candidates.end();
+            int best = candidates.front(), second = -1;
+            for (int v : candidates) {
+                if (v == candidates.front()) continue;
                 if (lg[(size_t) v] > lg[(size_t) best]) { second = best; best = v; }
                 else if (second < 0 || lg[(size_t) v] > lg[(size_t) second]) second = v;
-            if (second < 0) second = best == 0 ? 1 : 0;
-            if (lg[(size_t) best] - lg[(size_t) second] > 1e-3) {
+            }
+            CHECK(std::find(candidates.begin(), candidates.end(), ids[j]) != candidates.end());
+            if (ids[j] < 0 || ids[j] >= d.vocab) break;
+            if (second < 0 || lg[(size_t) best] - lg[(size_t) second] > 1e-3) {
                 ++checked;
                 CHECK(ids[j] == best);
             }
@@ -594,10 +722,11 @@ void test_block() {
             worst_conf = std::max(worst_conf, std::fabs(conf[j] - 1.0 / (1.0 + std::exp(-craw))));
             prev = ids[j];
         }
-        std::printf("block n=%d: %d of %d tokens decisive and equal, confidence differs by %.2e\n", n, checked, n, worst_conf);
+        std::printf("block n=%d: %d of %d screened picks decisive and equal, full argmax absent %d times, "
+                    "confidence differs by %.2e\n", n, checked, n, screen_misses, worst_conf);
         // the products are MMVQ's exactly (one row agrees to 1e-7), but the reference's activations are doubles where the
         // card's are floats, so now and then a value on a q8_1 rounding boundary takes the next code; such flips compound
-        // over the block's later rows (7e-4 at three, 1.2e-2 at five). The tokens must still agree: the target verifies.
+        // over the block's later rows (7e-4 at three, 1.2e-2 at five). The screened picks must still agree.
         CHECK(worst_conf < 3e-2);
         CHECK(checked >= n - 1);
     }
@@ -611,6 +740,7 @@ void test_block() {
 int main() {
     test_kernels();
     test_tap();
+    test_screen_miss();
     test_block();
     if (g_fail) return 1;
     std::printf("dfly_parity: ok\n");

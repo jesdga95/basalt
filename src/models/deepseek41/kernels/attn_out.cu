@@ -43,12 +43,13 @@ void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
     // the T x 64 x 512 result is T * 8 contiguous columns of 4096
     kernels::native_quantize_q8_1(attn, xq_scratch, kAttnHeads * kAttnHeadDim, n_tokens, stream);
-    // the grouped kernel takes up to kAttnMaxTokens tokens: a wider call runs in tiles of them (a token's bits its own)
+    // the grouped kernel takes up to kAttnMaxTokens tokens for GGUF types, or any token count for MXFP8
     bool grouped = true;
+    const int step = w.wo_a_type == 46 ? n_tokens : kAttnMaxTokens;
     const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
-    for (int t0 = 0; grouped && t0 < n_tokens; t0 += kAttnMaxTokens)
+    for (int t0 = 0; grouped && t0 < n_tokens; t0 += step)
         grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) xq_scratch + (size_t) t0 * tile_q8,
-                               oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(kAttnMaxTokens, n_tokens - t0), stream);
+                               oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(step, n_tokens - t0), stream);
     if (!grouped) {
         const size_t col_q8 = kernels::native_q8_1_bytes(kAttnGroupIn, 1);
         const size_t group_w = kernels::native_mmvq_weight_bytes(w.wo_a_type, kAttnGroupIn, kAttnOutRank);
