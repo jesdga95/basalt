@@ -4,6 +4,7 @@ The native adapter runs text inference on one Blackwell GPU with one session and
 
 Use [`--gpu-plan`](../configuration/gpus.md#what-fits-the-plans-memory-section) to estimate the largest context for FP16 and INT8 KV.
 The loader reserves the full requested context, including five additional KV layers when DSpark is active.
+The GPU holds as many routed experts as fit beside that context. RAM holds the remaining experts when space permits. A shorter context can therefore reduce RAM use while GPU memory stays nearly full. The server reports weight placement and KV separately. Neither line measures process memory.
 The plan assumes the host can pin the lookup tables. If pinning fails, the loader checks the context again with those tables in VRAM.
 
 ## Convert a compressed-tensors NVFP4 checkpoint
@@ -51,7 +52,7 @@ On 2026-12-17, an RTX 5060 Laptop (8 GiB, 50 W limit) ran the NVFP4 DSpark pack 
 
 The arithmetic means are 76.4 and 88.3 tokens/s, a 15.6% gain for this fixture. The range with DSpark was 82.4–97.7 tokens/s; acceptance and generated lengths varied, and adaptive placement can change sampled output even with the same seed. These measurements do not establish a gain across other prompts. Automatic placement allocated 2800 expert slots without DSpark and 2604 with it.
 
-Separate runs of the same fixture and settings, sampled approximately every 0.5 seconds, recorded the following maximum process memory values. RSS was read from `ps` and GPU process memory from `nvidia-smi`. These are sampled maxima across startup and generation, not guaranteed instantaneous peaks; RSS can include resident file-backed pages and is not total system RAM use. They are not from the twelve speed runs above.
+Before the change to GPU expert homes, separate runs of the same fixture and settings, sampled approximately every 0.5 seconds, recorded the following maximum process memory values. RSS was read from `ps` and GPU process memory from `nvidia-smi`. These are sampled maxima across startup and generation, not guaranteed instantaneous peaks; RSS can include resident file-backed pages and is not total system RAM use. They are not from the twelve speed runs above.
 
 | Mode | Process RSS | Process VRAM |
 | --- | ---: | ---: |
@@ -72,7 +73,7 @@ bin/basalt-bench --engine build/cpm5-speed/chain/opt --model build/cpm5-dspark.b
 
 Set `--max-context` in tokens (up to 524288, subject to VRAM) and choose `--kv fp16` or experimental `--kv int8`. The engine allocates the entire cache at startup. The console shows its size on the GPU alongside expert placement and draft acceptance. See [cache precision](../precision/minicpm5.md).
 
-One cold run on the same RTX 5060 Laptop (50 W reported by basalt-bench) used the same pack and fixture with automatic placement. The 131072-token limit reserved 2178 MiB of KV, leaving 1428 expert slots. The short prompt did not fill the context.
+With the full expert set in RAM, one cold run on the same RTX 5060 Laptop (50 W reported by basalt-bench) used the same pack and fixture with automatic placement. The 131072-token limit reserved 2178 MiB of KV, leaving 1428 expert slots. The short prompt did not fill the context.
 
 ```sh
 bin/basalt-bench --engine bin/basalt --model build/cpm5-dspark.basalt \
