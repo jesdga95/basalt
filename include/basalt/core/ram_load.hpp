@@ -35,8 +35,10 @@ struct RamPin {
 };
 
 /// `register_bytes` 0 skips the driver.  `device`: receives the mapped alias, a range with none counting as refused.
+/// `slice_first`: register slice by slice from the start instead of attempting the whole range first (needs interior
+/// bounds cuts); each driver call stays bounded, at the cost of several registrations for one range.
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device = nullptr);
+               const uint8_t** device = nullptr, bool slice_first = false);
 void unpin_ram(void* base, const RamPin& pin);
 
 /// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.
@@ -69,7 +71,7 @@ private:
 };
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device = nullptr);
+               const uint8_t** device = nullptr, bool slice_first = false);
 std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped);
 
 /// Keeps [base, base + bytes) of backed host memory that the CPU reads (an n-gram table: RamTable) in physical memory. Where the driver's registration is unbounded it page-locks the range, which no locked-memory limit

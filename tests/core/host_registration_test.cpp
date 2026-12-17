@@ -111,6 +111,62 @@ int main() {
     require(none.registered_bytes == 0 && none.slices == 0, "zero-byte registration was attempted");
     unpin_ram(host, none);
 
+    {
+        // slice_first: no whole-range attempt; every slice registers, aliases are independent on both
+        // sides of each cut, and unpin releases every slice (the range registers whole again afterwards).
+        for (int i = 0; i < 3; ++i) std::memset(host + i * chunk, 0x40 + i, (size_t) chunk);
+        RamPin first = pin_ram(host, 3 * chunk, 3 * chunk, {0, chunk, 2 * chunk, 3 * chunk}, true, &device,
+                               /*slice_first=*/true);
+        require(first.sliced && first.slices == 3 && first.registered_bytes == 3 * chunk,
+                "slice-first registration incomplete");
+        require(first.slice_starts == std::vector<uint64_t>({0, chunk, 2 * chunk}), "slice-first starts wrong");
+        require(first.slice_devices.size() == 3 && device == first.slice_devices.front(), "slice-first aliases lost");
+        require(first.refused.empty(), "slice-first full success must clear refused");
+        for (int i = 0; i < 3; ++i) {
+            void* alias = nullptr;
+            ck(cudaHostGetDevicePointer(&alias, host + i * chunk, 0));
+            require(ram_pin_alias(first.slice_starts, first.slice_devices, i * chunk + 19) ==
+                    (const uint8_t*) alias + 19, "wrong device alias in a slice-first slice");
+            uint8_t from_alias[32]{};
+            ck(cudaMemcpy(from_alias, (const uint8_t*) alias + 19, sizeof from_alias, cudaMemcpyDeviceToHost));
+            require(std::memcmp(from_alias, host + i * chunk + 19, sizeof from_alias) == 0,
+                    "slice-first alias changed bytes");
+            roundtrip(host + i * chunk, chunk, cards);
+        }
+        unpin_ram(host, first);
+        ck(cudaGetLastError());
+        ck(cudaHostRegister(host, 3 * chunk, cudaHostRegisterPortable));
+        ck(cudaHostUnregister(host));  // every slice taken slice-first was released
+    }
+    {
+        // slice_first without an interior cut still tries the whole range.
+        RamPin whole_first = pin_ram(host, 3 * chunk, 3 * chunk, {0, 3 * chunk}, true, &device, /*slice_first=*/true);
+        require(!whole_first.sliced && whole_first.registered_bytes == 3 * chunk && device,
+                "slice-first without interior cuts must fall back to the whole range");
+        unpin_ram(host, whole_first);
+        ck(cudaGetLastError());
+    }
+    {
+        // The allocation overload forwards slice_first (the private complement's pin path).
+        RamAllocation span;
+        require(span.allocate(3 * chunk), "allocate slice-first span");
+        std::memset(span.data(), 0x71, (size_t) span.bytes());
+        const uint8_t* alias = nullptr;
+        const RamPin pin = pin_ram(span, {0, chunk, 2 * chunk, 3 * chunk}, true, &alias, /*slice_first=*/true);
+        if (span.allocation_pinned()) {
+            require(pin.allocation_backed && alias == span.data(), "allocation-backed pin changed ownership");
+        } else {
+            require(pin.sliced && pin.slices == 3 && pin.registered_bytes == span.capacity(),
+                    "allocation slice-first registration incomplete");
+            require(alias == pin.slice_devices.front(), "allocation slice-first alias lost");
+            // Per slice: an async copy spanning several registrations is refused by the driver.
+            for (int i = 0; i < 3; ++i) roundtrip(span.data() + i * chunk, chunk, cards);
+        }
+        unpin_ram(span.data(), pin);
+        ck(cudaGetLastError());
+        span.reset();
+    }
+
     // A filled range only the CPU reads is held whole with its bytes as they were, and let go: it registers again.
     std::memset(host, 0x3c, 3 * chunk);
     std::string held_note;
