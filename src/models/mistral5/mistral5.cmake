@@ -1,6 +1,6 @@
 # src/models/mistral5/mistral5.cmake - the Mistral 5 model: its kernels, its library and its tests.
 add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/sdsa.cu
-  src/models/mistral5/kernels/vision.cu)
+  src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(mistral5_kernels PUBLIC ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
@@ -16,7 +16,7 @@ target_link_libraries(model_mistral5 PUBLIC model tokenizer engine_session mistr
 if(BUILD_TESTING)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels ${_gpu_runtime_target})
+  target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
   add_executable(mistral5_vision_test src/models/mistral5/vision_test.cpp)
   target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)

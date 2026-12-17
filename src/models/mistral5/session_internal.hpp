@@ -123,11 +123,12 @@ private:
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window);
-    void gdp(Work& w, const BlockWeights& b, int rows, bool window);
+    // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
+    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out);
+              float* out, bool xq = false);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   bool keys_only);
+                   bool keys_only, bool xq = false);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out);
@@ -136,7 +137,8 @@ private:
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err);
     bool prompt_end(std::string& err);
-    void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
+    void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
+    void glu(Work& w, float* h, int64_t n, int rows);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
@@ -145,6 +147,10 @@ private:
     Mistral5Model& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr;
+    // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
+    // reads, joined before their merge
+    cudaStream_t side_ = nullptr;
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     Work w_;                                  // a window's

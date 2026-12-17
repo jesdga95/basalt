@@ -3,6 +3,9 @@
 // do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+#include "q8_1_put.cuh"
+
 #include "basalt/kernels/doorbell.cuh"
 
 #include <cuda_runtime.h>
@@ -14,6 +17,8 @@
 
 namespace basalt::models::mistral5 {
 namespace {
+
+namespace bk = basalt::kernels;
 
 constexpr int kThreads = 256;
 
@@ -46,7 +51,6 @@ __device__ float block_sum(float v) {
     return r;
 }
 
-__device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 __global__ void __launch_bounds__(kThreads) embed_streams_kernel(const uint16_t* table, const int32_t* __restrict__ tokens,
@@ -70,47 +74,8 @@ __global__ void __launch_bounds__(kThreads) replicate_kernel(const float* __rest
     }
 }
 
-__global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __restrict__ streams, const float* __restrict__ logit,
-                                                              const float* __restrict__ w, float eps, int width,
-                                                              float* __restrict__ out) {
-    const int r = blockIdx.x;
-    float f[kStreams];
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) f[s] = sigmoidf(logit[s]);
-    const float* x = streams + (size_t) r * kStreams * width;
-    float* o = out + (size_t) r * width;
-    float ss = 0.f;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
-        float v = 0.f;
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) v += f[s] * x[(size_t) s * width + i];
-        o[i] = v;
-        ss += v * v;
-    }
-    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
-    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * w[i];
-}
-
-__global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ streams, const float* __restrict__ update,
-                                                          const float* __restrict__ wl, const float* __restrict__ rl,
-                                                          float max_forget, int width) {
-    const int r = blockIdx.x;
-    float wr[kStreams], ret[kStreams];
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-        wr[s] = 2.0f * sigmoidf(wl[s]);
-        ret[s] = 1.0f - max_forget * sigmoidf(-rl[s]);
-    }
-    float* x = streams + (size_t) r * kStreams * width;
-    const float* u = update + (size_t) r * width;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
-        const float v = u[i];
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) x[(size_t) s * width + i] = x[(size_t) s * width + i] * ret[s] + v * wr[s];
-    }
-}
-
 __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n, float cap) {
+    bk::pdl_wait();
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
         y[i] = v * v;
@@ -118,6 +83,7 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
 }
 
 __global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int64_t n) {
+    bk::pdl_wait();
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = a[i] + b[i];
 }
@@ -125,6 +91,7 @@ __global__ void add_kernel(const float* __restrict__ a, const float* __restrict_
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
                                                                    float eps, float* __restrict__ out) {
+    bk::pdl_wait();
     const int r = blockIdx.x;
     float* o = out + (size_t) r * width;
     float ss = 0.f;
@@ -161,7 +128,9 @@ __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __res
 // ---- the DeltaProduct
 
 __global__ void gdp_conv_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
-                                const float* __restrict__ state, int rows, int cols, int taps, float* __restrict__ out) {
+                                const float* __restrict__ state, int rows, int cols, int taps, float* __restrict__ out,
+                                float* __restrict__ in_copy) {
+    bk::pdl_wait();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
     if (c >= cols) return;
@@ -170,6 +139,7 @@ __global__ void gdp_conv_kernel(const float* __restrict__ proj, int64_t ld, cons
         const int t = r - (taps - 1) + j;   // the input j taps back
         const float x = t >= 0 ? proj[(size_t) t * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
         acc += w[(size_t) c * taps + j] * x;
+        if (in_copy && j == taps - 1) in_copy[(size_t) r * cols + c] = x;
     }
     out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
 }
@@ -197,6 +167,7 @@ constexpr int kPrepThreads = 256;
 __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restrict__ conv, float* __restrict__ ab, int64_t ld_ab,
                                                                 const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                                                                 int heads, int n) {
+    bk::pdl_wait();
     const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int qc = heads * kGdpK, kc = heads * n * kGdpK, cols = qc + kc + heads * n * kGdpV;
     float* cr = conv + (size_t) r * cols;
@@ -217,6 +188,52 @@ __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restric
         const float x = abr[i];
         abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
     }
+}
+
+// gdp_conv and gdp_prep of a window's rows in one launch: a block a 128-column vector of a row (its channels' convolution;
+// a q or k vector then L2-normed by warp 0 in gdp_prep's lane order, so the bits are the two calls'), the row's last
+// block its decay and betas.
+__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __restrict__ proj, int64_t ld,
+                                                              const float* __restrict__ w, const float* __restrict__ state,
+                                                              int cols, int taps, float* __restrict__ out,
+                                                              float* __restrict__ in_copy, float* __restrict__ ab,
+                                                              int64_t ld_ab, const float* __restrict__ a_log,
+                                                              const float* __restrict__ dt_bias, int heads, int n) {
+    bk::pdl_wait();
+    __shared__ float v[kGdpK];
+    const int r = blockIdx.y, vec = blockIdx.x, t = threadIdx.x;
+    const int nvec = cols / kGdpK;
+    if (vec == nvec) {   // the decay and the betas
+        float* abr = ab + (size_t) r * ld_ab;
+        for (int i = t; i < heads * (1 + n); i += kGdpK) {
+            const float x = abr[i];
+            abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+        }
+        return;
+    }
+    const int c = vec * kGdpK + t;
+    float acc = 0.f;
+    for (int j = 0; j < taps; ++j) {
+        const int tt = r - (taps - 1) + j;
+        const float x = tt >= 0 ? proj[(size_t) tt * ld + c] : state[(size_t) (taps - 1 + tt) * cols + c];
+        acc += w[(size_t) c * taps + j] * x;
+        if (in_copy && j == taps - 1) in_copy[(size_t) r * cols + c] = x;
+    }
+    float y = acc / (1.0f + expf(-acc));
+    if (vec < heads * (1 + n)) {   // q of each head, then k of each (head, step): L2-normed
+        v[t] = y;
+        __syncthreads();
+        if (t < 32) {
+            float ss = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ss += v[t + 32 * i] * v[t + 32 * i];
+            ss = warp_sum(ss);
+            if (t == 0) v[0] = 1.0f / sqrtf(ss + 1e-6f);   // after every lane has read v
+        }
+        __syncthreads();
+        y = y * v[0];
+    }
+    out[(size_t) r * cols + c] = y;
 }
 
 // The inputs of one row for one (head, value row) warp, in registers.
@@ -249,6 +266,7 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
                                                                    int64_t ld_ab, const float* __restrict__ state,
                                                                    float* __restrict__ state_out, int rows, int heads,
                                                                    float* __restrict__ out) {
+    bk::pdl_wait();
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
@@ -289,7 +307,9 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
 
 // A warp per (row, head): kGdpV values, 2 a lane.
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
-                                     const float* __restrict__ w, float eps, int heads, float* __restrict__ y) {
+                                     const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
+                                     Q81* __restrict__ yq) {
+    bk::pdl_wait();
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     if (h >= heads) return;
@@ -305,7 +325,11 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
     const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
     float* yr = y + ((size_t) r * heads + h) * kGdpV;
 #pragma unroll
-    for (int i = 0; i < 2; ++i) yr[lane + 32 * i] = t[i] * inv * w[h * kGdpV + lane + 32 * i];
+    for (int i = 0; i < 2; ++i) {
+        const float v = t[i] * inv * w[h * kGdpV + lane + 32 * i];
+        yr[lane + 32 * i] = v;
+        if (yq) q8_1_put(v, yq, ((int64_t) r * heads + h) * kGdpV + lane + 32 * i);
+    }
 }
 
 // ---- the experts off the card
@@ -385,36 +409,23 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
     check("replicate_streams");
 }
 
-void read_norm(const float* streams, const float* logit, const float* w, float eps, int rows, int width, float* out,
-               void* stream) {
-    if (rows <= 0) return;
-    read_norm_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, logit, w, eps, width, out);
-    check("read_norm");
-}
-
-void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,
-                   int rows, int width, void* stream) {
-    if (rows <= 0) return;
-    write_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, update, write, retain, max_forget, width);
-    check("write_streams");
-}
-
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
-    relu2_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, y, n, cap);
+    bk::launch_pdl(relu2_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, x, y, n, cap);
     check("relu2");
 }
 
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream) {
     if (rows <= 0) return;
-    latent_combine_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, w, k, width, norm, eps, out);
+    bk::launch_pdl(latent_combine_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
+        eps, out);
     check("latent_combine");
 }
 
 void add(const float* a, const float* b, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
-    add_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(a, b, y, n);
+    bk::launch_pdl(add_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, a, b, y, n);
     check("add");
 }
 
@@ -443,12 +454,12 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
 }
 
 void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s, float* out,
-              void* stream) {
+              float* in_copy, void* stream) {
     if (rows <= 0) return;
     if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv: 2 to 9 taps");
     const int cols = s.conv_cols();
-    gdp_conv_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
-        proj, ld, w, state, rows, cols, s.conv, out);
+    bk::launch_pdl(gdp_conv_kernel, dim3((unsigned) ((cols + 255) / 256), (unsigned) rows), dim3(256), 0,
+        (cudaStream_t) stream, proj, ld, w, state, rows, cols, s.conv, out, in_copy);
     check("gdp_conv");
 }
 
@@ -461,10 +472,23 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
     check("gdp_conv_commit");
 }
 
+void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
+                   float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                   void* stream) {
+    if (rows <= 0) return;
+    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep: 2 to 9 taps");
+    const int cols = s.conv_cols();
+    bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
+                   (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
+                   s.heads, s.n);
+    check("gdp_conv_prep");
+}
+
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream) {
     if (rows <= 0) return;
-    gdp_prep_kernel<<<rows, kPrepThreads, 0, (cudaStream_t) stream>>>(conv, ab, ld_ab, a_log, dt_bias, s.heads, s.n);
+    bk::launch_pdl(gdp_prep_kernel, dim3(rows), dim3(kPrepThreads), 0, (cudaStream_t) stream, conv, ab, ld_ab, a_log,
+        dt_bias, s.heads, s.n);
     check("gdp_prep");
 }
 
@@ -475,20 +499,32 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
     const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps));
     const cudaStream_t st = (cudaStream_t) stream;
     switch (s.n) {
-    case 1: gdp_scan_kernel<1><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
-    case 2: gdp_scan_kernel<2><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
-    case 3: gdp_scan_kernel<3><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
-    case 4: gdp_scan_kernel<4><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+    case 1:
+        bk::launch_pdl(gdp_scan_kernel<1>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                       s.heads, out);
+        break;
+    case 2:
+        bk::launch_pdl(gdp_scan_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                       s.heads, out);
+        break;
+    case 3:
+        bk::launch_pdl(gdp_scan_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                       s.heads, out);
+        break;
+    case 4:
+        bk::launch_pdl(gdp_scan_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                       s.heads, out);
+        break;
     default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
     }
     check("gdp_scan");
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, void* stream) {
+                   float* y, void* yq, void* stream) {
     if (rows <= 0) return;
-    gdp_gate_norm_kernel<<<dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
-        x, gate, ld, w, eps, s.heads, y);
+    bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
+        (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
     check("gdp_gate_norm");
 }
 

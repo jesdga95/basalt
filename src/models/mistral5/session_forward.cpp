@@ -7,6 +7,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -14,6 +15,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -50,6 +52,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     bool ok = true;
     try {
+        const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
@@ -104,12 +107,12 @@ void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, 
 
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go.
-void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
+void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
-    mx8(w, b.gdp.in, w.xa, rows, w.proj);
+    mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
     float* ab = window ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
     float* st = gs_ + (size_t) b.state * sf;
@@ -117,27 +120,26 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
     if (window) {
         float* in = rec_in_ + (size_t) b.state * kRows * cc;
         float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
-        cudaMemcpy2DAsync(in, (size_t) cc * 4, w.proj, (size_t) P * 4, (size_t) cc * 4, (size_t) rows, cudaMemcpyDeviceToDevice, stream_);
-        gdp_conv(in, cc, b.gdp.conv, cst, rows, s, conv, stream_);
-        gdp_prep(conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);   // the records keep the prepared rows
+        // the records keep the inputs and the prepared rows
+        gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
     } else {
-        gdp_conv(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, stream_);
+        gdp_conv(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
         gdp_prep(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
         gdp_scan(w.conv, ab, abw, st, st, rows, s, w.go, stream_);
     }
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, stream_);
-    mx8(w, b.gdp.out, w.gn, rows, w.upd);
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, rows > kRows ? nullptr : w.xq, stream_);
+    mx8(w, b.gdp.out, w.gn, rows, w.upd, rows > kRows);
 }
 
 // The keys, values and indexer keys of the rows' attention inputs `x` into the cache; the indexer's query codes and head
 // weights into w.qf and w.qw unless `keys_only`.
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                        bool keys_only) {
+                        bool keys_only, bool xq) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
-    mx8(w, s.qkv, x, rows, w.proj);
+    mx8(w, s.qkv, x, rows, w.proj, !xq);
     kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, stream_);
     bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
@@ -151,8 +153,8 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   int64_t keys, float* out) {
-    sdsa_keys(w, s, c, x, rows, pos, false);
+                   int64_t keys, float* out, bool xq) {
+    sdsa_keys(w, s, c, x, rows, pos, false, xq);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
@@ -212,45 +214,76 @@ void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring)
                               w.ex_scr, w.ex_rows, stream_);
 }
 
-void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out) {
-    mx8(w, mw.sh_up, x, rows, w.ffh);
-    relu2(w.ffh, w.ffh, (int64_t) rows * mw.sh_up.rows, g_.clamp, stream_);
-    mx8(w, mw.sh_down, w.ffh, rows, out);
+// The squared ReLU in place; a window's leaves its q8_1 codes in w.xq for the product after it.
+void Session::glu(Work& w, float* h, int64_t n, int rows) {
+    if (rows > kRows) relu2(h, h, n, g_.clamp, stream_);
+    else relu2_q8_1(h, h, w.xq, n, g_.clamp, stream_);
+}
+
+void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq) {
+    mx8(w, mw.sh_up, x, rows, w.ffh, !xq);
+    glu(w, w.ffh, (int64_t) rows * mw.sh_up.rows, rows);
+    mx8(w, mw.sh_down, w.ffh, rows, out, rows > kRows);
 }
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
-// state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits.
+// state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
+// sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
+// for a product also leave their q8_1 codes in w.xq.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
+    void* xq = rows <= kRows ? w.xq : nullptr;
+    const bool fork = rows <= kRows && &w == &w_;
+    struct Write {
+        const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
+    } pend;
+    const auto step = [&](StreamRead a, StreamRead b, int n) {
+        const StreamRead rd[2] = {a, b};
+        stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
+        pend = {};
+    };
     for (const BlockWeights& b : m_.blocks()) {
         if (b.b.kind == Kind::Mlp) {
-            read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
-            mx8(w, b.up, w.xf, rows, w.ffh);
-            relu2(w.ffh, w.ffh, (int64_t) rows * b.up.rows, g_.clamp, stream_);
-            mx8(w, b.down, w.ffh, rows, w.upd);
-            write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
+            step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+            mx8(w, b.up, w.xf, rows, w.ffh, !xq);
+            glu(w, w.ffh, (int64_t) rows * b.up.rows, rows);
+            mx8(w, b.down, w.ffh, rows, w.upd, rows > kRows);
+            pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
         if (b.moe.layer >= 0) {
-            read_norm(w.streams, b.moe.read, b.moe.norm, eps, rows, E, w.xr, stream_);
-            moe_start(w, b.moe, w.xr, rows, true);
+            step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
+            if (fork) {   // the routed experts beside the mixer
+                cudaEventRecord(fork_ev_, stream_);
+                cudaStreamWaitEvent(side_, fork_ev_, 0);
+                std::swap(stream_, side_);
+                {
+                    const bk::PdlScope pdl(true, true);
+                    moe_start(w, b.moe, w.xr, rows, true);
+                }
+                std::swap(stream_, side_);
+                cudaEventRecord(join_ev_, side_);
+            } else {
+                moe_start(w, b.moe, w.xr, rows, true);
+            }
+        } else {
+            step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
         }
-        read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_);
-        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window);
-        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd);
-        write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
+        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
+        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr);
+        pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
-        read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
-        shared_expert(w, b.moe, w.xf, rows, w.upd);
+        step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+        shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
+        if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
         moe_finish(w, b.moe, rows, true, w.routed);
-        add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
-        write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
+        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
-    read_norm(w.streams, m_.readout(), m_.output_norm(), eps, rows, E, w.hn, stream_);
-    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+    step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
     if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err) {

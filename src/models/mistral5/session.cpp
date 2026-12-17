@@ -156,6 +156,9 @@ Session::~Session() {
     ds_.graphs.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
+    for (cudaEvent_t e : {fork_ev_, join_ev_})
+        if (e) cudaEventDestroy(e);
+    if (side_) cudaStreamDestroy(side_);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -172,8 +175,14 @@ bool Session::work_init(Work& w, int R, std::string& err) {
 }
 
 bool Session::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create a stream";
+        return false;
+    }
+    if (cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "cannot create an event";
         return false;
     }
     for (cudaEvent_t& e : stage_ev_)

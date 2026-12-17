@@ -1,11 +1,13 @@
 // src/models/mistral5/kernels/kernels_parity.cpp - GPU parity of the Mistral 5 kernels (basalt/models/mistral5/kernels.hpp)
 // against FP64 host references, the row-independence every kernel promises (a row's bits the same whether it runs alone,
 // in a window or in a chunk), and one microbench line each for the kernels a prompt chunk spends its time in:
-//   1. the wide residual: read_norm, write_streams; the glue: relu2, latent_combine, mtp_concat
-//   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise), gdp_gate_norm
+//   1. the wide residual: stream_step (write, reads, q8_1 codes); the glue: relu2, relu2_q8_1, latent_combine, mtp_concat
+//   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise),
+//      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -107,30 +109,57 @@ void test_residual() {
     auto st = rnd((size_t) R * kStreams * W, -2, 2, 1), lg = rnd(kStreams, -2, 2, 2), w = rnd(W, 0.5f, 1.5f, 3);
     auto up = rnd((size_t) R * W, -1, 1, 4), wl = rnd(kStreams, -1, 1, 5), rl = rnd(kStreams, -1, 1, 6);
     float *d_st = dev(st), *d_lg = dev(lg), *d_w = dev(w), *d_up = dev(up), *d_wl = dev(wl), *d_rl = dev(rl);
-    float* d_out = zeros<float>((size_t) R * W);
-    read_norm(d_st, d_lg, d_w, eps, R, W, d_out, nullptr);
-    std::vector<double> ref((size_t) R * W);
-    for (int r = 0; r < R; ++r) {
-        double ss = 0;
-        for (int i = 0; i < W; ++i) {
-            double v = 0;
-            for (int s = 0; s < kStreams; ++s) v += sig(lg[s]) * st[((size_t) r * kStreams + s) * W + i];
-            ref[(size_t) r * W + i] = v;
-            ss += v * v;
-        }
-        const double inv = 1.0 / std::sqrt(ss / W + eps);
-        for (int i = 0; i < W; ++i) ref[(size_t) r * W + i] *= inv * w[i];
-    }
-    expect(rel_err(host(d_out, ref.size()), ref, 1e-2) < 1e-4, "read_norm");
-    write_streams(d_st, d_up, d_wl, d_rl, mf, R, W, nullptr);
+    auto up2 = rnd((size_t) R * W, -1, 1, 11), lg2 = rnd(kStreams, -2, 2, 12), w2 = rnd(W, 0.5f, 1.5f, 13);
+    float *d_up2 = dev(up2), *d_lg2 = dev(lg2), *d_w2 = dev(w2);
+    float *d_out = zeros<float>((size_t) R * W), *d_out2 = zeros<float>((size_t) R * W);
+    const size_t qb = (size_t) R * W / 32 * 36;
+    uint8_t *d_q = zeros<uint8_t>(qb), *d_qref = zeros<uint8_t>(qb);
+    // the write of update + update2, then two reads (the second with its q8_1 codes)
+    cudaStream_t qs;
+    cudaStreamCreate(&qs);
+    StreamRead rd[2];
+    rd[0].logit = d_lg, rd[0].norm = d_w, rd[0].out = d_out;
+    rd[1].logit = d_lg2, rd[1].norm = d_w2, rd[1].out = d_out2, rd[1].out_q = d_q;
+    stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, R, W, nullptr);
     std::vector<double> rs(st.size());
     for (int r = 0; r < R; ++r)
         for (int s = 0; s < kStreams; ++s)
             for (int i = 0; i < W; ++i) {
                 const size_t at = ((size_t) r * kStreams + s) * W + i;
-                rs[at] = st[at] * (1 - mf * sig(-rl[s])) + 2 * sig(wl[s]) * up[(size_t) r * W + i];
+                rs[at] = st[at] * (1 - mf * sig(-rl[s])) + 2 * sig(wl[s]) * ((double) up[(size_t) r * W + i] + up2[(size_t) r * W + i]);
             }
-    expect(rel_err(host(d_st, rs.size()), rs, 1e-2) < 1e-5, "write_streams");
+    const auto st_got = host(d_st, rs.size());
+    std::printf("stream_step write: %.2e of FP64\n", rel_err(st_got, rs, 1e-2));
+    expect(rel_err(st_got, rs, 1e-2) < 3e-5, "stream_step write");   // update + update2 rounds once more
+    const auto read_ref = [&](const std::vector<float>& lgv, const std::vector<float>& wv) {
+        std::vector<double> ref((size_t) R * W);
+        for (int r = 0; r < R; ++r) {
+            double ss = 0;
+            for (int i = 0; i < W; ++i) {
+                double v = 0;
+                for (int s = 0; s < kStreams; ++s) v += sig(lgv[s]) * rs[((size_t) r * kStreams + s) * W + i];
+                ref[(size_t) r * W + i] = v;
+                ss += v * v;
+            }
+            const double inv = 1.0 / std::sqrt(ss / W + eps);
+            for (int i = 0; i < W; ++i) ref[(size_t) r * W + i] *= inv * wv[i];
+        }
+        return ref;
+    };
+    expect(rel_err(host(d_out, (size_t) R * W), read_ref(lg, w), 1e-2) < 1e-4, "stream_step read 0");
+    expect(rel_err(host(d_out2, (size_t) R * W), read_ref(lg2, w2), 1e-2) < 1e-4, "stream_step read 1");
+    basalt::kernels::native_quantize_q8_1(d_out2, d_qref, W, R, qs);
+    cudaStreamSynchronize(qs);
+    expect(host(d_q, qb) == host(d_qref, qb), "stream_step q8_1 codes are native_quantize_q8_1's bits");
+    // a read alone (no write) of one row from the written streams: the same bits as in the call
+    float* d_o1 = zeros<float>(W);
+    StreamRead one = rd[0];
+    one.out = d_o1;
+    stream_step(d_st + (size_t) 3 * kStreams * W, nullptr, nullptr, nullptr, nullptr, mf, &one, 1, eps, 1, W, nullptr);
+    const auto o_all = host(d_out, (size_t) R * W), o_one = host(d_o1, W);
+    expect(std::equal(o_one.begin(), o_one.end(), o_all.begin() + (size_t) 3 * W), "stream_step: a row alone is bitwise the call");
+    std::printf("bench stream_step write + 2 reads + q8_1, 1 row: %.1f us\n",
+                time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 1, W, nullptr); }));
 
     // relu2
     auto x = rnd(4096, -30, 30, 7);
@@ -142,6 +171,22 @@ void test_residual() {
         r2[i] = v * v;
     }
     expect(rel_err(host(d_y, r2.size()), r2, 1e-3) < 1e-5, "relu2");
+    float* d_y2 = zeros<float>(x.size());
+    uint8_t *d_rq = zeros<uint8_t>(x.size() / 32 * 36), *d_rqr = zeros<uint8_t>(x.size() / 32 * 36);
+    relu2_q8_1(d_x, d_y2, d_rq, (int64_t) x.size(), 16.f, nullptr);
+    basalt::kernels::native_quantize_q8_1(d_y, d_rqr, (int) x.size(), 1, qs);
+    cudaStreamSynchronize(qs);
+    cudaStreamDestroy(qs);
+    expect(host(d_y2, x.size()) == host(d_y, x.size()), "relu2_q8_1: relu2's bits");
+    expect(host(d_rq, x.size() / 32 * 36) == host(d_rqr, x.size() / 32 * 36), "relu2_q8_1: native_quantize_q8_1's codes");
+    {
+        float* b_h = dev(rnd(4096, -30, 30, 14));
+        uint8_t* b_q = zeros<uint8_t>(4096 / 32 * 36);
+        std::printf("bench relu2_q8_1 4096 values (the shared expert's window row): %.1f us\n",
+                    time_us([&] { relu2_q8_1(b_h, b_h, b_q, 4096, 16.f, nullptr); }));
+        cudaFree(b_h);
+        cudaFree(b_q);
+    }
 
     // latent_combine over k = 10 slots of 768
     const int K = 10, L = 768;
@@ -180,7 +225,8 @@ void test_residual() {
     expect(rel_err(host(d_cat, cat.size()), cat, 1e-2) < 1e-4, "mtp_concat");
     for (void* p : {(void*) d_st, (void*) d_lg, (void*) d_w, (void*) d_up, (void*) d_wl, (void*) d_rl, (void*) d_out,
                     (void*) d_x, (void*) d_y, (void*) d_e, (void*) d_wr, (void*) d_nm, (void*) d_lc, (void*) d_he,
-                    (void*) d_hh, (void*) d_cat})
+                    (void*) d_hh, (void*) d_cat, (void*) d_up2, (void*) d_lg2, (void*) d_w2, (void*) d_out2, (void*) d_q,
+                    (void*) d_qref, (void*) d_o1, (void*) d_y2, (void*) d_rq, (void*) d_rqr})
         cudaFree(p);
 }
 
@@ -196,7 +242,16 @@ void test_gdp() {
     auto S0 = rnd((size_t) H * kGdpV * kGdpK, -0.2f, 0.2f, 27);
     float *d_proj = dev(proj), *d_w = dev(w), *d_st0 = dev(st0), *d_ab = dev(ab), *d_al = dev(alog), *d_dt = dev(dtb);
     float* d_conv = zeros<float>((size_t) R * C);
-    gdp_conv(d_proj, ld, d_w, d_st0, R, s, d_conv, nullptr);
+    float* d_inc = zeros<float>((size_t) R * C);
+    gdp_conv(d_proj, ld, d_w, d_st0, R, s, d_conv, d_inc, nullptr);
+    {
+        const auto inc = host(d_inc, (size_t) R * C);
+        bool same = true;
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < C; ++c) same = same && inc[(size_t) r * C + c] == proj[(size_t) r * ld + c];
+        expect(same, "gdp_conv: the inputs' copy");
+        cudaFree(d_inc);
+    }
     const auto conv = host(d_conv, (size_t) R * C);
     std::vector<double> cref((size_t) R * C);
     for (int r = 0; r < R; ++r)
@@ -246,6 +301,15 @@ void test_gdp() {
     }
     float* d_S = dev(S0);
     float* d_out = zeros<float>((size_t) R * H * kGdpV);
+    {   // the fused window form: the bits of gdp_conv then gdp_prep
+        float *f_conv = zeros<float>((size_t) R * C), *f_ab = dev(ab), *f_in = zeros<float>((size_t) R * C);
+        gdp_conv_prep(d_proj, ld, d_w, d_st0, R, s, f_conv, f_in, f_ab, ABW, d_al, d_dt, nullptr);
+        float *p_conv = dev(conv), *p_ab = dev(ab);
+        gdp_prep(p_conv, p_ab, ABW, d_al, d_dt, R, s, nullptr);
+        expect(host(f_conv, (size_t) R * C) == host(p_conv, (size_t) R * C), "gdp_conv_prep: conv and norms are bitwise");
+        expect(host(f_ab, ab.size()) == host(p_ab, ab.size()), "gdp_conv_prep: decays and betas are bitwise");
+        for (void* p : {(void*) f_conv, (void*) f_ab, (void*) f_in, (void*) p_conv, (void*) p_ab}) cudaFree(p);
+    }
     gdp_prep(d_conv, d_ab, ABW, d_al, d_dt, R, s, nullptr);
     gdp_scan(d_conv, d_ab, ABW, d_S, d_S, R, s, d_out, nullptr);
     const auto out = host(d_out, oref.size());
@@ -263,7 +327,17 @@ void test_gdp() {
     // the gated group norm
     auto gate = rnd((size_t) R * ld, -2, 2, 28), gw = rnd((size_t) H * kGdpV, 0.5f, 1.5f, 29);
     float *d_g = dev(gate), *d_gw = dev(gw), *d_y = zeros<float>(oref.size());
-    gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, d_y, nullptr);
+    const size_t gq = (size_t) R * H * kGdpV / 32 * 36;
+    uint8_t *d_gq = zeros<uint8_t>(gq), *d_gqr = zeros<uint8_t>(gq);
+    gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, d_y, d_gq, nullptr);
+    cudaStream_t qs;
+    cudaStreamCreate(&qs);
+    basalt::kernels::native_quantize_q8_1(d_y, d_gqr, H * kGdpV, R, qs);
+    cudaStreamSynchronize(qs);
+    cudaStreamDestroy(qs);
+    expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: q8_1 codes are native_quantize_q8_1's bits");
+    cudaFree(d_gq);
+    cudaFree(d_gqr);
     std::vector<double> yref(oref.size());
     for (int r = 0; r < R; ++r)
         for (int h = 0; h < H; ++h) {
