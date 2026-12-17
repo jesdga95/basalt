@@ -367,6 +367,9 @@ public:
     virtual Result set_low_memory(bool low, int64_t& expert_slots) { (void) low; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
+    /// A single session may use idle ticks to refill optional host storage.
+    virtual bool wants_ram_ticks() const { return false; }
+    virtual void maintain_ram(bool idle) { (void) idle; }
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots) { (void) mib; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
     /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's

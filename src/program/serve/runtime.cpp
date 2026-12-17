@@ -297,6 +297,11 @@ void Runtime::shed_if_low() {
         park_shed_drop_.reset();
         return;
     }
+    maintain_ram(false);
+    if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok) {
+        park_shed_drop_.reset();
+        return;
+    }
     const uint64_t drop = basalt::platform::ram_guard_drops();
     if (shed_park_pool()) park_shed_drop_ = drop;
     if (park_shed_drop_ == drop) {

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state, prompt
 // reads and the facts the shared server reports.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -705,6 +706,12 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     if (dm_on && claimed) dmtp.note_prompt(ids32, last + 1);
     if (!df_rings(b, e)) return 1;
     df_read_sess = b;
+    struct ResetReadHooks {
+        basalt::prefill::Prefill& pf;
+        ~ResetReadHooks() { pf.resident_boundary = nullptr; pf.should_stop = nullptr; }
+    } reset_hooks{sp};
+    if (o.resident_budget && o.batch <= 1 && !multi_gpu && !o.vram_elastic && srcp == &src && src.elastic_top_up_bytes())
+        sp.resident_boundary = [this] { retreat_resident("prefill", true); };
     sp.should_stop = [&] { return r.stop && r.stop(); };
     sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
     struct Others {
@@ -719,7 +726,6 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
                         read_windows_ok(r.pos, r.pos + r.n_tokens);
     if (!mrope_host.empty() && vis_slot[(size_t) b].range != 0 &&
         !vis_ensure(b, r.pos + r.n_tokens, window, e)) {
-        sp.should_stop = nullptr;
         read_no_split_ = false;
         return 1;
     }
@@ -744,7 +750,6 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const bool ok = slot_read_with_mrope(window, own_table, [&](bool select) {
         if (select) vis_select(b); else vis_unselect();
     }, read_window, read_prompt);
-    sp.should_stop = nullptr;
     read_no_split_ = false;
     committed = ok;
     claim_guard.set_keep(ok);   // a completed read's claim stays for read_finish; a failed read rolls it back
@@ -799,7 +804,11 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         q += T;
         if (r.progress) r.progress((int) (q - a));
     }
-    return ver.wait_commit(e);
+    // Settle the last window once. Keep prompt loans intact and skip pending moves.
+    if (!ver.wait_commit(e)) return false;
+    if (o.resident_budget && o.batch <= 1 && !multi_gpu && basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok)
+        retreat_resident("short prefill", true);
+    return true;
 }
 
 bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {

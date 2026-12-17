@@ -192,7 +192,8 @@ Flow Runtime::dispatch() {
                 else finish_park_prefault(true);
             }
             if (!next_batch_window()) return Flow::error;
-            if (park_pool_active()) shed_if_low();
+            if (park_pool_active() || (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok && wants_ram_ticks()))
+                shed_if_low();
             // a slot that ended its request has its last figures out with its BDONE
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
             if (!batch_on()) {
@@ -217,9 +218,22 @@ Flow Runtime::dispatch() {
         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
         if (!got && !asleep) expire_idle_conversations();   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
+        // A parking or expiry deadline can outlast several RAM ticks. Preserve
+        // that deadline and give queued commands priority before each refill.
+        const auto wait_idle = [&](int ms) {
+            if (!wants_ram_ticks()) return next_idle_line(ms);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+            while (ms > 0) {
+                if (const int r = next_idle_line(std::min(ms, 1000))) return r;
+                if (try_next_line(line)) return 1;
+                if (ms >= 1000) maintain_ram(true);
+                ms = (int) std::chrono::ceil<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+            }
+            return 0;
+        };
         std::string pe;
         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
-            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
+            const int r = wait_idle(park_wait_ms > 0 ? park_wait_ms : 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
@@ -246,13 +260,18 @@ Flow Runtime::dispatch() {
         }
         // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine
         while (!asleep && !got && o.conversation_idle_seconds > 0) {
-            const int r = next_idle_line(kExpireCheckMs);
+            const int r = wait_idle(kExpireCheckMs);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             if ((got = r == 1 || try_next_line(line))) break;
             const BusyScope busy_scope("expire idle");
             expire_idle_conversations();
         }
-        if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+        while (!got) {
+            const int r = next_idle_line(!asleep && wants_ram_ticks() ? 1000 : -1);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if (r > 0 || try_next_line(line)) break;
+            maintain_ram(true);
+        }
     }
     finish_park_prefault(true);
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
@@ -381,6 +400,7 @@ Flow Runtime::dispatch() {
         if (admit_hold) rest.erase(more, 7);
         line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
     }
+    if (!asleep && line.starts_with("GEN")) maintain_ram(false);
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends
     const BusyScope busy_scope("request");

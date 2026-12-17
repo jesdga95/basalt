@@ -2,6 +2,8 @@
 // memory of its own, and gives them back.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/resident_blocks.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
@@ -331,6 +333,23 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // `auto:N` and a fixed N keep the operator's number.  (Chunking changes the GEMM tiles and so the rounding of
     // a prompt's K/V; the answers can differ from another chunking by greedy near-ties.)
     int64_t cap = rt_.read_cap();
+    // A long loan can outlast the RAM guard. Under pressure, make the next
+    // joined-issuer boundary arrive sooner. Never resize a split or resumed read.
+    bool pressure_layout = false;
+    if (rt_.o.prefill_auto && chunk <= 0 && resumed_chunk <= 0 && tokens >= 8192 && cap > 4096 && rt_.sp.resident_boundary &&
+        rt_.o.resident_pin && rt_.src.complement_ready()) {
+        namespace rb = basalt::core::resident_blocks;
+        const auto margin = rb::prefill_margin(tokens, rt_.src.resident_bytes(), rt_.o.resident_budget);
+        const auto reserve = basalt::platform::ram_reserve();
+        const auto free_now = margin && reserve ? basalt::platform::available_memory() : 0;
+        if (const auto limit = rb::pressure_chunk(free_now, reserve, margin)) {
+            rt_.retreat_resident("before long prefill", true, margin);
+            cap = limit;
+            pressure_layout = true;
+            basalt::log::info("basalt batch", "RAM pressure before loan: %llu MiB free, chunk cap %lld",
+                              (unsigned long long)(free_now >> 20), (long long)cap);
+        }
+    }
     // Loan limits beside decoding slots: the loan stays within kLendCapDecoding slots (they keep their experts in
     // the cache) and takes only slots whose expert has a RAM copy (a lent slot is refilled from RAM, never read
     // from the file, while the slots decode).  A read that runs alone, on an idle engine or while the slots wait
@@ -460,7 +479,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         if (!p.lent.empty()) {
             // a re-plan (relend: the cache shrank or grew) leaves first_now at -1: the old layout may sit in unmapped slots
             if (want <= p.lent_chunk && p.sp->ring_depth() == ring_now && !ov_copied && p.first_now == first &&
-                (fixed_chunk <= 0 || want == p.sp->chunk()))
+                ((!pressure_layout && fixed_chunk <= 0) || want == p.sp->chunk()))
                 continue;   // its loan covers this (a fixed chunk must be the layout's)
             // the slots the new loan takes again are not refilled first (their experts would be
             // overwritten by the new layout): they join the new loan's list after the refill, and

@@ -1,4 +1,7 @@
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/core/resident_blocks.hpp"
+#include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -796,6 +799,87 @@ void test_arena_v8_mixed_layout() {
     arena.close();
 }
 
+void test_resident_retreat() {
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    namespace rb = basalt::core::resident_blocks;
+    constexpr uint64_t MiB = 1ull << 20;
+    {
+        constexpr uint64_t budget = 12ull << 30, reserve = 1536 * MiB, elastic = 4ull << 30;
+        require(!rb::prefill_margin(8192, 0, 0), "disabled budget added headroom");
+        require(!rb::prefill_margin(8191, budget / 2, budget), "short read added headroom");
+        require(!rb::prefill_margin(8192, 0, budget), "empty tier added headroom");
+        const auto full = rb::prefill_margin(24350, budget, budget);
+        require(rb::pressure_chunk(1214 * MiB, reserve, full) == 4096, "full tier missed pre-loan pressure");
+        require(rb::retreat(1214 * MiB, reserve + full, budget) == 1858 * MiB, "full tier pre-loan target");
+        require(rb::pressure_chunk(1812 * MiB, reserve, rb::prefill_margin(24350, 10459 * MiB, budget)) == 4096,
+                "partial recovery disabled pressure protection");
+        require(!rb::pressure_chunk(4096 * MiB, reserve, full), "healthy host changed prefill layout");
+        require(rb::prefill_margin(8192, budget / 2, budget) == 1024 * MiB, "prefill margin boundary");
+        const auto margin = rb::prefill_margin(14229, 5369 * MiB, budget);
+        const auto cap = rb::pressure_chunk(2048 * MiB, reserve, margin);
+        require(cap == 4096 && basalt::prefill::one_card_chunks(14229, cap, false, 0).first == 3584,
+                "long pressured part should have four safe chunks");
+        require(!rb::pressure_chunk(2816 * MiB, reserve, margin) && !rb::pressure_chunk(0, reserve, margin) &&
+                !rb::pressure_chunk(279 * MiB, 0, margin) && !rb::pressure_chunk(2048 * MiB, reserve, 0),
+                "unexpected chunk cap");
+        require(rb::retreat(2048 * MiB, reserve + margin, elastic) == 1024 * MiB, "pre-loan retreat");
+        require(!rb::retreat(2816 * MiB, reserve + margin, elastic), "ample RAM triggered retreat");
+    }
+    const auto target = rb::retreat(753 * MiB, 1536 * MiB, 7ull << 30);
+    require(target == 1295 * MiB, "753 MiB pressure target");
+    require(!rb::retreat(0, 1536 * MiB, rb::block), "unknown memory triggered eviction");
+    require(rb::retreat(753 * MiB, 1536 * MiB, rb::block) == rb::block, "release exceeded holdings");
+    const auto roof = basalt::core::detail::pinned_arena_roof(12ull << 30, 20ull << 30);
+    require(roof == (9ull << 30) && !rb::growth(4096 * MiB, 1536 * MiB, roof, roof), "refill exceeded pin roof");
+    for (auto cap : {11ull << 30, 12ull << 30}) {
+        require(!rb::growth(3000 * MiB, 1536 * MiB, cap, cap), "grew beyond budget");
+        require(rb::growth(2560 * MiB, 1536 * MiB, cap, cap - rb::block) == rb::block, "refill threshold");
+        require(rb::growth(3000 * MiB, 1536 * MiB, cap, cap - MiB) == MiB, "budget overshoot");
+        require(!rb::growth(2500 * MiB, 1536 * MiB, cap, 0), "grew in dead band");
+    }
+    const std::vector<uint64_t> starts{0, 150*MiB, 255*MiB, 258*MiB};
+    require(rb::next_boundary(starts, 0) == 2 && rb::next_boundary(starts, 2) == 3, "split a blob");
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) {
+        (void) cudaGetLastError();
+        std::cout << "AutoRAM CUDA roundtrip skipped: no device\n";
+        return;
+    }
+    TempDirectory dir;
+    std::string err;
+    NativeFmt fmt;
+    require(native_fmt(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 2048, 512, fmt, err), err);
+    const auto bytes = (uint64_t)fmt.bytes;
+    require(expert_layout_load_text("0 14 14 0 " + std::to_string(bytes) + "\n", 1, 4, err, 2048, 512), err);
+    create_experts(dir.path, bytes * 4, {{0,'A'}, {bytes,'B'}, {2*bytes-1,'Z'}, {2*bytes,'C'}, {3*bytes,'D'}});
+    FileExpertSource src;
+    require(src.open(FileRange((dir.path / "experts.bin").string()), 1, 4, err), err);
+    ExpertCache cache;
+    require(cache.open(1, 1, 4, (int64_t)bytes, err), err);
+    require(cache.admit(0,0) == 0 && cache.fill_slot(0,src.blob(0,0),nullptr,err,(int64_t)bytes),err);
+    const std::vector<std::pair<int32_t,int32_t>> rank{{0,1},{0,2},{0,3}};
+    const auto* mapped = src.blob(0,1);
+    const std::vector<uint8_t> expected(mapped, mapped+bytes);
+    LoadPlan plan;
+    Loader loader;
+    require(src.plan_cache_complement(plan,cache,err,true,{},-1,0,2*bytes,&rank,true,false,nullptr,-1,-1,true),err);
+    require(loader.run(plan,err) && src.finish_complement(loader.unbuffered(),err),err);
+    const auto held = src.elastic_top_up_bytes();
+    require(held && src.resident_bytes()==held && src.device_alias(0,1) && src.pinned(0,1), "startup pin");
+    require(!std::memcmp(src.blob(0,1),expected.data(),bytes),"incorrect startup bytes");
+    require(src.shed_top_up(target)==held && !src.resident_bytes(),"initial release");
+    require(!src.pinned(0,1) && !src.device_alias(0,1) && src.blob(0,1)==mapped &&
+            !std::memcmp(mapped,expected.data(),bytes),"bad file fallback");
+    int64_t count = 0;
+    for (int i=0; i<3; ++i) {
+        require(src.top_up(rank,[](int32_t,int32_t e){return e==0;},true,count,bytes)==bytes && count==1,"refill");
+        require(src.device_alias(0,1) && !std::memcmp(src.blob(0,1),expected.data(),bytes),"bad refill");
+        require(src.shed_top_up(1)==bytes && src.blob(0,1)==mapped,"repeat release");
+    }
+    std::cout << "AutoRAM CUDA startup, mapped fallback and 3 refill cycles: PASS\n";
+}
+
 void test_v8_spare_best_fit() {
     if constexpr (!basalt::platform::kX86) return;
     int devices = 0;
@@ -910,6 +994,7 @@ int main() {
         test_v8_mixed_layout();
         test_arena_v8_mixed_layout();
         test_v8_spare_best_fit();
+        test_resident_retreat();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

@@ -1,5 +1,6 @@
 // src/core/expert_source_homes.cpp - the file-backed source: home regions, top-up and the expert exchanges.
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/resident_blocks.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -209,9 +210,11 @@ uint64_t FileExpertSource::homes_bytes() const {
 }
 
 uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>& rank,
-                                  const std::function<bool(int32_t, int32_t)>& skip, bool pin, int64_t& count) {
+                                  const std::function<bool(int32_t, int32_t)>& skip, bool pin, int64_t& count,
+                                  uint64_t max_bytes) {
     count = 0;
-    if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
+    if (!complement_ready_ || top_arena_ || !staged_.empty()) return 0;
+    if (max_bytes == ~0ull ? !override_.empty() : (exchange_live() || !homes_pending_.empty())) return 0;
     basalt::platform::HostMemory hm;
     const uint64_t avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
     if (avail == 0) return 0;
@@ -221,10 +224,20 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += blob_bytes_at(l, e);
-    const uint64_t reserve = plan_reserve(basalt::platform::ram_reserve());
+    // Bounded idle refills happen after startup buffers have been allocated.
+    const uint64_t guard = basalt::platform::ram_reserve();
+    const bool idle_refill = max_bytes != ~0ull && guard != 0;
+    const uint64_t reserve = idle_refill ? guard : plan_reserve(guard);
     const uint64_t keep = file_cache_keep(avail, reserve, pin, want, file_cache_);
-    const uint64_t room =
-        ram_tier_room(avail, reserve + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
+    const uint64_t cache = pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep;
+    const uint64_t margin = idle_refill ? std::min<uint64_t>(cache, 1ull << 30) : cache;
+    uint64_t room = ram_tier_room(avail, reserve + margin, pin);
+    if (idle_refill)
+        room = std::min(room, ram_tier_room(hm.available, guard + (1ull << 30), pin));
+    if (!room || !want) return 0;
+    std::string pin_note;
+    uint64_t allowance = 0;
+    if (idle_refill && pin && host_pin_budget(allowance, pin_note)) room = std::min(room, allowance);
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;
@@ -237,7 +250,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         seen[i] = 1;
         if (complement_offsets_[i] != kNoComplement || skip(l, e)) return true;
         const uint64_t b = blob_bytes_at(l, e);
-        if (b > room - total) return false;
+        if (b > std::min(room, max_bytes) - total) return false;
         pick.emplace_back(l, e);
         at.push_back(total);
         total += b;
@@ -289,6 +302,17 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         }
         return 0;
     }
+    if (max_bytes != ~0ull) {
+        if (pinned_ok && !pin_note.empty())
+            basalt::log::info("basalt", "AutoRAM: before refill: %s", pin_note.c_str());
+        homes_next_ = std::max(homes_next_, homes_start());
+        homes_.push_back({homes_next_, total, arena, device, locked, pinned_ok, true});
+        for (size_t k = 0; k < pick.size(); ++k)
+            complement_offsets_[(size_t) pick[k].first * (size_t) n_expert_ + (size_t) pick[k].second] = homes_next_ + at[k];
+        homes_next_ += total;
+        count = (int64_t) pick.size();
+        return total;
+    }
     top_arena_ = arena;
     top_device_ = device;
     top_bytes_ = total;
@@ -298,6 +322,23 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         complement_offsets_[(size_t) pick[k].first * (size_t) n_expert_ + (size_t) pick[k].second] = complement_bytes_ + at[k];
     count = (int64_t) pick.size();
     return total;
+}
+
+uint64_t FileExpertSource::elastic_top_up_bytes() const {
+    uint64_t n = 0;
+    for (const auto& r : homes_) if (r.elastic_top_up) n += r.bytes;
+    return n;
+}
+
+uint64_t FileExpertSource::shed_top_up(uint64_t target) {
+    if (!base_ || !homes_pending_.empty() || !staged_.empty() || exchange_live()) return 0;
+    for (size_t k = homes_.size(); k-- && target;) {
+        const auto& r = homes_[k];
+        if (!r.elastic_top_up) continue;
+        resident_blocks::detach(complement_offsets_, r.base, r.bytes, kNoComplement);
+        target -= std::min(target, r.bytes);
+    }
+    return homes_reclaim();
 }
 
 bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
