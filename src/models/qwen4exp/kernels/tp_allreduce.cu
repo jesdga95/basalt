@@ -5,6 +5,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "tp_sync.cuh"
 
 #include <cuda_bf16.h>
@@ -151,19 +152,24 @@ tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restr
 }
 
 struct TpDmaBarrier {
-    // the sliced all-reduce's three rendezvous per epoch: `sent` (each rank recorded its sl_used_ev of the epoch before)
-    // and `posted` (each rank recorded this epoch's sl_sent_ev)
-    std::atomic<uint64_t> sent[2] = {0, 0};
-    std::atomic<uint64_t> posted[2] = {0, 0};
-    std::atomic<uint64_t> summed[2] = {0, 0};   // each rank queued this epoch's pushes (recorded sl_push_ev)
+    // Separate cache lines per rank avoid false sharing between the two host threads across the three rendezvous
+    // (`sent`, `posted`, `summed`) of each sliced prompt all-reduce epoch.
+    struct alignas(64) Rank {
+        std::atomic<uint64_t> sent{0};
+        std::atomic<uint64_t> posted{0};
+        std::atomic<uint64_t> summed{0};   // each rank queued this epoch's pushes (recorded sl_push_ev)
+    } r[2];
 };
 
-// both ranks' host threads at epoch `ep` of `flag`; false when the sync was aborted
-bool rendezvous(std::atomic<uint64_t>* flag, int rank, uint64_t ep, const uint32_t* h_abort) {
-    flag[rank].store(ep, std::memory_order_release);
-    while (flag[1 - rank].load(std::memory_order_acquire) < ep) {
+// both ranks' host threads at epoch `ep` of `field`; false when the sync was aborted
+bool rendezvous(TpDmaBarrier& bar, std::atomic<uint64_t> TpDmaBarrier::Rank::*field, int rank, uint64_t ep,
+                const uint32_t* h_abort) {
+    (bar.r[rank].*field).store(ep, std::memory_order_release);
+    uint32_t spins = 0;
+    while ((bar.r[1 - rank].*field).load(std::memory_order_acquire) < ep) {
         if (h_abort != nullptr && *reinterpret_cast<const volatile uint32_t*>(h_abort) != 0u) return false;
-        std::this_thread::yield();
+        if (++spins < 256u) basalt::platform::cpu_relax();
+        else std::this_thread::yield();
     }
     return true;
 }
@@ -176,18 +182,20 @@ __global__ void __launch_bounds__(kThreads)
 tp_sliced_sum_kernel(const float* __restrict__ in_local, const float* __restrict__ recv, int recv_pitch, int recv_c0,
                      uint16_t* __restrict__ out16, int nr, int row_elems, int c0, int h, int rank) {
     const int hv = h >> 2;
-    const int64_t n_vec = (int64_t) nr * hv;
-    for (int64_t i = (int64_t) blockIdx.x * kThreads + threadIdx.x; i < n_vec; i += (int64_t) gridDim.x * kThreads) {
-        const int64_t row = i / hv;
-        const int64_t col = (i - row * hv) * 4;
-        const int64_t at = row * row_elems + c0 + col;
-        const float4 a = *reinterpret_cast<const float4*>(in_local + at);
-        const float4 b = ld_cg_v4_f32(reinterpret_cast<const float4*>(recv + row * recv_pitch + recv_c0 + col));
-        const float4 r0 = rank == 0 ? a : b, r1 = rank == 0 ? b : a;
-        const __nv_bfloat162 lo = __floats2bfloat162_rn(r0.x + r1.x, r0.y + r1.y);
-        const __nv_bfloat162 hi = __floats2bfloat162_rn(r0.z + r1.z, r0.w + r1.w);
-        const uint2 v = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
-        *reinterpret_cast<uint2*>(out16 + at) = v;
+    for (int row = (int) blockIdx.x; row < nr; row += (int) gridDim.x) {
+        const int64_t row_off = (int64_t) row * row_elems + c0;
+        const int64_t recv_off = (int64_t) row * recv_pitch + recv_c0;
+        for (int vi = (int) threadIdx.x; vi < hv; vi += kThreads) {
+            const int col = vi << 2;
+            const int64_t at = row_off + col;
+            const float4 a = *reinterpret_cast<const float4*>(in_local + at);
+            const float4 b = ld_cg_v4_f32(reinterpret_cast<const float4*>(recv + recv_off + col));
+            const float4 r0 = rank == 0 ? a : b, r1 = rank == 0 ? b : a;
+            const __nv_bfloat162 lo = __floats2bfloat162_rn(r0.x + r1.x, r0.y + r1.y);
+            const __nv_bfloat162 hi = __floats2bfloat162_rn(r0.z + r1.z, r0.w + r1.w);
+            const uint2 v = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+            *reinterpret_cast<uint2*>(out16 + at) = v;
+        }
     }
 }
 
@@ -489,9 +497,9 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
     }
     if (auto* bar = static_cast<TpDmaBarrier*>(pair[0].dma_bar)) {
         for (int r = 0; r < 2; ++r) {
-            bar->sent[r] = 0;
-            bar->posted[r] = 0;
-            bar->summed[r] = 0;
+            bar->r[r].sent = 0;
+            bar->r[r].posted = 0;
+            bar->r[r].summed = 0;
         }
     }
     if (!ok) {
@@ -593,7 +601,7 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
         }
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_in_ev[s]), cs);
     }
-    if (!rendezvous(bar->sent, sync.rank, ep, sync.h_abort)) return p;
+    if (!rendezvous(*bar, &TpDmaBarrier::Rank::sent, sync.rank, ep, sync.h_abort)) return p;
     cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.peer_sl_used_ev), 0);
     const int h = row_elems / 2;
     const size_t peer_c0 = (size_t) (1 - sync.rank) * (size_t) h;   // the columns the peer sums
@@ -607,7 +615,7 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
                           cp);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sent_ev[s]), cp);
     }
-    if (!rendezvous(bar->posted, sync.rank, ep, sync.h_abort)) return p;
+    if (!rendezvous(*bar, &TpDmaBarrier::Rank::posted, sync.rank, ep, sync.h_abort)) return p;
     cudaStream_t ps = static_cast<cudaStream_t>(sync.sl_push);
     cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.sl_used_ev), 0);
     cudaStreamWaitEvent(ps, static_cast<cudaEvent_t>(sync.peer_sl_used_ev), 0);
@@ -618,8 +626,7 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
         const size_t off = (size_t) r0 * (size_t) row_elems;
         cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.sl_in_ev[s]), 0);
         cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.peer_sl_sent_ev[s]), 0);
-        const int64_t nv = (int64_t) nr * (h >> 2);
-        const int blocks = (int) std::min<int64_t>(256, (nv + 255) / 256);
+        const int blocks = std::max(1, std::min(256, nr));
         const float* recv = sync.my_recv_sl + off;
         int recv_pitch = row_elems, recv_c0 = sync.rank * h;
         if (sync.sl_stage != nullptr) {
@@ -639,7 +646,7 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
                           cudaMemcpyDefault, ps);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_push_ev[s]), ps);
     }
-    if (!rendezvous(bar->summed, sync.rank, ep, sync.h_abort)) return p;
+    if (!rendezvous(*bar, &TpDmaBarrier::Rank::summed, sync.rank, ep, sync.h_abort)) return p;
     // the peer's sums of its columns into `out16` as each slice's land, beside the caller's work on the slices before
     cudaStream_t as = static_cast<cudaStream_t>(sync.sl_ag);
     cudaStreamWaitEvent(as, static_cast<cudaEvent_t>(sync.sl_used_ev), 0);
