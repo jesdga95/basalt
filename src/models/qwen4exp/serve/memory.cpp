@@ -51,7 +51,7 @@ void Engine::relend() {   // the prompt path's loans: each part's end of the slo
 // copy: it is copied from its slot into a RAM home first and read from there like the compact copy's.  Refused
 // (nothing copied) when the RAM above the floor cannot take them.  `live`: the slots that stay.
 bool Engine::home_given_up(int64_t live, std::string& e) {
-    if (!src.complement_ready() || basalt::core::current_device_integrated()) return true;
+    if (!src.complement_ready()) return true;
     // the slots the loan will overwrite keep a RAM copy too, so a prompt never costs a file read
     int64_t from = live;
     if (!pf_parts.empty() && pf_parts[0].first >= 0) {
@@ -198,10 +198,9 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             if (pick < 0 && slot < src.quota_floor_slots()) { keep_out.emplace_back(i, slot); continue; }
             if (pick < 0) {   // back already (the adaptive tier): the layer's most-routed miss that fits the slot
                 float best = -1.0f;
-                const bool allow_file = !src.complement_ready() || (basalt::core::current_device_integrated() && srcp == &src);
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || filled[j] || (!allow_file && !src.has_resident(layer, ex)) ||
+                    if (host_res[j] >= 0 || filled[j] || (src.complement_ready() && !src.has_resident(layer, ex)) ||
                         !fits_slot(slot, layer, ex)) continue;
                     const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                     if (u > best) { best = u; pick = (int64_t) j; }
