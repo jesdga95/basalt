@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cuda_runtime_api.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::nemochonk {
@@ -20,5 +21,11 @@ inline constexpr int kExpertBytes = 2 * (kExpertMatrixBytes + kExpertScaleBytes)
 // Packed weights must be word-aligned, x and mid must be float4-aligned.
 void experts(const uint8_t* const* table, const int* ids, const float* weights, const float* x,
              float* mid, float* partial, float* out, cudaStream_t stream);
+
+// Contiguous token-major inputs, workspaces and output with the same per-token
+// sizes as experts(). Scratch holds the grouped router entries on device.
+size_t experts_scratch_bytes(int n);
+void experts_batch(const uint8_t* const* table, const int* ids, const float* weights, const float* x,
+                   float* mid, float* partial, float* out, int n, void* scratch, cudaStream_t stream);
 
 }  // namespace basalt::models::nemochonk

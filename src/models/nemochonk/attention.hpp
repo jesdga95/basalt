@@ -16,6 +16,6 @@ size_t attention_scratch_bytes(int capacity);
 // Align iq as float4. Allocate scratch once per stream, aligned as for cudaMalloc.
 void attention(const int* pos, int capacity, int bucket, const float* q, const float* k, const float* v,
                const float* iq, const float* ik, const float* iw, uint16_t* cache, void* scratch, float* out,
-               cudaStream_t stream);
+               cudaStream_t stream, int n = 1);
 
 }  // namespace basalt::models::nemochonk

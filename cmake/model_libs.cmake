@@ -22,11 +22,17 @@ if(BASALT_MODEL_NEMOCHONK)
   add_library(model_nemochonk STATIC src/models/nemochonk/adapter.cpp
       src/models/nemochonk/session.cpp src/models/nemochonk/tokenizer.cpp
       src/models/nemochonk/kernels.cu src/models/nemochonk/experts.cu
-      src/models/nemochonk/attention.cu src/models/nemochonk/forward.cpp)
+      src/models/nemochonk/attention.cu src/models/nemochonk/forward.cpp
+      src/models/nemochonk/checkpoint.cpp src/models/nemochonk/placement.cpp)
   set_target_properties(model_nemochonk PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
   target_include_directories(model_nemochonk PRIVATE ${_gpu_include_directories} src src/program/tokenizer)
   target_link_libraries(model_nemochonk PUBLIC model tokenizer core kernels session_core tiers ${_gpu_runtime_target})
   if(BUILD_TESTING)
+    foreach(part checkpoint placement)
+      add_executable(nemochonk_${part} tests/models/nemochonk/${part}.cpp)
+      target_include_directories(nemochonk_${part} PRIVATE src ${_gpu_include_directories})
+      target_link_libraries(nemochonk_${part} PRIVATE model_nemochonk ${_gpu_runtime_target})
+    endforeach()
     foreach(part experts attention)
       add_executable(nemochonk_${part}_parity tests/models/nemochonk/${part}.cu)
       target_include_directories(nemochonk_${part}_parity PRIVATE src)

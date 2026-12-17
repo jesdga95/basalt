@@ -74,6 +74,87 @@ std::vector<float> verify(const char* label, const float* device, const std::vec
     return actual;
 }
 
+// Exercise all router IDs without allocating a full layer: each table entry
+// points at one of the forty parity blobs. The reference always runs on device.
+void grouped(int n, int pool, int mapped_fraction, const uint8_t* blob, const uint8_t* mapped,
+             cudaStream_t stream, std::mt19937& rng) {
+    std::array<int, 512> order{};
+    std::iota(order.begin(), order.end(), 0);
+    std::shuffle(order.begin(), order.end(), rng);
+    std::vector<const uint8_t*> host_table(512);
+    for (int i = 0; i < pool; ++i) host_table[order[i]] = blob + (i % (N * K)) * kExpertBytes;
+    std::vector<int> ids(n * K);
+    std::vector<float> x(n * L), weights(n * K);
+    std::normal_distribution<float> input;
+    for (float& value : x) value = input(rng);
+    for (int t = 0; t < n; ++t) {
+        std::shuffle(order.begin(), order.begin() + pool, rng);
+        std::copy_n(order.begin(), K, ids.begin() + t * K);
+        float total = 0;
+        for (int i = 0; i < K; ++i) total += weights[t * K + i] = 1.f + float(rng() % 100);
+        for (int i = 0; i < K; ++i) weights[t * K + i] *= 3.16f / total;
+    }
+
+    auto* table = upload(host_table);
+    auto* id = upload(ids);
+    auto* gate = upload(weights);
+    auto* in = upload(x);
+    auto* scratch = allocate<uint8_t>(experts_scratch_bytes(n));
+    const int count = n * (K * H + K * L + L);
+    float* a = allocate<float>(count);
+    float* b = a + n * K * H;
+    float* y = b + n * K * L;
+    for (int t = 0; t < n; ++t)
+        experts(table, id + t * K, gate + t * K, in + t * L, a + t * K * H, b + t * K * L, y + t * L, stream);
+    check(cudaStreamSynchronize(stream));
+    std::vector<float> single(count), batch(count);
+    check(cudaMemcpy(single.data(), a, count * sizeof(float), cudaMemcpyDeviceToHost));
+
+    std::array<bool, 512> seen{};
+    int total = 0, cold = 0;
+    for (int e : ids) {
+        if (seen[e]) continue;
+        seen[e] = true;
+        ++total;
+        if (e % K < mapped_fraction) {
+            host_table[e] = mapped + (host_table[e] - blob);
+            ++cold;
+        }
+    }
+    check(cudaMemcpy(table, host_table.data(), 512 * sizeof(*table), cudaMemcpyHostToDevice));
+    check(cudaMemsetAsync(a, 0xff, count * sizeof(float), stream));
+    cudaGraph_t graph{};
+    cudaGraphExec_t exec{};
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    experts_batch(table, id, gate, in, a, b, y, n, scratch, stream);
+    check(cudaStreamEndCapture(stream, &graph));
+    check(cudaGraphInstantiate(&exec, graph, 0));
+    cudaEvent_t start{}, stop{};
+    check(cudaEventCreate(&start));
+    check(cudaEventCreate(&stop));
+    check(cudaEventRecord(start, stream));
+    check(cudaGraphLaunch(exec, stream));
+    check(cudaEventRecord(stop, stream));
+    check(cudaEventSynchronize(stop));
+    float ms = 0;
+    check(cudaEventElapsedTime(&ms, start, stop));
+    check(cudaMemcpy(batch.data(), a, count * sizeof(float), cudaMemcpyDeviceToHost));
+    std::printf("batch n=%d, %d/%d active IDs mapped, %.2f us/call, %.2f us/token, %.2f GB/s mapped\n",
+                n, cold, total, ms * 1e3, ms * 1e3 / n, double(cold) * kExpertBytes / (ms * 1e6));
+    if (std::memcmp(batch.data(), single.data(), count * sizeof(float)))
+        throw std::runtime_error("grouped output or intermediates differ from individual launches");
+    check(cudaEventDestroy(stop));
+    check(cudaEventDestroy(start));
+    check(cudaGraphExecDestroy(exec));
+    check(cudaGraphDestroy(graph));
+    check(cudaFree(a));
+    check(cudaFree(scratch));
+    check(cudaFree(in));
+    check(cudaFree(gate));
+    check(cudaFree(id));
+    check(cudaFree(table));
+}
+
 void run() {
     std::mt19937 rng(1729);
     std::array<int, 512> perm{};
@@ -121,6 +202,7 @@ void run() {
     auto* a = allocate<float>(N * K * H);
     auto* b = allocate<float>(N * K * L);
     auto* y = allocate<float>(N * L);
+    auto* scratch = allocate<uint8_t>(experts_scratch_bytes(N));
     cudaStream_t stream{};
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     auto launch = [&](int t) {
@@ -151,6 +233,13 @@ void run() {
         if (baseline.empty()) baseline = got;
         if (std::memcmp(got.data(), baseline.data(), got.size() * sizeof(float)))
             throw std::runtime_error("placement changed output bits");
+        experts_batch(table, id, gate, input, a, b, y, N, scratch, stream);
+        check(cudaStreamSynchronize(stream));
+        verify("batch up", a, mid);
+        verify("batch down", b, partial);
+        const auto batch = verify("batch mix", y, out);
+        if (std::memcmp(batch.data(), baseline.data(), got.size() * sizeof(float)))
+            throw std::runtime_error("batch changed output bits");
         check(cudaMemsetAsync(y, 0xff, got.size() * sizeof(float), stream));
         for (int t = N - 1; t >= 0; --t) {
             launch(t);
@@ -177,10 +266,17 @@ void run() {
     check(cudaEventDestroy(start));
     check(cudaGraphExecDestroy(exec));
     check(cudaGraphDestroy(graph));
+    grouped(2, 10, K, blob, mapped, stream, rng);
+    grouped(13, 30, 0, blob, mapped, stream, rng);
+    grouped(51, 40, 5, blob, mapped, stream, rng);
+    grouped(52, 40, 5, blob, mapped, stream, rng);
+    grouped(256, 10, K, blob, mapped, stream, rng);
+    grouped(256, 512, K, blob, mapped, stream, rng);
     check(cudaStreamDestroy(stream));
     for (auto* p : {gate, input, a, b, y}) check(cudaFree(p));
     check(cudaFree(id));
     check(cudaFree(table));
+    check(cudaFree(scratch));
     check(cudaFree(blob));
     check(cudaFreeHost(host));
 }

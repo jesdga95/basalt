@@ -17,6 +17,7 @@ using BF = __nv_bfloat16;
 constexpr int heads = 16, dim = 256, index_heads = 4, index_dim = 128;
 constexpr int row = 2 * dim + index_dim;
 constexpr int top = 2048, tile = 64, parts = top / tile;
+constexpr int query_tile = 16;
 
 struct Piece {
     float peak, denominator;
@@ -37,7 +38,8 @@ __device__ __forceinline__ void store_stage(int i, int pos, const float* k, cons
 }
 
 __global__ void store_kernel(const int* pos, const float* k, const float* v, const float* ik, BF* cache) {
-    store_stage(threadIdx.x, *pos, k, v, ik, cache);
+    const int r = blockIdx.x;
+    store_stage(threadIdx.x, pos[r], k+r*dim, v+r*dim, ik+r*index_dim, cache);
 }
 
 // Each lane owns four key channels. The same index key is shared by all
@@ -125,7 +127,8 @@ __device__ __forceinline__ void tile_stage(int head, int part, int tid, int pos,
 
 __global__ void tile_kernel(const int* pos, const float* q, const int* ids, const BF* cache, Piece* pieces) {
     __shared__ Tile t;
-    tile_stage(blockIdx.y, blockIdx.x, threadIdx.x, *pos, q, ids, cache, t, pieces);
+    const int r = blockIdx.z;
+    tile_stage(blockIdx.y, blockIdx.x, threadIdx.x, pos[r], q+r*heads*dim, ids, cache, t, pieces+r*heads*parts);
 }
 
 __device__ __forceinline__ void merge_stage(int head, int tid, int pos, const Piece* pieces, float* coeff, float* out) {
@@ -146,7 +149,8 @@ __device__ __forceinline__ void merge_stage(int head, int tid, int pos, const Pi
 
 __global__ void merge_kernel(const int* pos, const Piece* pieces, float* out) {
     __shared__ float coeff[parts];
-    merge_stage(blockIdx.x, threadIdx.x, *pos, pieces, coeff, out);
+    const int r = blockIdx.y;
+    merge_stage(blockIdx.x, threadIdx.x, pos[r], pieces+r*heads*parts, coeff, out+r*heads*dim);
 }
 
 size_t sort_bytes(int n) {
@@ -161,36 +165,48 @@ size_t padded(int n) { return (size_t(n) + 63) / 64 * 64; }
 }  // namespace
 
 size_t attention_scratch_bytes(int capacity) {
-    if (capacity <= top) return pieces_bytes;
+    if (capacity <= top) return query_tile*pieces_bytes;
     size_t bytes = sort_bytes(capacity);
     for (int n = 2 * top; n < capacity; n *= 2) bytes = std::max(bytes, sort_bytes(n));
-    return pieces_bytes + 4 * padded(capacity) * sizeof(float) + bytes;
+    return std::max(query_tile*pieces_bytes, pieces_bytes + 4 * padded(capacity) * sizeof(float) + bytes);
 }
 
 void attention(const int* pos, int capacity, int bucket, const float* q, const float* k, const float* v,
                const float* iq, const float* ik, const float* iw, uint16_t* cache, void* scratch, float* out,
-               cudaStream_t stream) {
-    if (bucket < 1 || bucket > capacity || (bucket > top && (!iq || !iw)))
+               cudaStream_t stream, int n) {
+    if (n < 1 || bucket < 1 || bucket > capacity || (bucket > top && (!iq || !iw)))
         throw std::invalid_argument("nemochonk attention: invalid bucket or missing indexer");
     auto* kv = reinterpret_cast<BF*>(cache);
     auto* pieces = static_cast<Piece*>(scratch);
-    store_kernel<<<1, dim, 0, stream>>>(pos, k, v, ik, kv);
-    int* selected = nullptr;
-    if (bucket > top) {
+    // Each query is bounded by its own absolute position, even though all
+    // of this block's keys are present when attention starts.
+    store_kernel<<<n, dim, 0, stream>>>(pos, k, v, ik, kv);
+    if (bucket <= top) {
+        const int chunks = (bucket+tile-1)/tile;
+        for (int r = 0; r < n; r += query_tile) {
+            const int count = std::min(n-r,query_tile);
+            tile_kernel<<<dim3(chunks,heads,count),dim,0,stream>>>(pos+r,q+r*heads*dim,nullptr,kv,pieces);
+            merge_kernel<<<dim3(heads,count),dim,0,stream>>>(pos+r,pieces,out+r*heads*dim);
+        }
+        check(cudaGetLastError());
+        return;
+    }
+    // Reuse a single index workspace even for the longest supported context.
+    for (int r = 0; r < n; ++r) {
+        int* selected = nullptr;
         const size_t stride = padded(bucket);
         auto* scores = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + pieces_bytes);
         auto* sorted = scores + stride;
         auto* ids = reinterpret_cast<int*>(sorted + stride);
         selected = ids + stride;
-        index_kernel<<<(bucket + 7) / 8, 256, 0, stream>>>(pos, bucket, iq, iw, kv, scores, ids);
+        index_kernel<<<(bucket + 7) / 8, 256, 0, stream>>>(pos+r, bucket, iq+r*index_dim*index_heads, iw+r*index_heads, kv, scores, ids);
         // A stable sort preserves lower token positions on equal scores.
         size_t bytes = sort_bytes(bucket);
         check(cub::DeviceRadixSort::SortPairsDescending(selected + stride, bytes, scores, sorted, ids,
                                                        selected, bucket, 0, 32, stream));
+        tile_kernel<<<dim3(parts,heads),dim,0,stream>>>(pos+r,q+r*heads*dim,selected,kv,pieces);
+        merge_kernel<<<heads,dim,0,stream>>>(pos+r,pieces,out+r*heads*dim);
     }
-    const int chunks = (std::min(bucket, top) + tile - 1) / tile;
-    tile_kernel<<<dim3(chunks, heads), dim, 0, stream>>>(pos, q, selected, kv, pieces);
-    merge_kernel<<<heads, dim, 0, stream>>>(pos, pieces, out);
     check(cudaGetLastError());
 }
 

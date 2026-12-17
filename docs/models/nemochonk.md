@@ -12,7 +12,7 @@ From the repository root in a Visual Studio developer shell with Ninja and CUDA 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=nemochonk -DBUILD_TESTING=ON
 cmake --build build --target basalt python_env
 .venv\Scripts\python tools\convert\convert.py --checkpoint D:\models\Nano --out Nano.basalt
-bin\basalt.exe serve Nano.basalt --host 127.0.0.1 --port 8080 --max-context 8192
+bin\basalt.exe serve Nano.basalt --host 127.0.0.1 --port 8080 --max-context 8192 --prompt-cache 6 --conversation-cache-mib 384
 ```
 
 The checkpoint directory needs `params.json`, `tekken.json` and the complete consolidated safetensors.
@@ -44,10 +44,24 @@ a dense feedforward layer. In 28 blocks the routed branch reads the pre-mixer st
 shared expert reads the post-mixer streams. Ten of 512 experts work in a 768-channel latent space.
 The router adds balancing bias for selection and normalizes the original sigmoid scores.
 
-The packed experts run directly from either tier. Placement is static for the session, with the
-same number of device experts per layer. Prompt ingestion and decoding share a single-token
-CUDA graph, so prompt cost grows with the number of input tokens. A new conversation resets the
-recurrent state at position zero. This port has no speculative decoding or conversation snapshots.
+Prompt ingestion processes up to 256 rows at a time. Basalt's multi-row BF16 projection kernels
+share the dense weights across rows. The expert kernels group routed tokens by expert so a warp
+can reuse the same packed weights. The causal convolution and GDP updates advance in order,
+and each attention query sees only its prefix. Decode uses a single-token CUDA graph.
+
+The packed experts run directly from either tier. An optional `--expert-profile` uses Basalt's
+binary ranking with 28 routed-layer indices in execution order and 512 experts per layer.
+Without a profile, slots start evenly distributed across the layers. Routing frequencies from
+prompts and generation drive bounded swaps of cold device and popular mapped experts between
+passes. Rankings decay with a half-life of 1,024 processed rows. The graph retains its address
+table and routing choices stay unchanged. Counts are local to the running engine.
+
+The active slot's checkpoints each contain about 30.2 MiB of recurrent state and convolution
+history. KV and index rows stay on the card until a conversation is parked. Set
+`--conversation-cache-mib` to allow a different conversation to displace it and resume later.
+On an exact prompt repeat, the engine can restore all but the last token, which produces the
+next logits. A new conversation resets the recurrent state at position zero. This port has no
+speculative decoding.
 
 Dense projections use Basalt's BF16-weight, FP32-input GEMV. Intermediates and recurrent state use
 FP32. The eight KV and index caches use BF16, consuming 10 KiB per context position in total.
@@ -65,9 +79,11 @@ including its own earlier prompt positions, and checks all six rows of logits. I
 errors. It does not measure accumulated drift or long-context quality.
 
 ```powershell
-cmake --build build --target tokenizer_test nemochonk_experts_parity nemochonk_attention_parity
+cmake --build build --target tokenizer_test nemochonk_experts_parity nemochonk_attention_parity nemochonk_checkpoint nemochonk_placement
 build\nemochonk_experts_parity.exe
 build\nemochonk_attention_parity.exe
+build\nemochonk_checkpoint.exe
+build\nemochonk_placement.exe
 python tests\models\nemochonk\tekken_parity.py build\tokenizer_test.exe D:\models\Nano
 New-Item -ItemType Directory -Force validation
 bin\basalt.exe --model Nano.basalt --tokens "1,7164,201148,2761,20246,2764" --max-new 1 --greedy --diag-dump validation --diag-serial-prompt --diag-logits validation\logits.f32
@@ -75,4 +91,7 @@ python tests\models\nemochonk\layer_parity.py --checkpoint D:\models\Nano --refe
 ```
 
 The six ids encode a beginning-of-sequence token followed by “Die Hauptstadt von Deutschland ist”.
-The isolated attention test also checks sparse selection beyond 2,048 keys.
+To compare prompt ingestion with serial decode, repeat the engine command with a separate
+diagnostic directory and omit `--diag-serial-prompt`. Compare the two `nemochonk.f32` files
+and the final 262,144 floats of the logit files. The isolated attention test checks batches
+crossing the 2,048-key sparse selection boundary using synthetic projections.

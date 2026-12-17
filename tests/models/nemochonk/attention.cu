@@ -174,6 +174,40 @@ void run() {
         check(cudaGraphExecDestroy(exec));
         check(cudaGraphDestroy(graph));
     }
+    // Include a partial query tile, the sparse boundary and a block
+    // straddling a power-of-two bucket. No row may see a later key.
+    constexpr int batch = 19;
+    std::vector<float> rows(batch*(channels+2*256+512+128+4));
+    for (auto& f : rows) f = normal(rng);
+    auto* q = allocate<float>(rows.size());
+    auto* k = q+batch*channels;
+    auto* v = k+batch*256;
+    auto* iq = v+batch*256;
+    auto* ik = iq+batch*512;
+    auto* iw = ik+batch*128;
+    auto* bp = allocate<int>(batch);
+    auto* result = allocate<float>(batch*channels);
+    check(cudaMemcpy(q, rows.data(), rows.size()*sizeof(float), cudaMemcpyHostToDevice));
+    for (int first : {0, 2040, 4090}) {
+        int positions[batch];
+        std::iota(positions,positions+batch,first);
+        const int bucket = first == 0 ? 2048 : first == 2040 ? 4096 : 8192;
+        check(cudaMemcpy(bp,positions,sizeof(positions),cudaMemcpyHostToDevice));
+        attention(bp,capacity,bucket,q,k,v,iq,ik,iw,cache,scratch,result,stream,batch);
+        std::vector<float> batched(batch*channels), single(batch*channels);
+        check(cudaMemcpyAsync(batched.data(),result,batched.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
+        check(cudaMemcpyAsync(cache,kv.data(),kv.size()*sizeof(uint16_t),cudaMemcpyHostToDevice,stream));
+        for (int i = 0; i < batch; ++i)
+            attention(bp+i,capacity,bucket,q+i*channels,k+i*256,v+i*256,iq+i*512,ik+i*128,iw+i*4,
+                      cache,scratch,result+i*channels,stream);
+        check(cudaMemcpyAsync(single.data(),result,single.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
+        check(cudaStreamSynchronize(stream));
+        if (single != batched) throw std::runtime_error("batched attention differs from serial");
+        check(cudaMemcpy(cache,kv.data(),kv.size()*sizeof(uint16_t),cudaMemcpyHostToDevice));
+    }
+    check(cudaFree(q));
+    check(cudaFree(bp));
+    check(cudaFree(result));
     check(cudaStreamDestroy(stream));
     check(cudaFree(y));
     check(cudaFree(pos));

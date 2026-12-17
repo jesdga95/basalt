@@ -3,6 +3,7 @@
 #include "basalt/model/adapter.hpp"
 
 namespace basalt::models::nemochonk {
-std::unique_ptr<model::ModelSession> make_session(const Network& net, int context, const int& vram_per_layer,
+struct Placement;
+std::unique_ptr<model::ModelSession> make_session(const Network& net, int context, Placement& place,
                                                   const std::string& dump);
 }

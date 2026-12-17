@@ -1,4 +1,6 @@
 #include "nano.hpp"
+#include "placement.hpp"
+#include "experts.hpp"
 #include <cuda_bf16.h>
 #include <math_constants.h>
 
@@ -12,9 +14,13 @@ __device__ float warp_sum(float x) {
     return x;
 }
 
-__global__ void embedding_kernel(Matrix embedding, const int* token, float* streams) {
+__global__ void embedding_kernel(Matrix embedding, Work* w) {
+    const int r = blockIdx.y;
+    if (!blockIdx.x && !threadIdx.x) w->pos[r] = w->input.pos + r;
+    const int token = w->input.tokens[r];
+    float* streams = w->streams[r];
     const int i = blockIdx.x * 256 + threadIdx.x;
-    const auto* row = reinterpret_cast<const __nv_bfloat16*>(embedding) + size_t(*token)*width;
+    const auto* row = reinterpret_cast<const __nv_bfloat16*>(embedding) + size_t(token)*width;
     const float x = __bfloat162float(row[i]);
     streams[i] = streams[width+i] = streams[2*width+i] = x;
 }
@@ -41,7 +47,7 @@ __device__ void wide_input(int t, const float* streams, Read read, float* out) {
     }
 }
 __global__ void read_kernel(const float* streams, Read read, float* out) {
-    wide_input(threadIdx.x, streams, read, out);
+    wide_input(threadIdx.x, streams + blockIdx.x*3*width, read, out + blockIdx.x*width);
 }
 
 __device__ void wide_update(int i, float* streams, Write write, const float* y, const float* extra) {
@@ -54,7 +60,8 @@ __device__ void wide_update(int i, float* streams, Write write, const float* y, 
     }
 }
 __global__ void write_kernel(float* streams, Write write, const float* y, const float* extra) {
-    wide_update(blockIdx.x*256+threadIdx.x, streams, write, y, extra);
+    const int base = blockIdx.y*width;
+    wide_update(blockIdx.x*256+threadIdx.x, streams+base*3, write, y+base, extra ? extra+base : nullptr);
 }
 
 // A warp handles one 128-channel Q/K head or one 64-channel V head.
@@ -80,63 +87,73 @@ __device__ void convolve(int head, int lane, float* input, float (*hist)[N], con
         input[head*D+lane+j*32] = x[j]*norm;
 }
 
-__global__ void conv_kernel(Delta d, DeltaWork* w, DeltaState* state) {
+__global__ void conv_kernel(Delta d, DeltaWork* w, DeltaState* state, int n) {
     const int head = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x & 31;
-    if (head < 24) {
-        convolve<3072,128>(head, lane, w->q, state->q, d.conv_q);
-        if (!lane) {
-            const float dt = w->decay[head] + d.dt_bias[head];
-            const float softplus = dt > 20.f ? dt : log1pf(expf(dt));
-            w->decay[head] = expf(-expf(d.a_log[head])*softplus);
+    // The warp owns these history channels for the whole prompt block.
+    for (int r = 0; r < n; ++r) {
+        if (head < 24) {
+            convolve<3072,128>(head, lane, w->q+r*3072, state->q, d.conv_q);
+            if (!lane) {
+                const int idx = r*24 + head;
+                const float dt = w->decay[idx] + d.dt_bias[head];
+                const float softplus = dt > 20.f ? dt : log1pf(expf(dt));
+                w->decay[idx] = expf(-expf(d.a_log[head])*softplus);
+            }
+        } else if (head < 96) {
+            convolve<9216,128>(head-24, lane, w->k+r*9216, state->k, d.conv_k);
+            const int idx = r*72 + head-24;
+            if (!lane) w->beta[idx] = sigmoid(w->beta[idx]);
+        } else {
+            convolve<4608,64>(head-96, lane, w->v+r*4608, state->v, d.conv_v);
         }
-    } else if (head < 96) {
-        convolve<9216,128>(head-24, lane, w->k, state->k, d.conv_k);
-        if (!lane) w->beta[head-24] = sigmoid(w->beta[head-24]);
-    } else {
-        convolve<4608,64>(head-96, lane, w->v, state->v, d.conv_v);
     }
 }
 
 // One warp owns a value channel of S. Decay once per token, apply the
 // three Householder updates in order, then query the updated state.
-__device__ void update_channel(int h, int v, int lane, DeltaWork* w, DeltaState* state) {
+__device__ void update_channel(int h, int v, int lane, DeltaWork* w, DeltaState* state, int n) {
     float s[4];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) s[i] = state->s[h][v][lane+32*i]*w->decay[h];
-    #pragma unroll
-    for (int step = 0; step < 3; ++step) {
-        const int j = h*3 + step;
-        float k[4], pred = 0;
+    for (int i = 0; i < 4; ++i) s[i] = state->s[h][v][lane+32*i];
+    for (int r = 0; r < n; ++r) {
+        const int head = r*24 + h;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            k[i] = w->k[j*128+lane+32*i];
-            pred += s[i]*k[i];
+        for (int i = 0; i < 4; ++i) s[i] *= w->decay[head];
+        #pragma unroll
+        for (int step = 0; step < 3; ++step) {
+            const int j = head*3 + step;
+            float k[4], pred = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                k[i] = w->k[j*128+lane+32*i];
+                pred += s[i]*k[i];
+            }
+            const float delta = (w->v[j*64+v]-warp_sum(pred))*w->beta[j];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) s[i] += delta*k[i];
         }
-        const float delta = (w->v[j*64+v]-warp_sum(pred))*w->beta[j];
+        float y = 0;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) s[i] += delta*k[i];
+        for (int i = 0; i < 4; ++i) y += s[i]*w->q[head*128+lane+32*i];
+        y = warp_sum(y)*rsqrtf(128.f);
+        if (!lane) {
+            const float gate = w->gate[head*64+v];
+            w->y[head*64+v] = y*gate*sigmoid(gate);
+        }
     }
-    float y = 0;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        y += s[i]*w->q[h*128+lane+32*i];
-        state->s[h][v][lane+32*i] = s[i];
-    }
-    y = warp_sum(y)*rsqrtf(128.f);
-    if (!lane) {
-        const float gate = w->gate[h*64+v];
-        w->y[h*64+v] = y*gate*sigmoid(gate);
-    }
+    for (int i = 0; i < 4; ++i) state->s[h][v][lane+32*i] = s[i];
 }
-__global__ void update_kernel(DeltaWork* w, DeltaState* state) {
-    update_channel(blockIdx.y, blockIdx.x*4+threadIdx.x/32, threadIdx.x&31, w, state);
+__global__ void update_kernel(DeltaWork* w, DeltaState* state, int n) {
+    update_channel(blockIdx.y, blockIdx.x*4+threadIdx.x/32, threadIdx.x&31, w, state, n);
 }
 __global__ void gated_norm_kernel(DeltaWork* w, const float* norm) {
-    const int i = blockIdx.x*64 + threadIdx.x;
+    const int j = blockIdx.x*64 + threadIdx.x;
+    const int i = blockIdx.y*1536 + j;
     const float a = w->y[i], b = w->y[i+32];
     const float inv = rsqrtf(warp_sum(a*a + b*b)/64.f + 1.e-5f);
-    w->y[i] = a*inv*norm[i];
-    w->y[i+32] = b*inv*norm[i+32];
+    w->y[i] = a*inv*norm[j];
+    w->y[i+32] = b*inv*norm[j+32];
 }
 
 // Bias applies only to selection. Normalize the original scores.
@@ -169,32 +186,55 @@ __device__ void select_ten(int lane, const float* logits, const float* bias, int
     __syncwarp();
     if (lane < 10) weights[lane] *= 3.16f/fmaxf(sum, 1.e-30f);
 }
-__global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights) {
-    select_ten(threadIdx.x, logits, bias, ids, weights);
+__global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights, uint32_t* counts,
+                             const int* decode) {
+    const int r = blockIdx.x;
+    select_ten(threadIdx.x, logits+r*512, bias, ids+r*10, weights+r*10);
+    if (threadIdx.x < 10) {
+        const int e = ids[r*10+threadIdx.x];
+        atomicAdd(counts+e,1u);
+        if (*decode) atomicAdd(counts+Placement::total+e,1u);
+    }
 }
 __global__ void relu_kernel(float* values) {
     const int i = blockIdx.x*256 + threadIdx.x;
     const float x = 16.f*tanhf(fmaxf(values[i], 0.f)/16.f);
     values[i] = x*x;
 }
+// Disjoint pairs, with one writer per word. The mapped RAM address and
+// device address trade contents before the new expert table is published.
+__global__ void exchange_kernel(const Exchange* pairs) {
+    const Exchange pair = pairs[blockIdx.y];
+    auto* a = reinterpret_cast<uint4*>(pair.vram);
+    auto* b = reinterpret_cast<uint4*>(pair.ram);
+    for (unsigned i = blockIdx.x*256 + threadIdx.x; i < kExpertBytes/sizeof(uint4); i += gridDim.x*256) {
+        uint4 tmp = b[i];
+        b[i] = a[i];
+        a[i] = tmp;
+    }
+}
 }  // namespace
 
-void embed(Matrix embedding, const int* token, float* streams, cudaStream_t stream) {
-    embedding_kernel<<<width/256,256,0,stream>>>(embedding, token, streams);
+void exchange_experts(const Exchange* pairs, int n, cudaStream_t stream) {
+    exchange_kernel<<<dim3(128,n),256,0,stream>>>(pairs);
 }
-void read_wide(const float* streams, Read read, float* x, cudaStream_t stream) {
-    read_kernel<<<1,256,0,stream>>>(streams, read, x);
+void embed(Matrix embedding, Work* w, int n, cudaStream_t stream) {
+    embedding_kernel<<<dim3(width/256,n),256,0,stream>>>(embedding,w);
 }
-void write_wide(float* streams, Write write, const float* y, const float* extra, cudaStream_t stream) {
-    write_kernel<<<width/256,256,0,stream>>>(streams, write, y, extra);
+void read_wide(const float* streams, Read read, float* x, int n, cudaStream_t stream) {
+    read_kernel<<<n,256,0,stream>>>(streams, read, x);
 }
-void delta_product(Delta d, DeltaWork* w, DeltaState* state, cudaStream_t stream) {
-    conv_kernel<<<42,128,0,stream>>>(d, w, state);
-    update_kernel<<<dim3(16,24),128,0,stream>>>(w, state);
-    gated_norm_kernel<<<24,32,0,stream>>>(w, d.o_norm);
+void write_wide(float* streams, Write write, const float* y, const float* extra, int n, cudaStream_t stream) {
+    write_kernel<<<dim3(width/256,n),256,0,stream>>>(streams, write, y, extra);
 }
-void route(const float* logits, Vector bias, int* ids, float* weights, cudaStream_t stream) {
-    route_kernel<<<1,32,0,stream>>>(logits, bias, ids, weights);
+void delta_product(Delta d, DeltaWork* w, DeltaState* state, int n, cudaStream_t stream) {
+    conv_kernel<<<42,128,0,stream>>>(d,w,state,n);
+    update_kernel<<<dim3(16,24),128,0,stream>>>(w,state,n);
+    gated_norm_kernel<<<dim3(24,n),32,0,stream>>>(w,d.o_norm);
+}
+void route(const float* logits, Vector bias, int* ids, float* weights, uint32_t* counts,
+           const int* decode, int n, cudaStream_t stream) {
+    route_kernel<<<n,32,0,stream>>>(logits,bias,ids,weights,counts,decode);
 }
 void clamped_relu2(float* x, int n, cudaStream_t stream) {
     relu_kernel<<<n/256,256,0,stream>>>(x);

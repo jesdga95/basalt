@@ -7,6 +7,7 @@
 namespace basalt::models::nemochonk {
 
 constexpr int width = 3072;
+constexpr int prompt_rows = 256;
 constexpr int vocab = 262144;
 constexpr int max_context = 1 << 20;
 constexpr int expert_count = 512;
@@ -46,6 +47,7 @@ struct Block {
     Matrix router, down, up;
     Vector bias, latent_norm;
     const uint8_t* const* table;
+    uint32_t* counts;
 };
 struct Network {
     Matrix embedding, head;
@@ -60,36 +62,45 @@ struct DeltaState {
 struct Recurrent {
     DeltaState layers[n_blocks-kv_layers];
 };
+// Each projection has contiguous token-major rows. The block never changes
+// the shape of the recurrent state or the layout of a cached KV row.
 struct DeltaWork {
-    float q[3072], k[9216], v[4608], gate[1536], beta[72], decay[24], y[1536];
+    float q[3072*prompt_rows], k[9216*prompt_rows], v[4608*prompt_rows];
+    float gate[1536*prompt_rows], beta[72*prompt_rows], decay[24*prompt_rows], y[1536*prompt_rows];
 };
 struct AttentionWork {
-    float q[4096], k[256], v[256], y[4096];
-    float iq[512], ik[128], iw[4], tmp[3072];
+    float q[4096*prompt_rows], k[256*prompt_rows], v[256*prompt_rows], y[4096*prompt_rows];
+    float iq[512*prompt_rows], ik[128*prompt_rows], iw[4*prompt_rows], tmp[3072*prompt_rows];
+};
+struct Input {
+    int pos, decode, tokens[prompt_rows];
 };
 struct Work {
-    int token, pos;
-    int ids[10];
-    float routing[10];
-    alignas(16) float scores[512];
-    float streams[3][width], x[width], update[width], skip[width], routed[width];
-    float latent[768], mixture[768], normed[768], mid[10*4096], partial[10*768];
-    float hidden[12288];
-    DeltaWork delta;
-    AttentionWork mqa;
+    Input input;
+    int pos[prompt_rows], ids[10*prompt_rows];
+    float routing[10*prompt_rows];
+    alignas(16) float scores[512*prompt_rows];
+    float streams[prompt_rows][3*width], x[width*prompt_rows], update[width*prompt_rows];
+    float skip[width*prompt_rows], routed[width*prompt_rows];
+    float latent[768*prompt_rows], mixture[768*prompt_rows], normed[768*prompt_rows];
+    float mid[10*4096*prompt_rows], partial[10*768*prompt_rows], hidden[12288*prompt_rows];
+    union {
+        DeltaWork delta;
+        AttentionWork mqa;
+    };
 };
 static_assert(offsetof(Work, latent)%16 == 0 && offsetof(Work, mid)%16 == 0 && offsetof(Work, mqa)%16 == 0);
-static_assert(offsetof(Work, pos) == sizeof(int));
+static_assert(offsetof(Input, tokens) == 2*sizeof(int));
 
-void embed(Matrix embedding, const int* token, float* streams, cudaStream_t stream);
-void read_wide(const float* streams, Read read, float* x, cudaStream_t stream);
-void write_wide(float* streams, Write write, const float* y, const float* extra, cudaStream_t stream);
-void delta_product(Delta d, DeltaWork* w, DeltaState* state, cudaStream_t stream);
-void route(const float* logits, Vector bias, int* ids, float* weights, cudaStream_t stream);
+void embed(Matrix embedding, Work* w, int n, cudaStream_t stream);
+void read_wide(const float* streams, Read read, float* x, int n, cudaStream_t stream);
+void write_wide(float* streams, Write write, const float* y, const float* extra, int n, cudaStream_t stream);
+void delta_product(Delta d, DeltaWork* w, DeltaState* state, int n, cudaStream_t stream);
+void route(const float* logits, Vector bias, int* ids, float* weights, uint32_t* counts,
+           const int* decode, int n, cudaStream_t stream);
 void clamped_relu2(float* x, int n, cudaStream_t stream);
 
-// One token per call, with all persistent state owned by the session.
 void mixer(const Block& b, Work* w, DeltaState* state, uint16_t* kv, void* scratch, int capacity,
-           int bucket, cudaStream_t stream);
-void feed_forward(const Block& b, Work* w, cudaStream_t stream);
+           int bucket, int n, cudaStream_t stream);
+void feed_forward(const Block& b, Work* w, void* scratch, int n, cudaStream_t stream);
 }  // namespace basalt::models::nemochonk

@@ -1,5 +1,6 @@
 #include "experts.hpp"
 #include "session.hpp"
+#include "placement.hpp"
 #include "tokenizer.hpp"
 #include "weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -91,8 +92,8 @@ class Loaded final : public model::LoadedModel {
     Network net_{};
     std::array<Tier,moe_layers> tiers_{};
     std::vector<void*> owned_;
-    const uint8_t** table_ = nullptr;
-    int context_ = 0, on_card_ = 0;
+    Placement place_;
+    int context_ = 0;
     void* take(size_t bytes) {
         bool ok = true;
         void* p = core::device_take(owned_,bytes,ok);
@@ -128,24 +129,33 @@ public:
         src.arena = static_cast<uint8_t*>(take(src.cursor));
         src.cursor = 0;
         net_ = bind_network(src);
-        table_ = static_cast<const uint8_t**>(take(moe_layers*expert_count*sizeof(uint8_t*)));
+        place_.table = static_cast<const uint8_t**>(take(Placement::total*sizeof(uint8_t*)));
+        place_.counts = static_cast<uint32_t*>(take(2*Placement::total*sizeof(uint32_t)));
+        place_.changes = static_cast<Exchange*>(take(Placement::limit*sizeof(Exchange)));
+        place_.frozen = req.diag_tier_frozen;
         int j = 0;
-        for (auto& b : net_.blocks)
-            if (b.router) b.table = table_+(j++)*expert_count;
+        for (auto& b : net_.blocks) {
+            if (!b.router) continue;
+            b.table = place_.table+j*expert_count;
+            b.counts = place_.counts+j*expert_count;
+            ++j;
+        }
         if (j != moe_layers) return {Status::Error,"nemochonk: incorrect MoE layer count"};
-        sessions.push_back(make_session(net_,context_,on_card_,req.diag_dump));
+        sessions.push_back(make_session(net_,context_,place_,req.diag_dump));
         if (core::gpu_mem_info(&free,&total) != cudaSuccess)
             return {Status::Error,"nemochonk: cannot query device memory"};
         const uint64_t leave = reserve + core::pin_mapping_bytes(layer_bytes*moe_layers);
         if (free < leave) return {Status::Refused,"nemochonk: insufficient VRAM for mapped expert tables"};
-        const int room = int(std::min<uint64_t>(expert_count,(free-leave)/(moe_layers*uint64_t(kExpertBytes))));
-        on_card_ = req.expert_cache > 0 ? std::min(room,req.expert_cache/moe_layers) : room;
+        const int room = int(std::min<uint64_t>(Placement::total,(free-leave)/kExpertBytes));
+        int slots = req.expert_cache > 0 ? req.expert_cache : room;
         if (req.diag_tier_vram >= 0) {
-            if (req.diag_tier_vram > room) return {Status::Refused,"nemochonk: requested expert tier exceeds free VRAM"};
-            on_card_ = req.diag_tier_vram;
+            if (req.diag_tier_vram > expert_count) return {Status::Refused,"nemochonk: invalid fixed tier size"};
+            slots = req.diag_tier_vram*moe_layers;
         }
-        const uint64_t hot = uint64_t(on_card_)*kExpertBytes, cold = layer_bytes-hot;
-        const uint64_t ram = cold*moe_layers, avail = platform::available_memory();
+        if (slots > room)
+            return {Status::Refused,"nemochonk: only "+std::to_string(room)+" expert slots fit in free VRAM"};
+        place_.init(slots,req.expert_profile);
+        const uint64_t ram = uint64_t(Placement::total-slots)*kExpertBytes, avail = platform::available_memory();
         if ((req.resident_budget && ram > req.resident_budget) ||
             (avail && ram > core::ram_tier_room(avail,core::kPostPlanHostBytes,true)))
             return {Status::Refused,"nemochonk: insufficient RAM for mapped experts ("+std::to_string(ram>>20)+" MiB)"};
@@ -153,26 +163,31 @@ public:
         const int file = reads.file(routed->path);
         for (int l = 0; l < moe_layers; ++l) {
             auto& t = tiers_[l];
-            const auto off = routed->offset + l*layer_bytes;
-            if (hot) {
-                t.device = static_cast<uint8_t*>(take(hot));
+            auto first = place_.homes.begin()+l*expert_count;
+            const size_t hot = std::count(first, first+expert_count,0)*size_t(kExpertBytes);
+            if (hot) t.device = static_cast<uint8_t*>(take(hot));
+            if (hot < layer_bytes && !t.ram.allocate(layer_bytes-hot))
+                return {Status::Error,"nemochonk: RAM allocation failed"};
+            size_t dev_off = 0, ram_off = 0;
+            for (int e = 0; e < expert_count;) {
+                int end = e+1;
+                while (end < expert_count && first[end] == first[e]) ++end;
                 core::LoadItem item;
-                item.file = file; item.off = off; item.bytes = hot; item.dev = t.device;
+                item.file = file;
+                item.off = routed->offset + l*layer_bytes + size_t(e)*kExpertBytes;
+                item.bytes = size_t(end-e)*kExpertBytes;
+                if (first[e] == 0) { item.dev = t.device+dev_off; dev_off += item.bytes; }
+                else { item.host = t.ram.data()+ram_off; ram_off += item.bytes; }
                 reads.add(item);
-            }
-            if (cold) {
-                if (!t.ram.allocate(cold)) return {Status::Error,"nemochonk: RAM allocation failed"};
-                core::LoadItem item;
-                item.file = file; item.off = off+hot; item.bytes = cold; item.host = t.ram.data();
-                reads.add(item);
+                e = end;
             }
         }
-        log::info("basalt nemochonk", "per layer: %d MXFP4 experts on device, %d in RAM",on_card_,expert_count-on_card_);
+        log::info("basalt nemochonk", "%d MXFP4 experts on device, %d in RAM",slots,Placement::total-slots);
         return {};
     } catch (const std::exception& e) { return {Status::Error,std::string("nemochonk: ")+e.what()}; }
 
     Result attach(const model::LoadRequest&, Sessions&) override {
-        std::vector<const uint8_t*> host;
+        int id = 0;
         for (auto& t : tiers_) {
             const uint8_t* alias = nullptr;
             if (t.ram.data()) {
@@ -180,10 +195,12 @@ public:
                 if (!alias || t.pin.registered_bytes < t.ram.bytes())
                     return {Status::Error,"nemochonk: cannot map the expert RAM tier: "+t.pin.refused};
             }
-            for (int e = 0; e < expert_count; ++e)
-                host.push_back(e < on_card_ ? t.device + size_t(e)*kExpertBytes : alias + size_t(e-on_card_)*kExpertBytes);
+            int gpu = 0, cpu = 0;
+            for (int e = 0; e < expert_count; ++e, ++id)
+                place_.addresses[id] = place_.homes[id] == 0 ? t.device + size_t(gpu++)*kExpertBytes :
+                                                             alias + size_t(cpu++)*kExpertBytes;
         }
-        if (cudaMemcpy(table_,host.data(),host.size()*sizeof(uint8_t*),cudaMemcpyHostToDevice) != cudaSuccess)
+        if (cudaMemcpy(place_.table,place_.addresses.data(),Placement::total*sizeof(uint8_t*),cudaMemcpyHostToDevice) != cudaSuccess)
             return {Status::Error,"nemochonk: could not upload expert addresses"};
         return {};
     }
