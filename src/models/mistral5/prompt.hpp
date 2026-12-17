@@ -2,8 +2,8 @@
 // up to kMaxChunk rows (fewer for a shorter read: the buffers are sized to it), each one forward of the session's blocks
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp, through MMQ's Product), the BF16 ones on cuBLAS with the rows rounded to BF16,
-// the routed experts MXFP4 x q8_1 on the int8 tensor cores (prefill/moe_mmq.hpp) grouped by expert and read in
-// place: the card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The path's
+// the routed experts' MXFP4 codes widened to E4M3 against MXFP8 rows on the same tensor cores (prefill/moe_mxfp8.hpp,
+// W4A8), grouped by expert and read in place: the card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
 #pragma once
@@ -86,7 +86,7 @@ private:
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
     void* sort_scr_ = nullptr;
-    int32_t *bounds_ = nullptr, *tok_ = nullptr, *dst_ = nullptr, *exp_ = nullptr;
+    int32_t *bounds_ = nullptr, *tok_ = nullptr, *dst_ = nullptr, *exp_ = nullptr, *blk_ = nullptr;
     void *xq_lat_ = nullptr, *xq_h_ = nullptr;
     float* h_ = nullptr;                             // [rows_ * k][n_ff_exp]
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card

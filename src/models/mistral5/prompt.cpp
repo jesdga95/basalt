@@ -80,7 +80,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
     sum += std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide));
     sum += (uint64_t) (P + 2) * 4 + bk::moe_sort_scratch((int) P, g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4;
-    sum += mmq::q8_bytes(P, LT) + mmq::q8_bytes(P, F) + (uint64_t) P * F * 4;
+    sum += prefill::mxfp8::act_bytes(R, LT) + prefill::mxfp8::act_bytes(P, F) + (uint64_t) P * F * 4 + (uint64_t) (g.n_expert + 1) * 4;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
@@ -98,7 +98,8 @@ bool PromptPath::alloc_all(std::string& err) {
     sort_scr_ = a(bk::moe_sort_scratch((int) P, g.n_expert));
     bounds_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     tok_ = (int32_t*) a((size_t) P * 4), dst_ = (int32_t*) a((size_t) P * 4), exp_ = (int32_t*) a((size_t) P * 4);
-    xq_lat_ = a(mmq::q8_bytes(P, LT)), xq_h_ = a(mmq::q8_bytes(P, F));
+    xq_lat_ = a(prefill::mxfp8::act_bytes(R, LT)), xq_h_ = a(prefill::mxfp8::act_bytes(P, F));
+    blk_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     h_ = (float*) a((size_t) P * F * 4);
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -213,8 +214,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     }
     cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
-    for (const auto& [type, rows] : std::initializer_list<std::pair<int, int64_t>>{{kTypeMxfp4, g.n_ff_exp}, {kTypeMxfp4, g.n_latent}})
-        if (loaded_.insert({type, rows}).second) mmq::load(type, rows, true);
     if (cudaStreamSynchronize(st) != cudaSuccess) {
         free_all();
         err = "cannot write the prompt's expert tables";
@@ -304,33 +303,37 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, k = g.n_used, LT = g.n_latent, F = g.n_ff_exp, P = rows * k;
     bk::moe_sort(ids, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
-    mmq::quantize(lat, tok_, xq_lat_, kTypeMxfp4, LT, LT, P, st);
+    prefill::mxfp8::plan_blocks(bounds_, NE, blk_, st);
+    prefill::mxfp8::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    mmq::Product up;
-    up.type = kTypeMxfp4;
+    prefill::mxfp8::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+    up.blobs = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
     up.w_rows = F;
     up.w_cols = LT;
     up.n = NE;
-    up.w_ptrs = up_ptrs_ + (size_t) l * NE;
-    up.xq = xq_lat_;
+    up.act = xq_lat_;
+    up.act_rows = rows;
     up.bounds = bounds_;
-    up.ids = iota_;
-    up.total_rows = P;
-    up.max_rows = rows;
+    up.blk_off = blk_;
+    up.blocks = prefill::mxfp8::max_blocks(P, NE);
+    up.ids = tok_;
     up.dst = h_;
     up.ld_dst = F;
-    mmq_->run(up, st);
+    up.w_mxfp4 = true;
+    prefill::mxfp8::run(up, st);
     relu2(h_, h_, (int64_t) P * F, g.clamp, st);
-    mmq::quantize(h_, nullptr, xq_h_, kTypeMxfp4, F, F, P, st);
-    mmq::Product dn = up;
+    prefill::mxfp8::quantize_tokens(h_, P, F, F, xq_h_, st);
+    prefill::mxfp8::Product dn = up;
+    dn.blobs = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
     dn.w_rows = LT;
     dn.w_cols = F;
-    dn.w_ptrs = dn_ptrs_ + (size_t) l * NE;
-    dn.xq = xq_h_;
-    dn.ids = dst_;
+    dn.act = xq_h_;
+    dn.act_rows = P;
+    dn.ids = nullptr;
+    dn.dst_ids = dst_;
     dn.dst = out;
     dn.ld_dst = LT;
-    mmq_->run(dn, st);
+    prefill::mxfp8::run(dn, st);
     if (staging_) {   // the buffer is free for the layer after the next
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
