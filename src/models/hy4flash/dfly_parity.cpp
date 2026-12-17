@@ -5,6 +5,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
@@ -345,7 +346,7 @@ struct Ref {
     }
     // a Q8_0 product as MMVQ makes it: x in q8_1 blocks (q = round(x / d), d = amax / 127 kept as fp16), integer dots
     // per block, scaled by both blocks' fp16 d
-    std::vector<double> mvq(const Mat& w, const std::vector<double>& x) const {
+    static std::vector<double> mvq(const Mat& w, const std::vector<double>& x) {
         const uint64_t nb = w.cols / 32;
         std::vector<int> qx(w.cols);
         std::vector<double> dx(nb);
@@ -421,6 +422,69 @@ struct Ref {
         }
     }
 };
+
+void test_screen_miss() {
+    using namespace basalt::kernels;
+    constexpr int E = 3072, rows = 32, nb = E / 32;
+    Mat head;
+    head.rows = rows;
+    head.cols = E;
+    head.q8.resize(rows * nb * 34);
+    const uint16_t scale = to_f16(1.f / 128.f);
+    for (int row = 0; row < rows; ++row)
+        for (int group = 0; group < nb; ++group) {
+            uint8_t* block = head.q8.data() + (row * nb + group) * 34;
+            std::memcpy(block, &scale, 2);
+            block[33] = 1;   // a nonzero group, at an inactive activation position
+        }
+    // The first four rows have a positive proxy score. Row 4's two outliers set its proxy step
+    // high enough that both sets of active weights share a 2-bit level and their scores cancel.
+    for (int row = 0; row < 5; ++row) {
+        uint8_t* code = head.q8.data() + row * nb * 34 + 2;
+        for (int i = 0; i < 15; ++i) {
+            code[i] = row == 4 ? 30 : 7;
+            code[15 + i] = row == 4 ? 5 : (uint8_t) (int8_t) -7;
+        }
+        if (row == 4) {
+            code[30] = 127;
+            code[31] = (uint8_t) (int8_t) -127;
+        }
+    }
+    std::vector<float> act(E);
+    std::fill_n(act.begin(), 15, 1.f);
+    std::fill_n(act.begin() + 15, 15, -1.f);
+    const std::vector<double> ref_act(act.begin(), act.end());
+    void* dhead = upload(head.q8);
+    float* dact = upload(act);
+    int32_t* did = upload(std::vector<int32_t>{-1});
+    void *screen = nullptr, *scratch = nullptr, *xq = nullptr;
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreate(&st) == cudaSuccess);
+    CHECK(cudaMalloc(&screen, q80_screen_bytes(E, rows)) == cudaSuccess);
+    CHECK(cudaMalloc(&scratch, q80_screen_scratch_bytes(rows)) == cudaSuccess);
+    CHECK(cudaMalloc(&xq, native_q8_1_bytes(E)) == cudaSuccess);
+    if (screen && scratch && xq && dhead && dact && did && st) {
+        q80_screen_pack(dhead, E, rows, screen, st);
+        native_quantize_q8_1(dact, xq, E, 1, st);
+        q80_screen_top1(screen, dhead, xq, E, rows, scratch, did, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        const auto exact = Ref::mvq(head, ref_act);
+        const auto approximate = Ref::mvq(screen_head(head, screen), ref_act);
+        const auto candidates = screen_candidates(approximate);
+        const int full_best = (int) (std::max_element(exact.begin(), exact.end()) - exact.begin());
+        const int picked = download(did, 1)[0];
+        CHECK(full_best == 4);
+        CHECK((candidates == std::vector<int>{0, 1, 2, 3}));
+        CHECK(picked == 0);
+        std::printf("screen miss: full winner %d (%.3f), screened winner %d (%.3f)\n",
+                    full_best, exact[4], picked, exact[0]);
+    } else {
+        CHECK(false);
+    }
+    if (st) cudaStreamDestroy(st);
+    cudaFree(xq); cudaFree(scratch); cudaFree(screen);
+    cudaFree(did); cudaFree(dact); cudaFree(dhead);
+}
 
 void test_block() {
     DflyDims d;
@@ -676,6 +740,7 @@ void test_block() {
 int main() {
     test_kernels();
     test_tap();
+    test_screen_miss();
     test_block();
     if (g_fail) return 1;
     std::printf("dfly_parity: ok\n");
