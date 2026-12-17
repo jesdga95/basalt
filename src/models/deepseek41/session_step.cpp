@@ -94,7 +94,9 @@ bool Session::take_row0(int32_t token, int64_t pos) {
 
 void Session::drop_row0() {
     row0_ = false;
-    for (auto& reads : eread_) finish_read(reads[0]);
+    // A failed window can leave slot 1 writing the same rows as a new row-0 read.
+    for (auto& reads : eread_)
+        for (ngram::PleReader::Ticket& t : reads) finish_read(t);
 }
 
 // The layer's work up to the router and the expert inputs' copy to the host, optionally behind the previous
@@ -140,7 +142,9 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     if (pre_prev) {
         hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
     } else {
-        // cur_ already holds the uploaded 1x embeddings; broadcast cur_ -> x_ on mix_st_ beside rms_norm + attention
+        // Layer 0's Engram, if present, updated x_ before the head. Otherwise cur_ already holds the embeddings.
+        if (engram_at(0))
+            for (int t = 0; t < T; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
         rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st);
     }
     DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
@@ -231,7 +235,18 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
         feat_pos0_ = pos;
         feat_n_ = T;
     }
-    if (!ok) err = err_.empty() ? "deepseek41: step failed" : err_;
+    if (!ok) {
+        // Early reads and their deferred projection may have started before the failing operation.
+        for (int c = 0; c < nc_; ++c) {
+            ToCard there(*this, c);
+            (void) cudaStreamSynchronize(stream_);
+            (void) cudaStreamSynchronize(mix_st_);
+            (void) cudaStreamSynchronize(eng_st_);
+            (void) cudaStreamSynchronize(row_st_);
+        }
+        drop_row0();
+        err = err_.empty() ? "deepseek41: step failed" : err_;
+    }
     return ok;
 }
 
@@ -406,6 +421,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                     if (il == 0 && !engram_ready(k)) {
                         // Layer 1's SSD reads may still be in flight: avoid blocking layer 0's MoE dispatch; collect
                         // and launch the projection on eng_st_ once layer 0's GPU/peer/CPU experts are already running.
+                        // Queue the same head-to-projection dependency before dispatch, ahead of its CPU join.
+                        DS_CUDA(cudaEventRecord(eng_go_, stream_));
+                        DS_CUDA(cudaStreamWaitEvent(eng_st_, eng_go_, 0));
                         deferred_eng = k;
                         continue;
                     }

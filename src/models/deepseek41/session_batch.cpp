@@ -283,6 +283,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         if (pre_prev) {
             hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
         } else {
+            if (engram_at(0))
+                for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
             rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
         }
         DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
