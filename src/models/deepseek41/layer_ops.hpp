@@ -90,10 +90,6 @@ public:
     }
     /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
     virtual bool kv_pool_short() const { return false; }
-    /// The device bytes of KV pages backing `positions` positions of this session on this card (core::PooledKv::pages_growth).
-    virtual uint64_t kv_floor_bytes(int64_t positions) const { (void) positions; return 0; }
-    /// The device bytes the start places on this card once a KV floor is held (ModelSession::kv_floor_after).
-    virtual uint64_t kv_floor_after() const { return 0; }
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).
     virtual void trim_positions() {}
@@ -151,6 +147,9 @@ public:
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
     virtual bool routed_shared_window(int layer, int n_tokens, const float* weights, float* out, float* shared_out, void* stream,
                                       std::string& err) = 0;
+    /// Registers a one-shot host callback fired inside the next routed_shared_window / routed_and_shared_staged once
+    /// the GPU, peer, and CPU expert work is in flight and before waiting on peer/CPU joins.
+    virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
 };

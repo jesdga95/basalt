@@ -14,10 +14,10 @@ constexpr int64_t kElasticKvBase = 32768;       ///< cells a session backs at st
 constexpr int64_t kElasticKvBaseBatch = 4096;   ///< the same for each session of a model's slots
 
 /// The start line: `cells` fit in `sessions` sessions (`full` at full context) before the expert cache reaches the
-/// `floor_slots` slots a prompt chunk needs (`all_cards`: the sum over a layer split's cards).
+/// `floor_slots`-slot floor (`all_cards`: the sum over a layer split's cards).
 inline void log_elastic_kv_ceiling(int64_t cells, int sessions, int64_t full, int64_t floor_slots, bool all_cards = false) {
     basalt::log::info("basalt serve", "elastic KV: about %lld cells fit in the %d session%s (%lld at full context) before the expert cache "
-                      "reaches the %lld slots%s a prompt chunk needs",
+                      "reaches its %lld-slot floor%s",
                       (long long) cells, sessions, sessions == 1 ? "" : "s", (long long) full, (long long) floor_slots,
                       all_cards ? " (all cards)" : "");
 }

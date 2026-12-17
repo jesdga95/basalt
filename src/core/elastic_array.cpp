@@ -97,18 +97,23 @@ bool ElasticArray::open_at(uint8_t* base, uint64_t bytes, std::string& err, uint
     const uint64_t mult = step_granules > 0 ? (uint64_t) step_granules : 1;
     device_ = dev;
     gran_ = g;
-    step_ = g * mult;
+    step_ = g <= std::numeric_limits<uint64_t>::max() / mult ? g * mult : g;
     reserved_ = bytes;
     base_ = base;
     borrowed_ = true;
     return true;
 }
 
-uint64_t ElasticArray::growth(uint64_t bytes) const {
-    if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes <= backed_ || bytes > reserved_) return 0;
+uint64_t ElasticArray::span(uint64_t bytes) const {
+    if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes == 0 || bytes > reserved_) return 0;
     constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
     const uint64_t rounded = bytes <= kMax - (step_ - 1) ? (bytes + step_ - 1) / step_ * step_ : reserved_;
-    const uint64_t target = std::min(reserved_, rounded);
+    return std::min(reserved_, rounded);
+}
+
+uint64_t ElasticArray::growth(uint64_t bytes) const {
+    if (bytes <= backed_) return 0;
+    const uint64_t target = span(bytes);
     return target > backed_ ? target - backed_ : 0;
 }
 
@@ -183,7 +188,10 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
     const auto undo = [&] {   // the pages mapped so far go back; the extents past `first` are this call's
         while (extents_.size() > first) {
             const Extent& e = extents_.back();
-            if (!vmm::unmap_only(base_ + e.off, e.bytes)) unusable_ = true;
+            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // still mapped: its record stays and its page is not given back
+                unusable_ = true;
+                return;
+            }
             res.give(e.handle);
             extents_.pop_back();
         }

@@ -136,29 +136,36 @@ int main() {
     // segments of one owner's ranges (the drafter's stores in place): each borrower backs its own pages at its offset,
     // independently of the others, and gives them back without releasing the owner's range
     {
-        const std::vector<uint64_t> seg_pb = {kPage * 4 * 128, kPage * 4 * 128};
-        const uint64_t gran = basalt::core::vmm::granularity(), per = gran / std::gcd(seg_pb[0], gran);
+        const std::vector<uint64_t>& seg_pb = page_bytes;
+        const uint64_t gran = basalt::core::vmm::granularity();
+        const uint64_t per = std::lcm(gran / std::gcd(seg_pb[0], gran), gran / std::gcd(seg_pb[2], gran));
         const int64_t kSeg = (int64_t) ((1024 + per - 1) / per * per);   // pages a segment: whole granules of both arrays
         basalt::core::KvArena owner;
         if (!owner.open(seg_pb, 3 * kSeg, kPage, err)) return fail("open owner", err);
         basalt::core::KvArena seg[2];
         for (int k = 0; k < 2; ++k) {
             const uint64_t at = (uint64_t) (k + 1) * kSeg;
-            if (!seg[k].open_at({owner.array(0) + at * seg_pb[0], owner.array(1) + at * seg_pb[1]}, seg_pb, kSeg, kPage,
-                                err))
+            std::vector<uint8_t*> bases;
+            for (size_t i = 0; i < seg_pb.size(); ++i) bases.push_back(owner.array(i) + at * seg_pb[i]);
+            if (!seg[k].open_at(bases, seg_pb, kSeg, kPage, err))
                 return fail("open a segment", err);
         }
         if (seg[0].array(1) != owner.array(1) + kSeg * seg_pb[1]) return fail("segment address");
         if (!seg[0].map(100 * kPage, err) || !seg[1].map(700 * kPage, err)) return fail("map segments", err);
-        if (seg[0].mapped_bytes(0) != seg[0].bytes_for(100 * kPage) / 2 || seg[1].cells() < 700 * kPage ||
+        if (seg[0].mapped_bytes() != seg[0].bytes_for(100 * kPage) ||
+            seg[0].mapped_bytes(2) != basalt::core::KvArena::array_bytes(seg_pb[2], 0, kSeg, kPage, 0, gran, 100 * kPage) ||
+            seg[1].cells() < 700 * kPage ||
             owner.mapped_bytes() != 0)
             return fail("segments back their own pages");
         if (cudaMemset(seg[0].array(0), 0x11, (size_t) (100 * seg_pb[0])) != cudaSuccess ||
-            cudaMemset(seg[1].array(0), 0x22, (size_t) (700 * seg_pb[0])) != cudaSuccess)
+            cudaMemset(seg[1].array(0), 0x22, (size_t) (700 * seg_pb[0])) != cudaSuccess ||
+            cudaMemset(seg[1].array(2), 0x23, (size_t) (700 * seg_pb[2])) != cudaSuccess)
             return fail("write segments");
         if (!seg[0].unmap(0, err) || seg[0].mapped_bytes() != 0) return fail("unmap a segment", err);
-        if (!all(seg[1].array(0), 700 * seg_pb[0], 0x22)) return fail("the other segment kept");
-        if (!seg[0].map(kPage, err) || !all(seg[0].array(0), seg_pb[0], 0)) return fail("a segment remapped zero", err);
+        if (!all(seg[1].array(0), 700 * seg_pb[0], 0x22) ||
+            !all(seg[1].array(2), 700 * seg_pb[2], 0x23)) return fail("the other segment kept");
+        if (!seg[0].map(kPage, err) || !all(seg[0].array(0), seg_pb[0], 0) ||
+            !all(seg[0].array(2), seg_pb[2], 0)) return fail("a segment remapped zero", err);
         basalt::core::KvArena odd;
         if (odd.open_at({owner.array(0) + seg_pb[0], owner.array(1) + seg_pb[1]}, seg_pb, kSeg, kPage, err))
             return fail("a segment off a granule refused");

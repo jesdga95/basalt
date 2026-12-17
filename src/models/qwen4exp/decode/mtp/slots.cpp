@@ -16,39 +16,37 @@ namespace {
 int pass_width(int max_t) { return std::min(max_t, 8); }
 }  // namespace
 
-bool MtpDrafter::pass_alloc(std::string& err) {
-    const ModelGeometry& g = *g_;
+uint64_t MtpDrafter::carve_pass_buffers(uint8_t* base, const ModelGeometry& g) {
     const uint64_t R = kPassRows, S = kPassSlots, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const int wide = (int) std::max<uint64_t>(N, NH * HD);
-    auto carve = [&](Bump& b) {
-        pb_.tok = b.take<int32_t>(R); pb_.step = b.take<int32_t>(R * 4); pb_.pos = b.take<int32_t>(R * NH);
-        pb_.out = b.take<int32_t>(2 * S); pb_.prob = b.take<float>(2 * S);   // a tier's picks first apart, then in slot order
-        pb_.Rin = b.take<float>(R * HC * N); pb_.R = b.take<float>(R * HC * N);
-        pb_.emb = b.take<float>(R * N); pb_.en = b.take<float>(R * N); pb_.e2 = b.take<float>(R * N);
-        pb_.hn = b.take<float>(R * HC * N); pb_.h2 = b.take<float>(R * HC * N);
-        pb_.mixed = b.take<float>(R * N); pb_.inj = b.take<float>(R * HC); pb_.lo = b.take<float>(R * (uint64_t) g.hc_lr);
-        pb_.rs = b.take<float>(R * HC); pb_.kcur = b.take<float>(R * NKV * HD); pb_.vcur = b.take<float>(R * NKV * HD);
-        pb_.xq = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(wide, 8));
-        pb_.inj2 = b.take<float>(S * HC);
-        pb_.mixedf = b.take<float>(S * N); pb_.qfull = b.take<float>(S * NH * 2 * HD); pb_.qcur = b.take<float>(S * NH * HD);
-        pb_.attn = b.take<float>(S * NH * HD); pb_.attn32 = b.take<float>(S * NH * HD); pb_.bo = b.take<float>(S * N);
-        pb_.shared = b.take<float>(S * N); pb_.y = b.take<float>(S * N); pb_.sample = b.take<float>(S * N);
-        pb_.hs = b.take<float>(S * N);
-        pb_.xqf = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), (int) S));
-        pb_.carry = b.take<float>(S * HC * N);
-        neg_ids_ = b.take<int32_t>((uint64_t) kDraftCtxRows);
-    };
-    Bump count;
-    carve(count);
-    Bump real;
-    bool ok = cudaMalloc(&pass_arena_, count.used) == cudaSuccess;
-    if (ok) {
-        real.base = (uint8_t*) pass_arena_;
-        carve(real);
-    }
-    ok = ok && cudaHostAlloc((void**) &h_pout_, (size_t) S * 8, cudaHostAllocDefault) == cudaSuccess &&
-         cudaMemset(pass_arena_, 0, count.used) == cudaSuccess &&
+    Bump b;
+    b.base = base;
+    pb_.tok = b.take<int32_t>(R); pb_.step = b.take<int32_t>(R * 4); pb_.pos = b.take<int32_t>(R * NH);
+    pb_.out = b.take<int32_t>(2 * S); pb_.prob = b.take<float>(2 * S);   // a tier's picks first apart, then in slot order
+    pb_.Rin = b.take<float>(R * HC * N); pb_.R = b.take<float>(R * HC * N);
+    pb_.emb = b.take<float>(R * N); pb_.en = b.take<float>(R * N); pb_.e2 = b.take<float>(R * N);
+    pb_.hn = b.take<float>(R * HC * N); pb_.h2 = b.take<float>(R * HC * N);
+    pb_.mixed = b.take<float>(R * N); pb_.inj = b.take<float>(R * HC); pb_.lo = b.take<float>(R * (uint64_t) g.hc_lr);
+    pb_.rs = b.take<float>(R * HC); pb_.kcur = b.take<float>(R * NKV * HD); pb_.vcur = b.take<float>(R * NKV * HD);
+    pb_.xq = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(wide, 8));
+    pb_.inj2 = b.take<float>(S * HC);
+    pb_.mixedf = b.take<float>(S * N); pb_.qfull = b.take<float>(S * NH * 2 * HD); pb_.qcur = b.take<float>(S * NH * HD);
+    pb_.attn = b.take<float>(S * NH * HD); pb_.attn32 = b.take<float>(S * NH * HD); pb_.bo = b.take<float>(S * N);
+    pb_.shared = b.take<float>(S * N); pb_.y = b.take<float>(S * N); pb_.sample = b.take<float>(S * N);
+    pb_.hs = b.take<float>(S * N);
+    pb_.xqf = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), (int) S));
+    pb_.carry = b.take<float>(S * HC * N);
+    neg_ids_ = b.take<int32_t>((uint64_t) kDraftCtxRows);
+    return b.used;
+}
+
+bool MtpDrafter::pass_alloc(std::string& err) {
+    const uint64_t bytes = carve_pass_buffers(nullptr, *g_);
+    bool ok = cudaMalloc(&pass_arena_, bytes) == cudaSuccess;
+    if (ok) carve_pass_buffers((uint8_t*) pass_arena_, *g_);
+    ok = ok && cudaHostAlloc((void**) &h_pout_, (size_t) kPassSlots * 8, cudaHostAllocDefault) == cudaSuccess &&
+         cudaMemset(pass_arena_, 0, bytes) == cudaSuccess &&
          cudaMemset(neg_ids_, 0xff, (size_t) kDraftCtxRows * 4) == cudaSuccess;
     if (!ok) {   // the slots draft one by one
         cudaGetLastError();
@@ -61,9 +59,9 @@ bool MtpDrafter::pass_alloc(std::string& err) {
         err = "mtp: the slot pass's buffers do not fit";
         return false;
     }
-    vram_ += count.used;
+    vram_ += bytes;
     basalt::log::info("basalt mtp", "slot drafts in one pass: up to %d slots and %d window rows, %llu bytes of buffers",
-                      kPassSlots, kPassRows, (unsigned long long) count.used);
+                      kPassSlots, kPassRows, (unsigned long long) bytes);
     return true;
 }
 
@@ -104,16 +102,11 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
     }
     if (!chains_ok(s, n)) { ++pass_count_[4]; return false; }
     if (n > kPassSlots) { ++pass_count_[5]; return false; }   // one carried row and one head row per slot
-    if (pass_arena_ == nullptr && !pass_tried_) {   // the buffers on the first round that can use them
-        pass_tried_ = true;
-        const OnDevice on_device(device_);
-        std::string e;
-        if (!pass_alloc(e)) basalt::log::warn("basalt mtp", "%s; slots draft one by one", e.c_str());
-    }
     if (pass_arena_ == nullptr) { ++pass_count_[2]; return false; }
     return true;
 }
 
+#ifdef BASALT_MTP_SLOT_CHECKS
 void MtpDrafter::round_take(RoundState& r) const {
     r.view = view_; r.cur = cur_; r.dirty_lo = dirty_lo_; r.dirty_hi = dirty_hi_;
     r.store_hi = store_hi_; r.store_lo = store_lo_; r.pend_tok = pend_tok_; r.pend_cell0 = pend_cell0_;
@@ -153,6 +146,7 @@ bool MtpDrafter::round_put(const RoundState& r) {
     ms_prefill = r.ms_prefill;
     return ok;
 }
+#endif
 
 bool MtpDrafter::keep_draft(const float* pr, int j, float cum_th, bool host) const {
     const float th = cum_th >= 0.0f ? cum_th : draft_cum_base();
@@ -161,6 +155,10 @@ bool MtpDrafter::keep_draft(const float* pr, int j, float cum_th, bool host) con
 
 bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* probs, int* nd, int* nh, int64_t* lim,
                            int* tier, std::string& err, int fault, bool shadow) {
+#ifndef BASALT_MTP_SLOT_CHECKS
+    fault = 0;
+    shadow = false;
+#endif
     constexpr int D = kMtpChainMax;
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
     std::memset(run_shape_, 0, sizeof run_shape_);
@@ -172,10 +170,12 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
     by_host.assign((size_t) n, 0);
     // the check's forced capture failure (--exp mtp_cond_fail_slot=k): the chain graph fails at slot k of the first
     // checked round whose host threshold is not slot 0's, slot 0 having taken it
+#ifdef BASALT_MTP_SLOT_CHECKS
     static const int fail_at = (int) exp_flag("mtp_cond_fail_slot", 0);
     static bool failed = false;
     const bool fail_here = shadow && !failed && fail_at > 0 && fail_at < n && !cond_off_ && host_th_ >= 0.0f &&
                            std::memcmp(&host_th_, &s[0].cum_th, sizeof(float)) != 0;
+#endif
     for (int i = 0; i < n; ++i) {
         const SlotDraft& d = s[i];
         ++view_count_[0];
@@ -195,11 +195,13 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
         tier[i] = tier_;
         // draft_rows' chain graph for the slot: its device stops the chain by the slot's threshold while the host takes
         // the drafts its own threshold keeps; without it the host runs each step and the chain stops by the host's
+#ifdef BASALT_MTP_SLOT_CHECKS
         if (fail_here && i == fail_at) {
             failed = true;
             cond_off_ = true;   // as capture_cond's failure leaves it
             basalt::log::warn("basalt mtp", "slot pass check: the chain graph fails at slot %d (forced)", i);
         }
+#endif
         by_host[(size_t) i] = cond_off_ || max_steps < 2 || !capture_cond(d.T, max_steps);
     }
     if (fault == 4) lim[0] = 0;   // the check's planted fault: slot 0 sees no context row
@@ -398,6 +400,7 @@ bool MtpDrafter::chain_on_steps(const SlotDraft& d, int i, int j, int cap, int t
     return true;
 }
 
+#ifdef BASALT_MTP_SLOT_CHECKS
 bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, int* made, const uint8_t* host_mode,
                                    std::string& err) {
     // draft_seq per slot with the setters the session's loop gives it; they are left as that loop leaves them.  A
@@ -427,6 +430,7 @@ bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* 
     }
     return true;
 }
+#endif
 
 bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, const float* probs, const int* nd,
                                const int* nh, std::string& err, bool shadow) {
@@ -503,12 +507,13 @@ bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int ch
     if (cs_busy_) {
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
+            return die(err);
         }
         cs_busy_ = false;
     }
     // what the passes, the steps or the check wrote is not known after a failure: no MTP store is read again
     try {
+#ifdef BASALT_MTP_SLOT_CHECKS
         if (check > 0) {
             if (slot_check(s, n, err, check)) return true;
             const bool planted = planted_failure_;
@@ -517,6 +522,9 @@ bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int ch
             else if (check == 6) basalt::log::error("basalt mtp", "slot pass check: the failure was not the planted one");
             return false;
         }
+#else
+        (void) check;
+#endif
         const size_t D = kMtpChainMax;
         std::vector<int32_t> outs((size_t) n * D);
         std::vector<float> probs((size_t) n * D);
@@ -541,6 +549,7 @@ bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int ch
     return die(err.empty() ? std::string("mtp: the slot pass failed") : err);
 }
 
+#ifdef BASALT_MTP_SLOT_CHECKS
 void MtpDrafter::refusal_line(const SlotDraft& d) {
     // after the check's planted failure: a later draft, store use, store copy and prefill of the slot are refused
     std::string e1, e2, e3, e4;
@@ -559,6 +568,7 @@ void MtpDrafter::refusal_line(const SlotDraft& d) {
         basalt::log::error("basalt mtp", "after the planted failure: draft %d, store use %d, store copy %d, prefill %d "
                            "went on", (int) draft, (int) use, (int) copy, (int) fill);
 }
+#endif
 
 bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int* orig, const int64_t* lim, const int* tier, int32_t* out,
                            float* prob, std::string& err, int fault) {
