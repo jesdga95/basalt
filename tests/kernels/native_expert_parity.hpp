@@ -92,5 +92,6 @@ int check_q8_embd_hot(cudaStream_t s);
 int check_q8k_quant();
 int check_mxfp4(int gu, int seed);
 int check_gemma4(cudaStream_t s);
+int check_gateless(cudaStream_t s);
 
 }  // namespace native_expert_parity_test
