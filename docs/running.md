@@ -116,6 +116,8 @@ Each request ends with one `done` line:
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
 - `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe. Each is left out when the engine sent no value for the request.
 
+With `--quiet` (config `quiet`), the per-request lines skip the server's stdout: the prompt-read progress, the live rates, the resolved thinking budget, image counts and this done summary go to the web console's log page only. Warnings and errors still print.
+
 ### Request timing fields
 
 The API's `timings` object and the matching `done`-line values are request-level wall-clock totals, not single-window CUDA timings. `prompt_ms` covers prompt reading; `decode_ms` covers decoding after prompt setup, including host time and gaps between decode windows or engine passes that belong to the request. A request that moves between solo and batch execution accumulates the applicable parts, so compare these fields with other request-level measurements. Use the engine log or `basalt-bench` window metrics when you need a per-window or kernel-oriented rate.
