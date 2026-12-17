@@ -106,11 +106,17 @@ __device__ __forceinline__ void k8_from(const ChunkSmem<KV_MODE>& sm, int c, int
         const int shift = d0 & (QK4_0 / 2) ? 4 : 0;
         const uint32_t lo = ((uint32_t) code[0] | ((uint32_t) code[1] << 16)) >> shift;
         const uint32_t hi = ((uint32_t) code[2] | ((uint32_t) code[3] << 16)) >> shift;
-        const float sc = kv4_e4m3_value(shift ? (d_bits >> 8) : (d_bits & 0xffu)) * 16384.0f;
+        // NVFP4: the codes decode as their 2^-14-scaled halves times the E4M3 scale's fp16 (kv4_e2m1_nib2_h2:
+        // exact, see kv_fp4.cuh), and the queries take the 2^14 in this kernel (below) so the fp32 products are unchanged
+        const __half2 sc = __half2half2(kv4_e4m3_half(shift ? (d_bits >> 8) : (d_bits & 0xffu)));
+        const uint32_t hs[4] = {kv4_e2m1_nib2_h2<0>(lo), kv4_e2m1_nib2_h2<2>(lo), kv4_e2m1_nib2_h2<0>(hi),
+                                kv4_e2m1_nib2_h2<2>(hi)};
+        const __half2* hp = reinterpret_cast<const __half2*>(hs);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint32_t nibble = ((j < 4 ? lo : hi) >> (8 * (j & 3))) & 15u;
-            out[j] = kv4_e2m1_value14(nibble) * sc;
+        for (int j = 0; j < 4; ++j) {
+            const __half2 v = __hmul2(hp[j], sc);
+            out[2 * j] = __low2float(v);
+            out[2 * j + 1] = __high2float(v);
         }
     } else {
         const float sc = __half2float(__ushort_as_half(sm.ks[c][d0 / KV_Q8_GROUP]));
@@ -148,6 +154,12 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         const float4 qb = __ldg(reinterpret_cast<const float4*>(q + (size_t) (kvh * G + h) * HD + lane * 8 + 4));
         qr[h][0] = qa.x; qr[h][1] = qa.y; qr[h][2] = qa.z; qr[h][3] = qa.w;
         qr[h][4] = qb.x; qr[h][5] = qb.y; qr[h][6] = qb.z; qr[h][7] = qb.w;
+    }
+    if constexpr (KV_MODE == 6) {   // the fp4 keys decode as code x 2^-14 (k8_from): the 2^14 lands on the queries
+#pragma unroll
+        for (int h = 0; h < G; ++h)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) qr[h][e] *= 16384.0f;
     }
     const int n_here = min(CHUNK, n_ids - c0);
     if (n_here <= 0) return;   // the merge reads only the chunks the width reaches
@@ -278,10 +290,13 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
             const auto* block = sm.v[c] + (t / Q4_BYTES) * sizeof(block_q4_0);
             const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(block);
             const uint8_t bits = block[sizeof(uint16_t) + t % Q4_BYTES];
-            const float sc0 = kv4_e4m3_value(d_bits & 0xffu) * 16384.0f;
-            const float sc1 = kv4_e4m3_value(d_bits >> 8) * 16384.0f;
-            v0 = kv4_e2m1_value14(bits & 15u) * sc0;
-            v1 = kv4_e2m1_value14(bits >> 4) * sc1;
+            // as k8_from: 2^-14-scaled fp16 halves times the two group scales' fp16; the 2^14 comes back out
+            // per value (exact: the product code x scale is an fp16, so the fp32 unscaling is exact too)
+            const uint32_t h2bits = kv4_e2m1_byte_h2(bits);
+            const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&h2bits),
+                                      __halves2half2(kv4_e4m3_half(d_bits & 0xffu), kv4_e4m3_half(d_bits >> 8)));
+            v0 = __low2float(v) * 16384.0f;
+            v1 = __high2float(v) * 16384.0f;
         } else {
             const float sc = __half2float(__ushort_as_half(sm.vs[c][t / (KV_Q8_GROUP / 2)]));
             const ushort raw = *reinterpret_cast<const ushort*>(&sm.v[c][t * 2]);

@@ -33,6 +33,14 @@ struct QsaAttnPools {
     const uint8_t* v_q51 = nullptr;     ///< k8v5 Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
     const int32_t* page_table = nullptr;
     bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16)
+    bool kv_rot = true;                 ///< when kv_fp4: the codes are Hadamard-transformed (`--kv nvfp4`); nvfp4-direct
+                                        ///< leaves them false and says so (QsaAttnPools::kv_rot = false). The default
+                                        ///< matches QsaDecKvPost::kv_rot and QsaSegSlot::kv_rot - the rotated domain
+                                        ///< every pool was, before the direct mode - so a producer that builds a
+                                        ///< rotated pool and forgets the field keeps the old routing.  The gated fp4
+                                        ///< entry routes on it: a rotated pool takes the warp kernel (which rotates q
+                                        ///< and the output itself), an unrotated one prompt_attn_kernel<5, true> -
+                                        ///< neither can gate in the wrong domain
 };
 
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.

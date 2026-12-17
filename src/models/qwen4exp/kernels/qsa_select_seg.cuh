@@ -15,6 +15,7 @@
 namespace basalt::kernels {
 namespace {
 constexpr int MQS = 16;   // queries of one CTA row
+template <bool FP8 = false>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaSegTable tab,
                                                                             const float* __restrict__ q_idx,
                                                                             const int32_t* __restrict__ steps, int nq,
@@ -22,7 +23,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
                                                                             int skip_identity) {
     __shared__ __align__(16) float qs[MQS * IDX_HEADS * IDX_DIM];
     __shared__ int64_t s_nkv[MQS], s_nbid[MQS];
-    __shared__ const float* s_pooled[MQS];
+    __shared__ const void* s_pooled[MQS];
     __shared__ int s_ps[MQS];
     __shared__ const float* s_dead[MQS];
     pdl_launch_dependents();
@@ -53,7 +54,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
             const QsaSegSlot& sl = tab.slots[slot];
             s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
             s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
-            s_pooled[threadIdx.x] = sl.pooled;
+            s_pooled[threadIdx.x] = FP8 ? (const void*) sl.pooled_fp8 : (const void*) sl.pooled;
             s_ps[threadIdx.x] = sl.pooled_stride;
             s_dead[threadIdx.x] = sl.dead;
         }
@@ -70,7 +71,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
-            const float4 k4 = *reinterpret_cast<const float4*>((b == n_bid ? s_dead[qi] : s_pooled[qi] + b * s_ps[qi]) + lane * 4);
+            const float4 k4 = b == n_bid ? *reinterpret_cast<const float4*>(s_dead[qi] + lane * 4)
+                                         : qsa_pooled_row4<FP8>(s_pooled[qi], (std::size_t) b, lane, s_ps[qi]);
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll
@@ -117,6 +119,9 @@ struct XorTree<C, 0> {
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
 }
+__device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
@@ -125,10 +130,11 @@ __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_gr
 // block: the dot products of all NQ queries go through one transposed butterfly (XorTree) with no branch between the
 // queries, so their shuffles overlap. D = 0 loads the next block's key row into registers; D > 0 keeps D rows in flight a
 // lane through shared memory (cp.async), for a launch whose CTAs share the SMs' key reads with another CTA row. Per
-// (block, query) the sums are block_scores_kernel's bit for bit. CTA row y takes the call's queries [y NQ, y NQ + NQ),
-// so a launch of gridDim.y rows scores up to gridDim.y NQ queries.
-template <int NQ, int D>
-__global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(const float* __restrict__ pooled, int64_t ps,
+// (block, query) the sums are block_scores_kernel's bit for bit - the fp8 rows too: a lane's slot holds the row's four
+// raw E4M3 codes and decodes them into the same float4 the register path reads. CTA row y takes the call's queries
+// [y NQ, y NQ + NQ), so a launch of gridDim.y rows scores up to gridDim.y NQ queries.
+template <int NQ, int D, bool FP8 = false>
+__global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(const void* __restrict__ pooled, int64_t ps,
                                                                               const float* __restrict__ dead,
                                                                               const float* __restrict__ q_idx,
                                                                               const int32_t* __restrict__ steps, int nq,
@@ -136,7 +142,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
                                                                               int skip_identity) {
     constexpr int V = NQ * IDX_HEADS;   // values a lane reduces a block
     constexpr int STEP = 32 / V;        // lanes between consecutive values after the reduction
-    __shared__ __align__(16) float4 ring[(D > 0 ? D : 1) * SCORE_WARPS * 32];
+    __shared__ __align__(16) float4 ring[(D > 0 && !FP8 ? D : 1) * SCORE_WARPS * 32];
+    __shared__ __align__(4) uint32_t ring8[(D > 0 && FP8 ? D : 1) * SCORE_WARPS * 32];
     pdl_launch_dependents();
     pdl_wait();
     if (skip_identity) {
@@ -205,26 +212,45 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
         if (b < low) score_as(key, std::false_type{});
         else score_as(key, std::true_type{});
     };
-    if constexpr (D > 0) {
+    if constexpr (D > 0 && FP8) {
+        uint32_t* my = ring8 + threadIdx.x;   // slot i at my[i * SCORE_WARPS * 32]: the row's four raw codes
+#pragma unroll
+        for (int i = 0; i < D; ++i) {
+            if (b + i * wstride <= lim)
+                cp_async4(my + i * SCORE_WARPS * 32, static_cast<const uint8_t*>(pooled) + (b + i * wstride) * ps + lane * 4);
+            cp_async_commit();
+        }
+        for (int slot = 0; b <= lim; b += wstride, slot = slot + 1 == D ? 0 : slot + 1) {
+            cp_async_wait<D - 1>();   // this block's codes have landed
+            const uint32_t c = my[slot * SCORE_WARPS * 32];
+            score(make_float4(kv4_e4m3_value(c & 255u), kv4_e4m3_value((c >> 8) & 255u), kv4_e4m3_value((c >> 16) & 255u),
+                              kv4_e4m3_value(c >> 24)));
+            // the slot is refilled after the score's store, which waits for the row read from it
+            if (b + D * wstride <= lim)
+                cp_async4(my + slot * SCORE_WARPS * 32, static_cast<const uint8_t*>(pooled) + (b + D * wstride) * ps + lane * 4);
+            cp_async_commit();
+        }
+        cp_async_wait<0>();
+    } else if constexpr (D > 0) {
         float4* my = ring + threadIdx.x;   // slot i at my[i * SCORE_WARPS * 32]
 #pragma unroll
         for (int i = 0; i < D; ++i) {
-            if (b + i * wstride <= lim) cp_async16(my + i * SCORE_WARPS * 32, pooled + (b + i * wstride) * ps + lane * 4);
+            if (b + i * wstride <= lim) cp_async16(my + i * SCORE_WARPS * 32, static_cast<const float*>(pooled) + (b + i * wstride) * ps + lane * 4);
             cp_async_commit();
         }
         for (int slot = 0; b <= lim; b += wstride, slot = slot + 1 == D ? 0 : slot + 1) {
             cp_async_wait<D - 1>();   // this block's row has landed
             score(my[slot * SCORE_WARPS * 32]);
             // the slot is refilled after the score's store, which waits for the row read from it
-            if (b + D * wstride <= lim) cp_async16(my + slot * SCORE_WARPS * 32, pooled + (b + D * wstride) * ps + lane * 4);
+            if (b + D * wstride <= lim) cp_async16(my + slot * SCORE_WARPS * 32, static_cast<const float*>(pooled) + (b + D * wstride) * ps + lane * 4);
             cp_async_commit();
         }
         cp_async_wait<0>();
     } else {
-        float4 kp = *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4);
+        float4 kp = qsa_pooled_row4<FP8>(pooled, (std::size_t) b, lane, (int) ps);
         for (; b <= lim; b += wstride) {
             const float4 cur = kp;
-            if (b + wstride <= lim) kp = *reinterpret_cast<const float4*>(pooled + (b + wstride) * ps + lane * 4);
+            if (b + wstride <= lim) kp = qsa_pooled_row4<FP8>(pooled, (std::size_t) (b + wstride), lane, (int) ps);
             score(cur);
         }
     }

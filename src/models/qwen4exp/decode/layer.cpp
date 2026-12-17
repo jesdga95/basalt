@@ -45,15 +45,24 @@
 #include <vector>
 #include "basalt/log.hpp"
 namespace basalt::core {
-namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_hybrid = false, g_kv_k8v5 = false; }
+namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_fp4_rot = true, g_kv_hybrid = false, g_kv_k8v5 = false; }
+// g_kv_fp4_rot is the shared rotation gate for the 4-bit codes: only `--kv nvfp4-direct` clears it (qfn_run.cpp);
+// plain q4_0 has no unrotated form, so with it the gate always reads true.
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
 void qsa_set_kv_fp4(bool enabled) { g_kv_q4 = g_kv_fp4 = enabled; }
 bool qsa_kv_fp4() { return g_kv_q4; }
+// nvfp4-direct keeps the codes unrotated: the post-RoPE values as they are - the QAT-native layout
+// (vLLM's --kv-cache-dtype nvfp4, SGLang's fp4_e4m3_block16); --kv nvfp4 rotates them first (kv_q4.hpp)
+void qsa_set_kv_fp4_rot(bool enabled) { g_kv_fp4_rot = enabled; }
+bool qsa_kv_fp4_rot() { return g_kv_fp4_rot; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
 void qsa_set_kv_k8v5(bool enabled) { g_kv_k8v5 = enabled; }
 bool qsa_kv_k8v5() { return g_kv_k8v5; }
+namespace { bool g_idx_fp8 = false; }   // the indexer's pooled keys as plain E4M3 codes (--indexer-fp8)
+void qsa_set_indexer_fp8(bool enabled) { g_idx_fp8 = enabled; }
+bool qsa_indexer_fp8() { return g_idx_fp8; }
 // ================================ the QSA mixer ================================
 namespace {
 // KV streaming: 0 keeps every cell in VRAM.
@@ -139,7 +148,19 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid
 }  // namespace
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
-int64_t qsa_kv_resident_min() { return 20480; }
+int64_t qsa_idx_top_k_budget(int64_t pack_top_k) {
+    // E4M3's rounding is a scale-free few percent of noise on every pooled value, and a block score moves
+    // with it - exactly where deep-context selections are marginal: 512 blocks of budget against ~130k
+    // candidate blocks at 520k, and the needle gate's failures are blocks the FP32 scorer keeps comfortably
+    // inside the cut while the coded scorer drops below it.  The budget is the compensation; the storage
+    // stays the official unscaled E4M3, and the fp32 path keeps the pack's own value.
+    return qsa_indexer_fp8() ? 2 * pack_top_k : pack_top_k;
+}
+int64_t qsa_kv_resident_min() {
+    // one verify window's selections must fit at once (8 queries x the selection width in whole blocks, with
+    // room to spare): the width follows the budget, and --indexer-fp8 doubles the budget
+    return qsa_indexer_fp8() ? 40960 : 20480;
+}
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
 uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t states, bool owns_rope, uint64_t gran, int64_t cells,
@@ -164,7 +185,7 @@ uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t s
     }
     bool grouped = !draft;
     for (int64_t n : per) grouped = grouped && n == per[0];
-    const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
+    const uint64_t row = (uint64_t) s.idx_dim * (g_idx_fp8 ? 1 : 4), rope_row = (uint64_t) (s.n_rot / 2) * 4;
     const bool pooled_grouped = grouped && s.page_size == s.idx_block;
     uint64_t b = 0;
     if (grouped) {
@@ -206,7 +227,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += basalt::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;               // pooled
+    if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * (g_idx_fp8 ? 1 : 4);   // pooled (E4M3 codes: 1 B/value)
     n += 16;                                                                   // block_pos
     if (with_rope && !elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
     n += basalt::kernels::qsa_step_bytes();                                    // counts
@@ -244,7 +265,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || st.kv_k8v5;   // K8V4 rotates only V (below); K8V5 rotates K, V and Q
+    // q4_0 has no unrotated mode, so only the fp4 formats follow the flag (nvfp4-direct clears it)
+    st.kv_rot = st.kv_k8v5 || (st.kv_q4 && (!st.kv_fp4 || g_kv_fp4_rot));   // K8V4 rotates only V (below); K8V5 rotates K, V and Q;
+                                                            // nvfp4-direct keeps the fp4 codes unrotated
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
@@ -285,7 +308,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     // the layers' pooled indexer keys, a row of each layer every page (two spare rows of each past the last)
                     const bool pooled_rows = s.page_size == s.idx_block;
                     if (pooled_rows) {
-                        const uint64_t prow = (uint64_t) s.idx_dim * 4 * (uint64_t) grp->layers;
+                        const uint64_t prow = (uint64_t) s.idx_dim * (g_idx_fp8 ? 1 : 4) * (uint64_t) grp->layers;
                         stride.push_back(prow);
                         tails.push_back(2 * prow);
                     }
@@ -323,8 +346,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         const bool grouped = grp != nullptr && !grp->refused && grp->arena != nullptr && tenant[0] >= 0;
         // the indexer's pooled keys (one row per idx_block cells, two spare rows past the last block): a tenant of the
-        // group's interleaved range, or this state's own; then, for the state that owns the rope table, its cos and sin rows
-        const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
+        // group's interleaved range, or this state's own; then, for the state that owns the rope table, its cos and sin
+        // rows.  The pooled row bytes follow the storage: E4M3 codes are one byte a value, the FP32 rows four.
+        const uint64_t row = (uint64_t) s.idx_dim * (g_idx_fp8 ? 1 : 4), rope_row = (uint64_t) (s.n_rot / 2) * 4;
         const bool pooled_grouped = grouped && grp->pooled >= 0;
         if (pooled_grouped && grp->pooled_taken >= grp->layers) {
             basalt::log::error("basalt", "elastic KV: a state's pooled keys do not fit the session's shared range");
@@ -383,11 +407,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return grouped ? grp->arena->array((size_t) tenant[i]) + (uint64_t) tenant_at[i] * kv_pb[i] : a->array(i);
         };
         st.kv_arena = a;
+        st.idx_fp8 = g_idx_fp8;
         if (pooled_grouped) {
-            st.idx_pooled = (float*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
+            // the group's pooled rows are one storage a process: the tenant's slice of the interleaved range
+            if (g_idx_fp8) st.idx_pooled_fp8 = (uint8_t*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
+            else st.idx_pooled = (float*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
             st.idx_pooled_stride = s.idx_dim * grp->layers;
         } else {
-            st.idx_pooled = (float*) a->array(n_own);
+            if (g_idx_fp8) st.idx_pooled_fp8 = a->array(n_own);
+            else st.idx_pooled = (float*) a->array(n_own);
             st.idx_pooled_stride = s.idx_dim;
         }
         if (share_rope == nullptr) {
@@ -450,8 +478,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
+    st.idx_fp8 = g_idx_fp8;   // the drafter's ring has no indexer; the flag is inert there
     if (!elastic) {
-        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+        if (g_idx_fp8) st.idx_pooled_fp8 = c.take<uint8_t>((uint64_t) p.pooled_rows * s.idx_dim);
+        else st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
         st.idx_pooled_stride = s.idx_dim;
     }
     st.idx_block_pos = c.take<int32_t>(1);
@@ -598,7 +628,11 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const KvArena* pooled_in = st.idx_pooled_stride != s.idx_dim ? st.kv_group : st.kv_arena;   // the range backing them
     const int64_t pooled_rows =
         pooled_in != nullptr ? std::min(st.idx_pooled_rows, pooled_in->cells() / s.idx_block + 2) : st.idx_pooled_rows;
-    cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0, (size_t) s.idx_dim * 4, (size_t) pooled_rows, cs);
+    // E4M3 code 0 is +0.0: a zeroed FP8 row is the zeroed FP32 row's image, as a fresh sequence's zeros() wants.
+    // Both stores stride: the grouped range interleaves the sessions' rows (idx_pooled_stride = idx_dim * layers),
+    // so a flat memset would take the neighbours' rows and skip this state's own past its first window.
+    if (st.idx_fp8) cudaMemset2DAsync(st.idx_pooled_fp8, (size_t) st.idx_pooled_stride, 0, (size_t) s.idx_dim, (size_t) pooled_rows, cs);
+    else cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0, (size_t) s.idx_dim * 4, (size_t) pooled_rows, cs);
 }
 
 namespace {
@@ -621,7 +655,7 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || st.kv_k8v5;
+    st.kv_rot = st.kv_k8v5 || (st.kv_q4 && (!st.kv_fp4 || g_kv_fp4_rot));
     st.kv_mode = 0;
     st.n_slots = pages;
     const uint64_t rows = (uint64_t) pages * s.n_head_kv * s.page_size;
@@ -657,7 +691,9 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = max_cells / s.idx_block + 2;
-    st.idx_pooled = c.take<float>((uint64_t) st.idx_pooled_rows * s.idx_dim);
+    st.idx_fp8 = g_idx_fp8;
+    if (g_idx_fp8) st.idx_pooled_fp8 = c.take<uint8_t>((uint64_t) st.idx_pooled_rows * s.idx_dim);
+    else st.idx_pooled = c.take<float>((uint64_t) st.idx_pooled_rows * s.idx_dim);
     st.idx_pooled_stride = s.idx_dim;
     st.idx_block_pos = c.take<int32_t>(1);
     return c.used;
@@ -683,7 +719,8 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
     const QsaShapes s = qsa_shapes(g);
     if (dst.kv_mode == 2 || src.kv_mode == 2 || (dst.kv_mode == 1 && !dst.host.present()) ||
         (src.kv_mode == 1 && !src.host.present()) || dst.kv_int8 != src.kv_int8 || dst.kv_q4 != src.kv_q4 ||
-        dst.kv_hybrid != src.kv_hybrid || dst.kv_k8v5 != src.kv_k8v5) {
+        dst.kv_hybrid != src.kv_hybrid || dst.kv_k8v5 != src.kv_k8v5 || dst.kv_rot != src.kv_rot ||
+        dst.kv_fp4 != src.kv_fp4 || dst.idx_fp8 != src.idx_fp8) {
         err = "a QSA state copy needs two states of one format, each whole in VRAM or streamed";
         return false;
     }
@@ -738,17 +775,21 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
     }
     // the pooled keys of the blocks the cells reach and the spare row after them, the tail, the spare, the block position
     const uint64_t row = (uint64_t) s.idx_dim * 4;
+    void* const dst_pooled = dst.idx_fp8 ? (void*) dst.idx_pooled_fp8 : (void*) dst.idx_pooled;
+    const void* const src_pooled = src.idx_fp8 ? (const void*) src.idx_pooled_fp8 : (const void*) src.idx_pooled;
+    const uint64_t pooled_row = (uint64_t) s.idx_dim * (dst.idx_fp8 ? 1 : 4);   // E4M3 codes: a quarter of the row
     const int64_t r0 = cell0 / s.idx_block;
     const int64_t r1 = std::min<int64_t>({cell1 / s.idx_block + 2, dst.idx_pooled_rows, src.idx_pooled_rows});
     if (r1 > r0) {
-        float* dp = dst.idx_pooled + (size_t) r0 * dst.idx_pooled_stride;
-        const float* sp = src.idx_pooled + (size_t) r0 * src.idx_pooled_stride;
-        const size_t dpitch = (size_t) dst.idx_pooled_stride * 4, spitch = (size_t) src.idx_pooled_stride * 4;
-        if (dpitch == row && spitch == row) ok = ok && copy(dp, sp, (uint64_t) (r1 - r0) * row);
-        else if (copy_2d) ok = ok && copy_2d(dp, dpitch, sp, spitch, (size_t) row, (size_t) (r1 - r0));
+        const uint64_t b = dst.idx_fp8 ? 1 : 4;   // both states are one format (the guard above)
+        uint8_t* dp = (uint8_t*) dst_pooled + (size_t) r0 * dst.idx_pooled_stride * b;
+        const uint8_t* sp = (const uint8_t*) src_pooled + (size_t) r0 * src.idx_pooled_stride * b;
+        const size_t dpitch = (size_t) dst.idx_pooled_stride * b, spitch = (size_t) src.idx_pooled_stride * b;
+        if (dpitch == pooled_row && spitch == pooled_row) ok = ok && copy(dp, sp, (uint64_t) (r1 - r0) * pooled_row);
+        else if (copy_2d) ok = ok && copy_2d(dp, dpitch, sp, spitch, (size_t) pooled_row, (size_t) (r1 - r0));
         else
             for (int64_t r = 0; ok && r < r1 - r0; ++r)
-                ok = copy((uint8_t*) dp + (size_t) r * dpitch, (const uint8_t*) sp + (size_t) r * spitch, row);
+                ok = copy(dp + (size_t) r * dpitch, sp + (size_t) r * spitch, pooled_row);
     }
     ok = ok && copy(dst.idx_tail, src.idx_tail, (uint64_t) (s.idx_block - 1) * row) &&
          copy(dst.idx_dead, src.idx_dead, row) && copy(dst.idx_block_pos, src.idx_block_pos, 4);
@@ -761,7 +802,7 @@ basalt::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     pools.page_table = st.page_table;
     if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
     else if (st.kv_k8v5) { pools.k_q80 = st.k_q80; pools.v_q51 = st.v_q51; }
-    else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; pools.kv_fp4 = st.kv_fp4; }
+    else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; pools.kv_fp4 = st.kv_fp4; pools.kv_rot = st.kv_rot; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
     else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
     return pools;

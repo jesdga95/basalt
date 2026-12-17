@@ -152,7 +152,7 @@ k::QsaAttnPools pools_of(const Slot& x, int mode) {
     k::QsaAttnPools a;
     a.page_table = x.table;
     if (mode == 1) { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; }
-    else if (mode == 6) { a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = true; }
+    else if (mode == 6) { a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = true; a.kv_rot = true; }   // the kv post rotated the values into these pools
     else { a.k_pool = x.kp; a.v_pool = x.vp; }
     return a;
 }
@@ -280,7 +280,7 @@ int main(int argc, char** argv) {
         Slot& x = A[l][w.slot[j]];
         if (mode == 0) return;
         k::QsaDecKvPost a = kv_args(O[0], true, w.first[j]);
-        if (mode == 6) { a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = true; }
+        if (mode == 6) { a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = true; a.kv_rot = true; }   // the post rotates: these codes are rotated
         else { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; }
         a.page_table = x.table; a.host = host_of(x);
         a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID; a.block_pos = x.bpos; a.tail_snap = x.snap;

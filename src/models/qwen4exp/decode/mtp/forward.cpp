@@ -154,6 +154,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, ckv);
             if (kv_fused) {   // the rows' K norm + RoPE and appends in one launch
                 QsaDecKvPost kp;
+                // the state's domain, spelled out: on this fused-int8 path kv_rot is always false (kv_fused needs
+                // !kv_q4, so no q4 rows rotate here; the q4 drafters take the per-token post below, which gates the
+                // FWHT on st_.kv_rot itself) - the kernel reads the flag only behind its q4 pointer checks
+                kp.kv_rot = st_.kv_rot;
                 kp.kcur = kcur_; kp.vcur = vcur_; kp.pos_k = pos; kp.pos_stride = (int) NH;
                 kp.k_norm = f32("self_attn.k_norm.weight"); kp.steps = step;
                 kp.k_q = st_.k_q; kp.v_q = st_.v_q; kp.k_scale = st_.k_scale; kp.v_scale = st_.v_scale;

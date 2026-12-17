@@ -63,7 +63,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     a.rot = rotate_out;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (mode == 6 && G == 8) {   // NVFP4 stores rotated keys, q arrives rotated; the merge un-turns when asked (rotate_out)
+    if (mode == 6 && G == 8 && pools.kv_rot) {   // a rotated NVFP4 pool: q arrives rotated; the merge un-turns when asked (rotate_out). An unrotated pool (nvfp4-direct) takes the chunk kernel below
         a.n_rows = (int) n_q;
         verify_attn_launch<false, true>(a, (int) n_q, st, merge_after);
         const cudaError_t e = cudaGetLastError();
@@ -72,7 +72,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
             std::exit(1);
         }
         return;
-    } else if (mode == 6) {
+    } else if (mode == 6) {   // NVFP4 codes: the caller keeps q and the codes in one space (rotated `--kv nvfp4`, unrotated `--kv nvfp4-direct`); the merge un-turns when the caller asks (rotate_out)
         constexpr size_t bytes = sizeof(ChunkSmem<6>);
         opt_in<6>(attn_chunk_v2<6, false>, bytes);
         launch_pdl(attn_chunk_v2<6, false>, grid, dim3(THREADS), bytes, st, a);

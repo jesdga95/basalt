@@ -69,14 +69,14 @@ uint64_t fnv1a(const void* p, size_t bytes) {
 }
 
 int run(int fmt, int64_t ctx, int64_t nq, int reps) {
-    // fmt 1 int8, 0 fp16, 3 NVFP4
-    if (fmt == 3) {
+    // fmt 1 int8, 0 fp16, 3 nvfp4 (rotated), 4 nvfp4-direct (unrotated)
+    if (fmt == 3 || fmt == 4) {
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
         if (major < 8) {
             std::printf("SKIP %s ctx %lld: the tensor-core kernel needs int8 tensor cores (this device: compute capability major %d)\n",
-                        "nvfp4",
+                        fmt == 4 ? "nvfp4-direct" : "nvfp4",
                         (long long) ctx, major);
             return 0;
         }
@@ -92,6 +92,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     std::vector<int8_t> kq, vq;
     std::vector<uint16_t> ks, vs, kh, vh;
     std::vector<k::block_q4_0> kf4, vf4;
+    std::vector<uint8_t> k4, v4;   // nvfp4-direct: the same 144-byte rows packed unrotated (nvfp4_oracle.hpp)
+    constexpr int64_t B4 = 18, ROW4 = 8 * B4;
     if (fmt == 3) {
         kf4.resize(rows * 8); vf4.resize(rows * 8);
         std::vector<float> vals(32);
@@ -100,6 +102,20 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 for (auto& x : vals) x = nd(rng) * 1.5f;
                 nvfp4::block_from_values(vals.data(), b);
             }
+    } else if (fmt == 4) {
+        // nvfp4-direct (`--kv nvfp4-direct`, the UNROTATED form): the same 144-byte rows, each 32-value block two
+        // 16-value groups - an E4M3 scale byte each and one E2M1 nibble per value - packed from random values by
+        // the append's own encoder (nvfp4_oracle.hpp; its E4M3 saturates at +-448 and floors the group scale, so no
+        // NaN scale byte can reach the pools).  No Hadamard anywhere: the queries go in as they are, exactly like
+        // the caller's under st.kv_rot == false.
+        std::vector<float> x(k::QK4_0);
+        k4.resize(rows * ROW4); v4.resize(rows * ROW4);
+        for (auto* pool : {&k4, &v4})
+            for (int64_t r = 0; r < rows; ++r)
+                for (int64_t b = 0; b < ROW4 / B4; ++b) {
+                    for (auto& v : x) v = nd(rng) * 2.0f;
+                    nvfp4::block_from_values(x.data(), *reinterpret_cast<k::block_q4_0*>(pool->data() + r * ROW4 + b * B4));
+                }
     } else if (fmt == 1) {
         kq.resize(rows * HD); vq.resize(rows * HD); ks.resize(rows * 4); vs.resize(rows * 4);
         for (auto& x : kq) x = (int8_t) code(rng);
@@ -152,16 +168,25 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         std::copy(v.begin(), v.end(), sel);
     }
     k::QsaAttnPools pl;
-    if (fmt == 3) {
+    if (fmt == 3) {   // rotated NVFP4: the pools carry the domain, the gated entry routes on it
         pl.k_q4 = reinterpret_cast<uint8_t*>(up(kf4));
         pl.v_q4 = reinterpret_cast<uint8_t*>(up(vf4));
         pl.kv_fp4 = true;
+        pl.kv_rot = true;
+    } else if (fmt == 4) {   // nvfp4-direct: the unrotated domain, spelled out against the struct's rotated default
+        pl.k_q4 = up(k4); pl.v_q4 = up(v4); pl.kv_fp4 = true;
+        pl.kv_rot = false;
     }
     else if (fmt == 1) { pl.k_q = up(kq); pl.v_q = up(vq); pl.k_scale = up(ks); pl.v_scale = up(vs); }
     else { pl.k_pool = up(kh); pl.v_pool = up(vh); }
     // an NVFP4 value: decoded the way a reader does (nvfp4_oracle.hpp value_of, mirroring the gather/attention decode)
     auto f4v = [&](const std::vector<k::block_q4_0>& pool, int64_t row, int64_t d) {
         return nvfp4::value_of(pool[row * 8 + d / 32], (int) (d % 32));
+    };
+    auto fp4v = [&](const std::vector<uint8_t>& pool, int64_t row, int64_t d) {
+        k::block_q4_0 blk;
+        std::memcpy(&blk, pool.data() + row * ROW4 + (d / k::QK4_0) * B4, sizeof blk);
+        return nvfp4::value_of(blk, (int) (d % k::QK4_0));
     };
     pl.page_table = up(table);
     const int32_t* d_ids = up(ids);
@@ -209,7 +234,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
                 double a = 0;
                 for (int64_t d = 0; d < HD; ++d) {
-                    const double kv = fmt == 3 ? f4v(kf4, row, d)
+                    const double kv = fmt == 4 ? fp4v(k4, row, d)
+                                      : fmt == 3 ? f4v(kf4, row, d)
                                       : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64]) : h2f(kh[row * HD + d]);
                     a += (double) q[(i * NH + h) * HD + d] * kv;
                 }
@@ -222,7 +248,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 double a = 0;
                 for (int64_t c = 0; c < w; ++c) {
                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
-                    const double vv = fmt == 3 ? f4v(vf4, row, d)
+                    const double vv = fmt == 4 ? fp4v(v4, row, d)
+                                      : fmt == 3 ? f4v(vf4, row, d)
                                       : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64]) : h2f(vh[row * HD + d]);
                     a += sco[c] * vv;
                 }
@@ -280,7 +307,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     // gate_attn. NVFP4: the gated entry takes the UNROTATED q and rotates q and the output itself, so it runs
     // against the whole unfused sequence, and both sides are timed.
     bool gate_same = true;
-    if (fmt <= 1 || fmt == 3) {
+    if (fmt <= 1 || fmt == 3 || fmt == 4) {
         std::vector<float> qf((size_t) (nq * NH * 2 * HD));
         for (auto& x : qf) x = 3.0f * nd(rng);
         const float* d_qf = up(qf);
@@ -307,7 +334,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 }
                 k::fwht256_inplace_cuda(d_at, nq * NH, nullptr);
                 basalt::prefill::gate_attn(d_at, d_qf, d_b, nq, nullptr);
-            } else {
+            } else {   // int8, fp16 and nvfp4-direct: the attention's own output only needs the gate
                 basalt::prefill::gate_attn(d_new, d_qf, d_b, nq, nullptr);
             }
         };
@@ -395,11 +422,13 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         cudaFree(d_union);
         cudaFree(d_uscratch);
     }
-    const bool ok1 = err_new <= 1.5e-3 * ref_scale;
-    const bool ok2 = diff <= 2e-3 * scale && same && gate_same;
+    const bool tc_bounds = fmt != 4;   // int8, fp16 and rotated NVFP4 take the tensor-core bounds; nvfp4-direct,
+                                       // like the old 4-bit modes, the looser bounds (its sums run through fp16 halves)
+    const bool ok1 = tc_bounds ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
+    const bool ok2 = (tc_bounds ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
     const bool okf = bad_new == 0 && bad_old == 0;   // every output sample must be finite to mean anything
     const uint64_t hash = fnv1a(nw.data(), nw.size() * sizeof(float));
-    const char* name = fmt == 3 ? "nvfp4" : fmt == 1 ? "int8" : "fp16";
+    const char* name = fmt == 4 ? "nvfp4-direct" : fmt == 3 ? "nvfp4" : fmt == 1 ? "int8" : "fp16";
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx%s\n",
                 ok1 && ok2 && okf ? "PASS" : "FAIL", name,
@@ -434,6 +463,9 @@ int main(int argc, char** argv) {
     // NVFP4 KV: the v3 warp kernel, bounded by int8/fp16's thresholds.
     fails += run(3, ctx, nq, reps);
     fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);
+    // nvfp4-direct: mode 5, the gated entry's unrotated fp4 case, bounded by the 4-bit thresholds.
+    fails += run(4, ctx, nq, reps);
+    fails += run(4, 1500, std::min<int64_t>(nq, 1500), reps);
     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
     fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
     std::printf("FAILURES: %d\n", fails);

@@ -45,18 +45,21 @@ struct QsaSegSlot {
     KvHostPools host;                                 ///< the host copy; all null when resident
     KvStreamMap map;                                  ///< a streamed slot's residency map; null `ctl` when resident
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
+    uint8_t* pooled_fp8 = nullptr;                    ///< the pooled keys' E4M3 codes (--indexer-fp8); one of this
+                                                      ///< and `pooled` is set, for every slot of the process alike
     float* tail_snap = nullptr;                       ///< ((idx_block - 1) * idx_dim) floats: the tail before the window
     int32_t* block_pos = nullptr;
     int32_t max_cells = 0;
     int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4 pools; the host copies travel in `host`
     bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16)
+    bool kv_rot = true;                         ///< the NVFP4 codes are rotated (`--kv nvfp4`; false for nvfp4-direct)
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;
         p.k_pool = k_pool; p.v_pool = v_pool; p.k_q = k_q; p.v_q = v_q; p.k_scale = k_scale; p.v_scale = v_scale;
         p.k_q80 = k_q80; p.v_q51 = v_q51;
-        p.k_q4 = k_q4; p.v_q4 = v_q4; p.kv_fp4 = kv_fp4;
+        p.k_q4 = k_q4; p.v_q4 = v_q4; p.kv_fp4 = kv_fp4; p.kv_rot = kv_rot;
         p.page_table = page_table;
         return p;
     }
@@ -88,11 +91,13 @@ void qsa_dec_kv_post_seg(const QsaDecKvPost& a, const QsaSegTable& t, int n, con
                          const RopeScaling& scaling, bool int8, void* stream);
 
 /// qsa_block_scores over rows of different sequences: row r reads its slot's pooled / dead. nq <= kQsaSegMaxRows.
+/// `pooled_fp8` non-null: every slot's pooled keys are its E4M3 codes (the engine runs one format for all slots).
 void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
-                          const QsaShapes& s, float* scores, void* stream, bool skip_identity = false);
+                          const QsaShapes& s, float* scores, void* stream, bool skip_identity = false,
+                          const uint8_t* pooled_fp8 = nullptr);
 /// qsa_block_scores_seg for a 256-wide indexer head (Qwen4-MoE); qsa_block_scores_seg calls it for that geometry.
 void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
-                               const QsaShapes& s, float* scores, void* stream);
+                               const QsaShapes& s, float* scores, void* stream, const uint8_t* pooled_fp8 = nullptr);
 
 /// kv_stream_resolve over segments, INT8 pools: segment j's rows (their ids and steps from its first row on) resolve
 /// into its slot's map and the misses are copied from that slot's host copy into its pool, for each slot what
@@ -126,6 +131,7 @@ struct QsaSegCommit {
     const int32_t* rope_pos = nullptr;   ///< the window's K rotary positions by row: rope_pos[row * rope_stride] (null: no offset)
     int rope_stride = 0;
     float epsilon = 0.0f;
+    bool pooled_fp8 = false;             ///< the slots' pooled keys are their E4M3 codes (all of one format)
     int n_layers = 0, n_seg = 0;
 };
 /// Per layer and segment: the slot's tail restored from its tail_snap, then the segment's rows appended in order -

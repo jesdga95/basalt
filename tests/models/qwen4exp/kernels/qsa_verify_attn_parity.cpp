@@ -103,6 +103,8 @@ int main(int argc, char** argv) {
             up(hs[i].page_table, tb);
             hs[i].max_cells = MAXC;
             pools[i] = hs[i].pools();
+            pools[i].kv_rot = true;   // these pools hold the rotated domain (Gaussian rows, the output un-rotated below):
+                                      // the fp4 batch entry routes on it, so say so or the one-row calls miss the TC kernel
         }
     }
     k::QsaSegSlot* d_slots = dalloc<k::QsaSegSlot>(NS);

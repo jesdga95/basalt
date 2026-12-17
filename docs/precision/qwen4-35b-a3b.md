@@ -34,14 +34,14 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
 | Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
-| Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
+| Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored. `--indexer-fp8` stores the QSA indexer's pooled keys as plain E4M3 codes, one byte per value and no scale (a post-RMSNorm, post-RoPE value, so the format's range holds it as it is; a quarter of the FP32 rows' bytes; the raw tail, the spare key and the block position stay FP32 / int32): the scores decode the codes and run the FP32 arithmetic unchanged, the off path stays bitwise, the engine's fp8-vs-fp32 indexer top-8 overlap is 7.73/8, and the decode/verify selection budget doubles (2,048 cells to 4,096) as compensation |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
 | n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`): one signed fp16 scale per 32 values, the best of 16 candidates by least squares weighted by x², so a positive peak can take the codebook's -127 end; else Q8_0 |
 | Output head | int8 rows, one FP32 scale per row (amax / 127), rounded once from BF16 (`head_i8`), its only copy |
 | Token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
 | DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
-| KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `k8v4` and `k8v5` are accepted and not measured on this model |
+| KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `--kv nvfp4-direct` stores the same codes and scales without the rotation; `k8v4` and `k8v5` are accepted and not measured on this model |
 
 ## Quality against BF16
 
@@ -133,6 +133,13 @@ at 200 W, all experts in VRAM:
 
 Paired on the same rows, nvfp4 costs KLD +0.0063 ± 0.0005 and top-1 -0.23 ± 0.04 points against int8: the price of its
 half-size cache. nvfp4 is opt-in for that reason. On quality suite v2 with the published pack the price against int8 is about +0.004 to +0.008 KLD (int8 is nearly free there); its speed is in the [guide](../models/qwen4-35b-a3b.md#kv-cache-formats).
+
+`--kv nvfp4-direct` stores the same E2M1 codes and scales without the FWHT-256 rotation. Teacher-forced on the engine's
+score protocol against the engine's fp16 KV reference (455 positions): top-1 100% in all of int8, nvfp4 and nvfp4-direct,
+KL 0.0118 / 0.0185 / 0.0237 — the direct-vs-rotated gap is the same order as the rotated-vs-int8 one. The mode composes
+with `--indexer-fp8`: the pooled-key storage and the KV rotation domain are independent, so the pairing carries
+`--indexer-fp8`'s terms (the doubled decode/verify selection budget, the 40,960-cell resident minimum) beside
+nvfp4-direct's own solo-window cost.
 
 ### Published pack: INT8, NVFP4 and K8V5
 

@@ -70,6 +70,8 @@ other slots' work and must not be summed across slots.
 | `--diag-logits FILE` | CLI | Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting. |
 | `--diag-serial-prompt` | CLI | Run the prompt one token a step through the decode path. |
 | `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows. |
+| `--diag-qsa-watch N` | CLI, serve | qwen4exp: watch block N of the QSA indexer's selection: every decode window of up to 31 rows (and the prompt path's last row) logs the watched block's rank, the cut it must beat and whether it made it, one line per QSA layer, after the window's stream sync. A diagnostic: no numerics change, no layout change and no kernel at all when off. |
+| `--diag-qsa-watch-scores` | CLI, serve | With `--diag-qsa-watch`: log every window row's watch line, not just each layer's last one. |
 | `--diag-tree-verify` | CLI | Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two. |
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |
 | `--diag-tier-frozen` | CLI, serve | Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model. |
