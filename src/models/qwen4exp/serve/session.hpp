@@ -3,6 +3,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "basalt/core/head_draws.hpp"
 #include <limits>
 
 namespace basalt::models::qwen4exp::serve {
@@ -11,7 +12,10 @@ class Session final : public basalt::model::BatchSession {
 public:
     static constexpr int kBetweenRows = 8192;   ///< a read's chunk while other slots decode (prefill_window_rows)
     static constexpr int kBetweenRowsPeer = 4096;   ///< with a peer card (= Engine::kBesideChunkFloor)
-    Session(Engine& e, int b) : e_(e), b_(b) {}
+    Session(Engine& e, int b);
+    ~Session() override;
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
     int slot() const { return b_; }
 
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
@@ -28,6 +32,7 @@ public:
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
+    void between_requests() override;
     int batch_rows() const override;
     int batch_capacity() const override;
     int round_rows(int slots) const override;
@@ -40,6 +45,7 @@ public:
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
     int prompt_fold_window() const override;
+    int64_t prompt_fold_turn_limit() const override { return e_.o.short_read; }
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
@@ -54,7 +60,7 @@ public:
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
-    bool slot_logit_bias() const override { return e_.turns; }
+    bool slot_logit_bias() const override { return true; }
     bool split_pipeline_overlap_check() const override;
 
     // the cells and the running state
@@ -94,6 +100,7 @@ public:
 
     // pictures
     bool reads_patches() const override;
+    void images_begin(const std::vector<ImageKvHold>& holds) override { e_.vis_kv_holds = holds; }
     basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override;
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
@@ -137,6 +144,15 @@ private:
     friend class Engine;
     Engine& e_;
     const int b_;
+    basalt::core::HeadDraws draws_;
+    void* bias_buffer_ = nullptr;   // draws_ takes this slot's buffer on the head card at its first biased request
+    basalt::kernels::SamplerParams sampling(const basalt::model::DecodeRequest& r) const {
+        basalt::kernels::SamplerParams sp;
+        if (r.sampling != nullptr) sp = *r.sampling;
+        else sp.greedy = true;
+        sp.logit_bias = draws_.bias();
+        return sp;
+    }
     // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept
     int r0_ = 0, rows_ = 0, kept_ = 0;
     int64_t pos0_ = 0;
@@ -158,12 +174,14 @@ private:
     uint64_t take_gen_ = 0;
     bool drawn_pending_ = false, drawn_valid_ = false;
     int drawn_n_ = 0;
+    int drawn_bank_ = 0;
     void clear_drawn() {
         take_i_ = -1;
         take_gen_ = 0;
         drawn_pending_ = drawn_valid_ = false;
         drawn_pos_ = drawn_anchor_ = -1;
         drawn_n_ = 0;
+        drawn_bank_ = 0;
     }
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
