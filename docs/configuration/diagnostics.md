@@ -150,6 +150,7 @@ threads and stays the same when the comparison parks some of them.
 <!-- flag rows: bench engine -->
 | Flag or key | Binary | Default | What it does |
 |---|---|---|---|
+| `--concurrency N` | bench | 1 | Run N copies of each selected performance case concurrently. For example, `basalt-bench --model FILE -t conv -p 16k -r 3 --concurrency 4`. Sets `--max-running N` unless supplied explicitly; the engine must provide at least N slots. Not available for community or quality-only runs. |
 | `--quality FILE` | bench | | Run the quality suite against a stored BF16 `.safetensors` reference. [quality suite](../precision/quality-suite.md) |
 | `--smoke` | bench | | Quality suite: deterministic smoke slice (every 20th conversation shorter than 5,000 tokens). |
 | `--quality-top K` | bench | 256 | Quality suite: top-K ids written per row (`score_top=K`, 1..256). |

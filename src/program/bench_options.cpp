@@ -35,9 +35,11 @@ void usage(const std::string& engine) {
         "fixtures (--fixtures DIR, default %s)\n"
         "  conv.ids struct.ids prose.ids   one line each: the comma-separated token ids of the chat-templated\n"
         "                                  prompt (thinking off, generation prompt added)\n"
+        "  decode-prefix.ids               optional: the ids before the user content. Concurrent decode varies the\n"
+        "                                  prompt after this prefix; without it each client sends the original prompt.\n"
         "  prefill.ids                     three lines: the ids before the body, the body, the ids after the body;\n"
         "                                  the body is the 16384-token depth, cut or repeated to the asked depth,\n"
-        "                                  and 4 random ids are inserted before it so the prompt cache cannot match\n"
+        "                                  and 4 nonce ids are inserted before it so the prompt cache cannot match\n"
         "  Prompts: conv  \"Explain how a B-tree differs from an LSM tree, with a worked example of\n"
         "  each. About 600 words.\" (1200 tokens, temperature 0.6); struct  the JSON-array prompt (up to 8192 tokens,\n"
         "  temperature 0); prose  \"Write an essay on the Odyssey.\" (1200 tokens,\n"
@@ -118,6 +120,10 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--kld-base") { o.kld_base = next("--kld-base"); o.quality_mod_set = true; }
         else if (a == "--no-windows") o.no_windows = true;
         else if (a == "-r") o.reps = next_int();
+        else if (a == "--concurrency") {
+            o.concurrency = next_int();
+            if (err.empty() && o.concurrency < 1) err = "--concurrency needs an integer >= 1";
+        }
         else if (a == "--seed") {
             const std::string v = next("--seed");
             const auto res = std::from_chars(v.data(), v.data() + v.size(), o.seed);
@@ -184,7 +190,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
     }
     if (o.community) {
         const char* bad = o.sel_decode || o.sel_prefill ? "-t / -p" : o.reps != 1 ? "-r"
-                        : !o.config.empty() ? "--config"
+                        : o.concurrency != 1 ? "--concurrency" : !o.config.empty() ? "--config"
                         : o.quality ? "--quality" : o.kld ? "--kld" : o.quality_mod_set ? "--quality / --kld options"
                         : !o.spec.empty() ? "--spec" : !o.engine.empty() ? "--engine"
                         : o.seed ? "--seed" : o.no_windows ? "--no-windows"
@@ -209,6 +215,10 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         if (o.passthrough.empty() && o.sets.empty() && !community_submitter_error(o, err).empty()) return false;
     }
     if (!o.community_dir.empty() && !o.community) { err = "--community-dir needs --community"; return false; }
+    if (o.concurrency > 1 && (o.hardware || ((o.quality || o.kld) && !o.sel_decode && !o.sel_prefill))) {
+        err = "--concurrency > 1 needs a performance run, not --hardware or a quality-only run";
+        return false;
+    }
     if (o.reps < 1) { err = "-r needs N >= 1"; return false; }
     if (o.format != "md" && o.format != "json") { err = "-o takes md or json"; return false; }
     if (o.kld_chunks < 1 || o.kld_t < 1) { err = "--kld and --kld-t need values >= 1"; return false; }

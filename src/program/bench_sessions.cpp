@@ -4,9 +4,76 @@
 #include "bench_options.hpp"
 #include "bench_phases.hpp"
 
+#include <set>
+
 namespace {
 
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
+
+struct BatchNonces {
+    std::vector<int64_t> alphabet;
+    size_t width = 0, decode_offset = 0;
+
+    bool prepare(const bench_detail::Options& o, const std::vector<std::vector<int64_t>>& decode_ids,
+                 const std::vector<int64_t>& body, std::string& err) {
+        // The prefill wrapper can differ from the chat template. Leave custom prompts without a known boundary intact.
+        const auto prefix = fs::path(o.fixtures) / "decode-prefix.ids";
+        if (!o.decode.empty() && fs::exists(prefix)) {
+            std::vector<std::vector<int64_t>> lines;
+            if (!basalt::program::read_id_lines(prefix.string(), lines, err)) return false;
+            if (lines.size() != 1) {
+                err = "decode-prefix.ids needs one line of ids before the user content";
+                return false;
+            }
+            const auto& pre = lines.front();
+            for (const auto& ids : decode_ids) {
+                if (ids.empty()) continue;
+                if (ids.size() <= pre.size() || !std::equal(pre.begin(), pre.end(), ids.begin())) {
+                    err = "decode-prefix.ids does not match the decode fixtures";
+                    return false;
+                }
+            }
+            decode_offset = pre.size();
+        }
+        if (!decode_offset && o.depths.empty()) return true;
+
+        // Encode the request number in fixture content tokens, within the four prefill nonce positions.
+        const uint64_t count = (uint64_t) o.reps * o.concurrency;
+        std::set<int64_t> seen;
+        for (int64_t token : body) {
+            if (token >= 1000 && token <= 150000 && seen.insert(token).second) alphabet.push_back(token);
+            if (alphabet.size() == count) break;
+        }
+        uint64_t last = count - 1;
+        while (last && width < 4 && alphabet.size() > 1) {
+            last /= alphabet.size();
+            ++width;
+        }
+        if (last) err = "fixture has too few distinct content tokens for --concurrency and -r in four nonce positions";
+        return !last;
+    }
+
+    std::vector<std::vector<int64_t>> prompts(const std::vector<int64_t>& ids, size_t offset, bool insert,
+                                              int count, int run) const {
+        std::vector<std::vector<int64_t>> batch((size_t) count);
+        uint64_t index = (uint64_t) (run - 1) * count;
+        for (auto& prompt : batch) {
+            if (insert && !offset) {
+                prompt = ids;
+                continue;
+            }
+            prompt.reserve(ids.size() + (insert ? width : 0));
+            prompt.insert(prompt.end(), ids.begin(), ids.begin() + offset);
+            uint64_t n = index++;
+            for (size_t k = 0; k < width; ++k) {
+                prompt.push_back(alphabet[n % alphabet.size()]);
+                n /= alphabet.size();
+            }
+            prompt.insert(prompt.end(), ids.begin() + offset + (insert ? 0 : width), ids.end());
+        }
+        return batch;
+    }
+};
 
 std::string sampling_keys(double temperature, unsigned long long seed) {
     std::string k;
@@ -147,8 +214,13 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                                      std::vector<Result>& results, std::string& engine_args_text, const Nvml& nvml,
                                      const std::vector<Nvml::Snap>& gpus_start, bool do_perf) {
     const std::string draft_log = (fs::path(work) / "draft.log").string();
-    const bool windows_on = !o.no_windows;
+    const bool windows_on = !o.no_windows && o.concurrency == 1;
     if (do_perf) {
+        BatchNonces nonces;
+        if (o.concurrency > 1 && !nonces.prepare(o, decode_ids, prefill_parts[1], err)) {
+            basalt::log::error("basalt-bench", "%s", err.c_str());
+            return 2;
+        }
         if (windows_on) {
             std::remove(draft_log.c_str());
             set_arg(perf_args, "--draft-log", draft_log);
@@ -182,6 +254,12 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         if (!eng.start(engine_bin, perf_args, log_path, err)) {
             cleanup.on = false;   // the line above names this log: keep the directory it sits in
             basalt::log::error("basalt-bench", "%s (engine log: %s)", err.c_str(), log_path.c_str());
+            return 1;
+        }
+        if (o.concurrency > 1 && std::atoll(eng.info["batch_slots"].c_str()) < o.concurrency) {
+            basalt::log::error("basalt-bench", "concurrency %d requires at least %d slots (INFO batch_slots=%s)",
+                               o.concurrency, o.concurrency, eng.info["batch_slots"].c_str());
+            eng.stop();
             return 1;
         }
         {   // fixtures of another tokenizer would fail at the first request with ids past the vocabulary
@@ -277,7 +355,14 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                     keys += " grammar=";
                     keys += kDecode[i].grammar;
                 }
-                if (!eng.request(keys, kDecode[i].max_new, decode_ids[i], r.d)) {
+                if (o.concurrency > 1) {
+                    const auto prompts = nonces.prompts(decode_ids[i], nonces.decode_offset, true, o.concurrency, run);
+                    if (!eng.batch_request(keys, kDecode[i].max_new, prompts, r.slots, err)) {
+                        basalt::log::error("basalt-bench", "%s (run %d): %s", r.name.c_str(), run, err.c_str());
+                        failed = true;
+                        break;
+                    }
+                } else if (!eng.request(keys, kDecode[i].max_new, decode_ids[i], r.d)) {
                     basalt::log::error("basalt-bench", "%s (run %d): %s", r.name.c_str(), run, r.d.err.c_str());
                     failed = true;
                     break;
@@ -285,7 +370,10 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 snap_clocks(r);
                 ++n_requests;
                 ++n_decode_requests;
-                basalt::log::raw("  run %d %-7s %.1f tok/s, %lld tokens\n", run, r.name.c_str(), tok_s(r.d), r.d.generated);
+                if (o.concurrency == 1)
+                    basalt::log::raw("  run %d %-7s %.1f tok/s, %lld tokens\n", run, r.name.c_str(), tok_s(r.d), r.d.generated);
+                else
+                    basalt::log::raw("  run %d %-7s %d concurrent requests\n", run, r.name.c_str(), o.concurrency);
                 results.push_back(std::move(r));
             }
             for (size_t pi = 0; pi < sess.depths.size() && !failed; ++pi) {
@@ -305,15 +393,26 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 r.name = "prefill";
                 r.run = run;
                 r.depth = depth;
-                if (!eng.request(" top_p=0.95 top_k=20", depth == kPrefillBase ? kPrefillBaseDecode : 1, ids, r.d)) {
+                if (o.concurrency > 1) {
+                    const auto prompts = nonces.prompts(ids, pre.size(), false, o.concurrency, run);
+                    if (!eng.batch_request(" top_p=0.95 top_k=20", depth == kPrefillBase ? kPrefillBaseDecode : 1,
+                                           prompts, r.slots, err)) {
+                        basalt::log::error("basalt-bench", "pp%lld (run %d): %s", depth, run, err.c_str());
+                        failed = true;
+                        break;
+                    }
+                } else if (!eng.request(" top_p=0.95 top_k=20", depth == kPrefillBase ? kPrefillBaseDecode : 1, ids, r.d)) {
                     basalt::log::error("basalt-bench", "pp%lld (run %d): %s", depth, run, r.d.err.c_str());
                     failed = true;
                     break;
                 }
                 snap_clocks(r);
                 ++n_requests;
-                basalt::log::raw("  run %d pp%lld %lld tokens, %.0f t/s engine, %.0f t/s wall\n", run, depth, r.d.prompt,
-                             prefill_engine_ts(r.d), prefill_wall_ts(r.d));
+                if (o.concurrency == 1)
+                    basalt::log::raw("  run %d pp%lld %lld tokens, %.0f t/s engine, %.0f t/s wall\n", run, depth, r.d.prompt,
+                                     prefill_engine_ts(r.d), prefill_wall_ts(r.d));
+                else
+                    basalt::log::raw("  run %d pp%lld %d concurrent requests\n", run, depth, o.concurrency);
                 results.push_back(std::move(r));
             }
         }
@@ -325,7 +424,10 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         }
         eng.stop();
         }
-        if (failed) return 1;
+        if (failed) {
+            if (o.concurrency > 1) cleanup.on = false;
+            return 1;
+        }
 
         // the draft log: one block per request, in order
         if (windows_on) {
