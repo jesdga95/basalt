@@ -220,6 +220,9 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
 /// Layers across `n_cards` (3 or more). `bounds` has `n_cards + 1` entries (0 .. n_layers), `devs[c]` is the CUDA device of
 /// card c (`devs[0]` is the main card), and `ws[c]` holds that card's layers. Card 0 is `m`, already built.
 bool attach_split_chain(Model& m, const int* devs, const int* bounds, const Weights* ws, int n_cards, std::string& err);
+/// Two-card tensor parallelism: CUDA device `dev` holds rank 1's sharded weights of every layer and runs every
+/// prompt chunk and decode window in lockstep with rank 0 (`m`), synchronizing via pinned host memory.
+bool attach_tensor(Model& m, int dev, const Weights& w, std::string& err);
 /// Main-card bytes a second card's stage keeps (its hand-off buffers and the drafter features it holds back).
 uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter);
 /// Main-card bytes a prompt split keeps (its hand-off buffers and the drafter features it holds back); 0 when a context of

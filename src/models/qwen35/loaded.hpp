@@ -83,6 +83,27 @@ private:
     const uint16_t* bf16_pair(const GgufFile& gg, const std::string& a, const std::string& b, int64_t elems, std::string& err);
     bool linear(const GgufFile& gg, const std::string& base, int64_t rows, int64_t cols, dense::Linear& l, std::string& err);
 
+    // ---- two-card tensor parallelism (tensor_load.cpp)
+    struct TpColSliceJob {
+        uint64_t file_off = 0;
+        int64_t rows = 0;
+        int64_t full_cols = 0;
+        void* d0 = nullptr;
+        void* d1 = nullptr;
+        bool gdn_v_groups = false;
+    };
+    void queue_range(const GgufFile& gg, uint64_t rel_off, uint64_t bytes, void* dst);
+    bool tp_linear_row_blocks(const GgufFile& gg, const std::string& base, int64_t full_rows, int64_t cols,
+                              const std::vector<std::pair<int64_t, int64_t>>& blocks, dense::Linear& out, std::string& err);
+    bool tp_linear_col_pair(const GgufFile& gg, const std::string& base, int64_t rows, int64_t full_cols,
+                            bool gdn_v_groups, dense::Linear& out0, dense::Linear& out1, std::string& err);
+    const void* tp_slice_elems(const GgufFile& gg, const std::string& name, int type, int64_t full_elems, size_t es,
+                               const std::vector<std::pair<int64_t, int64_t>>& ranges, std::string& err);
+    bool tp_exec_col_slices(std::string& err);
+    bool plan_tensor_load(const GgufFile& gg, const std::string& path, const dense::Geometry& g, dense::Options& o,
+                          const dense::BlockDrafter& bd_meta, const model::LoadRequest& req, dense::Weights& w0,
+                          uint64_t embd_bytes, std::string& err);
+
     model::ModelDesc desc_;
     dense::ModelPtr model_;
     std::map<std::string, TensorInfo> tensors_;
@@ -115,6 +136,11 @@ private:
     const dense::Options* opt_ = nullptr;
     const dense::BlockDrafter* bd_ = nullptr;
     const model::LoadRequest* req_ = nullptr;
+    bool tensor_mode_ = false;
+    int tp_dev0_ = 0, tp_dev1_ = 1;
+    uint64_t tp_bytes0_ = 0, tp_bytes1_ = 0;
+    std::string tp_pack_path_;
+    std::vector<TpColSliceJob> tp_col_jobs_;
 };
 
 }  // namespace basalt::models::qwen35

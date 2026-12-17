@@ -26,12 +26,13 @@ public:
     // layer split, whose later layers' cells sit on the cards that hold them)
     bool pooled_slots(const program::CommonOptions& o) const override {
         const size_t b = o.gpu_mode.find_first_not_of(" \t"), e = o.gpu_mode.find_last_not_of(" \t");
-        const bool split = b != std::string::npos && o.gpu_mode.compare(b, e - b + 1, "split") == 0;   // (--gpu-mode, as given)
+        const bool split = b != std::string::npos &&
+                           (o.gpu_mode.compare(b, e - b + 1, "split") == 0 || o.gpu_mode.compare(b, e - b + 1, "tensor") == 0);   // (--gpu-mode, as given)
         return o.kv_resident == 0 && !split;
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
-    program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
+    program::GpuModes gpu_modes() const override { return {2, 8, 2}; }   // peer: one prompt stage; split: up to 8 cards; tensor: 2 cards
 
 
     // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)

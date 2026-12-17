@@ -153,6 +153,7 @@ Loaded::~Loaded() {
 
 std::string Loaded::gpu_report(int card) const {
     if (card < 0) return {};
+    if (tensor_mode_) return card == 0 ? "rank 0 (half layers, head, drafter, half KV)" : "rank 1 (half layers, half KV)";
     if (split_at_ > 0) return split_report((size_t) card);
     if (card == 0) return peer_main();
     return peer_report((size_t) card);
@@ -169,6 +170,10 @@ model::Result Loaded::plan(const model::LoadRequest& req, core::LoadPlan& reads,
 }
 
 model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    if (tensor_mode_) {
+        std::string err;
+        if (!tp_exec_col_slices(err)) return {model::Status::Error, err};
+    }
     if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
     if (stage_.device >= 0) {
         std::string err;
@@ -220,12 +225,13 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already
-    o.kv_pool = req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
+    o.kv_pool = req.gpus.mode != program::GpuMode::Split && req.gpus.mode != program::GpuMode::Tensor && o.kv_resident == 0;
     o.kv_floor = o.kv_pool ? req.kv_floor : 0;
     if (!o.kv_pool && req.kv_floor != 0)
         basalt::log::info("basalt qwen35", "--kv-pool %s: with %s every slot's cells for the whole --max-context are allocated at start and "
                           "held, so the floor is held already", core::kv_floor_text(req.kv_floor).c_str(),
-                          req.gpus.mode == program::GpuMode::Split ? "a layer split" : "--kv-resident");
+                          req.gpus.mode == program::GpuMode::Split ? "a layer split"
+                          : req.gpus.mode == program::GpuMode::Tensor ? "tensor parallelism" : "--kv-resident");
     const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
     if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
         err = "qwen35moe: one card and the pack's MTP drafter only";
@@ -266,6 +272,11 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     embd_dev_id_ = embd.device;
     plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
     w.embd = static_cast<const uint16_t*>(embd.dev);
+    if (req.gpus.mode == program::GpuMode::Tensor) {
+        if (!plan_tensor_load(gg, path, g, o, bd_meta, req, w, embd_bytes, err)) return false;
+        reads.append(plan_);
+        return true;
+    }
     if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
     stage_file_ = stage_plan_.file(path);
     // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
