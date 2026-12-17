@@ -62,8 +62,8 @@ park the same conversation again. On displacement the RAM cache can reuse an ima
 images and checkpoints. It becomes the newest park; restoring it uses the older capture's running state, which need
 not be bitwise identical to the outgoing state.
 
-The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
-slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
+The engine tokenizes every prompt and matches it against what each slot holds, its checkpoints and the parked conversations. A reply
+the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts (not with images).
 
 ### Session affinity
 
@@ -420,7 +420,8 @@ video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair o
 phone's portrait clip arrives sideways.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints
-`video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB.
+`video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB, in a container that holds the whole video (MP4/MOV,
+Matroska/WebM, AVI, MPEG-PS/TS, Ogg, FLV, WMV, MXF, raw H.264/HEVC/AV1 and similar); playlists, manifests and scripts are refused.
 
 Qwen3.8-Flash-Next's frames decode on the encoder's GPU with NVDEC (H.264, HEVC, AV1, VP9 and the older codecs FFmpeg's NVDEC takes); a stream NVDEC
 refuses decodes on the CPU, with the same pixels. Qwen3.8-27B's frames always decode on the CPU. With `dynamic` the expert cache lends NVDEC the memory for the decode when no
