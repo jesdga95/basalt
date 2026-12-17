@@ -500,6 +500,18 @@ int guard_pause_cases() {
         std::printf("guard pause %-59s %s\n", what, ok ? "ok" : "   <-- WRONG");
         fail |= !ok;
     };
+    RamGuardEpoch epoch;
+    const uint64_t before_pause = epoch.sample();
+    check("a sample in the current running period is accepted", epoch.accepts(before_pause));
+    epoch.set_paused(true);
+    const uint64_t during_pause = epoch.sample();
+    check("a sample in flight is rejected while paused", !epoch.accepts(before_pause));
+    epoch.set_paused(false);
+    check("the same in-flight sample is rejected after wake", !epoch.accepts(before_pause));
+    check("a sample captured while paused is rejected after wake", !epoch.accepts(during_pause));
+    const uint64_t after_wake = epoch.sample();
+    epoch.set_paused(false);
+    check("a duplicate unpause keeps a fresh sample eligible", epoch.accepts(after_wake));
     start_ram_guard(0);
     ram_guard_pause(true);
     ram_guard_pause(false);

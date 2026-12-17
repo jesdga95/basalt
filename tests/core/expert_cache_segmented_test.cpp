@@ -135,6 +135,13 @@ int main() {
         if (c.admit(0, 8) != basalt::core::kNotResident) return fail("admit at the live count");
         if (!c.grow(c.full_bytes(), err) || c.slots() != 16) return fail("admit grow", err);
         if (c.admit(0, 8) != 8) return fail("admit after the grow");
+        // a refill after the grow names its expert again: the lookup hits, and the count follows
+        if (c.slot_of(0, 5) != 5 || c.slot_of(0, 9) != basalt::core::kNotResident) return fail("residency before restore");
+        if (!c.shrink(8ll << 20, err) || c.slot_of(0, 8) != basalt::core::kNotResident) return fail("restore shrink", err);
+        if (c.restore(0, 8, 8)) return fail("restore into the shrunk tail");
+        if (!c.grow(c.full_bytes(), err)) return fail("restore grow", err);
+        if (!c.restore(0, 8, 8) || c.slot_of(0, 8) != 8) return fail("restore after the grow");
+        if (c.restore(0, 16, 9) || c.restore(1, 0, 9)) return fail("restore out of range");
         c.close();
     }
     // the default (no segment size): one allocation, shrink refused

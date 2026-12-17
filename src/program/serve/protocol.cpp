@@ -154,7 +154,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core
     basalt::platform::release_free_heap();
     if (capture_admit(need, floor, &why)) return true;
     // Physical-pressure eviction can also drop idle slots, but never the retained reuse buffers.
-    if (!why.may_admit_after_reclaim(conversations->evictable_bytes() + conversations->slot_bytes())) {
+    if (!why.may_admit_after_reclaim(conversations->evictable_bytes())) {
         if (verdict) *verdict = why;
         return false;
     }
