@@ -74,13 +74,29 @@ static int64_t peer_tokens(int64_t chunk, int dev) {
     return std::min<int64_t>({chunk, no_fp4 ? kPeerNoFp4Rows : kPeerSlowRows, Prefill::kStreamAllMinPeer - 1});
 }
 
-Prefill::PeerMemory Prefill::peer_memory(const core::ModelGeometry& g, int64_t chunk, int peer_dev) {
+// The host-memory share was measured on matched cards and links. Different rates keep the existing resident-only
+// peer path until the balance is measured there, without reserving a raw buffer on those configurations.
+static ShareRates peer_ram_rates(const core::ModelGeometry& g, int main_dev, int peer_dev) {
+    int main_sms = 0, peer_sms = 0;
+    if (cudaDeviceGetAttribute(&main_sms, cudaDevAttrMultiProcessorCount, main_dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&peer_sms, cudaDevAttrMultiProcessorCount, peer_dev) != cudaSuccess) {
+        cudaGetLastError();
+        return {};
+    }
+    if (main_sms <= 0 || main_sms != peer_sms) return {};
+    const core::DeviceRates r0 = core::device_rates(main_dev), r1 = core::device_rates(peer_dev);
+    if (r0.link_bytes <= 0 || r0.sm_hz <= 0 || r0.link_bytes != r1.link_bytes || r0.sm_hz != r1.sm_hz) return {};
+    return share_rates(r0.link_bytes, r0.sm_hz, r1.link_bytes, r1.sm_hz, g.n_embd, g.n_ff);
+}
+
+Prefill::PeerMemory Prefill::peer_memory(const core::ModelGeometry& g, int64_t chunk, int main_dev, int peer_dev) {
     if (!mmq_plan().any || chunk <= 0) return {};
     const int64_t Tp = peer_tokens(chunk, peer_dev);
     const auto dims = share_dims(g, Tp, Tp, mmq_plan());
     const uint64_t host = PeerShare::host_bytes(dims);
     const uint64_t mappings = core::pin_mapping_bytes(host);
-    return {PeerShare::main_bytes(dims) + mappings, PeerShare::peer_bytes(dims) + mappings + peer_raw_bytes(), host};
+    const size_t raw = peer_ram_rates(g, main_dev, peer_dev).rows0 > 0 ? peer_raw_bytes() : 0;
+    return {PeerShare::main_bytes(dims) + mappings, PeerShare::peer_bytes(dims) + mappings + raw, host};
 }
 
 bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
@@ -109,7 +125,8 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     std::string e2;
     const bool ok = pp->share->open(prim, pp->dev, share_dims(*m.g, pp->T_max, pp->G, mmq_plan()), e2);
     size_t fb = 0, tb = 0;
-    const size_t raw_bytes = peer_raw_bytes();   // 0 when the layout holds no blob: no share to take
+    pp->rates = peer_ram_rates(*m.g, prim, pp->dev);
+    const size_t raw_bytes = pp->rates.rows0 > 0 ? peer_raw_bytes() : 0;
     bool raw_ok = false;
     {
         const core::OnDevice od(pp->dev);
@@ -125,15 +142,13 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
         err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib)";
         return false;
     }
-    if (raw_ok) {
-        const core::DeviceRates r0 = core::device_rates(prim), r1 = core::device_rates(pp->dev);
-        pp->rates = share_rates(r0.link_bytes, r0.sm_hz, r1.link_bytes, r1.sm_hz, N, FF);
-    } else if (raw_bytes > 0) {
+    if (!raw_ok && raw_bytes > 0) {
         basalt::log::warn("basalt prefill", "peer GPU %d: no room for its buffer of experts from host memory; it "
                           "computes only the experts it holds", pp->dev);
     }
     basalt::log::info("basalt prefill", "peer GPU %d computes its experts' rows of each prompt chunk up to %lld tokens, with "
-                      "compact group buffers; %zu MiB left free on it", pp->dev, (long long) pp->T_max, fb >> 20);
+                      "compact group buffers%s; %zu MiB left free on it", pp->dev, (long long) pp->T_max,
+                      raw_ok ? " and host expert sharing" : "", fb >> 20);
     m.pp = std::move(pp);
     return true;
 }

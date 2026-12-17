@@ -167,7 +167,7 @@ public:
     bool set_peer(core::PeerExperts* peer, std::string& err);
     /// The bytes `set_peer` needs on both cards (including the host-memory mappings), and in pinned host memory.
     struct PeerMemory { uint64_t main = 0, peer = 0, host = 0; };
-    static PeerMemory peer_memory(const core::ModelGeometry& g, int64_t chunk, int peer_dev);
+    static PeerMemory peer_memory(const core::ModelGeometry& g, int64_t chunk, int main_dev, int peer_dev);
     /// --peer-exclusive: experts only `peer` holds have no host copy; the prompt path copies them from its memory
     /// through host staging into the ring.  Independent of set_peer.
     void set_ring_peer(core::PeerExperts* peer);
