@@ -422,9 +422,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.mixed_h = o.take<uint16_t>(T * N, ok);
     }
     m.bo = reinterpret_cast<uint16_t*>(o.take<uint8_t>(output_bytes(T, m.tp_sync != nullptr), ok));
-    if (m.tp_sync != nullptr) {   // TP: the FP32 partials and the amax exchange (state.hpp)
+    if (m.tp_sync != nullptr) {   // TP: the FP32 partials (shared expert folds in place) and the amax exchange (state.hpp)
         m.tp_bo32 = o.take<float>(T * N, ok);
-        m.tp_sh32 = o.take<float>(T * N, ok);
         m.tp_amax = o.take<float>(3 * T * K + 4, ok);
     }
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
@@ -617,7 +616,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(T * HC); f(T * HC);
     if (!tp) { f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); }
     o.take<uint8_t>(output_bytes(T, tp), ok);
-    if (tp) { f(T * N); f(T * N); f(3 * T * K + 4); }
+    if (tp) { f(T * N); f(3 * T * K + 4); }
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
     if (g.native_dense) f(native_floats());

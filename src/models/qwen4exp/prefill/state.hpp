@@ -177,12 +177,12 @@ struct Prefill::Impl {
     int remote_dev = -1;
     PeerStage peer_stage;                    // the asynchronous host-staged copy of those experts
     // 2-GPU Tensor Parallelism (FP32 all-reduce).  Each rank's half of a half-layer's output
-    // in FP32 (tp_bo32; the shared expert's in tp_sh32), summed across the ranks and rounded to BF16 once into bo; the
+    // in FP32 (tp_bo32; shared_expert stages its FP32 rows there and tp_moe_combine32 folds routed experts in place),
+    // summed across the ranks and rounded to BF16 once into bo; the
     // int8 and FP4 activation scales of a product whose input rows are split come from the full row's amax, exchanged
     // through tp_amax (3 T K + 4 floats); tp_comb: the MoE half's combine, left to the all-reduce's per-slice producer
     const kernels::TpSync* tp_sync = nullptr;
     float* tp_bo32 = nullptr;
-    float* tp_sh32 = nullptr;
     float* tp_amax = nullptr;
     struct TpComb {
         const float* Dm = nullptr;        ///< FP32 slot rows, or

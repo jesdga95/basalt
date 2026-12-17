@@ -127,10 +127,10 @@ void swiglu_pair_i8_tp(const uint16_t* g, const uint16_t* u, void* plane, int64_
                        float* buf, int rank, void (*ex)(void*, float*, int64_t, void*), void* user);
 void tp_quant_rows_f16(const uint16_t* x16, void* plane, int64_t n, int64_t width, float* buf, int rank,
                        void (*ex)(void*, float*, int64_t, void*), void* user, void* stream);
-/// TP=2: one rank's MoE half in FP32, moe_combine's sum in its order (Dm16 non-null: BF16 slot rows) plus the shared
-/// expert's FP32 rows, left unrounded for the all-reduce
-void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
-                      const float* sg, float* out, int64_t T, int64_t k, void* stream);
+/// TP=2: one rank's MoE half in FP32, moe_combine's sum in its order (Dm16 non-null: BF16 slot rows) added in place
+/// onto the shared expert's FP32 rows in `inout`, left unrounded for the all-reduce
+void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                      const float* sg, float* inout, int64_t T, int64_t k, void* stream);
 
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).

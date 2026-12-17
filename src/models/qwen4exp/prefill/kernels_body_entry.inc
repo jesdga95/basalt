@@ -234,11 +234,11 @@ void tp_quant_rows_f16(const uint16_t* x16, void* plane, int64_t n, int64_t widt
     tp_quant_rows_f16_kernel<<<(unsigned) n, 256, 0, s>>>(x16, width, codes, scales, nullptr, buf);
     check("tp_quant_rows_f16");
 }
-void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
-                      const float* sg, float* out, int64_t T, int64_t k, void* stream) {
+void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                      const float* sg, float* inout, int64_t T, int64_t k, void* stream) {
     if (T <= 0) return;
     static_assert(N % 8 == 0, "tp_moe_combine32: eight columns a thread");
-    tp_moe_combine32_kernel<<<blocks_for(T * N / 8), 256, 0, (cudaStream_t) stream>>>(Dm, Dm16, slot, w, shared, sg, out,
+    tp_moe_combine32_kernel<<<blocks_for(T * N / 8), 256, 0, (cudaStream_t) stream>>>(Dm, Dm16, slot, w, sg, inout,
                                                                                       T, (int) k);
     check("tp_moe_combine32");
 }

@@ -211,22 +211,21 @@ int Engine::init_prompt() {
     } else if (o.prefill_auto && d_res == nullptr) {
         o.prefill_chunk = 1024;   // no expert cache at all: small buffers of its own
     }
-    if (tp.active && !tp.sync_ready) {
-        const int dec_max_elems = std::max(basalt::models::qwen4exp::window_rows(o), 64) * (int) g.n_embd;
-        // the sliced prompt all-reduce's receive area: one chunk's FP32 rows (at most 16384); the f32 inbox carries
-        // the per-row amax exchanges (at most 3 * chunk * K + 4 floats; larger calls chunk automatically)
-        const int64_t pf_rows = std::min<int64_t>(16384, o.prefill_chunk);
-        const int64_t pf_sliced_elems = pf_rows * (int64_t) g.n_embd;
-        const int pf_f32_elems = (int) ((std::max<int64_t>(16384, 3 * pf_rows * g.n_expert_used + 4) + 3) & ~3ll);
-        if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, tp.link, err) ||
-            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, pf_f32_elems, pf_sliced_elems, tp.link, err)) {
-            basalt::log::error("basalt serve", "TP=2 sync init failed: %s", err.c_str());
-            return 1;
-        }
-        tp.sync_ready = true;
-        basalt::log::info("basalt serve", "TP=2 sync over %s ready (decode %d f32 elems a slot, prompt %lld)",
-                          basalt::kernels::tp_link_name(tp.link), dec_max_elems, (long long) pf_sliced_elems);
-    }
+    const int dec_max_elems = tp.active ? std::max(basalt::models::qwen4exp::window_rows(o), 64) * (int) g.n_embd : 0;
+    auto tp_pf_f32_elems = [&](int64_t c) -> int {
+        const int64_t pf_rows = std::min<int64_t>(16384, c);
+        return (int) ((std::max<int64_t>(16384, 3 * pf_rows * g.n_expert_used + 4) + 3) & ~3ll);
+    };
+    auto tp_sync_vram_bytes = [&](int64_t c) -> int64_t {
+        if (!tp.active || tp.sync_ready) return 0;
+        const int64_t pf_rows = std::min<int64_t>(16384, c);
+        const int64_t half_elems = (pf_rows * (int64_t) g.n_embd) / 2;
+        if (tp.link == basalt::kernels::TpLink::Host)
+            return half_elems * (int64_t) sizeof(float) + (1ll << 20);
+        const int64_t f32_elems = (int64_t) dec_max_elems + (int64_t) tp_pf_f32_elems(c);
+        return (int64_t) basalt::kernels::TpSync::kSlots * f32_elems * (int64_t) sizeof(float) +
+               half_elems * (int64_t) (sizeof(float) + sizeof(uint16_t)) + (2ll << 20);
+    };
     any_loan = borrow != nullptr;
     for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;
     if (any_loan) {
@@ -249,6 +248,7 @@ int Engine::init_prompt() {
         // (tensor mode's GEMMs run on half-width products, so their library scratch is smaller)
         const int64_t kHeadroom = tp.active ? (384ll << 20) : (512ll << 20);
         auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
+            const int64_t sync_bytes = tp_sync_vram_bytes(c);
             for (size_t i = 0; i <= stages.size(); ++i) {
                 const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
                 if (loan) continue;
@@ -256,7 +256,8 @@ int Engine::init_prompt() {
                 const basalt::core::OnDevice on(dev);
                 size_t fb = 0, tb = 0;
                 basalt::core::gpu_mem_info(&fb, &tb);
-                const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, tp.active);
+                const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, tp.active) +
+                                     (i == 0 ? sync_bytes : 0);
                 if (need + kHeadroom > (int64_t) fb) {
                     dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
                     return false;
@@ -266,7 +267,7 @@ int Engine::init_prompt() {
                 const basalt::core::OnDevice on_tp(tp.dev);
                 size_t fb = 0, tb = 0;
                 basalt::core::gpu_mem_info(&fb, &tb);
-                const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, tp.ss, c, true);
+                const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, tp.ss, c, true) + sync_bytes;
                 if (need + kHeadroom > (int64_t) fb) {
                     dev_out = tp.dev; need_out = need; free_out = (int64_t) fb;
                     return false;
@@ -290,6 +291,20 @@ int Engine::init_prompt() {
                 o.prefill_chunk = c;
             }
         }
+    }
+    if (tp.active && !tp.sync_ready) {
+        // Allocate after chunk step-down so pf_sync's receive/staging areas match the chosen chunk size.
+        const int64_t pf_rows = std::min<int64_t>(16384, o.prefill_chunk);
+        const int64_t pf_sliced_elems = pf_rows * (int64_t) g.n_embd;
+        const int pf_f32_elems = tp_pf_f32_elems(o.prefill_chunk);
+        if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, tp.link, err) ||
+            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, pf_f32_elems, pf_sliced_elems, tp.link, err)) {
+            basalt::log::error("basalt serve", "TP=2 sync init failed: %s", err.c_str());
+            return 1;
+        }
+        tp.sync_ready = true;
+        basalt::log::info("basalt serve", "TP=2 sync over %s ready (decode %d f32 elems a slot, prompt %lld)",
+                          basalt::kernels::tp_link_name(tp.link), dec_max_elems, (long long) pf_sliced_elems);
     }
     for (;;) {
         const int r = init_prompt_paths();

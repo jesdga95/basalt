@@ -219,7 +219,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                                            nullptr, 0, i8::plane_scales(plane, T, ZV) + r);
                         return;
                     }
-                    tp_moe_combine32(tcb.Dm, tcb.Dm16, m.slot_dev + r * tcb.k, m.w + r * tcb.k, m.tp_sh32 + r * N, m.sg + r,
+                    tp_moe_combine32(tcb.Dm, tcb.Dm16, m.slot_dev + r * tcb.k, m.w + r * tcb.k, m.sg + r,
                                      m.tp_bo32 + r * N, nr, tcb.k, m.cs);
                 };
                 const basalt::kernels::TpSliced p = basalt::kernels::tp_sliced_begin(

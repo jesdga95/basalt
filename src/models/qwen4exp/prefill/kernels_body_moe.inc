@@ -198,8 +198,8 @@ __global__ void __launch_bounds__(256) tp_quant_rows_f16_kernel(const uint16_t* 
 // of the one-column form
 __global__ void tp_moe_combine32_kernel(const float* __restrict__ Dm, const uint16_t* __restrict__ Dm16,
                                         const int32_t* __restrict__ slot, const float* __restrict__ w,
-                                        const float* __restrict__ shared, const float* __restrict__ sg,
-                                        float* __restrict__ out, int64_t T, int k) {
+                                        const float* __restrict__ sg,
+                                        float* __restrict__ inout, int64_t T, int k) {
     constexpr int V = 8;
     const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * V;
     if (i >= T * N) return;
@@ -229,10 +229,10 @@ __global__ void tp_moe_combine32_kernel(const float* __restrict__ Dm, const uint
         for (int c = 0; c < V; ++c) s[c] = fmaf(wj, v[c], s[c]);
     }
     const float g = sigm(sg[t]);
-    const float4 h0 = *reinterpret_cast<const float4*>(shared + i);
-    const float4 h1 = *reinterpret_cast<const float4*>(shared + i + 4);
-    *reinterpret_cast<float4*>(out + i) = make_float4(s[0] + h0.x * g, s[1] + h0.y * g, s[2] + h0.z * g, s[3] + h0.w * g);
-    *reinterpret_cast<float4*>(out + i + 4) = make_float4(s[4] + h1.x * g, s[5] + h1.y * g, s[6] + h1.z * g, s[7] + h1.w * g);
+    const float4 h0 = *reinterpret_cast<const float4*>(inout + i);
+    const float4 h1 = *reinterpret_cast<const float4*>(inout + i + 4);
+    *reinterpret_cast<float4*>(inout + i) = make_float4(s[0] + h0.x * g, s[1] + h0.y * g, s[2] + h0.z * g, s[3] + h0.w * g);
+    *reinterpret_cast<float4*>(inout + i + 4) = make_float4(s[4] + h1.x * g, s[5] + h1.y * g, s[6] + h1.z * g, s[7] + h1.w * g);
 }
 
 }  // namespace
