@@ -105,9 +105,6 @@ struct WindowScratch {
 /// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or Model::rows (a decode window's).
 /// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
 /// products, a decode window's always as W4A16 tensor-core products, so a row's bits do not depend on what shares its step.
-/// With the KV pool: the device memory a slot's own window graphs take while it runs (one per window length it runs
-/// alone, a few MiB each), counted in the pool's budget (core::PooledKv::set_unmapped).
-constexpr uint64_t kSessionGraphs = 32ull << 20;
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
@@ -146,7 +143,7 @@ struct ChunkScratch {
 
 struct SessionState;
 /// A second card that holds the model's last layers and reads them for the main card: the prompt split reads a long prompt's
-/// chunks through them while the main card reads the next chunk's first layers (stage.cpp).
+/// chunks through them while the main card reads the next chunk's first layers (stage_prompt_split.cpp).
 class Stage;
 struct StageDeleter {
     void operator()(Stage* p) const;
@@ -187,7 +184,6 @@ public:
     core::SharedKvPool kv_pool;                  // with Options::kv_pool: the bytes every session's cells are backed from
     int sessions_made = 0;                       // with the KV pool only the first session keeps the one-row windows' second
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
-    uint64_t last_fixed = 0;                     // with the KV pool: what a running slot takes from it at least
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
     // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
@@ -239,6 +235,11 @@ public:
     void vision_detach();
 };
 
+/// The decode windows' forms of the weights, which make_model makes (model_planes.cpp): the block drafter's matrices, and a
+/// routed-expert model's dense matrices as Q8 planes.
+bool decode_drafter(Model& m, std::string& err);
+bool decode_planes(Model& m, std::string& err);
+
 struct SessionState;
 struct PeerStateDeleter {
     void operator()(SessionState* s) const;
@@ -248,7 +249,7 @@ struct PeerStateDeleter {
 /// planes head the first kMtpVocab rows do (the drafter's logits row keeps -inf beyond them).
 inline int64_t mtp_vocab(const Model& m) {
     const Linear& hd = m.w.head;
-    return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab ? kMtpVocab : m.g.n_vocab;
+    return mtp_head_rows(hd.type, hd.rows, m.g.n_vocab);
 }
 
 struct SessionState {
