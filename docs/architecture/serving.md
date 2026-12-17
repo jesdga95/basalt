@@ -28,6 +28,11 @@ The protocol text and error paths are shared contracts with the Python server an
 change preserves those contracts and is checked against a frozen engine with fixed expert placement, including batch
 slots, cancellation and conversation restoration.
 
+On the Python side, `ProcessEngine` keeps the admission queue and its locks across restarts.
+Each launch gets an `EngineRun` with its own pipes, write lock, reply queues and telemetry.
+Readers and outstanding solo requests stay attached to that run through shutdown. If a pipe
+is still blocked when shutdown stops waiting, the last reader closes the streams when it exits.
+
 A prompt with multiple media blocks also checkpoints immediately before the final block, alongside the existing
 checkpoint after it. Changing that block can resume from the earlier boundary; changing only the following question
 can resume from the later one. Image keys include both content and token position. The checkpoint uses the model's
