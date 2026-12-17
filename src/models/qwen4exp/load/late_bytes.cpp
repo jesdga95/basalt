@@ -1,5 +1,6 @@
 // src/models/qwen4exp/load/late_bytes.cpp - the late allocations of a serve start (late_bytes.hpp).
 #include "late_bytes.hpp"
+#include "split_budget.hpp"
 
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -47,6 +48,18 @@ LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool tak
     b.batch_graphs = taken ? std::min<uint64_t>(graph_budget, (uint64_t) basalt::core::Verifier::batch_graph_count(rows) *
                                                                   serve::kBatchGraphBytes)
                            : graph_budget;
+    return b;
+}
+
+uint64_t batch_first_bytes(bool slot_windows, int rows, uint64_t graph_budget, int batch, uint64_t ring_set, uint64_t gran) {
+    if (batch < 2) return 0;
+    uint64_t b = 0;
+    const uint64_t graphs = (uint64_t) basalt::core::Verifier::batch_graph_count(rows) * (uint64_t) kBatchGraphReservePerCount;
+    if (slot_windows && graphs > graph_budget) b += graphs - graph_budget;
+    if (ring_set > 0) {
+        gran = std::max<uint64_t>(gran, 1);
+        b += (ring_set + gran - 1) / gran * gran * (uint64_t) (batch - 1);
+    }
     return b;
 }
 

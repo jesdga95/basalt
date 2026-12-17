@@ -122,6 +122,12 @@ struct Hardware {
     std::string cpu;
     double ram_gbps = 0;
     std::vector<std::pair<std::string, double>> h2d;   // PCI bus id as the runtime spells it, GB/s
+    std::vector<std::string> integrated;               // normalized PCI bus ids of integrated GPUs
+
+    bool is_integrated(const std::string& bus_id) const {
+        const std::string k = basalt::program::normalize_bus_id(bus_id);
+        return !k.empty() && std::find(integrated.begin(), integrated.end(), k) != integrated.end();
+    }
 };
 
 inline double h2d_of(const Hardware& h, const std::string& bus_id) {
@@ -147,9 +153,10 @@ inline std::string hardware_text(const Hardware& h, const std::vector<std::pair<
     for (const auto& c : cards) {
         const double g = h2d_of(h, c.first);
         const std::string link = pcie_text(c.second);
-        // an integrated GPU (NVML gives it no memory size) has no PCIe link, whatever NVML answers for one
-        const std::string where = c.second.vram_gib <= 0 ? std::string("integrated")
-                                                         : "PCIe " + (link.empty() ? std::string("unknown") : link);
+        // an integrated GPU has no PCIe link, whatever NVML answers for one
+        const bool integrated = c.second.vram_gib <= 0 || h.is_integrated(c.first);
+        const std::string where = integrated ? std::string("integrated")
+                                             : "PCIe " + (link.empty() ? std::string("unknown") : link);
         t += "  GPU   " + short_card(c.second.name) + "  " + where +
              (g > 0 ? fmt("  host-to-device %.1f GB/s", g) : std::string("  host-to-device not measured")) + "\n";
     }

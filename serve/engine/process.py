@@ -71,7 +71,7 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
-from serve.engine.flags import flag_value
+from serve.engine.flags import flag_int, flag_value
 from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import CLIP_KEY, REPLY_KEY
@@ -238,10 +238,12 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
         self.parked = None               # the VRAM that state held on each card ({gpu: MiB}) from NVML at the sleep; None: unknown
         self.restore_s = 0.0             # the driver's part of the last wake
-        self.max_context = int(flag_value(args, "--max-context") or 0)   # the engine's own at READY
+        self.max_context = flag_int(args, "--max-context") or 0   # the engine's own at READY
         self.configured_ctx = self.max_context          # configured --max-context, kept across start() before first READY
         self.can_stop = False            # READY <ctx> stop
         self.last = {}
+        if "_slot_drafts_lock" not in self.__dict__:  # restart() keeps the lock: never swap it under holders
+            self._slot_drafts_lock = threading.Lock()
         self.slot_drafts = {}
         self.info = {}                   # INFO key=value facts
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
@@ -392,7 +394,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
-        asked = int(flag_value(args, "--max-running") or 0)
+        asked = flag_int(args, "--max-running") or 0
         self.batch = int(self.info.get("batch_slots") or 0)
         # A solo engine has no batch_slots word but can still serve one request.
         if asked:
@@ -866,6 +868,15 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         if getattr(self, "proc", None) is not None and not self.alive():
             self._reaped = self.proc                     # its returncode survives the close
             self.close()   # EngineStuck here means it is genuinely still exiting: the honest answer
+
+    def get_slot_drafts(self) -> dict:
+        """A thread-safe flat snapshot of the slot drafts ({slot: (accepted, offered, time)}) for telemetry readers.
+        Under `_slot_drafts_lock` when this instance has one; instances built via `__new__` copy unlocked."""
+        lock = getattr(self, "_slot_drafts_lock", None)
+        if lock is not None:
+            with lock:
+                return dict(self.slot_drafts)
+        return dict(self.slot_drafts)
 
     def close(self):
         """End the engine: QUIT, then terminate, then kill, 20 s each; EngineStuck if it still runs."""

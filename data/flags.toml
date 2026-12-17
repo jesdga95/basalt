@@ -184,6 +184,9 @@ ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for
 conversation-cache-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = 0}
 conversation-cache-min-tokens.help = "--serve: park only conversations of at least N tokens (default {default} = park every one)"
 conversation-cache-min-tokens.doc = {type = "tokens", default = "0", text = "Park only conversations of at least this many tokens."}
+conversation-idle-seconds.flag = {value = "S", type = "int", default = 0}
+conversation-idle-seconds.help = "--serve: an idle conversation leaves VRAM once it has had no turn for S seconds,\nto a tier that takes it, else dropped, also when a running request\nwants its room (default {default} = never)"
+conversation-idle-seconds.doc = {type = "seconds", default = "0 (never)", text = "An idle conversation leaves VRAM once it has had no turn for this long: to RAM or the disk tier when one takes it, else it is dropped. Its cells go back to the KV pool and the expert cache. When a running request wants its room, an expired conversation no tier takes is dropped too, where without this setting it stays in VRAM."}
 conversation-cache-disk-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = -1}
 conversation-cache-disk-min-tokens.help = "--serve: the disk tier stores only conversations of at least N\ntokens (default: the model's floor, 8192 for most); RAM parking is unchanged"
 conversation-cache-disk-min-tokens.doc = {type = "tokens", default = "the model's floor (8192 for most)", text = "Store on disk only conversations of at least this many tokens; RAM parking is unchanged."}
@@ -226,8 +229,8 @@ spec.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp", "deep
 spec.help = "speculative decoding: verify windows of at most N tokens (the last accepted\ntoken plus up to N-1 MTP drafts, sized per window by the drafts' joint chance\nof acceptance against a threshold adapted per request); 0 or 1 = no\nspeculation (default: the pack's drafter decides, 8 with an MTP drafter\nand 6 with a DSpark or DFly2 one; 0 without a drafter)"
 spec.doc = {type = "integer", default = "8 (MTP), 6 (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0", text = "Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off."}
 drafter.flag = {value = "NAME", type = "choice", choices = ["mtp", "dflash2", "dmtp"], default = "", error = "--drafter: mtp, dflash2 or dmtp", models = ["qwen4exp"]}
-drafter.help = "a pack with an MTP and a block drafter: dmtp (the MTP's first token plus a\nDFlash 2 block behind it, the default on one card or beside a peer when the pack has the section),\ndflash2 (the plain block drafter, the default there without that section; not\nwith a layer split) or mtp (the default with a layer split)"
-drafter.doc = {type = "`dmtp`, `dflash2`, `mtp`", default = "`dmtp` on one card or beside a peer when the pack has its section, else `dflash2` there; `mtp` with a layer split", text = "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it. `dmtp` and `dflash2` do not run with a layer split."}
+drafter.help = "a pack with an MTP and a block drafter: dmtp (the MTP's first token plus a\nDFlash 2 block behind it, the default on one card or beside a peer when the pack has the section;\nnot with a layer split), dflash2 (the plain block drafter, the default otherwise) or mtp"
+drafter.doc = {type = "`dmtp`, `dflash2`, `mtp`", default = "`dmtp` on one card or beside a peer when the pack has its section, else `dflash2`", text = "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split."}
 dmtp-weights.flag = {value = "FORMAT", type = "choice", choices = ["bf16", "nvfp4"], default = "nvfp4", error = "--dmtp-weights: bf16 or nvfp4", models = ["qwen4exp"]}
 dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)"
 draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2"]}
@@ -338,10 +341,10 @@ gpu-stages.help = "capture the layer as three graphs (mixer / ffn+router / post)
 gpu-stages.doc = {binary = "CLI", text = "Time each layer's three graphs, print, exit. Not with `gpu-mode split`."}
 expert-profile-save.flag = {value = "P", type = "string", models = ["qwen4exp"]}
 expert-profile-save.help = "--serve: save what the adaptive tier learned (the experts in\nVRAM, then the routing counted since the start) as a profile at P, on\nQUIT and every --expert-profile-save-every MIN minutes (default 10;\n0 = on QUIT only) between requests; a start with P already there\nplaces that profile instead of the engine's; it is the format of\ndata/profiles"
-expert-profile-save.doc = {type = "file", default = "off", text = "Flash-Next only. Save the learned placement on exit and periodically; a start places from it. Needs the adaptive tier."}
+expert-profile-save.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B and Flash-Next. Save the adaptive tier's learned placement on exit and between requests. The next start reads it."}
 expert-profile-save-every.flag = {value = "F", type = "f64", default = 10.0, models = ["qwen4exp"]}
 expert-profile-save-every.help_in = "expert-profile-save"
-expert-profile-save-every.doc = {type = "minutes", default = "10 (`0` = on exit only)", text = "Flash-Next only. Save period."}
+expert-profile-save-every.doc = {type = "minutes", default = "10 (`0` = on exit only)", text = "Minimum minutes between saves. A periodic save waits for the last active request to finish. Zero saves on exit only."}
 expert-cache.flag = {value = "N|auto", type = "custom", default = 0}
 expert-cache.help = "keep N expert blobs resident in VRAM and compute their rows on the\nGPU.  Default auto with an expert profile.  auto = as many as fit in the VRAM\nleft after the weights, the session and --vram-reserve-mib"
 expert-cache.doc = {type = "`auto` or a count", default = "`auto`", text = "Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed."}
@@ -352,11 +355,13 @@ vram-reserve-mib.help = [
 vram-reserve-mib.doc = {type = "MiB", default = "unset: each model's own spare (700 on Flash-Next, which lowers it to 300 on a card with too few slots; 544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory), also lowered to 300 on a card with too few slots; 1 GiB on Gemma 4 and Inkling-2-Mini; 1536 on Hy4-flash with one card, 512 a card on a split)", text = "VRAM kept free on the main card for graphs, scratch and the head. Flash-Next and Qwen4-35B-A3B count what they load after the expert cache (the windows' buffers and graphs, what the first requests allocate) beside it, so that much is free once the engine is ready and between requests, and only a request's scratch comes out of it. A value given means the same on every model and is kept, 0 included. The one exception is a floor the model needs (128 MiB on Linux, 256 on Windows and WSL2, which a driver pages below; GLM's late-loading room can set it higher): a smaller value is raised to it, and the start log's `VRAM reserve` line says so. Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it."}
 peer-exclusive.flag = {models = ["qwen4exp"]}
 peer-exclusive.help = "with --resident-experts: experts on the peer are held only there, not\nalso in RAM (less RAM).  The peer is filled from the file; swaps move\npeer-held experts between the GPUs and RAM through host memory.  Auto when not set\n(on only when it keeps every expert off the SSD)."
-peer-reserve-mib.flag = {value = "N", type = "int", default = 600}
+no-prompt-split.flag = {models = ["qwen4exp"]}
+no-prompt-split.help = "peer mode: the peer takes no prompt layers; long prompts are read\nentirely on the main card.  The peer still computes its experts' rows."
+peer-reserve-mib.flag = {value = "N[,N..]", form = "list", type = "custom", default = 600}
 peer-reserve-mib.help = [
-  {usage = "--peer-reserve-mib N", text = "VRAM the peer tier leaves free on its card (default {default})", pad = 2},
+  {usage = "--peer-reserve-mib N[,N..]", text = "VRAM each peer leaves free on its card; a list gives one value per peer in --gpu order (default {default})", pad = 2},
 ]
-peer-reserve-mib.doc = {type = "MiB", default = "600", text = "VRAM the second card keeps free after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards)"}
+peer-reserve-mib.doc = {type = "MiB, or a list", default = "600", text = "VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards)"}
 adapt-every.flag = {value = "N", type = "int", default = 4, models = ["qwen4exp"]}
 adapt-every.help = "adaptive expert tier: a round every N decode windows (default 1 for a\nserver, with or without the peer tier; 4 with the layers split over GPUs\nand outside --serve; 0 = the VRAM experts stay as loaded)"
 adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode split` (`0` = off)", text = "Flash-Next only. An adaptive round every N windows. [adaptive](adaptive.md)"}
@@ -462,6 +467,9 @@ max-running.doc = {type = "1..64", default = "1", text = "The most requests that
 kv-pool.flag = {value = "on|full|N", type = "kv-pool", default = "on", scope = "entry"}
 kv-pool.help = "back every slot's KV cells from one pool (for a model that has one), each slot reaching the whole --max-context. on (default): the pool grows as conversations grow and shrinks as they end. N (a count of tokens: 300000, 300k or 1M; k is x1000, M is x1000000): the KV of N tokens is allocated at start and held, a floor; above it the pool grows and shrinks as with on, never below N. full: the floor is --max-running x --max-context, all allocated at start and never trimmed. A start whose floor does not fit is refused with the largest N that does"
 kv-pool.doc = {type = "true, `\"full\"` or a token count", default = "true", text = "A model with a KV pool backs every slot's cells from one pool, each slot reaching the whole `max-context`. `true`: it grows and shrinks with the conversations. A count (`300000`, `\"300k\"`, `\"1M\"`): that many tokens of KV held from start, a floor; above it the pool grows and shrinks as with `true`. `\"full\"`: each of `max-running` slots holds its whole `max-context`, all allocated at start and never trimmed (`max-running` 1 holds one). A floor that does not fit is refused with the largest count that does."}
+pool-spread.flag = {action = "on-off", default = false}
+pool-spread.help = "in GPU pool mode, route requests without a session ID by load first and shared prompt prefix second (off by default); sessions keep their affinity"
+pool-spread.doc = {type = "switch", default = "off", text = "In request pools, route requests without a session ID by load first, with prompt-prefix matching as the tie-break."}
 config.flag = {value = "FILE", scope = "command-line"}
 config.help = "a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to every model that takes it, a model entry that model's own; a list gives a flag several values; the command line wins over it, for every model"
 config.doc = {type = "path", default = "none", text = "The config file. Command line only."}
@@ -730,6 +738,9 @@ hardware.help = "measure and print this machine's CPU, RAM read speed and, per G
 hardware.doc = {default = "", text = "Measure CPU, RAM and each GPU's link, then exit."}
 model.flag = {value = "FILE", type = "string", section = "engine"}
 model.help = "a .basalt model file"
+config.flag = {value = "FILE", eq = true, type = "string", section = "engine"}
+config.help = "read the model, GPUs and engine flags from a single-model serve config (needs Python).\nCommand-line flags win. Cannot be used with --model, --community or --hardware"
+config.doc = {default = "", text = "Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`."}
 gpu.flag = {value = "A,B,..|all", type = "string", forward = true, section = "engine"}
 gpu.help = "the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n--gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\nother --flag is an engine flag, passed on as given (same names as `basalt`; the engine\nrejects a bad one at startup); --print-command shows the command and exits"
 gpu-mode.flag = {value = "MODE", type = "string", forward = true, section = "engine"}

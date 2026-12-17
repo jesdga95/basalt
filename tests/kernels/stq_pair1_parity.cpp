@@ -1,6 +1,6 @@
 // tests/kernels/stq_pair1_parity.cpp - the STQ-Trellis (PAIR1) codec and rows: the shipped fixture tiles at every even
 // rate (Sushi's exl3_pair1_tiles.safetensors, decoded checksums), exhaustive codebook overflow-bound check across all
-// 21 rates, SIMD ISA parity (AVX2 / AVX2-VNNI / AVX-512 bit-exact with each other; scalar uses full 16-bit qi),
+// 21 rates, SIMD ISA parity (AVX2 / AVX2-VNNI / AVX-512 / NEON bit-exact with scalar),
 // the expert against a double-precision reference, and every token position of every group size.
 #include "exl3_reference.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -23,7 +23,7 @@ namespace {
 
 constexpr double kRelTol = 1e-3;
 constexpr double kRowTol = 1e-2;
-constexpr cpu::Exl3Isa kIsas[] = {cpu::Exl3Isa::scalar, cpu::Exl3Isa::avx2, cpu::Exl3Isa::avx512};
+constexpr cpu::Exl3Isa kIsas[] = {cpu::Exl3Isa::scalar, cpu::Exl3Isa::avx2, cpu::Exl3Isa::avx512, cpu::Exl3Isa::neon};
 
 // Sushi's src/exl3/fixtures/exl3_pair1_tiles.safetensors (tests/dump_pair1_fixtures.py, rng seed 0xCA27): three random
 // packed tiles per even rate, and the checksum sum (t + 1) * w of their decoded 256 weights each, as fp16 bits.
