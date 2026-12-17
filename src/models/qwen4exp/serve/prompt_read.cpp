@@ -529,6 +529,8 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         // from its window on: the rows before it (cut to whole prefill groups) are never read, so they are not copied;
         // the rest go over in blocks through one pinned buffer, cut at the same group boundaries as one call would use.
         bool bounced = false;
+        const int owner = rt_.mtp_store_for_slot(slot_);
+        const int64_t first_needed = rt_.mtp.prompt_first_needed(last + 1);
         if (rt_.multi_gpu && rt_.mtp_on && !rt_.stages.empty()) {
             static constexpr int64_t kBounceRows = 2048;   // a multiple of the prefill group (kVerifySegMaxT at most)
             static_assert(kBounceRows % basalt::kernels::kVerifySegMaxT == 0, "a block holds whole prefill groups");
@@ -536,11 +538,11 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,
                 [&](int32_t off) { rt_.vis_table_shift(off); },
                 [&] {
-                    if (!rt_.mtp.use_main(ce)) return false;   // first_needed() is the main store's
                     const int64_t HCN = (int64_t) rt_.g.hc * rt_.g.n_embd;
                     const int64_t G = rt_.mtp.prefill_group();
-                    const int64_t r0 = basalt::core::split_bounce_first_row(rt_.mtp.first_needed(), p0, T, G);
-                    if (r0 > 0 && !rt_.mtp.prefill(R_rows_in, nxt.data(), r0, p0, ce)) return false;   // never dereferenced, as on main
+                    const int64_t r0 = basalt::core::split_bounce_first_row(first_needed, p0, T, G);
+                    if (r0 > 0 && !rt_.mtp.prefill_store(owner, R_rows_in, nxt.data(), r0, p0, ce, first_needed))
+                        return false;   // skipped rows are never dereferenced
                     const int64_t blk = kBounceRows / G * G;
                     const size_t cap = (size_t) (kBounceRows * HCN) * sizeof(float);
                     if (cap > rt_.rows_host_bytes_) {
@@ -567,7 +569,8 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
                                 return false;
                             }
                         }
-                        if (!rt_.mtp.prefill(static_cast<const float*>(rt_.rows_host_), nxt.data() + off, n, p0 + off, ce)) return false;
+                        if (!rt_.mtp.prefill_store(owner, static_cast<const float*>(rt_.rows_host_), nxt.data() + off,
+                                                   n, p0 + off, ce, first_needed)) return false;
                     }
                     return true;
                 });
@@ -578,12 +581,10 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         if (rt_.mtp_on && !bounced) {
             const auto set_table = [&](int32_t off) { rt_.vis_table_shift(off); };
             if (!rt_.multi_gpu) {
-                const int owner = rt_.mtp_store_for_slot(slot_);
-                const int64_t first_needed = rt_.mtp.prompt_first_needed(last + 1);
                 if (!prompt_draft_kv_write(rt_.sp, rt_.mtp, owner, first_needed, R_rows, nxt.data(), T, p0, ce,
                                            rt_.vis_sel_off_, set_table)) return false;
             } else if (!drafter_prefill_at_base(rt_.vis_sel_off_, set_table,
-                           [&] { return rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce); })) return false;
+                           [&] { return rt_.mtp.prefill_store(owner, R_rows, nxt.data(), T, p0, ce, first_needed); })) return false;
         }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
             const int64_t nt = head.dflash2_tap_rows(T);

@@ -245,7 +245,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `conversation-idle-seconds` | entry or engine | seconds | 0 (never) | An idle conversation leaves VRAM once it has had no turn for this long: to RAM or the disk tier when one takes it, else it is dropped. Its cells go back to the KV pool and the expert cache. When a running request wants its room, an expired conversation no tier takes is dropped too, where without this setting it stays in VRAM. |
 | `conversation-cache-eviction` | entry or engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
 | `conversation-cache-disk-mib` | entry or engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
-| `conversation-cache-disk-queue-mib` | entry or engine | MiB | 4096 | Most RAM the conversations on their way to the disk hold at one time; a conversation larger than this is not stored. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
+| `conversation-cache-disk-queue-mib` | entry or engine | MiB | 4096 | RAM limit for queued snapshots, including the one being written. Direct writes from a session bypass this limit. Set `conversation-cache-disk-mib` to 0 to disable disk caching. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
 | `conversation-cache-disk-min-tokens` | entry or engine | tokens | the model's floor (8192 for most) | Store on disk only conversations of at least this many tokens; RAM parking is unchanged. |
 | `conversation-cache-dir` | entry or engine | directory | model cache folder | Another folder for the disk tier. |
 
@@ -280,3 +280,9 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+
+## Imported Responses history
+
+`/v1/responses` replays explicit `input_text` from an `agent_message` item as assistant history.
+Basalt marks encrypted parts as unavailable without decoding them. An agent message with no readable
+text is skipped. If no readable conversation remains, send the retained history or a new user message.

@@ -72,7 +72,7 @@ uint64_t MtpDrafter::store_floor_bytes(int id, uint64_t gran, int64_t positions)
 
 uint64_t MtpDrafter::working_floor_bytes(uint64_t gran, int64_t positions) const {
     if (st_.kv_arena == nullptr) return 0;
-    return qsa_kv_floor_bytes(*g_, st_.n_pages * shapes_of(*g_).page_size, 1, false, gran, positions, true);
+    return qsa_kv_floor_bytes(*g_, st_.n_pages * shapes_of(*g_).page_size, 1, false, gran, positions, true, -1);
 }
 
 int64_t MtpDrafter::store_mapped(int id) const {
@@ -100,7 +100,7 @@ void MtpDrafter::restored_main(int64_t cells, int64_t held) {
 
 void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int64_t a, int64_t b, const KvArr* lay,
                             int na) {
-    // the working state holds every page in place, or with KV streaming its ring (`block % n_slots`), which reaches as
+    // the working state holds every page in place, or its ring (`block % n_slots`), which reaches as
     // far back as any store (load)
     const int64_t work_ring = st_.kv_mode == 2 ? st_.n_slots : 0;
     // a side's page p of array i: the working state's pages are contiguous per array, a store's one range, page-major
