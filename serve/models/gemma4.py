@@ -50,17 +50,37 @@ def _colon(s: str, i: int):
     return None
 
 
+def _skip_ws(s: str, i: int) -> int:
+    while i < len(s) and s[i].isspace():
+        i += 1
+    return i
+
+
+def _json_str(s: str, i: int):
+    """Parse a JSON double-quoted string at `s[i:]`, returning (value, end) or None if incomplete."""
+    try:
+        return json.JSONDecoder().raw_decode(s, i)
+    except json.JSONDecodeError as e:
+        if e.pos >= len(s) or "Unterminated string" in e.msg:
+            return None
+        raise ValueError(f"invalid JSON string: {e.msg}") from e
+
+
 def _value(s: str, i: int):
     """(value, end) of the value written at `s[i:]`, or None while the text may still grow into one. A bare value ends
     before the `,`, `}` or `]` that follows it. Text that cannot be a value is a ValueError."""
+    i = _skip_ws(s, i)
     if i >= len(s):
         return None
     if s.startswith(QUOTE, i):
         j = s.find(QUOTE, i + len(QUOTE))
         return None if j < 0 else (s[i + len(QUOTE):j], j + len(QUOTE))
+    if s[i] == '"':
+        return _json_str(s, i)
     if s[i] == "[":
         pos, items = i + 1, []
         while True:
+            pos = _skip_ws(s, pos)
             if pos >= len(s):
                 return None
             if s[pos] == "]":
@@ -69,7 +89,7 @@ def _value(s: str, i: int):
             if r is None:
                 return None
             items.append(r[0])
-            pos = r[1]
+            pos = _skip_ws(s, r[1])
             if pos >= len(s):
                 return None
             if s[pos] == ",":
@@ -79,6 +99,7 @@ def _value(s: str, i: int):
     if s[i] == "{":
         pos, obj = i + 1, {}
         while True:
+            pos = _skip_ws(s, pos)
             if pos >= len(s):
                 return None
             if s[pos] == "}":
@@ -88,11 +109,17 @@ def _value(s: str, i: int):
                 if j < 0:
                     return None
                 key, pos = s[pos + len(QUOTE):j], j + len(QUOTE)
+            elif s[pos] == '"':
+                r = _json_str(s, pos)
+                if r is None:
+                    return None
+                key, pos = r
             else:
                 j = _colon(s, pos)
                 if j is None:
                     return None
-                key, pos = s[pos:j], j
+                key, pos = s[pos:j].strip(), j
+            pos = _skip_ws(s, pos)
             if pos >= len(s):
                 return None
             if s[pos] != ":":
@@ -101,6 +128,7 @@ def _value(s: str, i: int):
             if r is None:
                 return None
             obj[key], pos = r
+            pos = _skip_ws(s, pos)
             if pos >= len(s):
                 return None
             if s[pos] == ",":

@@ -20,6 +20,7 @@
 
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/draft_cum.hpp"
 #include "basalt/core/on_device.hpp"
@@ -84,6 +85,15 @@ public:
     /// The draft layer's geometry: the model's widths with the drafter's own expert count (the experts section's blobs; a pruned
     /// target keeps the canonical drafter).
     static ModelGeometry draft_geometry(const MtpFiles& files, const ModelGeometry& g);
+    /// A store's ring (set_stores) from the draft geometry `g` alone: one page holds every pool array's rows of
+    /// `page_cells` cells (`page_bytes`), at most `pages` are backed, `ahead` cells past a sequence's end are backed too.
+    /// `cells`: the slot's context, -1 for the main store (the whole state of `max_cells`); `window`, `max_t` as `load`.
+    /// The pool arrays are the drafter's format: the layers' with --kv set now, INT8 for K8V4 and K8V5. 0 page bytes: none.
+    struct StoreLayout { uint64_t page_bytes = 0; int64_t pages = 0, page_cells = 0, ahead = 0; };
+    static StoreLayout store_layout(const ModelGeometry& g, int64_t max_cells, int64_t cells, int max_t, int64_t window);
+    /// What store `cells`'s ring maps to back `positions` cells (KvArena::array_bytes, granules of `gran` bytes).
+    static uint64_t store_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, int max_t, int64_t window, uint64_t gran,
+                                      int64_t positions);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// A new request: the draft head's extra rows are cleared, and the tokens of the prompt that the
@@ -105,6 +115,8 @@ public:
     /// The cumulative draft rule's threshold for the next draft() chain (default: the rule's own): the device stops the
     /// chain where the rule fails with it.
     void set_cum_th(float th) { cum_th_ = th; }
+    /// At most this many drafts in the next draft() chain (0: as many as the rule keeps), on the device as on the host.
+    void set_draft_cap(int n) { draft_cap_ = n; }
     /// The threshold the host waits by: draft() returns after the drafts this rule keeps while the device (a lower
     /// `set_cum_th`) goes on with the chain; `draft_more` collects those.  Negative: the same as set_cum_th's.
     void set_host_th(float th) { host_th_ = th; }
@@ -132,9 +144,19 @@ public:
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.  With batch stores it is the
     /// main sequence's, and only the blocks the ring does not hold for it come from the host copy.
     void kv_restore(int64_t upto);
-    /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
-    /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
-    uint64_t bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const;
+    /// The VRAM bind() allocates for a drafter of these files and windows of `max_t` rows (load's) beside a native head
+    /// of this form and `n_vocab` rows: the draft logits and the draft head over the draft vocabulary's subset. From the
+    /// pack and the flags alone: the start sizes its expert cache beside it, and --gpu-plan counts it.
+    static uint64_t bind_bytes(const MtpFiles& files, int64_t n_embd, int max_t, const NativeHead::Form& head, int64_t n_vocab);
+    /// The device memory load() takes beyond plan_bytes for the draft geometry `g`, `k` routed experts, a session of
+    /// `max_cells` cells, windows of `max_t` rows, load's `window` and set_stores' `stores` count: the K/V state, the
+    /// working buffers and, with stores, the rows they stage. From the pack and the flags alone (--gpu-plan counts it).
+    static uint64_t working_bytes(const ModelGeometry& g, int64_t k, int64_t max_cells, int max_t, int64_t window, int stores);
+    /// What load maps for set_stores' `stores` stores of `cells` cells each and the main sequence's when they are not lazy:
+    /// every page of each store's ring (store_layout), in the granules of KvArena::map_granularity. 0 without stores.
+    static uint64_t stores_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, int stores, int max_t, int64_t window);
+    /// The page-locked host memory load's K/V state takes (qsa_state_host_bytes in the drafter's format), as working_bytes.
+    static uint64_t host_bytes(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, int stores);
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
 
@@ -164,13 +186,20 @@ public:
     /// BATCH WINDOWS: one draft K/V per sequence.  `n` stores for the slots (set before `load`); the working state
     /// `st_` the graphs address holds one sequence at a time, `use_store` swaps another in (the old one's written
     /// cells go to its store).  Store `n` is the main sequence, so `use_main`
-    /// must precede anything that reads or writes it.  The working K/V is whole in VRAM or, with KV streaming, a ring
+    /// must precede anything that reads or writes it.  The working K/V is whole in VRAM or, with a finite window, a ring
     /// as long as a store's over a host copy that every sequence's appends share.
     /// `cells[i]` (optional) is slot i's context, the main store's the full state's.  With a draft window a store
     /// keeps only its sequence's last cells (the window and a turn's roll-back), as a ring.
     /// `lazy`: a store's ring is backed from its owner's pool as the sequence grows (`store_arena`, which the slot's session
     /// maps and gives back with its cells), instead of whole at load.
     void set_stores(int n, std::vector<int64_t> cells = {}, bool lazy = false) { n_stores_ = n; store_cells_ = std::move(cells); lazy_stores_ = lazy; }
+    /// store_floor_bytes of store `id` (a slot's, or main_store()) as load laid it out: 0 for a store it did not make.
+    uint64_t store_floor_bytes(int id, uint64_t gran, int64_t positions) const;
+    /// The elastic working K/V without stores, sized from the flags before load (0 for a nonelastic ring).
+    static uint64_t working_floor_bytes(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, uint64_t gran,
+                                        int64_t positions);
+    /// The corresponding bytes from the loaded state (0 without an elastic working K/V).
+    uint64_t working_floor_bytes(uint64_t gran, int64_t positions) const;
     KvArena* store_arena(int id) const { return id >= 0 && (size_t) id < store_arena_.size() ? store_arena_[(size_t) id] : nullptr; }
     int main_store() const { return n_stores_; }
     bool use_store(int id, std::string& err);
@@ -328,6 +357,7 @@ private:
     int max_t_ = 0;
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
+    int draft_cap_ = 0;   ///< set_draft_cap
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;
@@ -497,6 +527,10 @@ private:
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
+    // the K/V state's ring for these windows (-1: whole), the buffers' widths, and their carve over `base` (null: counted)
+    static int64_t state_ring(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, int stores);
+    void size_buffers(const ModelGeometry& g, int64_t max_cells, int64_t window);
+    uint64_t carve_buffers(uint8_t* base, const ModelGeometry& g, uint64_t T, uint64_t K);
 };
 
 }  // namespace basalt::core

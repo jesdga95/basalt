@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -374,6 +375,40 @@ class OfficeFiles(unittest.TestCase):
             with self.assertRaises(ValueError) as e:
                 self.read(multi_slide, name="entries.pptx")
             self.assertIn("too many entries", str(e.exception))
+
+    def test_the_entry_cap_holds_before_the_central_directory_is_read(self):
+        # A central directory of 12000 records whose end record claims one: the cap is on what is in the
+        # directory, and no entry object is made for an archive that is over it.
+        records = b"".join(struct.pack("<I6H3I5H2I", 0x02014B50, 20, 20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) + b"x"
+                           for _ in range(12000))
+        end = struct.pack("<I4H2IH", 0x06054B50, 0, 0, 1, 1, len(records), 0, 0)
+        bomb = b"PK\x03\x04" + records + end
+        self.assertEqual(len(zipfile.ZipFile(io.BytesIO(bomb)).infolist()), 12000)
+        with mock.patch.object(documents.zipfile, "ZipFile", side_effect=AssertionError("the directory was read")):
+            with self.assertRaises(ValueError) as e:
+                self.read(bomb, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "bomb.xlsx")
+        self.assertIn("too many entries", str(e.exception))
+
+    def test_repeated_shared_strings_cannot_outgrow_the_text_cap(self):
+        # One 1000-character shared string named by every cell: the file stays a few KB while its text is 100 KB,
+        # and the cap on the text holds for the whole workbook, not for each sheet of it.
+        def book(sheets: int, cells: int) -> bytes:
+            names = "".join(f'<sheet name="S{k}" r:id="rId1"/>' for k in range(sheets))
+            return office({
+                "xl/workbook.xml": f'<workbook {S} {R}><sheets>{names}</sheets></workbook>',
+                "xl/_rels/workbook.xml.rels": f'<Relationships {PR}><Relationship Id="rId1" '
+                'Target="worksheets/sheet1.xml"/></Relationships>',
+                "xl/sharedStrings.xml": f'<sst {S}><si><t>{"A" * 1000}</t></si></sst>',
+                "xl/worksheets/sheet1.xml": f'<worksheet {S}><sheetData><row>' + '<c t="s"><v>0</v></c>' * cells
+                + '</row></sheetData></worksheet>'})
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        with mock.patch.object(documents, "MAX_OFFICE_BYTES", 20000):
+            self.assertIn("A" * 1000, self.read(book(1, 15), media))
+            for sheets, cells in ((1, 100), (3, 15)):
+                with self.subTest(sheets=sheets, cells=cells):
+                    with self.assertRaises(ValueError) as e:
+                        self.read(book(sheets, cells), media)
+                    self.assertIn("text of an Office file is larger", str(e.exception))
 
 
 class Refusals(unittest.TestCase):

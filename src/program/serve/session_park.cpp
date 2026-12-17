@@ -1,5 +1,6 @@
 // src/program/serve/session_park.cpp - the session server's idle conversations: which leave VRAM, and their way to the
 // disk tier.
+#include "park_due.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -87,6 +88,12 @@ std::vector<std::pair<double, int>> SessionRuntime::idle_slots(int exclude_sessi
     return idle;
 }
 
+// The earliest conversation that could be parked but is not ripe yet: the `kParkAfterBusy` grace still running on
+// the least-idle candidate.  0 when something is ripe and `park_idle_engine` would not take it (the tiers refused
+// it, or its KV is no more than its base), which is no reason to keep the idle wait open.
+double SessionRuntime::next_park_due() const {
+    return park_due_after(idle_slots(-1, /*any=*/true), busy_now(), kParkAfterBusy);
+}
 // Move an idle elastic-KV session's conversation out of VRAM (to RAM, or disk if already stored) and trim its KV to base.
 bool SessionRuntime::park_idle_slot(int b) {
     ckd_finish();

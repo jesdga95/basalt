@@ -19,7 +19,8 @@ from serve.util.logbuf import LogBuffer
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.handler import serve
-from serve.service import RATE_SAMPLES, REQUESTS_SHOWN, Service
+from serve.service_core import RATE_SAMPLES, REQUESTS_SHOWN
+from serve.service import Service
 from serve.util.text import ByteTokenizer
 from serve.engine.vision import gpus_in_play
 from serve.util.telemetry import GPU_KEYS, Telemetry
