@@ -70,6 +70,18 @@ using Clock = std::chrono::steady_clock;
 using ImgKey = basalt::core::ConversationImageKey;
 using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 
+/// A conversation whose positional cells stay in the KV pool while no slot maps them: its tokens, its running state on
+/// the host, and the detached page handles. Any slot of the model maps the pages back without copying.
+struct VramConversation {
+    std::vector<int32_t> ids;
+    std::vector<ImgKey> imgs;
+    std::vector<ConvCheckpoint> checks;
+    basalt::core::CheckpointBytes state_a;
+    basalt::core::VramCells cells;
+    bool cvec = true;
+    uint64_t tick = 0;
+};
+
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
@@ -183,7 +195,7 @@ public:
     /// sheds parked conversations first, as capture_admit_shedding does, and refuses only if that frees too little.
     bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes,
                        bool shed = false);
-    virtual bool park_current(size_t held, int64_t kept) = 0;
+    virtual bool park_current(size_t held, int64_t kept, int64_t need_positions) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
@@ -221,6 +233,20 @@ public:
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
+    // Detached VRAM conversations (a model whose sessions support ModelSession::detach_vram_cells).
+    virtual bool vram_match(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, bool cvec, size_t& index,
+                            int64_t& tokens) const {
+        (void) ids; (void) imgs; (void) cvec; (void) index; (void) tokens;
+        return false;
+    }
+    /// Each detached VRAM conversation's live tokens with no pictures and the wanted control vector.
+    virtual void vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const {
+        (void) cvec; (void) f;
+    }
+    virtual bool vram_take(size_t index, VramConversation& out) { (void) index; (void) out; return false; }
+    virtual bool vram_restore(VramConversation& v, std::string& e) { (void) v; (void) e; return false; }
+    virtual void vram_discard(VramConversation& v) { (void) v; }
+    virtual void clear_vram_cache() {}
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
     /// when none is waiting to ripen, 0 when one is ripe and the park ladder would not take it.  The idle wait stays
     /// open for a positive wait rather than blocking on the pipe, where nothing parks the conversation until some

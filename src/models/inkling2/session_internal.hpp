@@ -333,10 +333,18 @@ public:
     }
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override {
-        if (positions < backed_) trim_to(kept_positions(positions, kv_step(), 0, m_.context()));
+        if (positions <= 0) {
+            if (holding_ || backed_ > 0) trim_to(0);
+        } else if (positions < backed_) {
+            trim_to(kept_positions(positions, kv_step(), 0, m_.context()));
+        }
     }
     std::string kv_pool_line() const override;
-    uint64_t kv_room_wanted(int64_t positions) override;
+    bool vram_cells_supported() const override { return true; }
+    model::Result detach_vram_cells(core::VramCells& out, int64_t positions) override;
+    model::Result attach_vram_cells(core::VramCells& in, int64_t positions) override;
+    void release_vram_cells(core::VramCells& in) override;
+    bool kv_back_room(int64_t positions) const override;
     void kv_room_take() override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;

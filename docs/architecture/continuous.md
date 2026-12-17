@@ -13,6 +13,14 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   and logits) are a fixed region of the pool (`core::PooledKv::add_fixed`), mapped with its first position and given back
   with its last; its window graphs go with them and are counted in the pool's budget meanwhile (`PooledKv::set_unmapped`).
   Rows that live only until a window's commit (the dense stack's GDN rows) sit in the model-wide window scratch.
+- **Conversations stay in the pool across slots (`--max-running` is compute, not cache).** A model whose sessions support
+  it (Inkling 2 Mini: `ModelSession::detach_vram_cells` / `attach_vram_cells` / `release_vram_cells`) detaches a
+  conversation's per-position cells into the card's KV pool when a slot takes another conversation, keeping the pool's
+  budget counting their pages (their fixed regions and the host running state are described by the model hooks). A
+  cache hit maps the same pages back into any slot's reserved addresses without copying. The pool evicts the longest-idle
+  detached conversation when a grow lacks room (before parking an idle slot to the host tiers). Eviction happens only
+  because the pool is short; on Inkling 2 Mini expert copies are demoted by the grow itself and cached KV no longer
+  yields to them (`kv_room_wanted` is not reported).
 - **Cells in one range.** The dense stack lays a session's per-position caches out side by side in one range
   (`PooledKv::add_cells`): every KV kernel takes the cell stride (`kernels::KvInt8::cs`, `kv_cells.cuh`), and the range maps
   one allocation granule for every granule's worth of positions, not one granule of every cache. A running slot costs its

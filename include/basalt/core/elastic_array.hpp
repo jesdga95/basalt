@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/kv_reservoir.hpp"
+#include "basalt/core/vram_cells.hpp"
 
 #include <cstdint>
 #include <string>
@@ -48,6 +49,13 @@ public:
     uint64_t capacity() const { return reserved_; }
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
+    /// Detaches the backing into `out` (unmapping its pages without releasing their handles): the reserved range stays,
+    /// backed() becomes 0, and the handles are owned by `out` until attach_backing or release_backing.
+    bool detach_backing(VramArray& out, std::string& err);
+    /// Maps detached handles back under this array's range. Nothing may be backed here.
+    bool attach_backing(const VramArray& in, KvReservoir* reservoir, std::string& err);
+    /// Releases detached handles (back to their reservoir, or freed) without mapping them.
+    bool release_backing(VramArray& in, KvReservoir* reservoir);
 
 private:
     bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir);

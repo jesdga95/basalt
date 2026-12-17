@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/vram_cells.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
@@ -471,6 +472,22 @@ public:
     virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
+    /// Whether a conversation's positional cells can leave the session while staying in its card's KV pool: their
+    /// pages are detached into `out` (the pool keeps counting their bytes) and mapped into another session by
+    /// attach_vram_cells, with running_state saved/restored around them.
+    virtual bool vram_cells_supported() const { return false; }
+    virtual Result detach_vram_cells(core::VramCells& out, int64_t positions) {
+        (void) out; (void) positions;
+        return {Status::NotImplemented, "this model keeps no detached VRAM cells"};
+    }
+    virtual Result attach_vram_cells(core::VramCells& in, int64_t positions) {
+        (void) in; (void) positions;
+        return {Status::NotImplemented, "this model keeps no detached VRAM cells"};
+    }
+    /// Gives a detached conversation's pages back to the pool and frees their handles.
+    virtual void release_vram_cells(core::VramCells& in) { (void) in; }
+    /// Whether the session's KV pools have room now to back `positions` positions' cells from nothing.
+    virtual bool kv_back_room(int64_t positions) const { (void) positions; return true; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const { return {}; }
     /// The device bytes the model's experts want beyond what the cards have free once this session's cells back

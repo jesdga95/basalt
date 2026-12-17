@@ -34,6 +34,7 @@
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/elastic_array.hpp"
+#include "basalt/core/vram_cells.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
@@ -54,6 +55,9 @@
 
 namespace basalt::prefill::mmq {
 class Context;
+}
+namespace basalt::core {
+struct SharedKvPool;
 }
 
 namespace basalt::models::inkling2 {
@@ -213,6 +217,9 @@ public:
     uint64_t grow_bytes(int64_t target, int64_t positions) const;
     bool ensure(int64_t target, int64_t positions, std::string& err);
     void trim(int64_t positions);
+    bool detach_cells(core::VramCells& out, core::SharedKvPool& shared, std::string& err);
+    bool attach_cells(core::VramCells& in, size_t& at, int64_t positions, core::SharedKvPool& shared, std::string& err);
+    uint64_t release_cells(core::VramCells& in, size_t& at, core::SharedKvPool& shared);
     int64_t backed_cells() const;
     bool usable() const;
     /// The last ensure failed only because the device lacked the memory.

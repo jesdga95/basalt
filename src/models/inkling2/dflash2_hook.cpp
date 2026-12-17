@@ -448,8 +448,78 @@ bool Dflash2Hook::ensure(int64_t positions, std::string& err) {
     return true;
 }
 
+bool Dflash2Hook::detach_cells(core::VramCells& out, std::string& err) {
+    if (!w_) return true;
+    const size_t first = out.arrays.size();
+    for (size_t i = 0; i < rings_.size(); ++i) {
+        core::VramArray a;
+        if (!rings_[i]->detach_backing(a, err)) {
+            size_t k = first;
+            for (size_t j = 0; j < i && k < out.arrays.size(); ++j) {
+                rings_[j]->attach_backing(out.arrays[k], nullptr, err);
+                out.bytes -= out.arrays[k].backed;
+                ++k;
+            }
+            out.arrays.resize(first);
+            count_cells();
+            return false;
+        }
+        a.per_cell = kDf2KV * 2;
+        out.bytes += a.backed;
+        out.arrays.push_back(std::move(a));
+    }
+    count_cells();
+    return true;
+}
+
+bool Dflash2Hook::attach_cells(core::VramCells& in, size_t& at, int64_t positions, std::string& err) {
+    if (!w_) return true;
+    (void) positions;
+    const size_t start = at;
+    size_t attached = 0;
+    for (size_t i = 0; i < rings_.size(); ++i) {
+        if (at >= in.arrays.size() || in.arrays[at].per_cell != kDf2KV * 2) {
+            err = "the parked cells do not hold the drafter's rings";
+            break;
+        }
+        if (!rings_[i]->attach_backing(in.arrays[at], nullptr, err)) break;
+        ++at;
+        ++attached;
+    }
+    if (attached != rings_.size()) {
+        size_t k = 0;
+        for (size_t j = 0; j < rings_.size() && k < attached; ++j, ++k) {
+            core::VramArray tmp;
+            std::string ignored;
+            if (rings_[j]->detach_backing(tmp, ignored)) {
+                tmp.per_cell = kDf2KV * 2;
+                in.arrays[start + k] = std::move(tmp);
+            }
+        }
+        at = start;
+        count_cells();
+        return false;
+    }
+    count_cells();
+    return true;
+}
+
+uint64_t Dflash2Hook::release_cells(core::VramCells& in, size_t& at) {
+    if (!w_) return 0;
+    uint64_t freed = 0;
+    for (size_t i = 0; i < rings_.size() && at < in.arrays.size(); ++i) {
+        core::VramArray& a = in.arrays[at];
+        const uint64_t bytes = a.backed;
+        rings_[i]->release_backing(a, nullptr);
+        freed += bytes;
+        ++at;
+    }
+    count_cells();
+    return freed;
+}
+
 void Dflash2Hook::trim(int64_t positions) {
-    const uint64_t keep = (uint64_t) ring_cells_for(std::max<int64_t>(positions, 1)) * kDf2KV * 2;
+    const uint64_t keep = positions > 0 ? (uint64_t) ring_cells_for(positions) * kDf2KV * 2 : 0;
     for (const auto& a : rings_) a->trim(keep);
     count_cells();
 }

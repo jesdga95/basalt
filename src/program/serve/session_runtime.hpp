@@ -58,7 +58,7 @@ public:
     /// ModelSession* of sessions_ (make_job captures slot_session's pointers at launch), and every exit
     /// from execute() — run_requests' error return, an unwinding exception — destroys the members before
     /// ~Runtime's own stop_split_pipeline would join it: a use-after-free window on the error path.
-    ~SessionRuntime() override { stop_split_pipeline(); }
+    ~SessionRuntime() override { stop_split_pipeline(); clear_vram_convs(); }
 
     // session_engine.cpp
     int init_before_input() override;
@@ -91,6 +91,18 @@ public:
     bool park_idle_slot(int b);
     void park_idle_for(int exclude_session, int64_t kv_need);
     bool park_idle_engine(std::string&) override;
+    bool vram_park_live(int64_t kept, int64_t need_positions);
+    bool vram_match(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, bool cvec, size_t& index,
+                    int64_t& tokens) const override;
+    void vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const override;
+    bool vram_take(size_t index, VramConversation& out) override;
+    bool vram_restore(VramConversation& v, std::string& e) override;
+    void vram_discard(VramConversation& v) override;
+    void clear_vram_cache() override { clear_vram_convs(); }
+    bool evict_vram_one();
+    void clear_vram_convs();
+    std::vector<VramConversation> vram_convs;
+    uint64_t vram_clock = 0;
     double next_park_due() const override;
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
@@ -122,7 +134,7 @@ public:
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, bool cvec, uint64_t floor, const char* what, std::string& e,
                         bool say = true, bool* failed = nullptr);
-    bool park_current(size_t held, int64_t kept) override;
+    bool park_current(size_t held, int64_t kept, int64_t need_positions) override;
     bool park_untiered();
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;

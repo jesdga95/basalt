@@ -83,6 +83,15 @@ public:
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free = 0);
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
     void trim(int64_t positions, SharedKvPool& shared);
+    /// Detaches the per-position caches' backing into `out` (their pages stay counted in the KV pool; fixed regions
+    /// stay mapped). The session's caches back no positions afterwards; `attach_cells` maps the pages back.
+    bool detach_cells(int64_t positions, VramCells& out, SharedKvPool& shared, std::string& err);
+    /// Maps the detached per-position caches from `in` (from `at` on) under this session's reserved addresses. The
+    /// fixed regions are mapped first when they are not backed (taking only their bytes from the pool).
+    bool attach_cells(VramCells& in, size_t& at, int64_t positions, SharedKvPool& shared, void* stream, bool& refused,
+                      std::string& err, uint64_t keep_free = 0, uint64_t* taken = nullptr);
+    /// Releases the per-position caches' detached handles of `in` (from `at` on) and gives their bytes back to `shared`.
+    uint64_t release_cells(VramCells& in, size_t& at, SharedKvPool& shared);
     bool empty() const { return arrays_.empty(); }
     int64_t backed() const { return backed_; }
     /// The device bytes the caches map now.
@@ -114,6 +123,7 @@ private:
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0, stride_ = 0;
     uint64_t unmapped_ = 0;
+    bool unmapped_taken_ = false;
 };
 
 }  // namespace basalt::core

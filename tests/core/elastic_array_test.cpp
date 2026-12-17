@@ -152,6 +152,53 @@ int main() {
         pk.trim(0, shared);
         check(pk.backing() == 0 && shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "trim(0) gives everything back");
     }
+    {   // a conversation's cells leave one slot's addresses, stay counted in the pool, and map into another slot
+        basalt::core::SharedKvPool shared;
+        constexpr uint64_t kBudget = 1ull << 40;
+        shared.pool.set_budget(kBudget);
+        check(shared.reservoir.open(gran, scarce), "open the detach test's reservoir");
+        left = 1 << 20;
+        const uint64_t per_cell = gran / 4;   // one granule per four positions
+        basalt::core::PooledKv a;
+        uint8_t* const cell_a = static_cast<uint8_t*>(a.add(per_cell, 8, err));
+        check(cell_a != nullptr && a.add_fixed(gran, err) != nullptr, "a fixed region and a cell cache");
+        bool refused = false;
+        check(a.back(4, shared, nullptr, refused, err) && a.backed() == 4, "back four positions");
+        const uint64_t held = shared.pool.taken();
+        check(held == 2 * gran && a.cell_backing() == gran && a.fixed_bytes() == gran, "the pool counts the cells and the fixed region");
+        std::vector<uint8_t> want(gran);
+        for (uint64_t i = 0; i < gran; ++i) want[i] = pattern(i);
+        check(cudaMemcpy(cell_a, want.data(), gran, cudaMemcpyHostToDevice) == cudaSuccess, "write the cell pages");
+        basalt::core::VramCells cells;
+        check(a.detach_cells(4, cells, shared, err) && cells.bytes == gran && cells.arrays.size() == 1 &&
+              cells.arrays[0].per_cell == per_cell, "the cells detach into a VRAM record");
+        check(shared.pool.taken() == held, "the pool still counts the detached cells");
+        check(a.cell_backing() == 0 && a.backing() == gran, "the slot keeps its fixed region and no cells");
+        basalt::core::PooledKv b;
+        std::vector<uint8_t> host(gran);
+        uint8_t* const cell_b = static_cast<uint8_t*>(b.add(per_cell, 8, err));
+        check(cell_b != nullptr && b.add_fixed(gran, err) != nullptr, "the second slot's caches");
+        size_t at = 0;
+        bool attach_refused = false;
+        uint64_t taken = 0;
+        check(b.attach_cells(cells, at, 4, shared, nullptr, attach_refused, err, 0, &taken) && at == 1 && taken == gran,
+              "the second slot maps the detached cells and takes its fixed region");
+        cells = {};   // the session owns the mapped pages now
+        check(shared.pool.taken() == 3 * gran, "the attached cells are not counted twice (both fixed regions plus the cell pages)");
+        check(b.cell_backing() == gran, "the second slot backs the cells");
+        check(cudaMemcpy(host.data(), cell_b, gran, cudaMemcpyDeviceToHost) == cudaSuccess && host == want,
+              "the cells moved to the other slot's addresses unchanged");
+        basalt::core::VramCells again;
+        check(b.detach_cells(4, again, shared, err) && again.bytes == gran && shared.pool.taken() == 3 * gran,
+              "the second slot detaches the same cells into a new record");
+        at = 0;
+        const uint64_t released = b.release_cells(again, at, shared);
+        check(released == gran && again.arrays[0].extents.empty() && shared.pool.taken() == 2 * gran,
+              "releasing the record gives its cell bytes back once");
+        a.trim(0, shared);
+        b.trim(0, shared);
+        check(shared.pool.taken() == 0 && shared.pool.free() == kBudget, "both slots give their fixed regions back");
+    }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;

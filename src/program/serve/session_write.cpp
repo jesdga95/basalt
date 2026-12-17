@@ -214,11 +214,12 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
 
 // The outgoing conversation leaves the session for the RAM tier, or the disk tier when there is no RAM tier or
 // no room in it.  One written from the session has the batch slots decode beside it (write_beside).
-bool SessionRuntime::park_current(size_t held, int64_t kept) {
+bool SessionRuntime::park_current(size_t held, int64_t kept, int64_t need_positions) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     if (!live_ok || live.empty()) return true;
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
+    if (kept == 0 && o.prompt_cache > 0 && session().vram_cells_supported() && vram_park_live(kept, need_positions)) return true;
     const bool ram_on = conversations->enabled();
     if (!ram_on && !disk.enabled()) return park_untiered();
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};

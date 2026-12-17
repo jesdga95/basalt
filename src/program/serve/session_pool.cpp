@@ -257,6 +257,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     const bool yielded = pool_yield(b, positions, solo, failed);
     if (failed) return {basalt::model::Status::Error, kBesideFailed};
     basalt::model::Result r = s.kv_back(positions);
+    while (r.status == basalt::model::Status::Refused && evict_vram_one()) r = s.kv_back(positions);
     if (r.ok() && yielded) s.kv_room_take();
     if (r.status != basalt::model::Status::Refused) return r;
     bool noted = false;
@@ -394,6 +395,147 @@ bool SessionRuntime::memory_reply(long long reserve, int64_t slots, std::string*
     if (reply != nullptr) *reply = line;
     else std::fputs(line, stdout);
     return true;
+}
+
+// ---- the VRAM cache: conversations whose cells stay in the KV pool while no slot maps them.
+void SessionRuntime::vram_discard(VramConversation& v) {
+    if (!v.cells.empty()) sessions_[0]->release_vram_cells(v.cells);
+    v = {};
+}
+
+bool SessionRuntime::vram_park_live(int64_t kept, int64_t need_positions) {
+    (void) kept;
+    if (!live_ok || live.empty()) return false;
+    if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return false;
+    if (!sessions_.empty() && !sessions_[0]->vram_cells_supported()) return false;
+    const int64_t positions = (int64_t) live.size();
+    const auto t0 = Clock::now();
+    VramConversation rec;
+    rec.ids = live;
+    rec.imgs = live_imgs;
+    rec.cvec = cvec_cached;
+    basalt::model::Result r = save_running_now(rec.state_a, positions);
+    if (!r.ok()) {
+        basalt::log::info("basalt serve", "vram cache: %lld tokens stay in the slot (running state: %s)",
+                          (long long) positions, r.message.c_str());
+        return false;
+    }
+    r = session().detach_vram_cells(rec.cells, positions);
+    if (!r.ok()) {
+        basalt::log::info("basalt serve", "vram cache: %lld tokens stay in the slot (%s)", (long long) positions,
+                          r.message.c_str());
+        return false;
+    }
+    rec.checks = std::move(checks);
+    checks.clear();
+    rec.tick = ++vram_clock;
+    for (size_t i = 0; i < vram_convs.size();) {
+        if (vram_convs[i].cvec == rec.cvec && vram_convs[i].ids == rec.ids && vram_convs[i].imgs == rec.imgs) {
+            VramConversation old = std::move(vram_convs[i]);
+            vram_convs.erase(vram_convs.begin() + (std::ptrdiff_t) i);
+            vram_discard(old);
+        } else {
+            ++i;
+        }
+    }
+    const uint64_t cells = rec.cells.bytes;
+    vram_convs.push_back(std::move(rec));
+    while (need_positions > 0 && !session().kv_back_room(need_positions) && evict_vram_one()) {}
+    size_t total = 0;
+    for (const VramConversation& v : vram_convs) total += v.cells.bytes;
+    basalt::log::info("basalt serve", "vram cache: parked %lld tokens in the KV pool (%.0f MiB cells, %zu conversations, "
+                      "%.0f MiB total) in %.0f ms", (long long) positions, (double) cells / 1048576.0, vram_convs.size(),
+                      (double) total / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    return true;
+}
+
+bool SessionRuntime::vram_match(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, bool cvec, size_t& index,
+                                int64_t& tokens) const {
+    bool found = false;
+    int64_t best = 0;
+    uint64_t best_tick = 0;
+    for (size_t i = 0; i < vram_convs.size(); ++i) {
+        const VramConversation& v = vram_convs[i];
+        if (v.cvec != cvec || v.cells.empty() || v.ids.empty()) continue;
+        // The live end continues an unchanged reply as it was written; the chain's checkpoints continue a turn
+        // whose reply the client sent without its thinking, or a retry of the conversation's prompt.
+        int64_t L = basalt::core::conversation_prefix_ids(v.ids.data(), v.ids.size(), v.imgs, ids, imgs);
+        for (const ConvCheckpoint& c : v.checks) {
+            const int64_t p = basalt::core::conversation_prefix(c, ids, imgs);
+            if (p > L) L = p;
+        }
+        if (L <= 0 || L > (int64_t) o.max_context) continue;
+        if (!found || L > best || (L == best && v.tick > best_tick)) {
+            found = true;
+            best = L;
+            best_tick = v.tick;
+            index = i;
+        }
+    }
+    if (found) tokens = best;
+    return found;
+}
+
+void SessionRuntime::vram_each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const {
+    for (const VramConversation& v : vram_convs)
+        if (v.cvec == cvec && v.imgs.empty() && !v.ids.empty()) f(v.ids);
+}
+
+bool SessionRuntime::vram_take(size_t index, VramConversation& out) {
+    if (index >= vram_convs.size()) return false;
+    out = std::move(vram_convs[index]);
+    vram_convs.erase(vram_convs.begin() + (std::ptrdiff_t) index);
+    return true;
+}
+
+bool SessionRuntime::vram_restore(VramConversation& v, std::string& e) {
+    const auto t0 = Clock::now();
+    const int64_t positions = (int64_t) v.ids.size();
+    if (positions <= 0 || positions > (int64_t) o.max_context) { e = "vram cache: the parked conversation has no positions"; return false; }
+    // The outgoing conversation's session cells (parked or dropped) leave the addresses before the parked pages are mapped.
+    session().kv_trim(0);
+    basalt::model::Result r = session().attach_vram_cells(v.cells, positions);
+    if (!r.ok()) { e = r.message; return false; }
+    r = restore_running_from(v.state_a, positions);
+    if (!r.ok()) {
+        basalt::core::VramCells back;
+        if (session().detach_vram_cells(back, positions).ok()) v.cells = std::move(back);
+        e = r.message;
+        return false;
+    }
+    r = session().set_history(v.ids.data(), positions);
+    if (!r.ok()) {
+        basalt::core::VramCells back;
+        if (session().detach_vram_cells(back, positions).ok()) v.cells = std::move(back);
+        e = r.message;
+        return false;
+    }
+    const uint64_t cells = v.cells.bytes;
+    v.cells = {};
+    basalt::log::info("basalt serve", "vram cache: restored %lld tokens in the KV pool (%.0f MiB; %zu conversations left) in %.1f ms",
+                      (long long) positions, (double) cells / 1048576.0, vram_convs.size(),
+                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    return true;
+}
+
+bool SessionRuntime::evict_vram_one() {
+    if (vram_convs.empty()) return false;
+    size_t victim = 0;
+    for (size_t i = 1; i < vram_convs.size(); ++i)
+        if (vram_convs[i].tick < vram_convs[victim].tick) victim = i;
+    VramConversation v = std::move(vram_convs[victim]);
+    vram_convs.erase(vram_convs.begin() + (std::ptrdiff_t) victim);
+    const int64_t tokens = (int64_t) v.ids.size();
+    const uint64_t cells = v.cells.bytes;
+    vram_discard(v);
+    basalt::log::info("basalt serve", "vram cache: evicted %lld tokens from the KV pool (%.0f MiB; %zu conversations left)",
+                      (long long) tokens, (double) cells / 1048576.0, vram_convs.size());
+    return true;
+}
+
+void SessionRuntime::clear_vram_convs() {
+    for (VramConversation& v : vram_convs) vram_discard(v);
+    vram_convs.clear();
 }
 
 }  // namespace basalt::program::serve

@@ -412,10 +412,131 @@ std::string Session::kv_pool_line() const {
     return line;
 }
 
-// The RAM experts want the card back (InklingModel::copy_room_wanted), this slot's caches grown to `positions` first.
-uint64_t Session::kv_room_wanted(int64_t positions) {
+// The conversation's per-position cells (the visits' full caches and the drafter's) leave the slot's addresses and stay
+// in the card's KV pool: the pool keeps counting their bytes, and another slot maps the same pages back later.
+model::Result Session::detach_vram_cells(core::VramCells& out, int64_t positions) {
+    if (m_.wedged()) return wedged();
+    if (positions <= 0 || positions > backed_ || positions > m_.context()) return {model::Status::Error, "inkling2: positions past the backed caches"};
+    const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+    if (!caches_usable()) return {model::Status::Error, "inkling2: the caches are unusable"};
+    out = {};
+    out.positions = positions;
+    for (int c = 0; c < m_.cards(); ++c) {
+        std::string e;
+        if (!pooled_[c].detach_cells(positions, out, m_.kv_pool(c), e)) {
+            // Put back what earlier cards already detached.
+            size_t at = 0;
+            for (int p = 0; p < c; ++p) {
+                bool refused = false;
+                std::string ignored;
+                uint64_t taken = 0;
+                pooled_[p].attach_cells(out, at, positions, m_.kv_pool(p), stream_, refused, ignored, 0, &taken);
+            }
+            out = {};
+            return {model::Status::Error, "inkling2: " + e};
+        }
+    }
+    {
+        std::string e;
+        if (!dspark_.detach_cells(out, m_.kv_pool(0), e)) {
+            size_t at = 0;
+            for (int c = 0; c < m_.cards(); ++c) {
+                bool refused = false;
+                std::string ignored;
+                uint64_t taken = 0;
+                pooled_[c].attach_cells(out, at, positions, m_.kv_pool(c), stream_, refused, ignored, 0, &taken);
+            }
+            out = {};
+            return {model::Status::Error, "inkling2: " + e};
+        }
+    }
+    count_backed();
+    return {};
+}
+
+model::Result Session::attach_vram_cells(core::VramCells& in, int64_t positions) {
+    if (m_.wedged()) return wedged();
+    if (positions <= 0 || positions > m_.context()) return {model::Status::Error, "inkling2: positions past the context"};
+    if (in.positions != positions) return {model::Status::Error, "inkling2: the detached cells hold another conversation extent"};
+    const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+    if (!caches_usable()) return {model::Status::Error, "inkling2: the caches are unusable"};
+    uint64_t taken = 0;
+    size_t at = 0;
+    int attached_cards = 0;
+    bool dspark_attached = false;
+    const uint64_t keep_free = m_.held_free(m_.elastic_keep());
+    const auto rollback = [&]() {
+        core::VramCells back;
+        std::string ignored;
+        for (int p = 0; p < attached_cards; ++p) {
+            pooled_[p].detach_cells(positions, back, m_.kv_pool(p), ignored);
+            pooled_[p].trim(0, m_.kv_pool(p));   // drop the fixed regions the attach mapped
+        }
+        if (dspark_attached) dspark_.detach_cells(back, m_.kv_pool(0), ignored);
+        for (size_t k = 0; k < back.arrays.size() && k < in.arrays.size(); ++k)
+            in.arrays[k] = std::move(back.arrays[k]);
+    };
+    for (int c = 0; c < m_.cards(); ++c) {
+        bool refused = false;
+        std::string e;
+        uint64_t t = 0;
+        if (!pooled_[c].attach_cells(in, at, positions, m_.kv_pool(c), stream_, refused, e, keep_free, &t)) {
+            rollback();
+            return {refused ? model::Status::Refused : model::Status::Error, "inkling2: " + e};
+        }
+        taken += t;
+        ++attached_cards;
+    }
+    {
+        std::string e;
+        if (!dspark_.attach_cells(in, at, positions, m_.kv_pool(0), e)) {
+            rollback();
+            return {model::Status::Error, "inkling2: " + e};
+        }
+        dspark_attached = true;
+    }
+    if (at != in.arrays.size()) {
+        rollback();
+        return {model::Status::Error, "inkling2: the detached cells hold more caches than the session"};
+    }
+    const int64_t before = backed_;
+    if (taken > 0) m_.account((int64_t) taken);
+    if (!holding_) {
+        const uint64_t graph_room = !m_.spare_given() && m_.slots_holding() > 0
+                                        ? (uint64_t) kWindowGraphs * kWindowGraphMiB * kPlanMiB : 0;
+        holding_ = true;
+        graph_room_ = graph_room;
+        ++m_.slots_holding();
+        m_.account((int64_t) graph_room);
+    }
+    count_backed();
+    if (backed_ < positions) {
+        (void) before;
+        return {model::Status::Error, "inkling2: the attached cells do not back the requested positions"};
+    }
+    return {};
+}
+
+bool Session::kv_back_room(int64_t positions) const {
+    if (positions <= 0) return true;
     const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
-    return m_.copy_room_wanted(m_.held_free(m_.elastic_keep()) + (target > backed_ ? grow_bytes(target, positions) : 0));
+    const bool takes = !holding_;
+    const uint64_t graph_room = takes && !m_.spare_given() && m_.slots_holding() > 0
+                                    ? (uint64_t) kWindowGraphs * kWindowGraphMiB * kPlanMiB : 0;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (grow_on(c, target, positions) + graph_room > m_.kv_pool(c).pool.free()) return false;
+    return true;
+}
+
+void Session::release_vram_cells(core::VramCells& in) {
+    if (in.empty()) return;
+    const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+    size_t at = 0;
+    uint64_t freed = 0;
+    for (int c = 0; c < m_.cards(); ++c) freed += pooled_[c].release_cells(in, at, m_.kv_pool(c));
+    freed += dspark_.release_cells(in, at, m_.kv_pool(0));
+    if (freed > 0) m_.account((int64_t) freed);
+    in = {};
 }
 
 // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the copies come back while

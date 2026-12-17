@@ -5,6 +5,7 @@
 #include "models/inkling2/dflash2.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -722,6 +723,85 @@ uint64_t DsparkHook::backing_bytes() const {
     uint64_t n = df2_ ? df2_->backing_bytes() : 0;
     for (const auto& a : full_) n += a->backed();
     return n;
+}
+
+bool DsparkHook::detach_cells(core::VramCells& out, core::SharedKvPool& shared, std::string& err) {
+    if (df2_) return df2_->detach_cells(out, err);
+    (void) shared;
+    const size_t first = out.arrays.size();
+    for (size_t i = 0; i < full_.size(); ++i) {
+        core::VramArray a;
+        if (!full_[i]->detach_backing(a, err)) {
+            size_t k = first;
+            for (size_t j = 0; j < i && k < out.arrays.size(); ++j) {
+                full_[j]->attach_backing(out.arrays[k], nullptr, err);
+                out.bytes -= out.arrays[k].backed;
+                ++k;
+            }
+            out.arrays.resize(first);
+            return false;
+        }
+        a.per_cell = full_cell_[i];
+        out.bytes += a.backed;
+        out.arrays.push_back(std::move(a));
+    }
+    count_backed();
+    return true;
+}
+
+bool DsparkHook::attach_cells(core::VramCells& in, size_t& at, int64_t positions, core::SharedKvPool& shared, std::string& err) {
+    if (df2_) return df2_->attach_cells(in, at, positions, err);
+    (void) shared;
+    (void) positions;
+    const size_t start = at;
+    size_t attached = 0;
+    for (size_t i = 0; i < full_.size(); ++i) {
+        if (at >= in.arrays.size() || in.arrays[at].per_cell != full_cell_[i]) {
+            err = "the parked cells do not hold the drafter's caches";
+            break;
+        }
+        if (!full_[i]->attach_backing(in.arrays[at], nullptr, err)) break;
+        ++at;
+        ++attached;
+    }
+    if (attached != full_.size()) {
+        size_t k = 0;
+        for (size_t j = 0; j < full_.size() && k < attached; ++j, ++k) {
+            core::VramArray tmp;
+            std::string ignored;
+            if (full_[j]->detach_backing(tmp, ignored)) {
+                tmp.per_cell = full_cell_[j];
+                in.arrays[start + k] = std::move(tmp);
+            }
+        }
+        at = start;
+        count_backed();
+        return false;
+    }
+    count_backed();
+    return true;
+}
+
+uint64_t DsparkHook::release_cells(core::VramCells& in, size_t& at, core::SharedKvPool& shared) {
+    if (df2_) {
+        const uint64_t freed = df2_->release_cells(in, at);
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        shared.pool.give(freed);
+        return freed;
+    }
+    uint64_t freed = 0;
+    for (size_t i = 0; i < full_.size() && at < in.arrays.size(); ++i) {
+        core::VramArray& a = in.arrays[at];
+        const uint64_t bytes = a.backed;
+        full_[i]->release_backing(a, nullptr);
+        freed += bytes;
+        ++at;
+    }
+    {
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        shared.pool.give(freed);
+    }
+    return freed;
 }
 
 void DsparkHook::trim(int64_t positions) {

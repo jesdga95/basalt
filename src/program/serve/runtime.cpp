@@ -276,6 +276,7 @@ void Runtime::start_guard() {
 
 void Runtime::clear_conversation_cache() {
     finish_park_prefault(false);   // no job fills a block of the pool while it is emptied
+    clear_vram_cache();
     size_t parked = 0, ram_bytes = 0;
     if (conversations) {
         parked = conversations->size();

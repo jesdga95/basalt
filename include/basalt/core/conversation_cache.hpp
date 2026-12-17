@@ -439,18 +439,23 @@ bool conversation_ids_equal(const int32_t* ids, size_t n, const Token* prompt) {
 }
 
 template<class Token>
-int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
-                            const std::vector<ConversationImageKey>& images) {
-    const size_t n = c.ids.size();
+int64_t conversation_prefix_ids(const int32_t* held, size_t n, const std::vector<ConversationImageKey>& held_imgs,
+                                const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images) {
     // The last prompt token always starts the next verify window.
-    if (n == 0 || n >= prompt.size() || !conversation_ids_equal(c.ids.data(), n, prompt.data())) return 0;
+    if (n == 0 || n >= prompt.size() || !conversation_ids_equal(held, n, prompt.data())) return 0;
     size_t j = 0;
     for (const auto& image : images) {
         if (image.start >= (int64_t) n) continue;
-        if (j == c.imgs.size() || !(c.imgs[j++] == image)) return 0;
+        if (j == held_imgs.size() || !(held_imgs[j++] == image)) return 0;
     }
-    if (j != c.imgs.size()) return 0;
+    if (j != held_imgs.size()) return 0;
     return (int64_t) n;
+}
+
+template<class Token>
+int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
+                            const std::vector<ConversationImageKey>& images) {
+    return conversation_prefix_ids(c.ids.data(), c.ids.size(), c.imgs, prompt, images);
 }
 
 // The returning request must still follow the shared turn, not just the shared system prompt.

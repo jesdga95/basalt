@@ -72,7 +72,11 @@ the text model.
   full visits' caches and the drafter's full layer back their positions from the card's KV pool as prompts need them, and
   the experts planned into RAM are copied back to the card while the caches leave room. A conversation that starts over, or
   resumes needing at most half the positions the caches back (a compacted one, or another on a shared prefix), trims them
-  to what its prompt needs and copies experts back into the memory freed; a conversation's own turns never trim. A short chat at
+  to what its prompt needs and copies experts back into the memory freed; a conversation's own turns never trim. When
+  another conversation takes a slot, the outgoing conversation's per-position cells are detached into the KV pool and stay
+  counted there; a later turn whose prompt continues its live tokens or one of its turn checkpoints maps the same pages back
+  into a slot without copying, so a conversation switch costs no KV copy or re-read while the pool has room. The pool evicts the longest-idle detached
+  conversation when a grow is short; adaptive expert copies give way to that grow rather than the other way round. A short chat at
   `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
   free: 1 GiB at the start, and after a cache grow a counted headroom for what loads later that placement does not
   count. That headroom is a target built from estimates, not a bound: one slot's 16 window graphs at an estimated
