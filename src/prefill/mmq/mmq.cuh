@@ -1025,7 +1025,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
 // and raises their shared memory limit. Done at a tile's first launch instead, either waits for the copies queued on
 // the card.
 template <ggml_type type, bool fallback, int J>
-static void mul_mat_q_load_J(const size_t smpbo) {
+static void mul_mat_q_load_J(const size_t smpbo, bool pointer_weights) {
     if constexpr (J <= 128) {
         if constexpr (ggml_cuda_mmq_get_config(type, J, fallback).type != GGML_TYPE_COUNT) {   // a tile size with a config
             const int nbytes_shared = (int) mmq_get_nbytes_shared(ggml_cuda_mmq_get_config(type, J, fallback));
@@ -1033,27 +1033,29 @@ static void mul_mat_q_load_J(const size_t smpbo) {
                 // Flat weights and per-expert pointers use distinct kernels but share the stream-k fixup.
                 ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, false>);
                 mul_mat_q_raise_smem<type, J, fallback, false>(nbytes_shared);
-                ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, true>);
-                mul_mat_q_raise_smem<type, J, fallback, true>(nbytes_shared);
+                if (pointer_weights) {
+                    ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, true>);
+                    mul_mat_q_raise_smem<type, J, fallback, true>(nbytes_shared);
+                }
                 if (ggml_cuda_mmq_get_stream_k(type, J, fallback))
                     ggml_cuda_func_load((const void *) mul_mat_q_stream_k_fixup<type, J, fallback>);
             }
         }
-        mul_mat_q_load_J<type, fallback, J + 8>(smpbo);
+        mul_mat_q_load_J<type, fallback, J + 8>(smpbo, pointer_weights);
     }
 }
 
 template <ggml_type type>
-void mul_mat_q_load(int64_t nrows_x) {
+void mul_mat_q_load(int64_t nrows_x, bool pointer_weights) {
     const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
-    if (nrows_x % 128 == 0) mul_mat_q_load_J<type, false, 8>(smpbo);
-    else mul_mat_q_load_J<type, true, 8>(smpbo);
+    if (nrows_x % 128 == 0) mul_mat_q_load_J<type, false, 8>(smpbo, pointer_weights);
+    else mul_mat_q_load_J<type, true, 8>(smpbo, pointer_weights);
 }
 
 // explicit instantiations live in instances/
 #define MMQ_INSTANCES(prefix, type) \
     prefix template void mul_mat_q_case<type>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream); \
-    prefix template void mul_mat_q_load<type>(int64_t nrows_x)
+    prefix template void mul_mat_q_load<type>(int64_t nrows_x, bool pointer_weights)
 #define DECL_MMQ_CASE(type) MMQ_INSTANCES(, type)
 
 MMQ_INSTANCES(extern, GGML_TYPE_Q2_0);
