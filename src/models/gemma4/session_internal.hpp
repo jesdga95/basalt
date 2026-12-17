@@ -169,7 +169,6 @@ public:
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
-    uint64_t kv_floor_bytes(int, int64_t positions) const override { return pooled_.pages_growth(positions); }
     std::string kv_pool_line() const override;
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
     // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks

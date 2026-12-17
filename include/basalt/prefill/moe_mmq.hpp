@@ -12,7 +12,8 @@ namespace basalt::prefill::mmq {
 
 /// This build has the MMQ path (the ggml sources were available to the build).
 bool built();
-/// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0).
+/// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, MXFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0), and
+/// MXFP8 (type 46) on prefill/moe_mxfp8.hpp's FP8 block-scaled GEMM: its activations are MXFP8 planes in the same buffers.
 bool supported(int ggml_type);
 /// `supported`, and on every visible GPU llama.cpp's MMQ has a tile for this type and a weight matrix of
 /// `w_rows` rows that fits the card's shared memory - the same test its tile choice makes, which aborts the process
@@ -85,6 +86,9 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 /// the card.
 void load(int ggml_type, int64_t w_rows);
 
+/// The most matrices one MXFP8 product takes.
+constexpr int kMxfp8Experts = 1024;
+
 /// The launch context (llama.cpp's MMQ keeps a small scratch pool for its stream-k fixup).  One per prompt path.
 class Context {
 public:
@@ -96,6 +100,7 @@ public:
 
 private:
     void* ctx_ = nullptr;
+    void* blk_off_ = nullptr;   // MXFP8 products' block plan (kMxfp8Experts + 1 entries)
 };
 
 /// A GGUF-native expert (gate at `gate`, up at `up`, down at `down`, each its GGUF rows) into a group buffer's

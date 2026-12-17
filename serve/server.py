@@ -1,6 +1,7 @@
 """OpenAI, Anthropic and Responses endpoints over engines that map token ids to tokens, one model loaded at a time.
 
     basalt serve --model FILE.basalt [--alias NAME] [--host H] [--port P] [--gpu 0,1] [--api-key KEY] ...
+    basalt serve FILE.basalt [--vision dynamic] ... --gpu-plan  (one JSON plan, no API listener)
     python -m serve.server --model FILE.basalt --engine-bin bin/basalt ...
     python -m serve.server --config config.json          (each entry of its "models" is one model)
     python -m serve.server --mock-engine --port 8080
@@ -15,6 +16,7 @@ import faulthandler
 import json
 import math
 import os
+import secrets
 import signal
 import sys
 import threading
@@ -40,7 +42,7 @@ from serve.engine import lifeline  # noqa: E402
 from serve.engine import suspend  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
-from serve.engine.flags import flag_value  # noqa: E402
+from serve.engine.flags import flag_int, flag_value  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
@@ -51,7 +53,8 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file,
                             exposed_without_key, lan_addresses, origins_of, url_host)
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
-from serve.service import Service, meminfo_mib  # noqa: E402
+from serve.service_sleep import meminfo_mib  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
@@ -114,6 +117,28 @@ def open_when_ready(svc, url, now=False, opener=None):
     svc.on_loaded = loaded
 
 
+def check_listener(host: str, port: int, flag: str) -> None:
+    """Probe the same socket the server uses, including its address family and bind options."""
+    if not 0 <= port <= 65535:
+        raise ValueError(f"{flag} {port} must be between 0 and 65535")
+    Server((host, port), BaseHTTPRequestHandler).server_close()
+
+
+def check_web_listener(a) -> str:
+    """Check the page's own listener when configured and return its bind address, for both serve and doctor."""
+    if a.web_host is not None and a.web_port is None:
+        raise ValueError("--web-host needs --web-port N")
+    if a.web_port == a.port:
+        raise ValueError("--web-port must differ from --port")
+    web_host = a.web_host or "127.0.0.1"                # the page stays on this PC unless --web-host says otherwise
+    if a.web_port is not None:
+        try:                                             # fail fast if the web port is taken
+            check_listener(web_host, a.web_port, "--web-port")
+        except OSError:
+            raise ValueError(f"port {a.web_port} is in use (--web-port N)") from None
+    return web_host
+
+
 def model_file_problems(settings) -> list[str]:
     """One plain line for each configured model whose file is missing, a directory or unreadable (the same paths the
     engine is given: relative ones are already resolved against the config file)."""
@@ -162,16 +187,26 @@ def replica_configs(cfg: dict) -> list[dict]:
     """Give each replica its own CUDA view, engine log and disk conversation cache."""
     if "pool_plans" not in cfg:
         return [cfg]
+    share = f"pool-{os.getpid()}-{secrets.token_hex(6)}"
     replicas = []
-    for plan in cfg["pool_plans"]:
+    cards = cfg.get("max_running_cards")                # per-card slot counts, checked in check_model
+    for i, plan in enumerate(cfg["pool_plans"]):
         card = plan["cards"][0]
         suffix = f"gpu-{card['smi'] if card['smi'] >= 0 else card['visible']}"
         log = Path(cfg["log"])
         args = cfg["args"] + ["--gpu", "0"]
+        if cards:
+            # this card's own slot count in place of the shared (largest) one
+            args = list(args)
+            if "--max-running" in args:
+                args[args.index("--max-running") + 1] = str(cards[i])
+            else:
+                args += ["--max-running", str(cards[i])]
         where = flag_value(args, "--conversation-cache-dir")
         if where:
             args += ["--conversation-cache-dir", str(Path(where) / suffix)]
         replicas.append({**cfg, "gpu": plan["devices"], "gpu_smi": [card["smi"]], "args": args,
+                         "ram_table_share": share,
                          "log": str(log.with_stem(f"{log.stem}-{suffix}")),
                          "start_lines": plan.get("notes") or [],
                          "items": [*cfg["items"], f"pool replica {suffix}"]})
@@ -196,6 +231,8 @@ def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
         fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
         fail("engine flags need --model")
+    if "--gpu-plan" in file_engine:
+        fail(f"--config {a.config}: --gpu-plan is a command-line dry run for one explicit model")
     if pack_model(a):
         if not a.engine_bin:
             fail("--model needs --engine-bin BINARY")
@@ -217,6 +254,29 @@ def plan_of(a, file_engine: list[str], cli_engine: list[str]):
         return model_plan(a.engine_bin, a.model, a.gpu, file_engine + cli_engine, a.gpu_mode, a.gpu_share)
     except ValueError as e:
         return e
+
+
+def print_gpu_plan(settings) -> int:
+    """Print the native engine's plan for an explicit one-model serving command before opening the API listener."""
+    a, _, file_engine, cli_engine = settings[0]
+    if a.config or a.mock_engine or not a.model or gpu_text(a.gpu_mode) == "pool":
+        fail("--gpu-plan needs one explicit --model, without --config, --mock-engine or --gpu-mode pool")
+    if a.max_running_cards:
+        fail("--gpu-plan takes one --max-running count for this model")
+    problems = model_file_problems(settings)
+    if problems:
+        fail(problems[0])
+    words = [word for word in cli_engine if word != "--gpu-plan"]
+    check_settings(a, file_engine, words)
+    words = ["--serve", *words]
+    if a.vision != "off":
+        words.append("--vision" if a.vision == "dynamic" else "--vision-external")
+    try:
+        answer = model_plan(a.engine_bin, a.model, a.gpu, words, a.gpu_mode, a.gpu_share)
+    except ValueError as e:
+        fail(str(e))
+    print(json.dumps(answer))
+    return 0
 
 
 def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: list[str], known, plan) -> dict:
@@ -248,6 +308,16 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 raise ModelError(f"{a.model}: {plan}")
             if isinstance(plan, list):
                 cfg["pool_plans"], plan = plan, plan[0]
+            # a per-card slot list ("max-running": "16,8") is a pool setting: one count per replica, in gpu order
+            cards = getattr(a, "max_running_cards", None)
+            if isinstance(cards, list) and cards:
+                if "pool_plans" not in cfg:
+                    raise ModelError(f"{a.model}: max-running {','.join(map(str, cards))}: one count per card needs "
+                                     "gpu-mode pool; other modes take one number")
+                if len(cards) != len(cfg["pool_plans"]):
+                    raise ModelError(f"{a.model}: max-running names {len(cards)} counts for "
+                                     f"{len(cfg['pool_plans'])} pool cards: give one per card, in the order of gpu")
+                cfg["max_running_cards"] = list(cards)
             card = vision_card(mode)
             if card is not None:                       # a numbered sidecar card: the engine's sm_120 rule is the
                 if gpu_card_name(card) is None:        # engine's; the sidecar is its own build and says whether
@@ -258,6 +328,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 lines.append(f"[server] warning: {plan['warning']}")
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
+            cfg["kv"] = plan.get("kv")                          # the model's --kv formats, if it takes the flag
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
             if "pool_plans" not in cfg:
                 cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
@@ -455,11 +526,14 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
     svc.vision_card = vision_card(cfg["vision"].get("mode")) if cfg.get("vision") else None   # a numbered sidecar's card
+    svc.kv_formats = cfg.get("kv")
     # what the console's model menu shows: the cards and whether it reads video, and in its tooltip the KV type and slots;
     # the cards' nvidia-smi numbers name them for the chat's Salty
     svc.card = {k: v for k, v in {"gpus": len(svc.gpu_indices), "gpu_ids": list(svc.gpu_indices),
                                   "kv": flag_value(engine_args(cfg), "--kv") if not a.mock_engine else None,
-                                  "slots": a.max_running or None,
+                                  # with per-card counts the pool's slots are their sum, not the largest
+                                  "slots": sum(cfg["max_running_cards"]) if isinstance(cfg.get("max_running_cards"), list)
+                                  else (a.max_running or None),
                                   "video": vision is not None and bool(dialect.video_pad)}.items() if v}   # reads video, known before a load
     if multi:
         svc.start_tries = SWAP_START_TRIES
@@ -536,8 +610,8 @@ def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
     check_model_cache(a, len(services))
     if not a.model_cache_mib:
         return 0, 0
-    reserve = max(int(flag_value(getattr(s.engine, "spawn", (None, []))[1], "--ram-reserve-mib") or RAM_RESERVE_DEFAULT_MIB)
-                  for s in services)
+    reserves = [flag_int(getattr(s.engine, "spawn", (None, []))[1], "--ram-reserve-mib") for s in services]
+    reserve = max(RAM_RESERVE_DEFAULT_MIB if r is None else r for r in reserves)
     floor, total = reserve + RAM_FLOOR_BEAT_MIB, meminfo_mib("MemTotal")
     if total is not None and a.model_cache_mib > total - floor:
         fail(f"--model-cache-mib {a.model_cache_mib} is more than this machine can park: {total} MiB of RAM, "
@@ -556,6 +630,14 @@ def _use_utf8_streams() -> None:
                 pass
 
 
+def configured_max_context(cli: list[str], file: list[str]) -> int:
+    """The configured --max-context: the command line wins, including an explicit 0; 0 when none is given."""
+    value = flag_int(cli, "--max-context")
+    if value is None:
+        value = flag_int(file, "--max-context")
+    return 0 if value is None else value
+
+
 def main() -> int:
     _use_utf8_streams()
     ap = build_parser()
@@ -564,6 +646,8 @@ def main() -> int:
         settings = model_settings(ap, sys.argv[1:])
     except ValueError as e:
         fail(f"--config: {e}")
+    if "--gpu-plan" in settings[0][3]:
+        return print_gpu_plan(settings)
     a = settings[0][0]                                  # the options every model shares read the same in each
     multi = len(settings) > 1
     service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
@@ -626,20 +710,13 @@ def main() -> int:
     except (ValueError, SystemExit) as e:
         fail(str(e).removeprefix("[server] error: "))
     try:                                                # fail fast if the port is taken
-        Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
+        check_listener(a.host, a.port, "--port")
+        web_host = check_web_listener(a)
     except OSError:
         fail(f"port {a.port} is in use (--port N)")
-    if a.web_host is not None and a.web_port is None:
-        fail("--web-host needs --web-port N")
-    if a.web_port == a.port:
-        fail("--web-port must differ from --port")
+    except ValueError as e:
+        fail(str(e))
     split = a.web_port is not None
-    web_host = a.web_host or "127.0.0.1"                # the page stays on this PC unless --web-host says otherwise
-    if split:
-        try:                                             # fail fast if the web port is taken
-            Server((web_host, a.web_port), BaseHTTPRequestHandler).server_close()
-        except OSError:
-            fail(f"port {a.web_port} is in use (--web-port N)")
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
               else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)
@@ -653,10 +730,10 @@ def main() -> int:
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
     registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
                           Path(m.model).name if m.model else "basalt",
-                          int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
+                          configured_max_context(cli_engine, file_engine))
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
-                    queue_timeout=a.queue_timeout)
+                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"

@@ -1,6 +1,7 @@
 // tests/program/prompt_parts_test.cpp - where a prompt read from token 0 places the chain's root (header-only, CPU).
 #include "program/serve/prompt_parts.hpp"
 
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/program/conv_cache.hpp"
 
 #include <cstdint>
@@ -109,6 +110,7 @@ int run_prompt_parts_test() {
     struct FakeCk {
         std::vector<int32_t> ids;
         std::vector<int32_t> imgs;
+        bool anchor = false;
     };
     auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
         return std::equal(a, a + n_ids, b);
@@ -258,6 +260,7 @@ int run_prompt_parts_test() {
             std::vector<int32_t> ids;
             std::vector<int32_t> imgs;
             uint64_t used;
+            bool anchor = false;
         };
         std::vector<StampedCk> chain, slot;
         uint64_t clock = 0;
@@ -438,6 +441,47 @@ int run_prompt_parts_test() {
               "slot 0's own chain gives no root for a solo-chain start");
         check(slot_root_checkpoint(*s.chain, s.at, s.at->ids, no_imgs, below, same) == 0,
               "from another slot: the root comes from that slot's chain");
+    }
+    {
+        // #2885: a user turn, then tool calls that send every reply back with its reasoning (exact continuations), then
+        // the next user turn, whose history the template renders without those replies' reasoning: it parts from the
+        // held ids right after the first reply's header, at the user turn's own turn end.  The slot keeps that turn end
+        // (the anchor) through any number of tool calls, and it counts as the session's turn for the slot pick.
+        using Ck = basalt::core::ConversationCheckpoint;
+        const auto ck = [](int n, Ck::Source source) {
+            Ck c;
+            c.source = source;
+            c.ids.assign((size_t) n, 1);
+            return c;
+        };
+        std::vector<Ck> slot{ck(100, Ck::kRoot), ck(200, Ck::kTurnEnd)};   // the system prompt; the user turn's end
+        basalt::program::serve::mark_turn_anchor(slot, 200);
+        check(slot[1].anchor && !slot[0].anchor, "the user turn's end is the chain's anchor, the root is not");
+        constexpr size_t most = basalt::program::conv_cache::kSlotCheckpoints + 1;   // with an anchor, one more
+        for (int t = 1; t <= 6; ++t) {   // tool calls: each request's turn end, the anchor left where it is
+            while (slot.size() >= most) slot.erase(slot.begin() + (std::ptrdiff_t) basalt::program::serve::slot_checkpoint_victim(slot));
+            slot.push_back(ck(200 + 300 * t, Ck::kTurnEnd));
+        }
+        check(slot.size() == 4 && slot[0].ids.size() == 100 && slot[1].ids.size() == 200 && slot[1].anchor &&
+                  slot[2].ids.size() == 1700 && slot[3].ids.size() == 2000,
+              "six tool calls later the slot still holds the root, the anchor and the two latest turn ends");
+        check(!basalt::core::conversation_keeps_latest_turn(slot, 200),
+              "the latest turn rule alone does not see the next user turn (turn ends past it)");
+        check(basalt::core::conversation_keeps_anchor(slot, 200) && basalt::core::conversation_keeps_anchor(slot, 203),
+              "the next user turn keeps the anchor, also when it shares a reply header's first tokens past it");
+        check(!basalt::core::conversation_keeps_anchor(slot, 100) && !basalt::core::conversation_keeps_anchor(slot, 199),
+              "a prompt that parts before the anchor (a shared system prompt) does not keep it");
+        std::vector<Ck> chain = std::move(slot), kept;
+        const std::vector<int32_t> live(2100, 1);
+        const auto same = [](const int32_t* a, size_t n_ids, const int32_t* b) { return std::equal(a, a + n_ids, b); };
+        basalt::program::serve::select_slot_checkpoints(chain, live, same, kept);
+        check(kept.size() == 4 && kept[1].ids.size() == 200 && kept[1].anchor,
+              "an admission keeps the anchor beside the root and the latest turn ends");
+        basalt::program::serve::mark_turn_anchor(kept, 2000);
+        check(!kept[1].anchor && kept[3].anchor, "the next run of tool calls starts at its own turn end");
+        std::vector<Ck> only{ck(100, Ck::kRoot), ck(200, Ck::kTurnEnd)};
+        only[1].anchor = true;
+        check(basalt::program::serve::slot_checkpoint_victim(only) == 1, "with nothing else left the anchor can go");
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
