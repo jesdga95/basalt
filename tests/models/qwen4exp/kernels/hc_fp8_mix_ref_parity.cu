@@ -15,8 +15,10 @@
 //     every output bitwise, and the six-read chains of each at T 2..8;
 //   - with --bench: us per read for T 1..8 (consecutive reads in a graph, the first kernel a programmatic dependent of
 //     the previous read as in the decode chain) with the weights hot in L2 and cold (reads cycle through weight sets
-//     larger than L2), the encoded route with down_small's plain launch at T 3..8 in the same way, and the stream
-//     route's two kernels alone (plain back-to-back launches) next to an empty kernel's launch floor.
+//     larger than L2, the norm gain and injection rows included), the encoded route with down_small's plain launch at
+//     T 3..8 in the same way, the reads each after a predecessor that holds every SM and exits CTA by CTA (as a kernel
+//     that fills the SMs ends), and the stream route's two kernels alone (plain back-to-back launches) next to an empty
+//     kernel's launch floor.
 // --dump FILE writes every read's outputs (all modes, widths and tokens, in a fixed order); --compare FILE checks this
 // build's outputs against such a file bit for bit, so one build's file is the reference for another.
 // The routes past the dispatch come from hc_fp8_mix_internal.hpp.  Exit 77 without an sm_120 GPU.
@@ -209,6 +211,8 @@ T* upload(const std::vector<T>& v) {
 struct DevWeights {
     uint8_t *dc, *uc;
     uint16_t *ds, *us;
+    float* wn;        // the norm gain
+    uint16_t* winj;   // the injection rows
 };
 
 struct Dev {
@@ -240,10 +244,10 @@ HcFusedArgs args(const Dev& d, int T, Mode mode, bool inject, int tok0, int set,
         a.c_k = CK_PARTS;
     }
     a.inj_prev = d.inj + tok0 * S4;
-    a.w_norm = d.wn;
+    a.w_norm = d.sets[set].wn;
     a.w_down = reinterpret_cast<const uint16_t*>(d.sets[set].dc);
     a.w_up = reinterpret_cast<const uint16_t*>(d.sets[set].uc);
-    a.w_inject = inject ? d.winj : nullptr;
+    a.w_inject = inject ? d.sets[set].winj : nullptr;
     a.eps = 1e-6f;
     a.inject_out = d.injout;
     a.mixed = d.mixed;
@@ -292,6 +296,17 @@ const char* mode_name(Mode m) { return m == Mode::None ? "none" : m == Mode::Blo
 // ---- timing ---------------------------------------------------------------------------------------------------------
 
 __global__ void empty_kernel() {}
+
+// The held predecessor: every SM's thread slots (two CTAs of half an SM's threads each), its dependents launched at
+// once, its CTAs exiting one step apart over 16 steps after `hold_ns`: a dependent's CTAs become resident only as
+// they exit.
+__global__ void held_kernel(long long hold_ns, long long step_ns) {
+    long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    pdl_launch_dependents();
+    const long long end = t0 + hold_ns + (long long) (blockIdx.x % 16) * step_ns;
+    do asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); while (t < end);
+}
 
 // us per item: `body` enqueues `n` items on `st`, captured into a graph and replayed; the median of `reps` replays
 template <class F>
@@ -488,6 +503,32 @@ void bench(const Dev& d, int reps) {
         std::printf("  %d  %9.2f  %10.2f  %9.2f  %10.2f   %+.2f %+.2f %+.2f %+.2f\n", T, v[0], v[1], v[2], v[3],
                     v[0] - e[0], v[1] - e[1], v[2] - e[2], v[3] - e[3]);
     }
+    int sms = 0, sm_threads = 0;
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+    CK(cudaDeviceGetAttribute(&sm_threads, cudaDevAttrMaxThreadsPerMultiProcessor, 0));
+    constexpr long long kHoldNs = 4000, kStepNs = 200;
+    const auto held = [&] { held_kernel<<<2 * sms, sm_threads / 2, 0, st>>>(kHoldNs, kStepNs); };
+    const double held_us = graph_us(st, kN, reps, [&] {
+        for (int i = 0; i < kN; ++i) held();
+    });
+    std::printf("\nbench: each read a programmatic dependent of a held predecessor (%d CTAs x %d threads, exiting %lld..%lld "
+                "us), us per read above the predecessor alone (%.2f us)\n", 2 * sms, sm_threads / 2, kHoldNs / 1000,
+                (kHoldNs + 15 * kStepNs) / 1000, held_us);
+    std::printf("  T  block hot  block cold  parts hot  parts cold\n");
+    for (int T = 1; T <= TM; ++T) {
+        double v[4];
+        int c = 0;
+        for (Mode mode : {Mode::Block, Mode::Parts})
+            for (int cold = 0; cold < 2; ++cold)
+                v[c++] = graph_us(st, kN, reps, [&] {
+                    PdlScope ps(true);
+                    for (int i = 0; i < kN; ++i) {
+                        held();
+                        read_route(args(d, T, mode, true, 0, cold ? i % kColdSets : 0, false), 0, st);
+                    }
+                }) - held_us;
+        std::printf("  %d  %9.2f  %10.2f  %9.2f  %10.2f\n", T, v[0], v[1], v[2], v[3]);
+    }
     std::printf("\nbench: the stream route's kernels alone (parts, inject), us per launch, %d plain back-to-back launches in a "
                 "graph; an empty kernel's floor is %.2f us\n", kN, floor_us);
     std::printf("  T  down hot  up hot  down cold  up cold\n");
@@ -564,7 +605,8 @@ int main_(int argc, char** argv) {
     CK(cudaMalloc(&d.xq2, (size_t) TM * kXqRow));
     const int sets = do_bench ? kColdSets : 1;
     for (int i = 0; i < sets; ++i) {
-        DevWeights s{upload(w.dc), upload(w.uc), upload(w.ds), upload(w.us)};
+        DevWeights s{upload(w.dc), upload(w.uc), upload(w.ds), upload(w.us), i == 0 ? d.wn : upload(in.wn),
+                     i == 0 ? d.winj : upload(in.winj)};
         hc_fp8_mix_register(s.dc, s.dc, s.ds);
         hc_fp8_mix_register(s.uc, s.uc, s.us);
         d.sets.push_back(s);
