@@ -190,6 +190,19 @@ def _arguments(raw, param) -> dict:
     return value if isinstance(value, dict) else {"arguments": value}
 
 
+def _search_arguments(raw) -> dict:
+    """A tool_search call's arguments as the JSON object the client's router deserializes."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return {"query": raw}
+        return value if isinstance(value, dict) else {"query": raw}
+    return {"query": str(raw)} if raw is not None else {}
+
+
 def _tool_output(item, param):
     out = item.get("output")
     if isinstance(out, dict):
@@ -732,6 +745,8 @@ class Assembler:
                     item["arguments"] = json.dumps(ev.call.arguments, ensure_ascii=False)
                     out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                           output_index=self.index, delta=item["arguments"]))
+            if item["type"] == "tool_search_call":                  # the arguments travel whole, as an object
+                item["arguments"] = _search_arguments(ev.call.arguments)
             if item["type"] == "custom_tool_call":
                 value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
@@ -745,6 +760,10 @@ class Assembler:
         if kind == "custom":
             item = {"id": new_id("ctc"), "type": "custom_tool_call", "status": "in_progress", "call_id": ev.call.id,
                     "name": name, "input": ""}
+        elif kind == "tool_search":
+            # the hosted envelope the client parses: no name field; arguments travel as a JSON object
+            item = {"id": new_id("tsc"), "type": "tool_search_call", "status": "in_progress",
+                    "call_id": ev.call.id, "execution": "client", "arguments": {}}
         else:
             item = {"id": new_id("fc"), "type": "function_call", "status": "in_progress", "call_id": ev.call.id,
                     "name": name, "arguments": ""}
@@ -756,7 +775,8 @@ class Assembler:
         """Close open items, then complete the response or mark a cut-off reply incomplete."""
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
-        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
+        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call",
+                                                                     "tool_search_call")
         out = self.close("incomplete" if length or unfinished else "completed")
         if self.lps:                                         # held-back answer tokens after the message item closed
             msg = next((o for o in reversed(self.response["output"]) if o["type"] == "message"), None)

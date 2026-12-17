@@ -1,12 +1,17 @@
-"""Codex's hosted tool_search: the declaration reaches the model as a plain function tool."""
+"""Codex's hosted tool_search: passthrough, argument shapes and the dedicated call item."""
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.api.responses import request_tools  # noqa: E402
+from serve.api.responses import Assembler, _search_arguments, request_tools  # noqa: E402
+from serve.frontend import Event, ToolCall  # noqa: E402
+
+TS_DECL = {"type": "tool_search", "execution": "client", "description": "# Tool discovery",
+           "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}
 
 
 class ToolSearchPassthrough(unittest.TestCase):
@@ -31,6 +36,65 @@ class ToolSearchPassthrough(unittest.TestCase):
         self.assertEqual(set(params["properties"]), {"query", "limit"})
         self.assertEqual(params["required"], ["query"])
         self.assertEqual(names["tool_search"], (None, "tool_search", "tool_search"))
+
+
+class SearchArguments(unittest.TestCase):
+    def test_shapes(self):
+        self.assertEqual(_search_arguments({"query": "x"}), {"query": "x"})
+        self.assertEqual(_search_arguments('{"query": "x", "limit": 2}'), {"query": "x", "limit": 2})
+        self.assertEqual(_search_arguments("not json"), {"query": "not json"})
+        self.assertEqual(_search_arguments(None), {})
+        self.assertEqual(_search_arguments("[1,2]"), {"query": "[1,2]"})
+
+
+class ToolSearchCallItem(unittest.TestCase):
+    def test_dedicated_item_shape(self):
+        names = request_tools({"tools": [TS_DECL]})[1]
+        asm = Assembler({}, "qwen4:latest", 0, names, False)
+        tc = ToolCall(name="tool_search", arguments={})
+        evs = asm.feed(Event("tool_start", call=tc))
+        evs += asm.feed(Event("tool_args", text='{"query": "update', call=tc))
+        tc.arguments = {"query": "update goal", "limit": 3}
+        evs += asm.feed(Event("tool_call", call=tc))
+        evs += asm.finish({"finish": "stop"})
+        types = [e["type"] for e in evs]
+        done = [e["item"] for e in evs if e["type"] == "response.output_item.done"]
+        added = [e["item"] for e in evs if e["type"] == "response.output_item.added"]
+        self.assertEqual(done[-1]["type"], "tool_search_call")
+        self.assertEqual(done[-1].get("execution"), "client")
+        self.assertEqual(done[-1].get("arguments"), {"query": "update goal", "limit": 3})
+        self.assertEqual(done[-1].get("call_id"), tc.id)
+        self.assertNotIn("name", done[-1])
+        self.assertEqual(done[-1].get("status"), "completed")
+        self.assertEqual(added[0]["type"], "tool_search_call")
+        self.assertFalse(any("function_call_arguments" in t for t in types))
+        self.assertTrue(any(e["type"] == "response.completed" for e in evs))
+
+    def test_function_calls_unchanged(self):
+        asm = Assembler({}, "qwen4:latest", 0, {"exec_command": (None, "exec_command", "function")}, False)
+        tc = ToolCall(name="exec_command", arguments={})
+        evs = asm.feed(Event("tool_start", call=tc))
+        evs += asm.feed(Event("tool_args", text='{"cmd": "dir"}', call=tc))
+        tc.arguments = {"cmd": "dir"}
+        evs += asm.feed(Event("tool_call", call=tc))
+        evs += asm.finish({"finish": "stop"})
+        fc = [e["item"] for e in evs if e["type"] == "response.output_item.done"][-1]
+        self.assertEqual(fc["type"], "function_call")
+        self.assertIsInstance(fc["arguments"], str)
+        self.assertEqual(json.loads(fc["arguments"]), {"cmd": "dir"})
+        types = [e["type"] for e in evs]
+        self.assertIn("response.function_call_arguments.delta", types)
+        self.assertIn("response.function_call_arguments.done", types)
+
+    def test_unannounced_call(self):
+        names = request_tools({"tools": [TS_DECL]})[1]
+        asm = Assembler({}, "qwen4:latest", 0, names, False)
+        tc = ToolCall(name="tool_search", arguments={"query": "goal complete"})
+        evs = asm.feed(Event("tool_call", call=tc))
+        evs += asm.finish({"finish": "stop"})
+        it = [e["item"] for e in evs if e["type"] == "response.output_item.done"][-1]
+        self.assertEqual(it["type"], "tool_search_call")
+        self.assertEqual(it["arguments"], {"query": "goal complete"})
 
 
 if __name__ == "__main__":
