@@ -156,7 +156,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `resident-experts` | entry or engine | switch | on with a profile | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short. |
 | `resident-budget-gib` | entry or engine | GiB | auto | At most N GiB of experts in RAM, hottest first. |
 | `mmap-experts` | entry or engine | switch | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks. |
-| `shared-expert-arena` | entry or engine | file path | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`). |
+| `shared-expert-arena` | entry or engine | file path | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`). The first engine fills it; one that finds it filled for the same pack reads nothing. |
 | `expert-profile` | entry or engine | file | `data/profiles/<arch>-<layers>x<experts>.prof` | Which experts start in VRAM. |
 | `expert-profile-save` | entry or engine | file | off | Qwen4-35B-A3B and Flash-Next. Save the adaptive tier's learned placement on exit and between requests. The next start reads it. |
 | `expert-profile-save-every` | entry or engine | minutes | 10 (`0` = on exit only) | Minimum minutes between saves. A periodic save waits for the last active request to finish. Zero saves on exit only. |

@@ -7,6 +7,10 @@
 #include <cstring>
 #include <string>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 namespace {
 int failures = 0;
 void check(bool ok, const std::string& what) {
@@ -63,6 +67,34 @@ int main() {
     uint64_t n2 = 7;
     void* r = alloc_region(bytes, backing, note2, "region_test_no_such_dir/arena", 0, b2, n2);
     check(r == nullptr && b2 == nullptr && n2 == 0 && !note2.empty(), "a shared arena without a hash is refused");
+#if !defined(_WIN32)
+    // a shared arena file says it is filled only once that was recorded, and only for the pack it was made for
+    {
+        const std::string file = "/tmp/basalt-region-test-" + std::to_string((long long) getpid()) + ".arena";
+        std::remove(file.c_str());
+        const uint64_t sbytes = 1ull << 20;
+        void* sb = nullptr;
+        uint64_t sn = 0;
+        std::string snote;
+        uint8_t* sp = (uint8_t*) alloc_region(sbytes, backing, snote, file, 0x1234, sb, sn);
+        check(sp != nullptr, "a shared arena file is mapped");
+        if (sp != nullptr) {
+            check(!shared_region_filled(sb, 0x1234), "a new shared arena is not filled");
+            sp[0] = 0x42;
+            mark_shared_region_filled(sb, 0x1234);
+            check(shared_region_filled(sb, 0x1234), "a marked shared arena is filled");
+            check(!shared_region_filled(sb, 0x9999), "it is not filled for another pack");
+            free_region(sb, sn);
+            void* tb = nullptr;
+            uint64_t tn = 0;
+            uint8_t* tp = (uint8_t*) alloc_region(sbytes, backing, snote, file, 0x1234, tb, tn);
+            check(tp != nullptr && tp[0] == 0x42 && shared_region_filled(tb, 0x1234),
+                  "the next mapping sees the bytes and the mark");
+            if (tp != nullptr) free_region(tb, tn);
+        }
+        std::remove(file.c_str());
+    }
+#endif
 
     uint64_t limit = 0;
     std::string why;
