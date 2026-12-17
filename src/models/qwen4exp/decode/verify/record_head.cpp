@@ -94,8 +94,14 @@ bool Verifier::WindowRecorder::head() {
         if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 1 && v_.tp_head_w_ != nullptr) {
             try {
                 w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
-                i8p_head_slice(v_.tp_head_w_, (int) N, v_.tp_r1_, v_.tp_r1_, v_.xq_, T,
-                               v_.tp_head_logits_, v_.tp_r1_, cs);
+                if (tp_topk_on && v_.tp_sync_->peer_head_topk != nullptr &&
+                    T <= i8p_vhead_columns() && v_.vhead_scratch_ != nullptr) {
+                    i8p_vhead_slice(v_.tp_head_w_, (int) N, v_.tp_r1_, v_.tp_r1_, v_.xq_, T,
+                                    v_.tp_head_logits_, v_.tp_r1_, v_.head_keep_d_, v_.vhead_scratch_, cs);
+                } else {
+                    i8p_head_slice(v_.tp_head_w_, (int) N, v_.tp_r1_, v_.tp_r1_, v_.xq_, T,
+                                   v_.tp_head_logits_, v_.tp_r1_, cs);
+                }
                 if (tp_topk_on && v_.tp_sync_->peer_head_topk != nullptr) {
                     tp_head_push(v_.tp_head_logits_, v_.tp_peer_logits_, v_.head_keep_d_,
                                  T, v_.tp_r0_, v_.tp_r1_, v_.tp_peer_ld_, *v_.tp_sync_, cs);
@@ -128,8 +134,14 @@ bool Verifier::WindowRecorder::head() {
                 };
                 if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 0 && v_.head_->i8p() != nullptr) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
-                    i8p_head_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
-                                   v_.head_logits_, (int) v_.n_vocab_, cs);
+                    if (tp_topk_on && v_.tp_sync_->my_head_topk != nullptr &&
+                        T <= i8p_vhead_columns() && v_.vhead_scratch_ != nullptr) {
+                        i8p_vhead_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
+                                        v_.head_logits_, (int) v_.n_vocab_, v_.head_keep_d_, v_.vhead_scratch_, cs);
+                    } else {
+                        i8p_head_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
+                                       v_.head_logits_, (int) v_.n_vocab_, cs);
+                    }
                     if (tp_topk_on && v_.tp_sync_->my_head_topk != nullptr) {
                         tp_head_finish(v_.head_logits_, v_.m_out_, v_.tp_r1_rows_, v_.head_keep_d_,
                                        T, v_.tp_r0_, (int) v_.n_vocab_, *v_.tp_sync_, cs);

@@ -285,6 +285,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
                                                                    : basalt::kernels::q80p_vhead_scratch_bytes());
         head_keep_d_ = b.take<int32_t>(1);
     } else if (tp_sync_ != nullptr) {
+        vhead_scratch_ = b.take<uint8_t>(basalt::kernels::i8p_vhead_scratch_bytes());
         head_keep_d_ = b.take<int32_t>(1);
     }
     hist_snap_ = b.take<float>(T * HS);

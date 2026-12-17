@@ -39,6 +39,9 @@ size_t i8p_vhead_scratch_bytes();
 int i8p_vhead_columns();
 void i8p_vhead(const void* planes, int n_in, int n_out, const void* x_key, int ncols, float* y, const int* k,
                void* scratch, void* stream);
+/// Screened two-stage head over the first `n_rows` rows of an `n_out`-row plane (`y[t * ld_y + r]`).
+void i8p_vhead_slice(const void* planes, int n_in, int n_out, int n_rows, const void* x_key, int ncols, float* y,
+                     int ld_y, const int* k, void* scratch, void* stream);
 /// The widest exact list the two-stage head keeps.
 constexpr int kI8pKeepMax = 64;
 

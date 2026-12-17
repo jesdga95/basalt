@@ -53,12 +53,26 @@ void Verifier::set_head_keep(int keep) {
 bool Verifier::head_exact_again() const {
     if (!head_screened_) return true;
     if (tp_peer_ != nullptr) {
+        const bool rescore = last_t_ <= basalt::kernels::i8p_vhead_columns() &&
+                             head_ != nullptr && head_->i8p() != nullptr && tp_peer_->tp_head_w_ != nullptr &&
+                             vhead_scratch_ != nullptr && tp_peer_->vhead_scratch_ != nullptr;
         {
             const OnDevice on1(tp_peer_->device_);
+            if (rescore) {
+                basalt::kernels::w8a8_quantize(tp_peer_->head_mixed_, tp_peer_->xq_, (int) g_->n_embd, last_t_,
+                                               tp_peer_->cs_);
+                basalt::kernels::i8p_head_slice(tp_peer_->tp_head_w_, (int) g_->n_embd, tp_r1_, tp_r1_, tp_peer_->xq_,
+                                                last_t_, tp_peer_->tp_head_logits_, tp_r1_, tp_peer_->cs_);
+            }
             basalt::kernels::tp_push_logits_f32(tp_peer_->tp_head_logits_, tp_peer_->tp_peer_logits_, last_t_, tp_r1_,
                                                 tp_peer_->tp_peer_ld_, *tp_peer_->tp_sync_, tp_peer_->cs_);
         }
         const OnDevice on0(device_);
+        if (rescore) {
+            basalt::kernels::w8a8_quantize(head_mixed_, xq_, (int) g_->n_embd, last_t_, cs_);
+            basalt::kernels::i8p_head_slice(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, tp_r0_, xq_, last_t_,
+                                            head_logits_, (int) n_vocab_, cs_);
+        }
         basalt::kernels::tp_wait_logits(*tp_sync_, cs_);
         if (tp_r1_rows_ != nullptr)
             cudaMemcpy2DAsync(head_logits_ + tp_r0_, (size_t) n_vocab_ * sizeof(float), tp_r1_rows_,
