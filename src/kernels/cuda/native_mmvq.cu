@@ -584,6 +584,7 @@ void native_i8row_mmvq_tiles(const void* weights, const void* x_q8_1, float* y, 
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+    if (((uintptr_t) weights & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
     const auto* codes = static_cast<const int8_t*>(weights);
     const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
     const int row0 = 0;
