@@ -33,6 +33,16 @@ void device(const TestFile& f) {
         std::printf("loader_test: no CUDA device, the device cases are not run\n");
         return;
     }
+    {   // the device cases stage through device buffers; on a card another process fills, they skip instead of failing
+        void* probe = nullptr;
+        if (cudaMalloc(&probe, 256u << 20) == cudaSuccess) {
+            cudaFree(probe);
+        } else if (cudaGetLastError() == cudaErrorMemoryAllocation) {
+            std::printf("loader_test: not enough device memory, the device cases are not run\n");
+            (void) cudaGetLastError();
+            return;
+        }
+    }
     {   // a valid device then the first invalid ordinal, starting on another card when available
         int count = 0, original = 0;
         void* d = nullptr;
