@@ -658,7 +658,8 @@ int sessions(Context& context) {
         // the draft layer is the canonical model's MTP head (all its experts) even when the target is pruned: the model's
         // widths with the drafter's own expert count; `static` because MtpDrafter keeps a reference
         static basalt::core::ModelGeometry draft_geometry;
-        draft_geometry = basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g);
+        const basalt::core::ModelGeometry& mtp_base_g = tp_on ? context.tp->g_full : g;
+        draft_geometry = basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), mtp_base_g);
         // say before the load that the draft layer is short of VRAM and what leaves it room: the cache is sized
         // before this, and a tight card can leave it nothing
         uint64_t mtp_load_u = 0;

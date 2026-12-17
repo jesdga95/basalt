@@ -481,7 +481,8 @@ size_t Engine::slot_cells_bytes(int b, int64_t positions, size_t* full_segments,
             n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true, full_segments, segments);
     }
     // The draft snapshot is saved afresh without the warm pool: count its bytes, never credit warm segments.
-    if (draft_cells()) n += basalt::core::conversation_kv_bytes(mtp.kv_state(), g, positions, false);
+    const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
+    if (draft_cells()) n += basalt::core::conversation_kv_bytes(mtp.kv_state(), mg, positions, false);
     return n;
 }
 
@@ -539,9 +540,10 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
         }
     }
     if (draft_cells()) {
+        const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
         kv.emplace_back();
         if (batch_spec ? !mtp.save_store(b, positions, kv.back(), e)
-                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_save(kv.back(), mtp.kv_state(), g, positions, false, e))
+                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_save(kv.back(), mtp.kv_state(), mg, positions, false, e))
             return false;
     }
     return true;
@@ -573,7 +575,8 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
             if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
     }
     if (draft_cells()) {   // the draft layer's cells come in through the main sequence, then into the slot's store
-        if (!mtp.use_main(e) || !basalt::core::conversation_kv_restore(kv.back(), mtp.kv_state(), g, positions, false, e) ||
+        const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
+        if (!mtp.use_main(e) || !basalt::core::conversation_kv_restore(kv.back(), mtp.kv_state(), mg, positions, false, e) ||
             cudaDeviceSynchronize() != cudaSuccess)
             return false;
         mtp.restored_main(positions, kv.back().held_from);
@@ -640,9 +643,10 @@ bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSo
         if (!basalt::core::conversation_kv_source(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
     }
     if (draft_cells()) {
+        const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
         kv.emplace_back();
         if (batch_spec ? !mtp.store_source(b, positions, kv.back(), e)
-                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_source(kv.back(), mtp.kv_state(), g, positions, false, e))
+                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_source(kv.back(), mtp.kv_state(), mg, positions, false, e))
             return false;
         kv.back().shared = kv.back().shared || !batch_spec;   // the main sequence's working state, which any session drafts in
     }
