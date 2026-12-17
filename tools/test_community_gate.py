@@ -182,6 +182,30 @@ class Gate(unittest.TestCase):
         del base_row["cpu"]
         self.assertEqual(run([base_row]).status, "fail")
 
+    def test_gpu_layouts_and_updates_to_a_hardware_only_id(self):
+        cards = good_row(engine_args="--gpu 0,1", notes="two cards")
+        cards["gpus"] *= 2
+        old = path_of(cards)
+        peer = dict(cards, engine_args="--gpu 0,1 --gpu-mode peer")
+        split = dict(cards, engine_args="--gpu 0,1 --gpu-mode split")
+        shared = dict(split, engine_args="--gpu 0,1 --gpu-mode split --gpu-share 3,1")
+        base = {old: cb.canonical_row(peer)}
+
+        def submit(path, row, status):
+            return gate.run_gate(base, {path: cb.canonical_row(row)}, "newuser", [(path, status)], lambda s: True)
+
+        self.assertEqual(submit(old, self.bumped(peer), "modified").status, "pass")
+        for other in (cards, split, shared):
+            self.assertEqual(submit(old, other, "modified").status, "fail")
+        self.assertEqual(submit(path_of(peer), peer, "added").status, "fail")
+        self.assertEqual(submit(path_of(split), split, "added").status, "pass")
+        base[path_of(split)] = cb.canonical_row(split)
+        self.assertEqual(submit(path_of(shared), shared, "added").status, "pass")
+        spaced = dict(shared, engine_args="--gpu 0,1 --gpu-mode split --gpu-share 3, 1")
+        self.assertEqual(submit(path_of(shared), spaced, "added").status, "pass")
+        self.assertEqual(submit(path_of(split), shared, "modified").status, "fail")
+        self.assertEqual(run_files({old: cb.canonical_row(split)}, [(old, "added")]).status, "fail")
+
     def test_the_name_and_folder_must_match_the_row(self):
         r = good_row()
         text = cb.canonical_row(r)

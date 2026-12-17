@@ -92,7 +92,7 @@ def check_engine_args(row, label, gate):
     args = row.get("engine_args")
     if args is None:
         return
-    toks = args.split()
+    toks = cb.engine_tokens(args)
     i = 0
     while i < len(toks):
         pat = ENGINE_FLAGS.get(toks[i])
@@ -191,8 +191,11 @@ def run_gate(base_files, head_files, author, changed, known_commit):
             g.fail(f"{label}: {p}")
         if problems:
             continue
-        if RUNS_PREFIX + cb.run_path(row) != path:
+        before = base_rows.get(path) if path in modified else None
+        if not cb.matches_run_path(row, path[len(RUNS_PREFIX):], allow_legacy=before is not None):
             g.fail(f"{label}: the file belongs at {RUNS_PREFIX}{cb.run_path(row)} (the model's folder and the id of its setup)")
+        elif before is not None and cb.gpu_layout(before) != cb.gpu_layout(row):
+            g.fail(f"{label}: a different GPU mode or share needs its own run file")
         if cb.canonical_row(row) != text:
             g.fail(f"{label}: not in the house format; run: {cb.FIX_HINT}")
         head_rows[path] = row
@@ -222,7 +225,7 @@ def run_gate(base_files, head_files, author, changed, known_commit):
             g.fail(f"{label}: commit {r['commit']} is not a build of this repository's main branch")
         before = base_rows.get(path) if is_update else None
         if is_update:
-            g.notes.append(f"{label}: modifies the run file of the same submitter, model, quant and hardware")
+            g.notes.append(f"{label}: modifies the run file of the same submitter, model, quant, hardware and GPU layout")
             owners = {r["submitter"].lower(), str((before or {}).get("submitter")).lower()}
             if before is None:
                 human(g, f"{label}: the earlier file could not be read; only a person can approve this change")

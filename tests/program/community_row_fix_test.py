@@ -90,6 +90,53 @@ with tempfile.TemporaryDirectory() as d:
         n = sum(len(fs) for _, _, fs in os.walk(os.path.join(community, cb.RUNS_DIR)))
         report(f"{case} run again overwrites its file", again.returncode == 0 and n == 1 and check(community)[0] == 0)
 
+    # Write each layout to the same directory. Comparing just the final rows would miss an overwrite.
+    def layout(flags):
+        return dict(row(), engine_args=f"--gpu 0,1 --gpu-mode {flags} --max-context 8192 --kv int8")
+
+    def apply_layout(c, r):
+        return os.path.normpath(subprocess.check_output([exe, "--apply", c, "plain", r["engine_args"]], text=True).strip())
+
+    c = fresh(d)
+    layouts = [layout(flags) for flags in ("peer", "split", "tensor", "split --gpu-share 1,1", "split --gpu-share 1,2")]
+    paths = [apply_layout(c, r) for r in layouts]
+    ids = subprocess.check_output([exe, "--ids", *paths], text=True).split()
+    dup = subprocess.check_output([exe, "--dup", *paths], text=True)
+    report("GPU modes and shares keep separate files", len(set(paths)) == len(layouts) and not dup and
+           ids == [cb.row_id(r) for r in layouts] and check(c)[0] == 0, paths, dup)
+    spaced = [layout("split --gpu-share 1, 1"), layout("split --gpu-share 1 , 2")]
+    report("spaces around share separators preserve both ids", [apply_layout(c, r) for r in spaced] == paths[-2:] and
+           [cb.row_id(r) for r in spaced] == ids[-2:] and check(c)[0] == 0)
+
+    # A file named by hardware alone can already have a mode and shares. Only that layout may update it.
+    c = fresh(d)
+    legacy = "qwen3.8-flash-next/253ee53ee08e.json"
+    old = put(c, dict(layouts[-1], notes="unequal split", decode_tps=1.0), legacy)
+    before = read(old)
+    missing = subprocess.run([exe, "--apply", c, "plain"], capture_output=True, text=True)
+    report("an unspecified layout cannot overwrite a named layout at its old id",
+           missing.returncode != 0 and "different setup" in missing.stdout and read(old) == before)
+    other = apply_layout(c, layouts[-2])
+    report("another share leaves the original file and notes alone", read(old) == before and "notes" not in json.loads(read(other)))
+    repeat = dict(row(), engine_args="--gpu 2,3 --gpu-share 1,2  --gpu-mode split --max-context 16384 --kv fp16")
+    same = apply_layout(c, repeat)
+    updated = json.loads(read(old))
+    report("the same layout updates the original id and keeps its notes", same == os.path.normpath(old) and
+           updated.get("notes") == "unequal split" and updated["decode_tps"] == repeat["decode_tps"] and
+           cb.row_id(repeat) == cb.row_id(layouts[-1]) and cb.same_setup(repeat, layouts[-1]) and check(c, "--fix")[0] == 0)
+    put(c, layouts[-1])
+    code, out = check(c)
+    report("a second file for the same layout is refused", code == 1 and "update that run" in out, out)
+
+    old_row = row()
+    del old_row["engine_args"]
+    c = fresh(d, old_row)
+    old = os.path.join(c, cb.RUNS_DIR, legacy)
+    before = read(old)
+    apply_layout(c, layouts[0])
+    report("an explicit mode leaves a run without engine_args intact", cb.run_path(row()) == cb.run_path(old_row) == legacy and
+           read(old) == before and check(c)[0] == 0)
+
     # the id agrees with the checker's on every real run file and on the odd rows; the setup rule agrees too
     real_files = [full for _, full in cb.list_runs(os.path.join(root, "docs", "community"))[0]]
     odd = os.path.join(d, "odd.json")
