@@ -132,7 +132,7 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
 }
 
 /// Idle conversation `b` (a batch slot, -1: the solo session's) out of VRAM and its cells back to the pool: into the RAM
-/// tier outside its budget when RAM admits its capture (ConversationCache::put_slot), else kept only where the disk tier
+/// tier within its budget when enabled and RAM admits its capture (ConversationCache::put_slot), else kept only where the disk tier
 /// holds it, else dropped (a running request needs the room more than an idle one). A yield (`yield`: room a request
 /// can run without - the experts', a read's buffers of its own) drops nothing: a conversation neither tier keeps stays
 /// in VRAM, as park_idle_slot keeps it, noted for its idle spell (park_refused). True when the conversation left VRAM.
@@ -155,18 +155,20 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                                      basalt::platform::ram_reserve()});
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
-    bool to_ram = keep && capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
+    const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec;
+    bool to_ram = keep && slot_park_fits(est, cks, merge_solo, warm_credit) &&
+        capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
     if (keep && !to_ram) {
         shed_park_pool();
-        to_ram = capture_admit_shedding(est + park_prefault_inflight_bytes(), floor);
+        to_ram = slot_park_fits(est, cks, merge_solo) && capture_admit_shedding(est + park_prefault_inflight_bytes(), floor);
     }
     size_t bytes = 0;
     if (to_ram) {
         basalt::core::SavedConversation image;
         std::string e;
-        if (capture(image, ids, imgs, {}, cvec, e)) {
+        if (capture(image, ids, imgs, {}, cvec, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
             image.checkpoints = std::move(cks);
-            if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
+            if (merge_solo) {
                 merge_prefix_checkpoints(
                     solo_checks(), image.checkpoints, ids, imgs,
                     [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
@@ -179,7 +181,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
             for (auto& sc : conversations->take_spilled())
                 if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
         } else {
-            basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
+            if (!e.empty()) basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
             to_ram = false;
         }
     }
@@ -232,7 +234,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                               (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
     else if (written) std::snprintf(where, sizeof where, "to disk from the session");
     else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
-    else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");
+    else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
     basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                       (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                       sessions_[0]->kv_pool_line().c_str());

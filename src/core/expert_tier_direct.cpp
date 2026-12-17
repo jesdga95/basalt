@@ -175,6 +175,7 @@ void ExpertTier::seed_direct_ext() {
             basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed copy failed");
             break;
         }
+        ext_zero_pending_ = false;
         for (size_t j = 0; j < n; ++j) {
             const Item& it = items[i + j];
             const size_t idx = (size_t) it.layer * (size_t) n_expert_ + (size_t) it.expert;
