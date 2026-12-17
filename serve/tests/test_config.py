@@ -149,6 +149,28 @@ class ConfigFile(unittest.TestCase):
         (a, _, _, _), = model_settings(build_parser(), ["--config", path])
         self.assertEqual(a.alias, alias)
 
+    def test_utf8_bom_in_the_config(self):
+        cases = (
+            ("bom-plain.json", b'\xef\xbb\xbf{"version": 2, "models": [{"model": "m.basalt", "alias": "a"}]}', "a"),
+            ("bom-comment.json", b'\xef\xbb\xbf// header\n{"version": 2, "models": [{"model": "m.basalt", "alias": "b"}]}', "b"),
+        )
+        for name, raw, expected in cases:
+            with self.subTest(name=name):
+                path = Path(TMP.name) / name
+                path.write_bytes(raw)
+                (a, _, _, _), = model_settings(build_parser(), ["--config", str(path)])
+                self.assertEqual(a.alias, expected)
+        bad = '{"models": [// models\n@]}'
+        plain_path = Path(TMP.name) / "plain-bad.json"
+        bom_path = Path(TMP.name) / "bom-bad.json"
+        plain_path.write_bytes(bad.encode("utf-8"))
+        bom_path.write_bytes(b"\xef\xbb\xbf" + bad.encode("utf-8"))
+        with self.assertRaises(ValueError) as plain_err:
+            load_config_file(str(plain_path), build_parser())
+        with self.assertRaises(ValueError) as bom_err:
+            load_config_file(str(bom_path), build_parser())
+        self.assertEqual(str(bom_err.exception), str(plain_err.exception))
+
     def test_error_positions_after_comments(self):
         prefix, comment = '{"models": [', '// models'
         for invalid in ('@]}', '{"model":"unterminated // value', '{"model":"m"},]}', '/* model */]}'):

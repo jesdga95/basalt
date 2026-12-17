@@ -27,6 +27,18 @@ void KvArena::set_card_reservoir(int device, KvReservoir* reservoir) {
     r[(size_t) device] = reservoir;
 }
 
+namespace {
+// the current device's reservoir, as set_card_reservoir left it (null: none)
+KvReservoir* current_card_reservoir() {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = -1;
+    }
+    return dev >= 0 && (size_t) dev < card_reservoirs().size() ? card_reservoirs()[(size_t) dev] : nullptr;
+}
+}  // namespace
+
 KvArena::~KvArena() { close(); }
 
 bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
@@ -38,12 +50,7 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
     }
     flat_ = !vmm::supported() || vmm::granularity() == 0;
     gran_ = map_granularity();
-    int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        dev = -1;
-    }
-    reservoir_ = dev >= 0 && (size_t) dev < card_reservoirs().size() ? card_reservoirs()[(size_t) dev] : nullptr;
+    reservoir_ = current_card_reservoir();
     pages_ = pages;
     page_cells_ = page_cells;
     for (size_t i = 0; i < page_bytes.size(); ++i) {
@@ -59,6 +66,41 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
             err = flat_ ? std::string(kKvNoVram) + " (no virtual memory management: a KV pool is allocated whole, " +
                               std::to_string(a.reserved >> 20) + " MiB)"
                         : "KvArena: cannot reserve the address range of a KV pool";
+            close();
+            return false;
+        }
+        arrays_.push_back(std::move(a));
+    }
+    return true;
+}
+
+bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint64_t>& page_bytes, int64_t pages,
+                      int64_t page_cells, std::string& err) {
+    close();
+    if (pages <= 0 || page_cells <= 0 || page_bytes.empty() || bases.size() != page_bytes.size() ||
+        std::find(page_bytes.begin(), page_bytes.end(), 0ull) != page_bytes.end()) {
+        err = "KvArena: empty layout";
+        return false;
+    }
+    flat_ = false;
+    gran_ = vmm::supported() ? vmm::granularity() : 0;
+    if (gran_ == 0) { err = "KvArena: a borrowed range needs virtual memory management"; return false; }
+    reservoir_ = current_card_reservoir();
+    pages_ = pages;
+    page_cells_ = page_cells;
+    for (size_t i = 0; i < page_bytes.size(); ++i) {
+        Array a;
+        a.page_bytes = page_bytes[i];
+        a.reserved = (page_bytes[i] * (uint64_t) pages + gran_ - 1) / gran_ * gran_;
+        if (bases[i] == nullptr || (uint64_t) (uintptr_t) bases[i] % gran_ != 0) {
+            err = "KvArena: a borrowed range does not start on a granule";
+            close();
+            return false;
+        }
+        a.range = std::make_unique<ElasticArray>();
+        std::string why;
+        if (!a.range->open_at(bases[i], a.reserved, why, 1)) {
+            err = "KvArena: " + why;
             close();
             return false;
         }
