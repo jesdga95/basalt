@@ -449,7 +449,8 @@ public:
     std::condition_variable in_cv{};
     std::deque<std::string> in_lines{};
     bool in_eof{};
-    std::atomic<bool> ram_stop{};
+    std::mutex ram_stop_mu{};
+    std::string ram_stop_reason{};
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_footprint{};
@@ -683,6 +684,10 @@ public:
     std::vector<int64_t> cur{};
     int next_line_within(std::string& out, int ms);
     bool halted();
+    bool ram_stopped() {
+        std::lock_guard<std::mutex> lock(ram_stop_mu);
+        return !ram_stop_reason.empty();
+    }
     bool batch_on();
     bool try_next_line(std::string& out);
 };
