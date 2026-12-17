@@ -506,6 +506,22 @@ public:
     bool has_recyclable_slot() const {
         return std::any_of(entries_.begin(), entries_.end(), [](const auto& image) { return image.recycle_segments; });
     }
+    // Full 16 MiB segments drop_untiered_park() will recycle from the sole parked untiered image.
+    size_t recyclable_slot_segments() const {
+        if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return 0;
+        const auto& image = entries_.front();
+        if (!image.from_slot || !image.recycle_segments) return 0;
+        size_t n = 0;
+        for (const auto& layer : image.kv)
+            n += layer.k.full_segments() + layer.v.full_segments() + layer.k_scale.full_segments() +
+                 layer.v_scale.full_segments() + layer.pooled.full_segments();
+        return n;
+    }
+    // Segments the untiered prefault pool still needs beyond the recyclable segments already held by the parked slot.
+    size_t untiered_prefault_target(size_t full_segments) const {
+        const size_t reuse = recyclable_slot_segments();
+        return full_segments > reuse ? full_segments - reuse : 0;
+    }
     // A replacement capture can supplement its prefaulted pool up to the same limit.
     void recycle_slot(SavedConversation&& image, size_t limit, bool replace_pool = true) {
         if (!image.from_slot || !image.recycle_segments || enabled() || spill_) return;
@@ -630,6 +646,15 @@ public:
         auto& newest = entries_.back();
         newest.parked_at = newest.last_hit = conversation_monotonic_ns();
         return drop_superseded(ids, images, checkpoints, cvec, /*recycle_limit=*/0, /*keep_newest=*/true);
+    }
+
+    /// Each parked conversation with no pictures and the control-vector state `cvec`: its live tokens, the model's own
+    /// pieces.  A prompt that spells a reply in other pieces is respelled against these before `best` matches it by
+    /// ids (Request::respell_prompt); the references hold until the cache next changes.
+    template <class F>
+    void each_live_ids(bool cvec, F&& f) const {
+        for (const auto& e : entries_)
+            if (e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(e.live.ids);
     }
 
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the

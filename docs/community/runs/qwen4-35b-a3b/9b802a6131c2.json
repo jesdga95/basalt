@@ -1,0 +1,42 @@
+{
+  "submitter": "salqadri",
+  "date": "2026-12-16",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8"
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 191,
+  "cpu": "AMD Ryzen 9 9950X, 16 cores",
+  "ram_gbps": 60.7,
+  "os": "Windows",
+  "quant": "MXFP8",
+  "kv": "int8",
+  "prefill_16k_tps": 12199.0,
+  "prefill_64k_tps": 8650.4,
+  "decode_tps": 625.9,
+  "decode_conv_tps": 360.7,
+  "decode_struct_tps": 840.4,
+  "decode_prose_tps": 314.7,
+  "accept_conv_pct": 55.1,
+  "accept_struct_pct": 91.2,
+  "accept_prose_pct": 49.5,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "Dual stock 575W RTX 5090 peer mode MXFP8 on Windows 11, 192 GB DDR5-5200, display on iGPU"
+}

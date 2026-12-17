@@ -122,6 +122,8 @@ The API's `timings` object and the matching `done`-line values are request-level
 
 When the engine reports decode windows, `timings.decode_windows` counts them and `timings.decode_window_tokens` counts output tokens from those passes. Dividing the latter by the former gives the server log's `dl` before rounding. The counts include prompt-lookup windows and are independent of draft acceptance.
 
+When the engine reports its net read time, `timings.read_ms` is the prompt read from the engine's RESUME to the read's end, the conversation restore's time left out, summed over the request's engine runs, and `timings.read_per_second` counts the newly read tokens per second of it. An engine that reports no read time leaves both out.
+
 The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
 taken from the file); `[server] engine log: PATH` names it at start. A log of 10 MiB or more moves to `engine.log.1` at the
 next start. Each line starts with the local time the server received it, `MM-DD HH:MM:SS`. When RAM admission closes, the engine says so once
@@ -234,13 +236,14 @@ they were made with, and checked by hash; a bad file is deleted. The folder is c
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.
 
-A conversation is whole in RAM on its way to the disk, from its copy off the card until its files are written, and again when it is
-read back. `--conversation-cache-disk-queue-mib` (default 4096, about 350K tokens of Qwen4-35B-A3B with int8 KV) is the most RAM the conversations on their way to the disk hold at
-one time; one larger than that is not stored. Raise it for a longer context (a million tokens of Qwen4-35B-A3B with int8 KV are about
-12 GiB), or lower it to keep that RAM free. It is a ceiling, not a reservation: a conversation is copied only while that much RAM is
-free above `conversation-cache-min-free-mib`, and the RAM is given back once the files are written. A conversation larger than the
-whole budget is not stored either. The log says so when the queue or the budget (it names the setting), the RAM or the volume keeps a
-conversation off the disk.
+The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)
+caps the RAM held by all queued snapshots, including the one being written. A whole snapshot must fit in the
+queue and in free RAM above the guard. The writer releases that RAM after the write. For example, a million
+Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
+RAM and disk space are available. The limit reserves no memory.
+
+Zero disables queueing. A supported session can still write directly under memory pressure as described below.
+To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
 time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
