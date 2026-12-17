@@ -32,6 +32,15 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     float sum = 0;
     const int row = t * 4 + s;
     float v[8];
+    // the norm gain and the injection rows are weights, written only at load: loaded before the wait, they arrive
+    // during the previous kernel's tail
+    float gain[8];
+    gain8(o.w_norm + s * H + tid * 8, gain);
+    [[maybe_unused]] Bf16x8Pack iw[4];
+    if constexpr (Inject) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) iw[j] = load_vec<Bf16x8Pack>(weight + (j * 4 + s) * H + tid * 8);
+    }
     // a programmatic launch: the down kernel's blocks are scheduled at once and wait for this grid themselves
     if (tid == 0) trigger_dependents();
     wait_for_dependencies();
@@ -40,7 +49,7 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     sum = block_reduce_sum<256>(sum, sums);
     if (tid == 0) inverse = rsqrtf(sum * (1.F / H) + o.epsilon);
     __syncthreads();
-    const Bf16x8Pack xn = normalize8(v, o.w_norm + s * H + tid * 8, inverse);
+    const Bf16x8Pack xn = normalize8(v, gain, inverse);
     store_vec(normalized + start, load_vec<uint4>(&xn));
     float2 x[4];
     float maximum = 0;
@@ -52,7 +61,7 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     if constexpr (Inject) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const auto w = load_vec<Bf16x8Pack>(weight + (j * 4 + s) * H + tid * 8);
+            const Bf16x8Pack& w = iw[j];
             float a = 0;
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
