@@ -49,6 +49,18 @@ void ExpertTier::apply(const PeerMove& m) {
     ram_idx_[base + m.out] = m.place;
     spare_[(size_t) m.layer] = ram_idx_[base + m.in];
     ram_idx_[base + m.in] = -1;
+    // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer;
+    // prime repeat-miss tracking for the displaced peer home so a hot displaced expert promotes cleanly onto main.
+    const int32_t ms = res_[base + m.in];
+    if (ms >= 0) {
+        res_[base + m.in] = -1;
+        if (!busy_[(size_t) ms] && owner_[(size_t) ms] == m.in) owner_[(size_t) ms] = -1;
+        if (m.out >= 0) {
+            last_miss_[base + m.out] = token_ + 1;
+            if (s_.admit_uses > 0 && !uses_.empty())
+                uses_[base + m.out] = (uint16_t) std::max(s_.admit_uses - 1, 0);
+        }
+    }
 }
 
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
@@ -123,7 +135,12 @@ void ExpertTier::begin_token(int n_tokens) {
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
-void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
+void ExpertTier::forget_use() {
+    std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
+    std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
+    std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
+    std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
+}
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     land(layer);
@@ -131,6 +148,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     const uint64_t now = ++tick_;
     lk.k = k;
     if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    int n_main_hits = 0, n_peer_hits = 0;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -155,10 +173,12 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.dev[i] = slot_ptr(s);
             lk.host[i] = nullptr;
             ++hits_;
+            ++n_main_hits;
         } else if (!peers_.empty() && (lk.peer[i] = peer_for(layer)->slot_ptr(layer, e))) {
             lk.dev[i] = nullptr;
             lk.host[i] = nullptr;
             ++peer_hits_;
+            ++n_peer_hits;
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
@@ -168,6 +188,13 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             last_miss_[idx] = token_ + 1;
             ++cpu_;
         }
+    }
+    if (!ema_main_.empty()) {
+        const uint32_t obs = ++ema_obs_[(size_t) layer];
+        const float alpha = 1.0f / (float) std::min<uint32_t>(obs, 16u);
+        ema_main_[(size_t) layer] += alpha * ((float) n_main_hits - ema_main_[(size_t) layer]);
+        ema_peer_[(size_t) layer] += alpha * ((float) n_peer_hits - ema_peer_[(size_t) layer]);
+        rebalance_peer(layer, ids, k);
     }
     return true;
 }
@@ -453,23 +480,50 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     return slot;
 }
 
-bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || spare_[(size_t) layer] < 0) return false;
+int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks) const {
     const size_t base = (size_t) layer * n_expert_;
     int32_t slot = -1;
-    uint64_t oldest = ~0ull;
+    best_stamp = ~0ull;
+    best_looks = std::numeric_limits<uint16_t>::max();
     for (int64_t s = (int64_t) layer * homes_.peer; s < (int64_t) (layer + 1) * homes_.peer; ++s) {
-        const uint64_t st = stamp_[base + peer_owner_[(size_t) s]];
-        if (st != tick_ && st < oldest) {   // not in use by this very lookup
-            oldest = st;
+        const int32_t po = peer_owner_[(size_t) s];
+        const uint64_t st = stamp_[base + po];
+        if (st == tick_) continue;
+        if (!looks_.empty()) {
+            const uint16_t lv = looks_[base + po];
+            if (slot < 0 || core::policy::yields_before(lv, st, best_looks, best_stamp)) {
+                best_looks = lv;
+                best_stamp = st;
+                slot = (int32_t) s;
+            }
+        } else if (st < best_stamp) {
+            best_stamp = st;
             slot = (int32_t) s;
         }
     }
+    return slot;
+}
+
+bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
+    if (homes_.peer == 0 || spare_[(size_t) layer] < 0) return false;
+    uint64_t oldest = ~0ull;
+    uint16_t best_looks = 0;
+    const int32_t slot = oldest_peer_slot(layer, oldest, best_looks);
+    if (slot < 0) return false;
     uint64_t on_main = ~0ull;
-    oldest_slot(layer, /*homes_too=*/true, on_main);
-    // the second card computes an expert ~3.6x slower than the main card: a promotion goes there only when what it
-    // replaces has gone unused well longer than the main card's oldest
-    if (slot < 0 || oldest + core::policy::kPeerMoveAge >= on_main) return false;
+    const uint64_t need = blob_bytes_at(layer, e);
+    const int32_t main_slot = oldest_slot(layer, /*homes_too=*/true, on_main, need);
+    const bool has_main = main_slot >= 0 && on_main != tick_;
+    if (has_main && owner_[(size_t) main_slot] < 0) return false;   // fill a free main slot before evicting a peer home
+    double main_gbps = 0.0, peer_gbps = 0.0;
+    peer_bandwidths(layer, main_gbps, peer_gbps);
+    const float em = ema_main_.empty() ? 0.0f : ema_main_[(size_t) layer];
+    const float ep = ema_peer_.empty() ? 0.0f : ema_peer_[(size_t) layer];
+    if (!core::policy::prefer_peer_promotion(oldest, on_main, has_main, main_gbps, peer_gbps, em, ep))
+        return false;
+    const size_t base = (size_t) layer * n_expert_;
+    if (s_.admit_margin > 0 && !looks_.empty() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
+        return false;
     const int32_t place = spare_[(size_t) layer];
     spare_[(size_t) layer] = -1;
     const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
@@ -483,6 +537,89 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
     return true;
+}
+
+void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
+    if (s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main != 0 || homes_.file != 0) return;
+    if (has_per_expert(layer) || spare_[(size_t) layer] < 0) return;
+    const uint32_t obs = ema_obs_[(size_t) layer];
+    if (obs < 8u || (obs & 3u) != 0u) return;
+    double main_gbps = 0.0, peer_gbps = 0.0;
+    peer_bandwidths(layer, main_gbps, peer_gbps);
+    const int dir = core::policy::peer_rebalance_dir(main_gbps, peer_gbps, ema_main_[(size_t) layer], ema_peer_[(size_t) layer]);
+    if (dir == 0) return;
+    const size_t base = (size_t) layer * n_expert_;
+    const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
+    if (dir > 0) {
+        // Main card overloaded: move one hot active main copy onto the peer, evicting the peer's coldest idle home.
+        int hot_m = -1;
+        uint16_t hot_looks = 0;
+        for (int i = 0; i < k; ++i) {
+            const int e = ids[i];
+            if (e < 0 || e >= n_expert_) continue;
+            const int32_t ms = res_[base + e];
+            if (ms < 0 || busy_[(size_t) ms] || !pinned(layer, e)) continue;
+            const uint16_t lv = looks_.empty() ? 1 : looks_[base + e];
+            if (hot_m < 0 || lv > hot_looks) { hot_m = e; hot_looks = lv; }
+        }
+        uint64_t oldest = ~0ull;
+        uint16_t best_looks = 0;
+        const int32_t slot = hot_m >= 0 ? oldest_peer_slot(layer, oldest, best_looks) : -1;
+        if (slot < 0 || (!looks_.empty() && best_looks > hot_looks)) return;
+        const int32_t out_e = peer_owner_[(size_t) slot];
+        const int32_t place = spare_[(size_t) layer];
+        spare_[(size_t) layer] = -1;
+        const int32_t local = core::policy::local_slot(blocks_, homes_.peer, layer, (int) (slot - (int64_t) layer * homes_.peer));
+        peer_moves_.push_back({layer, hot_m, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride,
+                               ram_ptr(layer, hot_m), slot_stride, slot_stride});
+        peer_owner_[(size_t) slot] = hot_m;
+        ema_main_[(size_t) layer] = std::max(0.0f, ema_main_[(size_t) layer] - 1.0f);
+        ema_peer_[(size_t) layer] += 1.0f;
+        ++promoted_;
+        return;
+    }
+    // Peer card overloaded: displace one hot active peer home to RAM (to promote onto main) with a cold idle main copy.
+    int32_t hot_slot = -1;
+    uint16_t hot_looks = 0;
+    for (int64_t s = (int64_t) layer * homes_.peer; s < (int64_t) (layer + 1) * homes_.peer; ++s) {
+        const int32_t po = peer_owner_[(size_t) s];
+        if (stamp_[base + po] != tick_) continue;
+        const uint16_t lv = looks_.empty() ? 1 : looks_[base + po];
+        if (hot_slot < 0 || lv > hot_looks) { hot_slot = (int32_t) s; hot_looks = lv; }
+    }
+    if (hot_slot < 0) return;
+    int cold_m = -1;
+    uint64_t best_st = ~0ull;
+    uint16_t best_lv = std::numeric_limits<uint16_t>::max();
+    auto scan_cold = [&](int64_t lo, int64_t n) {
+        for (int64_t s = lo; s < lo + n; ++s) {
+            if (busy_[(size_t) s]) continue;
+            const int32_t o = owner_[(size_t) s];
+            if (o < 0 || res_[base + o] != s || !pinned(layer, o)) continue;
+            const uint64_t st = stamp_[base + o];
+            if (st == tick_) continue;
+            if (!looks_.empty()) {
+                const uint16_t lv = looks_[base + o];
+                if (cold_m < 0 || core::policy::yields_before(lv, st, best_lv, best_st)) { best_lv = lv; best_st = st; cold_m = o; }
+            } else if (st < best_st) {
+                best_st = st;
+                cold_m = o;
+            }
+        }
+    };
+    scan_cold(base_lo_[(size_t) layer], live_n(layer));
+    if (ext_per_layer_) scan_cold(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
+    if (cold_m < 0 || (!looks_.empty() && best_lv > hot_looks)) return;
+    const int32_t hot_p = peer_owner_[(size_t) hot_slot];
+    const int32_t place = spare_[(size_t) layer];
+    spare_[(size_t) layer] = -1;
+    const int32_t local = core::policy::local_slot(blocks_, homes_.peer, layer, (int) (hot_slot - (int64_t) layer * homes_.peer));
+    peer_moves_.push_back({layer, cold_m, hot_p, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride,
+                           ram_ptr(layer, cold_m), slot_stride, slot_stride});
+    peer_owner_[(size_t) hot_slot] = cold_m;
+    ema_peer_[(size_t) layer] = std::max(0.0f, ema_peer_[(size_t) layer] - 1.0f);
+    ema_main_[(size_t) layer] += 1.0f;
+    ++promoted_;
 }
 
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole, bool later) {
@@ -806,21 +943,17 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;   // pinned sources only
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
-        if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its victim
+        if (move_to_peer(layer, lk.experts[i], lk.host[i])) continue;
+        if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
             const int32_t vs = oldest_slot(layer, /*homes_too=*/true, best, need);
-            if (vs < 0 || best == tick_) {
-                // Keep peer promotions reachable when the main card has no evictable slot; without peers nothing can claim.
-                if (peers_.empty()) continue;
-            } else {
-                const int32_t vo = owner_[(size_t) vs];
-                const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-                if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
-            }
+            if (vs < 0 || best == tick_) continue;
+            const int32_t vo = owner_[(size_t) vs];
+            const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
+            if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
         }
-        if (!move_to_peer(layer, lk.experts[i], lk.host[i]))
-            claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
+        claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
     }
 }
 
