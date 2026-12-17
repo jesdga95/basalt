@@ -23,18 +23,6 @@ namespace {
 // of 1.5 bytes a pixel, counted at 16 bits a sample, as a 10-bit stream's) and its own state.
 int64_t nvdec_need(int64_t px) { return px * 3 / 2 * 40 * 2 + (64ll << 20); }
 
-// Opens a video as a plain local file in one of these containers, each of which reads only the file itself. Left to
-// probe every demuxer it has, FFmpeg also takes playlists, manifests and scripts, which open the files or URLs they name.
-int open_input(const Ffmpeg& F, ff::AVFormatContext** fmt, const std::string& path) {
-    ff::AVDictionary* opts = nullptr;
-    F.av_dict_set(&opts, "format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mpegvideo,ogg,flv,asf,"
-                                             "mxf,dv,nut,rm,wtv,ivf,obu,h264,hevc,m4v,vc1,gif", 0);
-    F.av_dict_set(&opts, "protocol_whitelist", "file", 0);
-    const int r = F.avformat_open_input(fmt, path.c_str(), nullptr, &opts);
-    F.av_dict_free(&opts);
-    return r;
-}
-
 }  // namespace
 
 std::vector<int64_t> sample_indices(int64_t total, double src_fps, const VideoOptions& o) {
@@ -136,7 +124,7 @@ int64_t video_nvdec_bytes(const std::string& path) {
     const Ffmpeg* F = ffmpeg(why);
     if (F == nullptr) return -1;
     ff::AVFormatContext* fmt = nullptr;
-    if (open_input(*F, &fmt, path) < 0) return -1;
+    if (F->open_video_input(&fmt, path) < 0) return -1;
     int64_t need = -1;
     const ff::AVCodec* dec = nullptr;
     if (F->avformat_find_stream_info(fmt, nullptr) >= 0) {
@@ -249,9 +237,9 @@ struct Reader {
     std::string nvdec_why;   // why NVDEC was not asked, when it was wanted
 
     bool open(const std::string& path, std::string& err, int gpu = -1, void* cuda_context = nullptr, int64_t spare = -1) {
-        int r = open_input(F, &fmt, path);
+        int r = F.open_video_input(&fmt, path);
         if (r < 0) {
-            fmt = nullptr;   // a format off open_input's list is refused as an invalid argument
+            fmt = nullptr;   // a format off the list is refused as an invalid argument
             err = r == ff::kErrorInval ? "the video is not in a container read here (MP4, MOV, Matroska, WebM, AVI, MPEG-TS and "
                                          "the like); playlists, manifests and scripts are refused"
                                        : "FFmpeg cannot open the video: " + F.error_text(r);
