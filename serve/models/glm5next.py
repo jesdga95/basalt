@@ -18,6 +18,7 @@ inside `
 from __future__ import annotations
 
 import json
+from json.encoder import encode_basestring as _encode_str
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -30,8 +31,11 @@ THINK, THINK_END = "<think>", "</think>"
 # the template wraps a tool result in these; the parser needs no state for them, the tests assert the prompt
 RESPONSE, RESPONSE_END = "<tool_response>", "</tool_response>"
 # what a held tail is tested against: the parser's own markers, and the reply's end token the server stops on
-HOLD = (CALL, CALL_END, KEY, KEY_END, VALUE, VALUE_END, THINK, THINK_END, "<think>", "</think>", "<|endoftext|>", "<|user|>",
+HOLD = (CALL, CALL_END, KEY, KEY_END, VALUE, VALUE_END, THINK, THINK_END, "<|endoftext|>", "<|user|>",
         "<|observation|>")
+_CALL_END_HOLD = (CALL_END,)
+_VALUE_HOLD = (VALUE_END,)
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
 
 class GlmParser:
@@ -45,10 +49,15 @@ class GlmParser:
         self.props = {t.get("name"): frontend._tool_properties(t) for t in tools or []}
         self.call: ToolCall | None = None
         self.args: dict = {}
-        self.key, self.schema, self.raw = "", None, ""
+        self.key, self.schema = "", None
+        self._raw_parts: list[str] = []
         self.first = True                  # no argument written yet
         self.lead = True                   # nothing of the answer written yet: its leading newlines are format
         self.calls_seen = False
+
+    @property
+    def raw(self) -> str:
+        return "".join(self._raw_parts)
 
     # ------------------------------------------------------------------ helpers
     def _text(self, out: list, kind: str, upto: int) -> None:
@@ -71,14 +80,16 @@ class GlmParser:
         """One argument as a piece of the JSON object the client is streamed: the pieces of a call join into it."""
         if not self.stream_tools:
             return
-        piece = json.dumps(name, ensure_ascii=False) + ": " + json.dumps(value, ensure_ascii=False)
+        piece = _encode_str(name) + ": " + _JSON_ENCODE(value)
         out.append(Event("tool_args", ("{" if self.first else ", ") + piece, call=self.call))
         self.first = False
 
     def _commit(self, out: list) -> None:
         """Close the current argument: a string stays as written, anything else the schema's type reads it as."""
-        text = self.raw.strip("\n")
-        if self.schema and self.schema.get("type") != "string":
+        text = "".join(self._raw_parts).strip("\n")
+        if frontend._string_object_union(self.schema):
+            value = frontend._decode_param(text, self.schema)
+        elif self.schema and self.schema.get("type") != "string":
             try:
                 value = json.loads(text)
             except ValueError:
@@ -87,7 +98,7 @@ class GlmParser:
             value = text
         self.args[self.key] = value
         self._frag(out, self.key, value)
-        self.key, self.schema, self.raw = "", None, ""
+        self.key, self.schema, self._raw_parts = "", None, []
 
     def _end_call(self, out: list) -> None:
         if self.call is not None:
@@ -105,6 +116,13 @@ class GlmParser:
 
     def _reasoning(self, out: list) -> bool:
         """Advance reasoning; True when the state changed and the buffer is worth looking at again."""
+        buf = self.buf
+        if not buf:
+            return False
+        if "<" not in buf:
+            out.append(Event("reasoning", buf))
+            self.buf = ""
+            return False
         self._drop_open()
         end = self.buf.find(THINK_END)
         if end >= 0:
@@ -122,22 +140,37 @@ class GlmParser:
             self.buf = head
             if not self.buf:
                 return False
-        call, think = self.buf.find(CALL), self.buf.find(THINK)
+        buf = self.buf
+        if not buf:
+            return False
+        if "<" not in buf:
+            if not buf.endswith("\n"):
+                self.lead = False
+                out.append(Event("content", buf))
+                self.buf = ""
+                return False
+            upto = len(buf.rstrip("\n"))
+            if upto > 0:
+                self.lead = False
+                out.append(Event("content", buf[:upto]))
+                self.buf = buf[upto:]
+            return False
+        call, think = buf.find(CALL), buf.find(THINK)
         if think >= 0 and (call < 0 or think < call):
             self._emit(out, think)                                # buf now starts at the opener
             self.buf = self.buf[len(THINK):]
             self.state = "reasoning"
             return True
         if call >= 0:
-            head = self.buf[:call].rstrip("\n")               # the newline ahead of a call is the format's, not text
+            head = buf[:call].rstrip("\n")                    # the newline ahead of a call is the format's, not text
             if head:
                 self.lead = False
             out.append(Event("content", head))
-            self.buf, self.state, self.calls_seen = self.buf[call + len(CALL):], "call", True
+            self.buf, self.state, self.calls_seen = buf[call + len(CALL):], "call", True
             return True
-        keep = frontend.hold_back(self.buf, HOLD)
+        keep = frontend.hold_back(buf, HOLD)
         # a run of newlines at the end may be the one the format puts ahead of a call: it waits for what follows
-        self._emit(out, len(self.buf[:len(self.buf) - keep].rstrip("\n")))
+        self._emit(out, len(buf[:len(buf) - keep].rstrip("\n")))
         return False
 
     # ------------------------------------------------------------------ a call: name, parameters, end
@@ -145,59 +178,83 @@ class GlmParser:
         """Advance inside a call: the name, then each parameter between its own pair of markers, then the call's own
         end. A parameter or an end that the model has not finished writing is waited for, never guessed at, so a
         marker split across two pieces cannot reach past it to a later one. True when the buffer moved on."""
-        key_at, call_end_at = self.buf.find(KEY), self.buf.find(CALL_END)
-        if call_end_at < 0 and key_at >= 0 and key_at >= len(self.buf) - frontend.hold_back(self.buf, (CALL_END,)):
+        buf = self.buf
+        if self.key:                                # the argument's value, up to its own end marker
+            if "<" not in buf:
+                if buf:
+                    self._raw_parts.append(buf)
+                    self.buf = ""
+                return False
+            end = buf.find(VALUE_END)
+            if end < 0:
+                keep = frontend.hold_back(buf, _VALUE_HOLD)
+                cut = len(buf) - keep
+                if cut:
+                    self._raw_parts.append(buf[:cut])
+                    self.buf = buf[cut:]
+                return False
+            if end:
+                self._raw_parts.append(buf[:end])
+            self.buf = buf[end + len(VALUE_END):]
+            self._commit(out)
+            return True
+        key_at, call_end_at = buf.find(KEY), buf.find(CALL_END)
+        if call_end_at < 0 and key_at >= 0 and key_at >= len(buf) - frontend.hold_back(buf, _CALL_END_HOLD):
             return False                        # the tail may still grow into this call's end: not decided yet
         if self.call is None:                       # the function name, up to the first parameter or the end
             if key_at < 0 and call_end_at < 0:
                 return False
             if call_end_at >= 0 and (key_at < 0 or call_end_at < key_at):
-                self.call = ToolCall(self.buf[:call_end_at].strip(), {})      # a call that takes no arguments
-                self.buf = self.buf[call_end_at + len(CALL_END):]
+                self.call = ToolCall(buf[:call_end_at].strip(), {})      # a call that takes no arguments
+                self.buf = buf[call_end_at + len(CALL_END):]
                 self._start(out)
                 self._end_call(out)
                 self.state = "content"
                 return True
-            self.call = ToolCall(self.buf[:key_at].strip(), {})
+            self.call = ToolCall(buf[:key_at].strip(), {})
             self._start(out)
-            self.buf = self.buf[key_at:]            # the parameter's opener stays for the step that reads it
+            self.buf = buf[key_at:]                 # the parameter's opener stays for the step that reads it
             return True
-        if not self.key:                            # the next parameter, or the end of the call
-            if call_end_at >= 0 and (key_at < 0 or call_end_at < key_at):
-                self.buf = self.buf[call_end_at + len(CALL_END):]
-                self._end_call(out)
-                self.state = "content"
-                return True
-            if key_at < 0:
-                return False                        # nothing of the next parameter has arrived to choose from
-            end = self.buf.find(KEY_END, key_at + len(KEY))
-            if end < 0:
-                return False
-            name = self.buf[key_at + len(KEY):end].strip()
-            at = self.buf.find(VALUE, end)          # from the name's end marker, so a split marker is not passed by
-            if at < 0:
-                return False                        # the value has not opened yet: the name stays unread as well
-            self.key = name
-            self.schema = (self.props.get(self.call.name) or {}).get(self.key)
-            self.buf = self.buf[at + len(VALUE):]   # the value, from here to its own end marker
+        # the next parameter, or the end of the call
+        if call_end_at >= 0 and (key_at < 0 or call_end_at < key_at):
+            self.buf = buf[call_end_at + len(CALL_END):]
+            self._end_call(out)
+            self.state = "content"
             return True
-        end = self.buf.find(VALUE_END)              # the argument's value, up to its own end marker
+        if key_at < 0:
+            return False                            # nothing of the next parameter has arrived to choose from
+        end = buf.find(KEY_END, key_at + len(KEY))
         if end < 0:
-            keep = frontend.hold_back(self.buf, (VALUE_END,))
-            self.raw += self.buf[:len(self.buf) - keep]       # value for certain; a half-written end stays to be read
-            self.buf = self.buf[len(self.buf) - keep:]
             return False
-        self.raw += self.buf[:end]
-        self.buf = self.buf[end + len(VALUE_END):]
-        self._commit(out)
+        name = buf[key_at + len(KEY):end].strip()
+        at = buf.find(VALUE, end)                   # from the name's end marker, so a split marker is not passed by
+        if at < 0:
+            return False                            # the value has not opened yet: the name stays unread as well
+        self.key = name
+        self.schema = (self.props.get(self.call.name) or {}).get(self.key)
+        self.buf = buf[at + len(VALUE):]            # the value, from here to its own end marker
         return True
 
     # ------------------------------------------------------------------ interface
     def feed(self, delta: str) -> list:
+        if not self.buf and delta and "<" not in delta:
+            if self.state == "call":
+                if self.key:
+                    self._raw_parts.append(delta)
+                    return []
+            elif self.state == "reasoning":
+                return [Event("reasoning", delta)]
+            elif not self.lead and not delta.endswith("\n"):
+                return [Event("content", delta)]
         self.buf += delta
         out: list = []
         while True:
-            moved = {"reasoning": self._reasoning, "content": self._content, "call": self._call}[self.state](out)
+            if self.state == "reasoning":
+                moved = self._reasoning(out)
+            elif self.state == "content":
+                moved = self._content(out)
+            else:
+                moved = self._call(out)
             if not moved:
                 return out
 
@@ -208,7 +265,7 @@ class GlmParser:
         while self.state == "call" and self._call(out):
             pass
         if self.state == "call":
-            self.call, self.args, self.key, self.raw = None, {}, "", ""
+            self.call, self.args, self.key, self._raw_parts = None, {}, "", []
             self.state = "content"
         if self.buf:
             self._emit(out, len(self.buf))

@@ -1,11 +1,9 @@
-// src/models/qwen4exp/prefill/ple_warm.hpp - sizing and single-flight gating for PLE product warm-ups.
+// src/models/qwen4exp/prefill/ple_warm.hpp - sizing and dedup gating for PLE product warm-ups.
 #pragma once
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <future>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -72,7 +70,7 @@ inline bool ple_warm_fits(size_t free_bytes, size_t need_bytes,
     return need_bytes > 0 && free_bytes > headroom_bytes && need_bytes <= free_bytes - headroom_bytes;
 }
 
-/// Serializes out-of-band PLE warm-ups to at most one in-flight job and skips shapes that would oversubscribe VRAM.
+/// Runs each shape's warm-up once, on the calling thread, and skips shapes that would oversubscribe VRAM.
 class PleWarmGate {
 public:
     template <class QueryFree, class Launch>
@@ -83,10 +81,6 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         const std::pair<int, int64_t> key{dev, rows};
         if (done_.find(key) != done_.end()) return false;
-        if (in_flight_.valid()) {
-            if (in_flight_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
-            in_flight_.get();
-        }
         size_t free_b = 0;
         if (!query_free(free_b)) return false;
         if (!ple_warm_fits(free_b, plan.need_bytes, headroom_bytes)) {
@@ -94,24 +88,14 @@ public:
             done_.insert(key);
             return false;
         }
-        in_flight_ = launch(plan);
+        launch(plan);
         done_.insert(key);
         return true;
-    }
-
-    void drain() {
-        std::future<void> pending;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            pending = std::move(in_flight_);
-        }
-        if (pending.valid()) pending.get();
     }
 
 private:
     std::mutex mu_;
     std::set<std::pair<int, int64_t>> done_;
-    std::future<void> in_flight_;
 };
 
 }  // namespace basalt::prefill::detail

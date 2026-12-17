@@ -6,12 +6,18 @@ a dashboard built for another engine's names maps onto them with relabeling rule
 from __future__ import annotations
 
 import math
+import threading
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 TTFT_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
 E2E_BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 TPOT_BUCKETS = (0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0)
+# arrival to the first read of the prompt: most requests wait no time, a full server makes them wait minutes
+QUEUE_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0)
+# why the KV pool answered a request: its prompt could not be backed ("admit", a 400), or a running request could
+# not grow while every running request waited for room ("grow", ended with an error, its conversation kept)
+KV_REFUSALS = ("admit", "grow")
 STATES = ("idle", "reading", "generating", "loading", "asleep", "unloaded")
 
 
@@ -45,14 +51,21 @@ class PromStats:
         self.ttft = Histogram(TTFT_BUCKETS)
         self.e2e = Histogram(E2E_BUCKETS)
         self.tpot = Histogram(TPOT_BUCKETS)
+        self.queue = Histogram(QUEUE_BUCKETS)
+        self.kv_refused = dict.fromkeys(KV_REFUSALS, 0)
         self.finished: dict[str, int] = {}
         self.drafts_offered = 0
         self.drafts_accepted = 0
 
     def record(self, *, finish: str, ttft_s: float | None, duration_s: float | None,
                decode_ms: float | None, output_tokens: int,
-               drafts_offered: int | None, drafts_accepted: int | None) -> None:
+               drafts_offered: int | None, drafts_accepted: int | None, queue_s: float | None = None,
+               kv_refused: str | None = None) -> None:
         reason = finish or "unknown"
+        if queue_s is not None:                         # only a request the engine began to read
+            self.queue.observe(max(0.0, queue_s))
+        if kv_refused in self.kv_refused:
+            self.kv_refused[kv_refused] += 1
         self.finished[reason] = self.finished.get(reason, 0) + 1
         if ttft_s is not None:
             self.ttft.observe(ttft_s)
@@ -70,10 +83,59 @@ class PromStats:
             "ttft": self.ttft.snapshot(),
             "e2e": self.e2e.snapshot(),
             "tpot": self.tpot.snapshot(),
+            "queue": self.queue.snapshot(),
+            "kv_refused": dict(self.kv_refused),
             "finished": dict(self.finished),
             "drafts_offered": self.drafts_offered,
             "drafts_accepted": self.drafts_accepted,
         }
+
+
+class Peaks:
+    """High-water marks since the server started, per model: the most each figure has been, as sampled once a second
+    and at every scrape. Never reset (an engine restart keeps them); restart the server to start over."""
+
+    FIGURES = ("running", "waiting", "kv_used_tokens")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.values: dict[str, dict[str, int]] = {}
+
+    def note(self, model: str, **figures: int | None) -> dict[str, int]:
+        """Raise `model`'s marks to `figures` where they are higher; its marks after."""
+        with self.lock:
+            mine = self.values.setdefault(model, {})
+            for k, v in figures.items():
+                if isinstance(v, int) and v > mine.get(k, -1):
+                    mine[k] = v
+            return dict(mine)
+
+
+def prom_entries(router, svcs: list) -> list[tuple[dict, dict]]:
+    """What GET /metrics renders for `svcs`: each model's figures (its high-water marks raised to them first) and its
+    counters."""
+    entries = []
+    for svc in svcs:
+        m = router.metrics(svc, model_queue=True)
+        live = m["live"]
+        m["peaks"] = router.peaks.note(svc.model, running=int(live["slots"]["active"] or 0),
+                                       waiting=int(live["queued"] or 0),
+                                       kv_used_tokens=(live.get("kv") or {}).get("used_tokens"))
+        entries.append((m, router.prom_snapshot(svc)))
+    return entries
+
+
+def note_peaks(router) -> None:
+    """Raise every model's high-water marks to its figures now, counted as prom_entries counts them (a pool's
+    replicas summed, the router's turns waiting for the model added); the telemetry sampler's tick, once a second."""
+    for svc in router.services:
+        replicas = router.replicas_for(svc)
+        stats = [r.slot_stats() for r in replicas]
+        with router.cv:
+            turns = sum(1 for t in router.queue if t.holds and t.svc is svc)
+        router.peaks.note(svc.model, running=sum(x["active"] for x in stats),
+                          waiting=sum(x["queue_depth"] for x in stats) + turns,
+                          kv_used_tokens=sum(r.kv_cells()["used_tokens"] for r in replicas))
 
 
 def wants_prometheus(accept: str | None, query_format: str | None) -> bool:
@@ -185,6 +247,39 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         waiting = int(live.get("queued") or 0)
         b.add("basalt_requests_running", "gauge", "Number of requests currently running.", ml, running)
         b.add("basalt_requests_waiting", "gauge", "Number of requests waiting to be processed.", ml, waiting)
+        b.add("basalt_request_slots", "gauge", "Number of requests the model can run at once (its batch slots).",
+              ml, int(slots.get("total") or 1))
+        if live.get("preempted") is not None:
+            b.add("basalt_requests_preempted", "gauge", "Number of running requests preempted now: their KV cells "
+                  "wait in RAM for room in the KV pool (counted in basalt_requests_running).",
+                  ml, int(live["preempted"]))
+        pre = p.get("preemptions")
+        if isinstance(pre, dict):
+            b.add("basalt_preemptions_total", "counter", "Times a running request was preempted (its KV cells moved to "
+                  "RAM to make room) since the engine started.", ml, int(pre["count"]))
+            b.add("basalt_preemption_seconds_total", "counter", "Time requests spent preempted since the engine "
+                  "started, in seconds, summed over requests.", ml, float(pre["seconds"]))
+        for reason in KV_REFUSALS:
+            b.add("basalt_kv_refused_total", "counter", "Requests answered with an error because the KV pool had no "
+                  "room: admit (the prompt could not be backed, a 400) or grow (a running request could not grow).",
+                  ml + [("reason", reason)], int((p.get("kv_refused") or {}).get(reason) or 0))
+        kv = live.get("kv") or {}
+        if kv.get("used_tokens") is not None:
+            b.add("basalt_kv_cache_used_tokens", "gauge", "Tokens of context the running requests hold in the KV "
+                  "cache on the GPUs.", ml, int(kv["used_tokens"]))
+        if kv.get("capacity_tokens") is not None:
+            b.add("basalt_kv_cache_capacity_tokens", "gauge", "Tokens of context all requests together can hold in "
+                  "the KV cache before one is refused (the elastic KV's ceiling, which moves with the expert cache).",
+                  ml, int(kv["capacity_tokens"]))
+        peaks = m.get("peaks")
+        if isinstance(peaks, dict):
+            for key, name, what in (("running", "basalt_requests_running_peak", "basalt_requests_running"),
+                                    ("waiting", "basalt_requests_waiting_peak", "basalt_requests_waiting"),
+                                    ("kv_used_tokens", "basalt_kv_cache_used_tokens_peak",
+                                     "basalt_kv_cache_used_tokens")):
+                if peaks.get(key) is not None:
+                    b.add(name, "gauge", f"The most {what} has been since the server started (sampled each second "
+                          "and at each scrape).", ml, int(peaks[key]))
 
         prompt_tok = int(totals.get("prompt") or 0)
         reused_tok = int(totals.get("reused") or 0)
@@ -208,6 +303,8 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         b.add_histogram("basalt_time_to_first_token_seconds", "Histogram of time to first token in seconds.", ml, p["ttft"])
         b.add_histogram("basalt_request_duration_seconds", "Histogram of end to end request latency in seconds.", ml, p["e2e"])
         b.add_histogram("basalt_time_per_output_token_seconds", "Histogram of time per output token in seconds.", ml, p["tpot"])
+        b.add_histogram("basalt_request_queue_time_seconds", "Histogram of time from a request's arrival to the start "
+                        "of its prompt read in seconds.", ml, p["queue"])
 
         # ---- Basalt-specific engine metrics ----
         cur_state = str(live.get("state") or "idle")
@@ -237,6 +334,14 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         if engine.get("expert_total") is not None:
             b.add("basalt_experts", "gauge", "Total number of routed experts.",
                   ml, int(engine["expert_total"]))
+        resident_mib = engine.get("ram_experts_mib")
+        if type(resident_mib) is int and resident_mib >= 0:
+            b.add("basalt_ram_experts_bytes", "gauge", "Bytes of expert data the model holds in RAM, rounded down to MiB.",
+                  ml, resident_mib << 20)
+        requested = engine.get("resident_budget_requested_bytes")
+        if type(requested) is int and requested >= 0:
+            b.add("basalt_resident_budget_requested_bytes", "gauge", "Explicit expert RAM budget requested at engine startup, in bytes.",
+                  ml, requested)
 
         lookups = p.get("expert_lookups")
         if isinstance(lookups, dict):
@@ -272,6 +377,24 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
             b.add("basalt_conversation_parking_refused_total", "counter",
                   "Conversation-cache parkings refused by RAM admission since the engine started.",
                   ml, int(conv["refused"]))
+        # The park path's decisions in the CONV line's own words: `refused=` above stays the RAM-admission total, and
+        # these name the gate that decided each one - the two paths that never asked admission among them.
+        for decision in ("refused_no_telemetry", "refused_guard", "refused_short", "not_stored", "yield_short"):
+            if conv.get(decision) is not None:
+                b.add("basalt_conversation_parking_decisions_total", "counter",
+                      "Conversation-cache parks by the decision that ended them, in the engine's CONV words: which "
+                      "admission gate refused, or the path that never asked admission.",
+                      ml + [("decision", decision)], int(conv[decision]))
+        # The page-lock's own figures, in bytes from the line's MiB: a park whose lock was refused still parked, only
+        # slower to bring back, and without these two numbers the difference between the two is invisible.
+        if conv.get("locked_mib") is not None:
+            b.add("basalt_conversation_cache_locked_bytes", "gauge",
+                  "Bytes of parked K/V the conversation cache holds page-locked right now.", ml,
+                  int(conv["locked_mib"]) << 20)
+        if conv.get("lock_skipped_mib") is not None:
+            b.add("basalt_conversation_cache_lock_skipped_bytes_total", "counter",
+                  "Bytes of parked K/V the lock cap or the OS left unlocked since the engine started.", ml,
+                  int(conv["lock_skipped_mib"]) << 20)
         # The disk tier's own figures: a write or a read that went to disk is not the RAM tier's business, and a
         # counter that mixes the two cannot tell a tier that is working from one that is being refused.
         if conv.get("disk_files") is not None:
@@ -381,6 +504,9 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                 gl = [("gpu", str(i)), ("name", str(gname))]
                 if g.get("mem_used") is not None:
                     b.add("basalt_gpu_memory_used_bytes", "gauge", "GPU memory used in bytes.", gl, int(g["mem_used"]))
+                if g.get("mem_used_peak") is not None:
+                    b.add("basalt_gpu_memory_used_bytes_peak", "gauge", "The most GPU memory used since the server "
+                          "started in bytes (sampled each second).", gl, int(g["mem_used_peak"]))
                 if g.get("mem_total") is not None:
                     b.add("basalt_gpu_memory_total_bytes", "gauge", "GPU memory total in bytes.", gl, int(g["mem_total"]))
                 if g.get("util") is not None:
@@ -409,4 +535,10 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                 b.add("basalt_ram_part_bytes", "gauge",
                       "Host RAM breakdown in bytes by part.", [("part", part)], int(ram_parts[part]))
 
+    # the router's queue limits (max-queue, queue-timeout), server-wide: in every entry alike, emitted once
+    limits = next((m["queue_limits"] for m, _ in entries if isinstance(m.get("queue_limits"), dict)), None)
+    if limits is not None:
+        for reason in ("full", "timeout"):
+            b.add("basalt_queue_refused_total", "counter", "Requests the queue limits answered: full (429) or "
+                  "timeout (503).", [("reason", reason)], int(limits["refused"][reason]))
     return b.render()

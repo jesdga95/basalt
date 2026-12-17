@@ -54,6 +54,7 @@ struct AutoPlan {
     uint64_t resident_bytes = 0;          ///< the same in bytes, exact: what the RAM copy is sized by
     AutoAffinity pool_affinity = AutoAffinity::All;
     int pool_workers = 1;
+    int pool_workers_low = 0;             ///< with neither pool setting given: the count the pool measures against (kernels::cpu::PoolCount)
     AutoSource peer_exclusive_src = AutoSource::Auto;
     AutoSource resident_src = AutoSource::Auto;
     AutoSource pool_affinity_src = AutoSource::Auto;

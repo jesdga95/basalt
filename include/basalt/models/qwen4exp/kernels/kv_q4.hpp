@@ -1,14 +1,9 @@
-// include/basalt/models/qwen4exp/kernels/kv_q4.hpp - Q4_0 KV storage with Walsh-Hadamard rotation for the QSA layers (`--kv q4_0`).
+// include/basalt/models/qwen4exp/kernels/kv_q4.hpp - packed 4-bit KV helpers for QSA.
 //
-// K and V are rotated by the orthonormal 256-point Hadamard matrix H before they are
-// quantized to ggml's q4_0 (32 values per block: an fp16 scale + 16 bytes of 4-bit codes, 144 B per head per cell,
-// 576 B per cell for K and V of both heads, vs 1,056 B in INT8). The rotation spreads a head's outlier channels
-// over all 256 dimensions, which is what makes 4 bits usable. The query is rotated the same way, so
-// <Hq, Hk> = <q, k> and the scores are unchanged, and the attention output (a mix of rotated values) is rotated
-// back with H (self-inverse). What is lossy is the 4-bit rounding itself, so check quality before using it.
-//
-// With KV streaming (--kv-resident) the codes live in the host copy and the resident slots like INT8's (KvHostPools
-// k_q4/v_q4, the same block granule), so both options combine.
+// K8V4 uses ggml Q4_0 blocks for its rotated V cache. NVFP4 uses the same 18-byte block layout
+// for its rotated K and V caches, with E4M3 scale bytes and E2M1 codes. The 256-point Hadamard
+// rotation spreads outliers before quantization; readers rotate the output back afterward.
+// The host and resident pools use the same block granule for KV streaming.
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -51,6 +46,12 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
 void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T, const float* K,
                   const float* V, const QsaShapes& s, void* stream, const KvHostPools* host = nullptr,
                   const KvHostPools* stage = nullptr, bool fp4 = false);
+
+/// Fused BF16 prompt append for NVFP4: loads BF16 K/V [T, n_head_kv, 256], rotates in registers (FWHT-256), and
+/// packs into NVFP4 blocks in VRAM, host, and staging pools in one launch.
+void kv_append_fp4_bf16(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T,
+                        const uint16_t* K_bf16, const uint16_t* V_bf16, const QsaShapes& s, void* stream,
+                        const KvHostPools* host = nullptr, const KvHostPools* stage = nullptr);
 
 /// Gather step[kStepWidth] cells named by `ids` into FP16 scratch [id][kv_head][head_dim] (still rotated).
 void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,

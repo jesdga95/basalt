@@ -96,6 +96,11 @@ public:
     /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
     Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
+    /// Each stored conversation of this identity with no pictures and the control-vector state `cvec`: its live tokens,
+    /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
+    /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
+    void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const;
+
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
     uint64_t load_bytes(const Match& m, bool kv = true) const;
@@ -138,6 +143,17 @@ public:
     /// (one larger than the budget, or one fits() finds no room for on the volume), so a caller can tell before it
     /// makes room for the write.
     bool may_take(uint64_t bytes) const;
+
+    /// What clear() removed: the conversations of this identity (stored or queued) and the bytes the folder held less.
+    struct Cleared {
+        size_t conversations = 0;
+        uint64_t bytes = 0;
+    };
+    /// Drops every conversation of this identity, the queued ones too (they never reach the disk) and the file of one the
+    /// writer is writing (it removes it when it ends), with the block and state files nothing uses any more.  Other
+    /// settings' files stay.  A read of a conversation dropped here finds its match gone and returns false, as after an
+    /// eviction.  Returns at once: the files of a write in progress are removed when the writer ends it.
+    Cleared clear();
 
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
