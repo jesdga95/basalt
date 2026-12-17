@@ -21,8 +21,9 @@ int SessionRuntime::init_before_input() {
     }
     conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
-    if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
-        basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
+    if ((o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0) &&
+        o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
+        basalt::log::info("basalt serve", "conversation cache: value eviction on the RAM and disk tiers, the least expected prefill saved per MiB leaves first");
     // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
     // and every restore is paid for in major faults.
     conversations->enable_default_lock();
@@ -34,6 +35,7 @@ int SessionRuntime::init_before_input() {
             o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
         std::string de;
         disk.set_row_cells(session().disk_row_cells());
+        disk.set_value_eviction(o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
         if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
         } else if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {

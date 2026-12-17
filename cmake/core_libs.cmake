@@ -305,7 +305,8 @@ if(BUILD_TESTING)
   add_executable(conversation_store_test
     tests/core/conversation_store_test.cpp
     tests/core/conversation_store_write_cases.cpp
-    tests/core/conversation_store_tier_cases.cpp)
+    tests/core/conversation_store_tier_cases.cpp
+    tests/core/conversation_store_value_cases.cpp)
   target_link_libraries(conversation_store_test PRIVATE model_qwen4exp_engine)
   basalt_cpu_test(NAME conversation_store_test COMMAND conversation_store_test)
   # The tier and write cases do real file I/O. CI: 23 s on ubuntu-24.04, 27 s on windows-11-arm, and over the

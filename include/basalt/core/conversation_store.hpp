@@ -12,7 +12,8 @@
 // are removed.  Every name carries the identity it was written under (the model file and every setting
 // that changes the state's bytes).  Reads are fail-closed: header, section table and every 1 MiB block of payload carry
 // hashes, a shared file must match its name, and any mismatch drops the conversation.  The directory keeps to a byte
-// budget, least recently used conversations first.  A read can leave the K/V in its files until it is copied to where
+// budget: least recently used conversations first, or under the value policy the one expected to save the least
+// prefill per MiB first.  A read can leave the K/V in its files until it is copied to where
 // it is used (load() with a ConversationKvRead); such a read checks each block as it copies it, so a bad block is
 // found after part of the K/V was delivered.  A file such a read holds open is removed once the read has closed it.
 // A conversation can also be written where it is, a write buffer at a time, with no image of it in RAM (write()): the
@@ -65,6 +66,10 @@ class ConversationStore {
 public:
     /// Cells behind one pooled row of a K/V layer's index (before open).
     void set_row_cells(int64_t cells) { row_cells_ = cells > 0 ? cells : 1; }
+    /// Whether the budget evicts by value (--conversation-cache-eviction value): the parked conversation expected
+    /// to save the least prefill per MiB kept leaves first.  False (the default): least recently used first.
+    /// Before open: open() itself evicts to its budget.
+    void set_value_eviction(bool on) { value_eviction_ = on; }
     struct Match {
         size_t index = 0;
         int64_t tokens = 0;
@@ -225,7 +230,9 @@ private:
     bool write_job(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& error,
                    std::string* staged);
     Entry* find_entry_locked(const Match& m) const;
-    void evict_locked(uint64_t need = 0);   ///< evicts least recently used jobless entries until counted bytes plus `need` fit `budget_`
+    /// Evicts jobless, unread entries until counted bytes plus `need` fit `budget_`: least recently used first, or
+    /// under the value policy the lowest-value one first.
+    void evict_locked(uint64_t need = 0);
     void drop_locked(size_t index, bool keep_file = false);
     void drop_read(const std::string& name, uint64_t entry_id, const std::string& part, std::string& error);
     void unlink_unread_locked();             ///< removes the dropped files no read holds open any more
@@ -258,6 +265,7 @@ private:
     mutable std::atomic<uint64_t> refused_budget_{0}, refused_volume_{0}, refused_queue_{0};
     uint64_t identity_ = 0, budget_ = 0;
     bool open_ = false;
+    bool value_eviction_ = false;   ///< evict the lowest-value conversation first rather than the least recently used
     mutable std::mutex mu_;
     std::shared_mutex publish_mu_;            ///< shared by a load opening its files, held by a write() to publish
     std::timed_mutex write_mu_;               ///< held while a conversation's files are written

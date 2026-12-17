@@ -192,15 +192,15 @@ struct CommonOptions {
     /// that leaves the session or the RAM cache, and every one the process holds when it ends, is written there and
     /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
     std::string conversation_cache_dir;
-    /// byte budget of the disk tier, least recently used first; above 0 turns it on
+    /// byte budget of the disk tier, least recently used or lowest-value first; above 0 turns it on
     int64_t conversation_cache_disk_mib = model::flag_default::conversation_cache_disk_mib;
     /// --serve: the RAM, in MiB, the conversations on their way to the disk hold at one time (each is whole in RAM from
     /// its copy off the card until its files are written).  A conversation whose image is larger is not written that
     /// way: a park the RAM tier cannot hold may instead be written from the session (--conversation-cache-park-mode).
     int64_t conversation_cache_disk_queue_mib = model::flag_default::conversation_cache_disk_queue_mib;
-    /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
-    /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
-    /// often it was reused and how long it has sat idle since)
+    /// --serve: which parked conversation leaves the cache first when it is under pressure, on the RAM and the
+    /// disk tier alike: Lru (the default, the oldest) or Value (the one expected to save the least prefill per
+    /// MiB it keeps, weighted by how often it was reused and how long it has sat idle since)
     enum class ConversationEviction { Lru, Value };
     ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
     /// --serve: how a parked conversation reaches the disk tier.  Auto (the default): written from the session when the
