@@ -564,6 +564,18 @@ decoding_ernie.py) and vLLM-ERNIE reference kernels as the reference design, not
 the Apache License, Version 2.0, reproduced above.
 
 ================================================================================
+Mistral 5 Nano Preview (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview,
+https://github.com/mistral/Mistral5-NemoChonk-Preview), Apache License 2.0
+Copyright 2026 Mistral AI.
+================================================================================
+
+The Mistral 5 Nano runtime (src/models/mistral5/), converter (tools/convert/checkpoint_mistral5.py), float reference
+(tools/mistral5_reference.py) and chat/tool dialect (serve/models/mistral5.py) follow Mistral's reference
+implementation (the wide residual's streams, the DeltaProduct mixer, the sparse attention and its indexer, the latent
+experts, the MTP block, the Pixtral encoder and its preprocessing, the v15 chat format) as the reference design, not
+its code. Licensed under the Apache License, Version 2.0, reproduced above.
+
+================================================================================
 DeepSeek-V4.1 chat encoding (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), in
 serve/models/deepseek41_encoding.py
 ================================================================================
