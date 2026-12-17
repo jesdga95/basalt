@@ -34,7 +34,8 @@ public:
         int stage_bufs = 2;            ///< groups staged at once (1 to 3)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
     };
-    /// Device bytes on the second card, and pinned host bytes, `open` takes.
+    /// Device bytes on each card, and pinned host bytes, `open` takes.
+    static uint64_t main_bytes(const Dims& d);
     static uint64_t peer_bytes(const Dims& d);
     static uint64_t host_bytes(const Dims& d);
 
