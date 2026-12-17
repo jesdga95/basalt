@@ -487,6 +487,20 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_MINICPM5)
+  add_library(model_minicpm5 STATIC src/models/minicpm5/adapter.cpp src/models/minicpm5/model.cpp src/models/minicpm5/forward.cpp
+                                    src/models/minicpm5/state.cpp)
+  target_include_directories(model_minicpm5 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(model_minicpm5 PUBLIC model tokenizer core kernels kernels_tile window_gemm expert_tier session_core ${_gpu_runtime_target} warnings)
+  if(BUILD_TESTING)
+    add_executable(minicpm5_checkpoint_round_trip tests/models/minicpm5/checkpoint_round_trip.cpp)
+    target_include_directories(minicpm5_checkpoint_round_trip PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+    target_link_libraries(minicpm5_checkpoint_round_trip PRIVATE model_minicpm5)
+    basalt_gpu_test(NAME minicpm5_checkpoint_round_trip COMMAND minicpm5_checkpoint_round_trip)
+    set_tests_properties(minicpm5_checkpoint_round_trip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  endif()
+endif()
+
 if(BASALT_MODEL_GLM5NEXT)
 # GLM-5.3-Flash (glm5next): the model directory, ported bottom-up. The registry answers the architecture: the adapter
 # validates and describes the file and loads it into a GlmModel; the experts are resident, so the model runs on one card.
