@@ -769,20 +769,22 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 // While other slots decode, a prompt reads in chunks on the serving thread and their windows run between the chunks (as
 // deepseek41's past its grid), each chunk's loan going back before them (read_pause). The prompt path lends the expert
-// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. With a layer split
-// or a K/V format whose windows run solo, a read stays one part, and so does one of two chunks or less
-// (prefill_between_min_rows): its stall is about a split read's longest anyway (measured: 1.3 s against ~1.8 s for 16K).
+// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. In layer-split mode,
+// each between-rounds chunk is capped to kSplitBetweenMicro micro-chunks so the stages stay overlapped across cards; solo
+// reads stay uncapped. With a K/V format whose windows run solo, a read stays one part, and so does one of two chunks or
+// less (prefill_between_min_rows).
 // With one non-exclusive peer card whose start left the prompt split off, chunks of kBetweenRowsPeer read on CUDA0 (as
 // every read there does) and the windows run between them. With the split on, a read stays one part across the cards:
 // chunks on CUDA0 alone would read the queued prompts of a burst about three times slower than the split does.
 int Session::prefill_window_rows() const {
-    if (e_.o.batch <= 1 || !e_.stages.empty() || e_.turns) return 0;
+    if (e_.o.batch <= 1 || e_.turns) return 0;
     if (!e_.peer.valid()) return kBetweenRows;
+    if (!e_.stages.empty()) return 0;
     return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
 }
 
 int Session::prefill_alone_rows() const {
-    if (prefill_window_rows() <= 0 || e_.peer.valid() || !e_.xpeers.empty() || !e_.ver.zero_doorbell()) return 0;
+    if (prefill_window_rows() <= 0 || !e_.stages.empty() || e_.peer.valid() || !e_.xpeers.empty() || !e_.ver.zero_doorbell()) return 0;
     const int64_t experts = e_.g.n_layers * e_.g.n_expert;
     // A forced zero-doorbell verifier or a transient loan is not a guarantee that every expert is resident.
     if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
@@ -799,6 +801,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
+    if (!r.beside && !e_.pipe_land(err)) return {Status::Error, err};
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed

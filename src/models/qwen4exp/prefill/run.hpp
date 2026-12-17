@@ -34,7 +34,11 @@ struct Prefill::Run {
     bool execute();
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
-    int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : m.T, n - at); }
+    int64_t step_limit() const { return (owner.step_cap_ > 0 && owner.step_cap_ < m.T) ? owner.step_cap_ : m.T; }
+    int64_t chunk_len(int64_t at) {
+        const int64_t lim = step_limit();
+        return std::min(at == 0 && head > 0 ? std::min(head, lim) : lim, n - at);
+    }
     bool ple_gather(int64_t c0, int buf, std::string& e);
 
     Prefill& owner;
@@ -56,9 +60,9 @@ struct Prefill::Run {
     // the first stage embeds the tokens; a later one reads the previous stage's rows (handed on, or in its own buffers)
     const bool rows_in_place = owner.rows_in_place_;
     const bool first_stage = owner.hand_in_ == nullptr && !rows_in_place;
-    const bool single_chunk = first_stage ? n <= m.T : owner.single_chunk_;
-    // the first chunk may be shorter (head_chunk_); the rest are m.T long
-    const int64_t head = first_stage && n > m.T ? std::min(owner.head_chunk_, m.T) : 0;
+    const bool single_chunk = first_stage ? n <= step_limit() : owner.single_chunk_;
+    // the first chunk may be shorter (head_chunk_); the rest are step_limit() long
+    const int64_t head = first_stage && n > step_limit() ? std::min(owner.head_chunk_, step_limit()) : 0;
     const cudaStream_t cs = (cudaStream_t) m.cs;
     const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)
