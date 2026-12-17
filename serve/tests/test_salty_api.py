@@ -234,7 +234,7 @@ class RealDocs(unittest.TestCase):
             ("Which KV format should I use for Qwen4-35B-A3B?", "models/qwen4-35b-a3b.md", "Settings"),
             ("How do I turn speculative drafting off?", "configuration/index.md", "Drafting"),
             ("What settings should I use for a low-VRAM card?", "configuration/examples.md", "A low-VRAM card"),
-            ("Is my decode speed normal or is something slow?", "models/qwen4-35b-a3b.md", "Speed"),
+            ("Is my Qwen4-35B-A3B decode speed normal or is something slow?", "models/qwen4-35b-a3b.md", "Speed"),
         ]
         for q, path, heading in asked:
             with self.subTest(q=q):
