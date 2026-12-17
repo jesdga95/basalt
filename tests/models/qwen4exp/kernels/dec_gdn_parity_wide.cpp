@@ -293,6 +293,35 @@ bool parity_wide(cudaStream_t s, bool timing) {
         commit(sb, 8, 2, 4);
         CK(cudaStreamSynchronize(s));
         d += cmp_f("commit 12 vs 8+4", sa, sb, SF, ma);
+        // the dyn+finisher completion and the lazy entry point at the same wide keep: the same state as the plain
+        // commit above. The finisher and lazy kernels pick their row instantiation from max_n, so passing the wide
+        // keep (not a bucket index) must commit every kept row through them.
+        float *sc = upload(st0), *sd = upload(st0);
+        CommitCtl* ctl = nullptr;
+        int32_t* epoch = nullptr;
+        uint32_t* begun = nullptr;
+        CK(cudaMalloc(&ctl, sizeof(CommitCtl)));
+        CK(cudaMalloc(&epoch, sizeof(int32_t)));
+        CK(cudaMalloc(&begun, sizeof(uint32_t)));
+        CK(cudaMemset(ctl, 0, sizeof(CommitCtl)));
+        auto wide_commit_args = [&](float* st) {
+            GdnCommitLayers a;
+            a.state = st; a.h = d_hL; a.qkv = d_qL; a.gate = d_gL; a.beta = d_bL; a.state_stride = SF;
+            a.h_stride = (size_t) W * C; a.gb_stride = (size_t) W * HV;
+            a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = 1; a.n_keep = nk;
+            return a;
+        };
+        const int32_t ep1 = 1, ep2 = 2;
+        CK(cudaMemcpy(epoch, &ep1, sizeof ep1, cudaMemcpyHostToDevice));
+        gdn_commit_begin(ctl, epoch, begun, s);
+        gdn_commit_layers_dyn(wide_commit_args(sc), ctl, s, 32, keep);
+        gdn_commit_finish(wide_commit_args(sc), ctl, s, 32, keep);
+        CK(cudaMemcpy(epoch, &ep2, sizeof ep2, cudaMemcpyHostToDevice));
+        gdn_commit_begin(ctl, epoch, begun, s);
+        gdn_commit_lazy(wide_commit_args(sd), ctl, 1, nullptr, 0, s, 32, nullptr, keep);
+        CK(cudaStreamSynchronize(s));
+        d += cmp_f("commit 12 dyn+finisher", sa, sc, SF, ma) + cmp_f("commit 12 lazy", sa, sd, SF, ma);
+        for (void* p : {(void*) sc, (void*) sd, (void*) ctl, (void*) epoch, (void*) begun}) CK(cudaFree(p));
         const std::vector<float> cc = cpu_commit(st0, hL.data(), qL.data(), gL.data(), bL.data(), keep);
         const std::vector<float> got = down(sa, SF);
         es = max_err(got.data(), cc.data(), SF);
