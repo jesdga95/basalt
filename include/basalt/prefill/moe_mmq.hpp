@@ -83,8 +83,8 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
-/// the card.
-void load(int ggml_type, int64_t w_rows);
+/// the card. Set `pointer_weights` when the prompt path can launch products using per-expert pointers as well.
+void load(int ggml_type, int64_t w_rows, bool pointer_weights = false);
 
 /// The most matrices one MXFP8 product takes.
 constexpr int kMxfp8Experts = 1024;
