@@ -432,11 +432,17 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
     // the drafting slots' first drafts in one pass and their chains in passes over the slots still drafting, each in
-    // its own store (MtpDrafter::draft_slots); slot by slot otherwise.  --exp mtp_slot_pass: 0 slot by slot; 2 the
+    // its own store (MtpDrafter::draft_slots); slot by slot otherwise.
+    bool one_pass = nfull >= 2;
+    int pass_check = 0;
+#ifdef BASALT_MTP_SLOT_CHECKS
+    // Test engine only: --exp mtp_slot_pass: 0 slot by slot; 2 the
     // passes checked against slot by slot, 3 with rounds on tier 1, 4-6 with a planted fault the check must count (a
     // slot's K/V appends; a slot's context limit; a chain step's input), 7 with a planted failure after a chain depth
     static const int pass_mode = (int) basalt::core::exp_flag("mtp_slot_pass", 1);
-    bool one_pass = pass_mode != 0 && nfull >= 2;
+    one_pass = pass_mode != 0 && one_pass;
+    pass_check = pass_mode >= 2 ? pass_mode - 1 : 0;
+#endif
     std::vector<basalt::core::MtpDrafter::SlotDraft> sd;
     std::vector<int32_t> pk;
     if (one_pass) {
@@ -456,7 +462,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         one_pass = rt.mtp.slots_ok(sd.data(), nfull);
     }
     if (one_pass) {
-        if (!rt.mtp.draft_slots(sd.data(), nfull, err, pass_mode >= 2 ? pass_mode - 1 : 0)) return {Status::Error, err};
+        if (!rt.mtp.draft_slots(sd.data(), nfull, err, pass_check)) return {Status::Error, err};
         rt.mtp.set_cum_th(sd.back().cum_th);   // the setters as the loop below leaves them
         rt.mtp.set_draft_cap(0);
         for (int ci = 0; ci < nfull; ++ci) ss[ord[ci]]->since_draft_ = 0;

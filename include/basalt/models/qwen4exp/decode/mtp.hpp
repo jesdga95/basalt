@@ -271,6 +271,7 @@ public:
     /// stores, the main sequence in the working state and its pages from the ring over the host copy the snapshot
     /// reads.  A no-op otherwise.
     bool snapshot_main(std::string& err) {
+        if (dead_) { err = kDeadMsg; return false; }
         return n_stores_ == 0 || (use_main(err) && (st_.kv_mode != 2 || ring_to_host(err)));
     }
     /// `draft` for sequence `id` from the window rows `R_rows` (device, row 0 of the sequence's segment).
@@ -348,13 +349,14 @@ public:
     const void* tensor_q8(const char* name) const { return q8(name); }
     const uint16_t* tensor_hc(const char* name) const { return hc(name); }
     bool kv_state_for_store(int id, QsaState*& out, std::string& err);
-    void wrote(int64_t lo, int64_t hi) { note_cells(lo, hi); }
+    void wrote(int64_t lo, int64_t hi) { if (!dead_) note_cells(lo, hi); }
     int64_t prompt_first_needed(int64_t prompt_len) const { return prompt_first_needed(prompt_len, window_); }
     int64_t first_needed() const { return prompt_first_needed(prompt_len_); }
     /// the rows one prefill group takes (prefill_cur splits a call into groups of this many rows)
     int prefill_group() const { return (int) std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT); }
     int device() const { return device_; }
     bool idle(std::string& err) {
+        if (dead_) { err = kDeadMsg; return false; }
         const OnDevice on_device(device_);
         cs_busy_ = false;
         if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }

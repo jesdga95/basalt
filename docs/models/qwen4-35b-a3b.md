@@ -150,8 +150,9 @@ startup line beginning with `load: kv draft` reports the draft bytes backed at l
 With two or more slots, INT8 draft KV whole in VRAM (no draft window shorter than the context, no KV streaming) and
 virtual memory management, each slot's draft store shares the working draft KV's address ranges: a slot whose store
 holds the cells a draft round reads drafts there in place instead of copying its pages into the working KV and back.
-The K and V scales of every store (32 bytes per configured cell, before rounding to allocation granules) are backed at
-startup; the codes grow with each slot. The startup line beginning with `mtp: draft K/V:` reports the bytes.
+The working draft KV is fully backed at startup. Each slot's codes and scales grow and shrink with its sequence,
+rounded independently to allocation granules. The startup line beginning with `mtp: draft K/V:` reports the working
+bytes and page tables.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter (`--drafter mtp` takes
