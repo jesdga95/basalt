@@ -190,66 +190,98 @@ __global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld,
     for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
 }
 
-// A warp per (head, value row): the row of the state in registers (4 values a lane), the rows of the call in order.
+// A row's DeltaProduct inputs made ready for the scan, in place: each head's q and each step's k L2-normed (a warp a
+// vector, 4 values a lane, the reduction order the scan's own norms had), the decay input to the decay and the step
+// inputs to their betas.
+constexpr int kPrepThreads = 256;
+__global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restrict__ conv, float* __restrict__ ab, int64_t ld_ab,
+                                                                const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+                                                                int heads, int n) {
+    const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int qc = heads * kGdpK, kc = heads * n * kGdpK, cols = qc + kc + heads * n * kGdpV;
+    float* cr = conv + (size_t) r * cols;
+    for (int vec = warp; vec < heads * (1 + n); vec += kPrepThreads / 32) {   // q of each head, then k of each (head, step)
+        float* x = cr + (size_t) vec * kGdpK;
+        float v[4], ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = x[lane + 32 * i];
+            ss += v[i] * v[i];
+        }
+        const float inv = 1.0f / sqrtf(warp_sum(ss) + 1e-6f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[lane + 32 * i] = v[i] * inv;
+    }
+    float* abr = ab + (size_t) r * ld_ab;
+    for (int i = threadIdx.x; i < heads * (1 + n); i += kPrepThreads) {
+        const float x = abr[i];
+        abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+    }
+}
+
+// The inputs of one row for one (head, value row) warp, in registers.
+template <int N>
+struct ScanRow {
+    float k[N][4], q[4], v[N], beta[N], decay;
+};
+
+template <int N>
+__device__ __forceinline__ void scan_load(ScanRow<N>& x, const float* __restrict__ cr, const float* __restrict__ abr, int heads,
+                                          int h, int v, int lane) {
+    const int qc = heads * kGdpK, kc = heads * N * kGdpK;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) x.q[i] = cr[(size_t) h * kGdpK + lane + 32 * i];
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x.k[j][i] = cr[qc + ((size_t) h * N + j) * kGdpK + lane + 32 * i];
+        x.v[j] = cr[qc + kc + ((size_t) h * N + j) * kGdpV + v];
+        x.beta[j] = abr[heads + h * N + j];
+    }
+    x.decay = abr[h];
+}
+
+// A warp per (head, value row): the row of the state in registers (4 values a lane), the rows of the call in order, the
+// next row's inputs loaded while this one runs.
 constexpr int kScanWarps = 8;
+template <int N>
 __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
-                                                                   int64_t ld_ab, const float* __restrict__ a_log,
-                                                                   const float* __restrict__ dt_bias, const float* __restrict__ state,
-                                                                   float* __restrict__ state_out, int rows, int heads, int n,
+                                                                   int64_t ld_ab, const float* __restrict__ state,
+                                                                   float* __restrict__ state_out, int rows, int heads,
                                                                    float* __restrict__ out) {
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
     const int h = gw / kGdpV, v = gw % kGdpV;
-    const int qc = heads * kGdpK, kc = heads * n * kGdpK, cols = qc + kc + heads * n * kGdpV;
+    const int cols = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
     float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
     float s[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) s[i] = srow[lane + 32 * i];
-    const float A = expf(a_log[h]), dtb = dt_bias[h];
     const float qscale = 1.0f / sqrtf((float) kGdpK);
+    ScanRow<N> cur, nxt;
+    scan_load<N>(cur, conv, ab, heads, h, v, lane);
     for (int r = 0; r < rows; ++r) {
-        const float* cr = conv + (size_t) r * cols;
-        const float* abr = ab + (size_t) r * ld_ab;
-        const float decay = expf(-A * softplusf(abr[h] + dtb));
+        if (r + 1 < rows) scan_load<N>(nxt, conv + (size_t) (r + 1) * cols, ab + (size_t) (r + 1) * ld_ab, heads, h, v, lane);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) s[i] *= decay;
-        for (int j = 0; j < n; ++j) {
-            const float* kr = cr + qc + ((size_t) h * n + j) * kGdpK;
-            float k[4], kk = 0.f;
+        for (int i = 0; i < 4; ++i) s[i] *= cur.decay;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                k[i] = kr[lane + 32 * i];
-                kk += k[i] * k[i];
-            }
-            const float kinv = 1.0f / sqrtf(warp_sum(kk) + 1e-6f);
+        for (int j = 0; j < N; ++j) {
             float sk = 0.f;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                k[i] *= kinv;
-                sk += s[i] * k[i];
-            }
+            for (int i = 0; i < 4; ++i) sk += s[i] * cur.k[j][i];
             sk = warp_sum(sk);
-            const float vj = cr[qc + kc + ((size_t) h * n + j) * kGdpV + v];
-            const float beta = 1.0f / (1.0f + expf(-abr[heads + h * n + j]));
-            const float d = beta * (vj - sk);
+            const float d = cur.beta[j] * (cur.v[j] - sk);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) s[i] += d * k[i];
+            for (int i = 0; i < 4; ++i) s[i] += d * cur.k[j][i];
         }
-        const float* qr = cr + (size_t) h * kGdpK;
-        float q[4], qq = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            q[i] = qr[lane + 32 * i];
-            qq += q[i] * q[i];
-        }
-        const float qinv = 1.0f / sqrtf(warp_sum(qq) + 1e-6f);
         float o = 0.f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) o += s[i] * (q[i] * qinv);
+        for (int i = 0; i < 4; ++i) o += s[i] * cur.q[i];
         o = warp_sum(o);
         if (lane == 0 && out) out[((size_t) r * heads + h) * kGdpV + v] = o * qscale;
+        cur = nxt;
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) orow[lane + 32 * i] = s[i];
@@ -429,13 +461,26 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
     check("gdp_conv_commit");
 }
 
-void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
-              const float* state, float* state_out, int rows, const GdpShape& s, float* out, void* stream) {
+void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
+              void* stream) {
     if (rows <= 0) return;
-    if (s.n < 1 || s.n > kGdpMaxN) throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
+    gdp_prep_kernel<<<rows, kPrepThreads, 0, (cudaStream_t) stream>>>(conv, ab, ld_ab, a_log, dt_bias, s.heads, s.n);
+    check("gdp_prep");
+}
+
+void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+              const GdpShape& s, float* out, void* stream) {
+    if (rows <= 0) return;
     const int warps = s.heads * kGdpV;
-    gdp_scan_kernel<<<(unsigned) ((warps + kScanWarps - 1) / kScanWarps), kScanWarps * 32, 0, (cudaStream_t) stream>>>(
-        conv, ab, ld_ab, a_log, dt_bias, state, state_out, rows, s.heads, s.n, out);
+    const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps));
+    const cudaStream_t st = (cudaStream_t) stream;
+    switch (s.n) {
+    case 1: gdp_scan_kernel<1><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+    case 2: gdp_scan_kernel<2><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+    case 3: gdp_scan_kernel<3><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+    case 4: gdp_scan_kernel<4><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+    default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
+    }
     check("gdp_scan");
 }
 

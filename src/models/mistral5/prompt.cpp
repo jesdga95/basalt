@@ -48,7 +48,7 @@ bool PromptPath::init(std::string& err) {
             err = "cannot create the prompt's events";
             return false;
         }
-    if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
         return false;
@@ -58,13 +58,13 @@ bool PromptPath::init(std::string& err) {
 }
 
 // The bytes of the buffers alloc_all takes (the staging apart).
-uint64_t PromptPath::work_bytes() const {
+uint64_t PromptPath::work_bytes(int rows) const {
     const Geometry& g = m_.geo();
-    const int64_t R = kChunk, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
+    const int64_t R = rows, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>({g.n_ff, F, (int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd});
     Work w;
     uint64_t sum = 0;
-    work_layout(w, g, kChunk, m_.context(), nullptr, &sum);
+    work_layout(w, g, rows, m_.context(), nullptr, &sum);
     sum += std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide));
     sum += (uint64_t) (P + 2) * 4 + bk::moe_sort_scratch((int) P, g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4;
     sum += mmq::q8_bytes(P, LT) + mmq::q8_bytes(P, F) + (uint64_t) P * F * 4;
@@ -74,9 +74,9 @@ uint64_t PromptPath::work_bytes() const {
 
 bool PromptPath::alloc_all(std::string& err) {
     const Geometry& g = m_.geo();
-    const int64_t R = kChunk, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
+    const int64_t R = rows_, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>({g.n_ff, F, (int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd});
-    bool ok = work_layout(*w_, g, kChunk, m_.context(), &bufs_, nullptr);
+    bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
     xq_ = a(std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide)));
     iota_ = (int32_t*) a((size_t) P * 4);
@@ -109,8 +109,12 @@ void PromptPath::free_all() {
     *w_ = Work{};
 }
 
-bool PromptPath::begin(cudaStream_t st, std::string& err) {
-    if (began_) return true;
+bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
+    // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
+    const int want = std::min(kMaxChunk, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+    if (began_ && rows_ >= want) return true;
+    if (began_ && !end(st, err)) return false;
+    rows_ = want;
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
     const int NE = g.n_expert, NL = g.n_moe;
@@ -130,7 +134,7 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         return most;
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
-    const uint64_t own = work_bytes() + kMargin;
+    const uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
     for (int round = 0;; ++round) {
         const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
@@ -210,11 +214,11 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens ? tokens[i] : 0;
-        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+        io_h_[kMaxChunk + i] = (int32_t) (pos0 + i);
     }
     Work& w = *w_;
     cudaMemcpyAsync(w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(w.io + w.R, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
 }
 
