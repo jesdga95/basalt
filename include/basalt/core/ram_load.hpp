@@ -3,6 +3,8 @@
 // The bytes are read into it by the loader (loader.hpp).  Lookup of a placed blob stays with the model.
 #pragma once
 
+#include "basalt/platform/memory.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -103,6 +105,14 @@ inline constexpr uint64_t kPostPlanHostBytes = 2ull << 30;
 /// The reserve a RAM tier is sized against: the free RAM the user asked for (`reserve`, the guard's line) and the
 /// allowance for what the engine takes after the sizing.  0 (the guard off) leaves nothing, as asked.
 inline uint64_t plan_reserve(uint64_t reserve) { return reserve > 0 ? reserve + kPostPlanHostBytes : 0; }
+
+/// The reserve a RAM top-up is sized against: the plan's reserve, the loading watchdog's floor
+/// (`platform::kRamHardFloor`) and, with the guard on, the guard's line again for the host memory the start's warm-up
+/// takes while a top-up locked as ordinary memory is copied through CUDA staging.  A guard that is off still leaves
+/// the watchdog's floor.
+inline uint64_t top_up_reserve(uint64_t reserve) {
+    return plan_reserve(reserve) + (reserve > 0 ? reserve : 0) + platform::kRamHardFloor;
+}
 
 /// The bytes a RAM tier or copy of experts may take with `avail` bytes available: everything above `reserve`, less the
 /// driver's tracking of its pages when it is `pinned`.  Every model sizes its tier with this, after it has allocated
