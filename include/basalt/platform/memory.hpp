@@ -223,6 +223,11 @@ uint64_t ram_reserve();
 void set_ram_reserve(uint64_t bytes);
 inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
 
+/// RAM a pool may still commit up to its budget: host_available_memory and pinnable_memory leave it out, so nothing sized
+/// from them takes it. available_memory (what the guard and the load watchdog poll) reads the RAM as it is.
+uint64_t ram_claim();
+void set_ram_claim(uint64_t bytes);
+
 /// The expert bytes one prompt chunk may read from the expert file for the slots it borrows from the GPU cache (the
 /// chunk is sized to stay within it).
 inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;

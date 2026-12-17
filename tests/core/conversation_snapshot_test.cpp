@@ -513,12 +513,36 @@ void elastic_backing() {
     check(conversation_kv_restore(image,f.state,f.g,3,true,err)==false,"a shorter extent than the image is incompatible");
     f.state.kv_arena=nullptr;
 }
+
+// The same for a streamed state whose copy in RAM is backed piece by piece.
+void pooled_host_backing() {
+    KvArena arena(true);
+    std::string err;
+    constexpr int64_t kMiB = 1 << 20;
+    if (!arena.open({(uint64_t) kMiB}, 24, 4, err)) {
+        std::printf("host backing: skipped (%s)\n", err.c_str());
+        return;
+    }
+    check(arena.map(4, err) && arena.cells() >= 4 && arena.cells() < 65,"back a short prefix in RAM");
+    Fixture f(kKvInt8,1);
+    f.fill(13);
+    cuda_check(cudaDeviceSynchronize());
+    ConversationKv image, again;
+    check(conversation_kv_save(image,f.state,f.g,65,true,err),"snapshot a long streamed conversation");
+    f.state.kv_host=&arena;
+    check(!conversation_kv_restore(image,f.state,f.g,65,true,err) && err.find("backed")!=std::string::npos,
+          "restore past the cells backed in RAM is refused");
+    check(!conversation_kv_save(again,f.state,f.g,65,true,err),"save past the cells backed in RAM is refused");
+    check(arena.map(65,err) && conversation_kv_restore(image,f.state,f.g,65,true,err),"restore once RAM backs the cells");
+    f.state.kv_host=nullptr;
+}
 }
 
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
     elastic_backing();
+    pooled_host_backing();
     ring_pages();
     grouped_streams(false);
     grouped_streams(true);

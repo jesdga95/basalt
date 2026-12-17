@@ -19,7 +19,9 @@ public:
 
     /// Reserves `bytes` of address space; a grow maps whole steps of `step_granules` allocation granules. Without virtual
     /// memory management the whole array is allocated at once.
-    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4);
+    /// `host`: the backing is pinned system memory the CPU and the GPU share (vmm::map_host, its granularity), never a
+    /// reservoir's pages; the new bytes are not zeroed, and a driver without host virtual memory management fails the open.
+    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool host = false);
     /// Backs at least the first `bytes` bytes (rounded up to the allocation granularity; the new bytes are zeroed, on
     /// `stream`, which this waits for: null is the legacy stream, whose work queues behind whatever else runs on the card).
     /// False with `err` when the device has no memory for them with `keep_free` left; what was backed stays.
@@ -38,7 +40,8 @@ public:
     void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
-    /// The last ensure failed only because the device lacked the memory (nothing was mapped).
+    /// The last ensure failed only because the device (a host array: the driver's pinned RAM) lacked the memory (nothing
+    /// was mapped).
     bool out_of_memory() const { return out_of_memory_; }
     uint8_t* data() const { return base_; }
     uint64_t backed() const { return backed_; }
@@ -58,6 +61,7 @@ private:
     bool unusable_ = false;   // a map, clear or release could not be confirmed: the range's backing is not known
     bool out_of_memory_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
+    bool host_ = false;    // backed by pinned system memory
     std::vector<Extent> extents_;
     KvReservoir* reservoir_ = nullptr;   // the source of extents_' pages (one granule each); null: its own mappings
 };

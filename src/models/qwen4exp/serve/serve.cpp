@@ -251,6 +251,11 @@ void Engine::state_kv_ceiling() {
     const basalt::program::KvCeiling c = kv_ceiling_fit();
     if (c.cells < 0) return;
     const int n = std::max(o.batch, 1);
+    if (o.kv_ram_pool_mib > 0) {
+        basalt::log::info("basalt serve", "KV pool in RAM: about %lld cells fit in the %d session%s (%lld at full context) in %lld MiB",
+                          (long long) c.cells, n, n == 1 ? "" : "s", (long long) n * o.max_context, (long long) o.kv_ram_pool_mib);
+        return;
+    }
     int64_t floor = 0;
     for (int k = 0; k <= (int) stages.size(); ++k) floor += cache_floor_slots_side(kv_side(k));
     basalt::core::log_elastic_kv_ceiling(c.cells, n, (int64_t) n * o.max_context, floor, !stages.empty());

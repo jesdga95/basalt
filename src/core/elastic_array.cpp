@@ -39,16 +39,17 @@ ElasticArray::~ElasticArray() {
     vmm::release_range(base_, reserved_);
 }
 
-bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules) {
+bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules, bool host) {
     if (bytes == 0) bytes = 1;
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
         dev = -1;
     }
-    if (vmm::supported()) {
+    host_ = host;
+    if (host || vmm::supported()) {
         constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
-        const uint64_t g = vmm::granularity();
+        const uint64_t g = host ? vmm::host_granularity() : vmm::granularity();
         if (g > 0 && bytes <= kMax - (g - 1)) {
             const uint64_t mult = step_granules > 0 ? (uint64_t) step_granules : 1;
             const uint64_t step = g <= kMax / mult ? g * mult : g;
@@ -62,6 +63,10 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
                 return true;
             }
         }
+    }
+    if (host) {   // pinned RAM is mapped piece by piece or not at all
+        err = "no virtual memory management for pinned RAM";
+        return false;
     }
     void* p = nullptr;
     if (cudaMalloc(&p, (size_t) bytes) != cudaSuccess) {
@@ -111,6 +116,17 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     if (n == 0) return true;
     const OnDevice on_device(device_);
     const uint64_t want = backed_ + n;
+    if (host_) {   // a failed map_host leaves nothing mapped: the array stays usable
+        const unsigned long long h = vmm::map_host(base_ + backed_, n);
+        if (!h) {
+            out_of_memory_ = true;
+            err = "out of pinned RAM for the array";
+            return false;
+        }
+        extents_.push_back({backed_, n, h});
+        backed_ = want;
+        return true;
+    }
     // the first extent decides where the array's pages come from until it holds none again: its extents are all the
     // reservoir's one-granule pages or all its own mappings
     if (extents_.empty()) reservoir_ = reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;

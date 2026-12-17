@@ -6,10 +6,12 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace basalt::models::qwen4exp::cli {
 
@@ -135,6 +137,22 @@ const char* kv_streaming_error(const std::string& kv, int64_t resident) {
 std::optional<int> validate_kv_streaming(const Options& o) {
     if (const char* reason = kv_streaming_error(o.kv, o.kv_resident)) {
         basalt::log::error("basalt generate", "%s", reason);
+        return 2;
+    }
+    constexpr int64_t kMaxPoolMib = std::numeric_limits<int64_t>::max() >> 20;
+    if (o.kv_ram_pool_mib < 0 || o.kv_ram_pool_mib > kMaxPoolMib) {
+        basalt::log::error("basalt generate", "--kv-ram-pool-mib must be from 0 to %lld", (long long) kMaxPoolMib);
+        return 2;
+    }
+    if (o.kv_ram_pool_mib > 0 && (!o.serve || o.max_context <= std::max(o.kv_resident, basalt::core::qsa_kv_resident_min()) ||
+                                  o.kv_resident == 0)) {
+        basalt::log::error("basalt generate", "--kv-ram-pool-mib backs the K/V that --kv-resident streams while serving: it needs "
+                           "--kv-resident below --max-context");
+        return 2;
+    }
+    if (o.kv_ram_pool_mib > 0 && o.kv == "k8v5") {
+        basalt::log::error("basalt generate", "--kv-ram-pool-mib does not support --kv k8v5: its streamed cells have no copy that "
+                           "leaves a slot");
         return 2;
     }
     return std::nullopt;
