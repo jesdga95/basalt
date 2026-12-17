@@ -488,6 +488,23 @@ class StandalonePackTest(unittest.TestCase):
             self.assertEqual(meta["tensors"]["per_layer_token_embd.weight"]["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["checkpoint"]["sections_from"]["path"], base.name)
 
+    def test_pack_records_hyper_connection_side_file_in_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
+            d.mkdir()
+            hc_key = PREFIX + "layers.0.attn_hyper_connection.hc_norm.weight"
+            spec, _ = build(d, drop=(hc_key,))
+            sh = spec.tensors()[hc_key]
+            write_safetensors(d / "model-00001-weights.safetensors",
+                              {hc_key: ("BF16", sh, bytes(2 * int(np.prod(sh))))})
+            tokenizer_files(d, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
+                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertEqual([s["path"] for s in meta["sources"]],
+                             ["model-00001-of-00001.safetensors", "model-00001-weights.safetensors"])
+
 
 def mxfp8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:
     """Type-46 rows (per 128 values 4 UE8M0 scales, then 128 E4M3 codes) as float64."""
