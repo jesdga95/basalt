@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.api.responses import Assembler, _search_arguments, input_messages, request_tools  # noqa: E402
+from serve.api.responses import Assembler, ResponsesError, _search_arguments, input_messages, request_tools  # noqa: E402
 from serve.frontend import Event, ToolCall  # noqa: E402
 
 TS_DECL = {"type": "tool_search", "execution": "client", "description": "# Tool discovery",
@@ -53,6 +53,20 @@ class ToolSearchPassthrough(unittest.TestCase):
         self.assertEqual(set(params["properties"]), {"query", "limit"})
         self.assertEqual(params["required"], ["query"])
         self.assertEqual(names["tool_search"], (None, "tool_search", "tool_search"))
+
+    def test_server_execution_is_not_advertised(self):
+        tools, names, skipped = request_tools({"tools": [{"type": "tool_search", "execution": "server"}],
+                                                "input": [TSO1]})
+        self.assertIsNone(tools)
+        self.assertEqual(names, {})
+        self.assertEqual(skipped, ["tool_search"])
+
+    def test_hosted_name_cannot_collide_with_a_function(self):
+        for declared in ([TS_DECL, fn("tool_search")], [fn("tool_search"), TS_DECL], [TS_DECL, TS_DECL]):
+            with self.subTest(declared=declared), self.assertRaisesRegex(ResponsesError, "conflicts"):
+                request_tools({"tools": declared})
+        with self.assertRaisesRegex(ResponsesError, "fixed name"):
+            request_tools({"tools": [{**TS_DECL, "name": "different"}]})
 
 
 class SearchArguments(unittest.TestCase):
@@ -155,7 +169,7 @@ class RedeclareFoundTools(unittest.TestCase):
         self.assertEqual(names["update_up_next"], (None, "update_up_next", "function"))
 
     def test_duplicates_are_dropped(self):
-        tools, _, _ = request_tools({"tools": [fn("goals.update_goal", "advertised")],
+        tools, _, _ = request_tools({"tools": [TS_DECL, fn("goals.update_goal", "advertised")],
                                      "input": [TSO1, tso("ts3", [GOALS_NS])]})
         n = [t["name"] for t in tools]
         self.assertEqual(n.count("goals.update_goal"), 1)
@@ -163,9 +177,25 @@ class RedeclareFoundTools(unittest.TestCase):
 
     def test_malformed_entries_are_skipped(self):
         bad = tso("x", ["garbage", None, {"type": "web_search"},
-                       {"type": "namespace", "name": "", "tools": [fn("x")]}, fn("")])
+                       {"type": "namespace", "name": "", "tools": [fn("x")]}, fn(""),
+                       {"type": "namespace", "name": "bad", "tools": 3},
+                       {"type": "namespace", "name": "bad2", "tools": "not a list"},
+                       {"type": "namespace", "name": "outer", "tools": [GOALS_NS, fn("good")]}])
         tools, _, _ = request_tools({"tools": [TS_DECL], "input": [bad]})
+        self.assertEqual(sorted(t["name"] for t in tools), ["outer.good", "tool_search"])
+
+    def test_historical_search_without_current_declaration_does_not_add_tools(self):
+        tools, names, _ = request_tools({"input": [TSO1]})
+        self.assertIsNone(tools)
+        self.assertEqual(names, {})
+        tools, names, _ = request_tools({"tools": [fn("tool_search")], "input": [TSO1]})
         self.assertEqual([t["name"] for t in tools], ["tool_search"])
+        self.assertEqual(names, {"tool_search": (None, "tool_search", "function")})
+
+    def test_discovered_namespace_description_is_preserved(self):
+        tools, _, _ = request_tools({"tools": [TS_DECL], "input": [TSO1]})
+        found = next(t for t in tools if t["name"] == "goals.update_goal")
+        self.assertEqual(found["description"], "Tools in the goals namespace.\n\nUpdate the goal.")
 
     def test_namespaced_call_leaves_with_its_namespace(self):
         names = request_tools({"tools": [TS_DECL], "input": [TSO1]})[1]
