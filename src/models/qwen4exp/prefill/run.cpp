@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +26,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         auto drain = [&](cudaStream_t stream) {
             const cudaError_t st = cudaStreamSynchronize(stream);
             if (st != cudaSuccess) {
-                if (err.empty()) err = std::string("prefill: ") + cudaGetErrorString(st);
+                if (err.empty() || err == "cancelled") err = std::string("prefill: ") + cudaGetErrorString(st);
                 (void) cudaGetLastError();
             }
         };
@@ -44,6 +45,10 @@ bool Prefill::Run::execute() {
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
+    if (m.tp_sync != nullptr && basalt::kernels::tp_sync_timed_out(*m.tp_sync)) {
+        err = "tensor mode: prefill link is aborted and must be recovered before reuse";
+        return false;
+    }
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
@@ -87,6 +92,10 @@ bool Prefill::Run::finish() {
     ss.ple_prev[1] = prev[1];
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (m.tp_sync != nullptr && basalt::kernels::tp_sync_timed_out(*m.tp_sync)) {
+        err = "tensor mode: an all-reduce between the cards timed out in this prompt; the link resets before the next one";
         return false;
     }
     // an expert copy that failed on the copy stream surfaces here, not in the next request

@@ -1,0 +1,136 @@
+// src/models/qwen4exp/kernels/tp_sync.cuh - device-side flag, store and load helpers the two-GPU kernels share
+// (tp_allreduce.cu, tp_head.cu).
+#pragma once
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdint>
+
+namespace basalt::kernels::tp_detail {
+
+constexpr uint64_t kTimeoutCycles = 15000000000ULL;
+
+__device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
+__device__ __forceinline__ uint64_t ld_acquire_sys_u64(const uint64_t* ptr) {
+    uint64_t val;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void st_release_gpu_u64(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
+__device__ __forceinline__ uint64_t ld_acquire_gpu_u64(const uint64_t* ptr) {
+    uint64_t val;
+    asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+// A wait that times out or sees the abort word: the timeout word marks the pair as failed (the host fails the window
+// and resets the pair, tp_sync_recover) and the abort word ends every other wait of the pair on both cards at once.
+__device__ __forceinline__ void give_up(const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    *reinterpret_cast<volatile uint32_t*>(timeout_flag) = 1u;
+    atomicExch(const_cast<uint32_t*>(abort_flag), 1u);
+    __threadfence_system();
+}
+
+__device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t target,
+                                                  const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    const uint64_t t0 = clock64();
+    uint32_t spins = 0;
+    while (ld_acquire_gpu_u64(sig) < target) {
+        if ((++spins & 4095u) == 0u) {
+            if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
+                (clock64() - t0) > kTimeoutCycles) {
+                give_up(abort_flag, timeout_flag);
+                break;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void st_wt_v4_f32(float4* ptr, float4 val) {
+    asm volatile("st.global.wt.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(ptr), "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w) : "memory");
+}
+
+__device__ __forceinline__ void st_wt_v4_u32(uint4* ptr, uint4 val) {
+    asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(ptr), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w) : "memory");
+}
+
+__device__ __forceinline__ float4 ld_cg_v4_f32(const float4* ptr) {
+    float4 val;
+    asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(val.x), "=f"(val.y), "=f"(val.z), "=f"(val.w) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ uint4 ld_cg_v4_u32(const uint4* ptr) {
+    uint4 val;
+    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void st_wt_u64(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.global.wt.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
+__device__ __forceinline__ uint64_t ld_cg_u64(const uint64_t* ptr) {
+    uint64_t val;
+    asm volatile("ld.global.cg.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+// Strict total order matching sampler.cu: larger finite value wins, lower token id wins ties, -inf/NaN -> 0.
+__device__ __forceinline__ uint64_t tp_head_order_key(float v, int32_t id) {
+    if (isnan(v) || v == -INFINITY) return 0ull;
+    if (v == 0.0f) v = 0.0f;
+    const uint32_t b = __float_as_uint(v);
+    const uint32_t ord = (b & 0x80000000u) != 0u ? ~b : (b ^ 0x80000000u);
+    return ((uint64_t) ord << 32) | (uint32_t) (0xffffffffu - (uint32_t) id);
+}
+
+__device__ __forceinline__ float tp_head_key_val(uint64_t key) {
+    const uint32_t o = (uint32_t) (key >> 32);
+    return __uint_as_float((o & 0x80000000u) != 0u ? (o ^ 0x80000000u) : ~o);
+}
+
+__device__ __forceinline__ int32_t tp_head_key_id(uint64_t key) {
+    return (int32_t) (0xffffffffu - (uint32_t) key);
+}
+
+struct TpHeadKeyDesc {
+    __device__ __forceinline__ bool operator()(uint64_t a, uint64_t b) const { return a > b; }
+};
+
+__device__ __forceinline__ uint64_t warp_max_u64(uint64_t v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const uint64_t other = __shfl_xor_sync(0xffffffffu, v, o);
+        if (other > v) v = other;
+    }
+    return v;
+}
+
+__device__ __forceinline__ void spin_wait_sig(const uint64_t* sig, uint64_t target,
+                                              const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    const uint64_t t0 = clock64();
+    uint32_t spins = 0;
+    while (ld_acquire_sys_u64(sig) < target) {
+        if ((++spins & 4095u) == 0u) {
+            if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
+                (clock64() - t0) > kTimeoutCycles) {
+                give_up(abort_flag, timeout_flag);
+                break;
+            }
+        }
+    }
+}
+
+}  // namespace basalt::kernels::tp_detail

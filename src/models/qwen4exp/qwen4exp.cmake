@@ -55,11 +55,14 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/dense_sk_q8.cu
   src/models/qwen4exp/kernels/mid_chain.cu
   src/models/qwen4exp/kernels/mid_chain_a3b.cu
+  src/models/qwen4exp/kernels/mid_chain_a3b_tp2.cu
   src/models/qwen4exp/kernels/qsa_mid.cu
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
+  src/models/qwen4exp/kernels/tp_allreduce.cu
+  src/models/qwen4exp/kernels/tp_head.cu
 )
 # the v3 prompt attention and the decode attention (its NVFP4 tile decode) build in their own small static library for the arch-specific target, so its NVFP4 codes
 # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
@@ -130,6 +133,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/conditional.cpp
   src/models/qwen4exp/decode/mtp/prefill.cpp
   src/models/qwen4exp/decode/dflash2.cpp
+  src/models/qwen4exp/decode/dflash2_draft.cpp
   src/models/qwen4exp/decode/dflash2_load.cpp
   src/models/qwen4exp/decode/dmtp.cpp
   src/models/qwen4exp/decode/dmtp_load.cpp

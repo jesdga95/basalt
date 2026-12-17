@@ -37,7 +37,8 @@ int resident_load(Context& context) {
     // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows.  The
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
-    if (o.resident_cpu_experts) {
+    const bool tp_all_vram = context.tp != nullptr && context.tp->active && cache_fill_bytes >= expert_total_bytes;
+    if (o.resident_cpu_experts && !tp_all_vram) {
         // the RAM copy is sized from the available RAM: without a reading the experts would silently stay in the file
         if (basalt::platform::HostMemory hm; !basalt::platform::host_available_memory(hm))
             return fatal_start_error(

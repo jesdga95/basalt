@@ -235,6 +235,7 @@
     "diag-rows": {"type": ["string", "number"], "description": "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."},
     "diag-serial-prompt": {"type": "boolean", "description": "Run the prompt one token a step through the decode path."},
     "diag-teacher": {"type": "boolean", "description": "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."},
+    "diag-tensor-link": {"enum": ["host", "p2p"], "description": "With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box."},
     "diag-tier-frozen": {"type": "boolean", "description": "Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model."},
     "diag-sleep-refuse": {"type": "boolean"},
     "diag-tier-ram": {"type": ["string", "number"], "description": "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."},

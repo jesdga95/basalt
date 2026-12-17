@@ -5,11 +5,24 @@
 #include "pool_floor_room.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/process.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
 basalt::core::Verifier & Engine::stage_ver(int st) {
     return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
+}
+
+void Engine::tp_recover(bool prompt) {
+    if (!tp.active || !tp.sync_ready) return;
+    constexpr int kDrainMs = 5000;
+    std::string e;
+    if (prompt ? basalt::kernels::tp_sync_recover(tp.pf_sync, kDrainMs, e)
+               : basalt::kernels::tp_sync_recover(tp.dec_sync, kDrainMs, e) && dflash2.tp_recover(kDrainMs, e))
+        return;
+    basalt::log::error("basalt tensor", "%s; exiting", e.c_str());
+    basalt::platform::hard_exit(1);
 }
 
 int Engine::pcie_num_of(double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); }
@@ -166,6 +179,24 @@ int Engine::init_verify() {
     }
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
+    if (tp.active) {
+        const basalt::core::OnDevice on1(tp.dev);
+        basalt::core::VerifyHits vh1;
+        vh1.d_res = tp.d_res;
+        vh1.h_res = tp.host_res.empty() ? nullptr : tp.host_res.data();
+        vh1.cache_base = tp.cache.device_slot(0);
+        vh1.blob = thits.blob;
+        vh1.slot_off = tp.cache.slot_offsets();
+        vh1.n_slots = tp.cache.slots();
+        tp.ver.set_route_tail_skip(o.route.tail_skip);
+        tp.ver.set_route_prior(o.route.prior);
+        tp.ver.set_tp_rank1(&tp.dec_sync[1], tp.head_w, tp.head_logits, tp.head_r0, tp.head_r1);
+        if (!tp.ver.init(tp.wt, g, tp.ss, vh1, nullptr, basalt::models::qwen4exp::window_rows(o), err)) {
+            basalt::log::error("basalt serve", "TP=2 rank 1 verify init: %s", err.c_str());
+            return 1;
+        }
+        ver.set_tp_rank0(&tp.ver, &tp.dec_sync[0], tp.head_r0, tp.head_r1);
+    }
     if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
@@ -176,6 +207,16 @@ int Engine::init_verify() {
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
+    }
+    if (tp.active) {
+        if (tp.link == basalt::kernels::TpLink::Host) {   // rank 1's rows go through mapped host rows
+            tp.ver.set_tp_peer_logits(tp.head_xfer, tp.head_r1);
+            ver.set_tp_r1_rows(tp.head_xfer);
+        } else {
+            tp.ver.set_tp_peer_logits(ver.head_logits_ptr() + tp.head_r0, (int) n_vocab);
+        }
+        basalt::log::info("basalt serve", "TP=2 verifiers ready on CUDA0 + CUDA%d (zero-doorbell=%d/%d)",
+                          tp.dev, (int) ver.zero_doorbell(), (int) tp.ver.zero_doorbell());
     }
     if (df_on && ver.max_t() > dflash2.tap_rows(0)) {
         basalt::log::error("basalt serve", "dflash2: windows of %d rows, the drafter's taps hold %d", ver.max_t(),
@@ -190,6 +231,10 @@ int Engine::init_verify() {
             for (int st = 0; st < n_stages; ++st)
                 stage_ver(st).set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
             sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+            if (tp.active && dflash2.tp_on()) {
+                tp.ver.set_dflash2_taps(dflash2.tp_taps(0), dflash2.tap_ld(), dflash2.config().targets, false);
+                tp.sp.set_dflash2_taps(dflash2.tp_taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets, false);
+            }
         } else {
             auto alloc_mapped_taps = [&](size_t bytes, float*& dev_out) -> bool {
                 float* host = nullptr;
@@ -256,6 +301,15 @@ int Engine::init_verify() {
             const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
             if (!vk.init_slots(ptrs, err)) {
                 basalt::log::error("basalt serve", "slots, stage %zu: %s", k + 1, err.c_str());
+                return 1;
+            }
+        }
+        if (tp.active) {
+            std::vector<basalt::core::SessionState*> ptrs1;
+            for (auto& u : tp.bslot_ss) ptrs1.push_back(u.get());
+            const basalt::core::OnDevice on1(tp.dev);
+            if (!tp.ver.init_slots(ptrs1, err)) {
+                basalt::log::error("basalt serve", "TP=2 rank 1 slots: %s", err.c_str());
                 return 1;
             }
         }

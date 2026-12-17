@@ -6,6 +6,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
@@ -30,6 +31,16 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
         const core::WeightRef* w = need(v, n, e);
         if (w == nullptr || w->i8 == nullptr || w->ne0 != N) return false;
     }
+    return true;
+}
+
+// The norm or attention epilogue already wrote the int8 plane. Finish every output
+// slice before the next hc read reuses those bytes, so the whole chunk must fit.
+bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
+    if (!m.tp_sync || !wo->i8 || wo->ne1 != N || wo->ne0 != ZV ||
+        !basalt::kernels::tp_sliced_fits(*m.tp_sync, (int) T, (int) N) ||
+        basalt::kernels::tp_sliced_count((int) T) < 2) return false;
+    sliced_out = wo;
     return true;
 }
 
@@ -83,7 +94,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
         }
         normed = false;
-        if (f8) {
+        const bool ready = mixed_ready;   // the sliced all-reduce before this half ran its down product and up-mix
+        mixed_ready = false;
+        if (ready) {
+        } else if (f8) {
             basalt::kernels::Fp8A8Gemm fg;
             fg.x = (const uint8_t*) m.gemm.i8_plane();
             fg.x_scales = i8::plane_scales(m.gemm.i8_plane(), T, D);
@@ -107,13 +121,17 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
-        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+        float* const df_dst = !owner.df_tap_slots_.empty()
+                                  ? owner.df_tap_slots_[(size_t) (owner.df_slot_ % (int) owner.df_tap_slots_.size())]
+                                  : owner.df_taps_;
+        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && df_dst != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
         float* mixed32 = tap < 0 ? nullptr : m.mixed;
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
-        if (bf)
+        if (ready) {
+        } else if (bf)
             up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
                    (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
         else if (f8)
@@ -126,8 +144,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
-                                               m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
+            if (owner.df_taps_host_)
+                cudaMemcpy2DAsync(df_dst + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
+                                  m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
+                                  (size_t) nt, cudaMemcpyDeviceToHost, m.cs);
+            else
+                basalt::kernels::copy_2d_to_mapped(df_dst + (size_t) tap * N, owner.df_ld_,
+                                                   m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -142,6 +165,114 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         const int64_t nl = half == 0 ? l : l + 1;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && basalt::kernels::cvec().covers(l));
+        // TP=2: each card holds its half of this half's output, an FP32 partial (tp_bo32, or the MoE half's combine
+        // still to run, tp_comb); the sum of the two is rounded to BF16 once, the one card's rounding of the product
+        const Impl::TpComb tcb = m.tp_comb;
+        m.tp_comb = Impl::TpComb{};
+        if (m.tp_sync != nullptr) {
+            // The sum arrives in row slices, and the write (with the next half's read, and with FP8 hc matrices its
+            // down product and up-mix too) runs on each slice as it lands, under the copies of the slices after it.
+            // All of it is row by row, so the bits are the unsliced path's.
+            const basalt::kernels::TpSync& ts = *m.tp_sync;
+            const core::WeightRef *wnn = nullptr, *wdn = nullptr, *win = nullptr, *wun = nullptr;
+            bool tail = false;              // the next half's down product and up-mix per slice too
+            float* mixed32_n = nullptr;     // the next half's up-mix outputs, as that half picks them
+            uint16_t* mixed_bf_n = nullptr;
+            if (fuse) {
+                const core::LayerView vn(*m.wt, nl);
+                const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";
+                const std::string nn = std::string(pn) + "norm.weight", nd = std::string(pn) + "down.weight",
+                                  ni = std::string(pn) + "inject.weight", nu = std::string(pn) + "up.weight";
+                wnn = need(vn, nn.c_str(), err);
+                wdn = need(vn, nd.c_str(), err);
+                win = need(vn, ni.c_str(), err);
+                wun = need(vn, nu.c_str(), err);
+                if (!wnn || !wdn || !win || !wun || !hc_read_ok(wnn, win, ni, err)) return false;
+                // nothing runs between this half and the next one's down product: the next half of this layer, or
+                // the next layer past its PLE stops (the layer head reads the PLE rows at layer max(LB, 1))
+                tail = wdn->fp8_scales != nullptr && wun->fp8_scales != nullptr &&
+                       (half == 0 || (nl > 1 && nl != std::max<int64_t>(LB, 1)));
+                if (tail) {
+                    const int next_half = half == 0 ? 1 : 0;
+                    float* const ddst = !owner.df_tap_slots_.empty()
+                                            ? owner.df_tap_slots_[(size_t) (owner.df_slot_ % (int) owner.df_tap_slots_.size())]
+                                            : owner.df_taps_;
+                    bool tapped = false;
+                    for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && ddst != nullptr; ++k)
+                        if (owner.df_layers_[k] + 1 == nl) tapped = true;
+                    mixed32_n = tapped ? m.mixed : nullptr;
+                    mixed_bf_n = next_half == 0 && core::is_qsa_layer(g, nl) && qsa_reads_fp16_only(vn) ? nullptr : m.mixed_bf;
+                }
+            }
+            uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
+            float* const xs = i8::plane_scales(plane, T, D);
+            float* const ls = i8::plane_scales(plane, T, LR);
+            const int64_t cap = ts.sl_elems / N;   // rows per pass
+            for (int64_t a = 0; a < T; a += cap) {
+                const int rows = (int) std::min<int64_t>(cap, T - a);
+                // Each output slice can start its peer copy as the next slice is computed.
+                const auto produce = [&](int r0, int nr) {
+                    const int64_t r = a + r0;
+                    if (sliced_out) {
+                        const i8::Segment seg{sliced_out->i8, N, m.tp_bo32 + r * N, N, (const float*) sliced_out->i8_scales};
+                        i8::gemm_segmented(&seg, 1, ZV, plane + r * ZV, nr, i8::Epilogue::Store, m.cs,
+                                           nullptr, 0, i8::plane_scales(plane, T, ZV) + r);
+                        return;
+                    }
+                    tp_moe_combine32(tcb.Dm, tcb.Dm16, m.slot_dev + r * tcb.k, m.w + r * tcb.k, m.sg + r,
+                                     m.tp_bo32 + r * N, nr, tcb.k, m.cs);
+                };
+                const basalt::kernels::TpSliced p = basalt::kernels::tp_sliced_begin(
+                    m.tp_bo32 + a * N, m.bo + a * N, rows, (int) N, ts, m.cs,
+                    (sliced_out || tcb.k > 0) ? std::function<void(int, int)>(produce) : std::function<void(int, int)>());
+                for (int s = 0; s < p.slices; ++s) {
+                    int r0 = 0, nr = 0;
+                    basalt::kernels::tp_sliced_rows(p, s, r0, nr);
+                    const int64_t r = a + r0;
+                    const uint16_t* sum = basalt::kernels::tp_sliced_slice(p, s, ts, m.cs);
+                    if (!fuse) {
+                        gr_write(m.Rb + r * D, sum, m.inj + r * HC, nr, m.cs);
+                        continue;
+                    }
+                    if (wdn->fp8_scales != nullptr)
+                        hc_read_f8(m.Rb + r * D, sum, m.inj + r * HC, (const float*) wnn->data, (const uint16_t*) win->data,
+                                   EPS, m.grs + r * HC, plane + r * D, xs + r, nr, m.cs);
+                    else if (wdn->i8 == nullptr)
+                        hc_read(m.Rb + r * D, sum, m.inj + r * HC, (const float*) wnn->data, (const uint16_t*) win->data,
+                                EPS, m.grs + r * HC, m.xn16 + r * D, nullptr, nullptr, nr, m.cs);
+                    else
+                        hc_read(m.Rb + r * D, sum, m.inj + r * HC, (const float*) wnn->data, (const uint16_t*) win->data,
+                                EPS, m.grs + r * HC, nullptr, (int8_t*) plane + r * D, xs + r, nr, m.cs);
+                    if (!tail) continue;
+                    // the next half's hc down product and up-mix over the slice's rows (the plane's rows at their
+                    // places in a T-row plane: each slice's rows are read before the next slice writes any)
+                    basalt::kernels::Fp8A8Gemm fg;
+                    fg.x = plane + r * D;
+                    fg.x_scales = xs + r;
+                    fg.w = (const uint8_t*) wdn->data;
+                    fg.w_scales = (const uint16_t*) wdn->fp8_scales;
+                    fg.rows = (int) LR;
+                    fg.k = (int) D;
+                    fg.tokens = nr;
+                    basalt::kernels::fp8_a8_gemm_f32(fg, m.lo + r * LR, m.cs);
+                    gr_up_mix_f8(m.lo + r * LR, plane + r * LR, ls + r, (const uint8_t*) wun->data,
+                                 (const uint16_t*) wun->fp8_scales, m.Rb + r * D, m.grs + r * HC, (const float*) wnn->data,
+                                 mixed32_n ? mixed32_n + r * N : nullptr, mixed_bf_n ? mixed_bf_n + r * N : nullptr,
+                                 m.mixed_h + r * N, nr, m.cs);
+                }
+                basalt::kernels::tp_sliced_end(p, ts, m.cs);
+            }
+            sliced_out = nullptr;
+            normed = fuse;
+            mixed_ready = tail;
+            m.comb = HcCombine{};
+            if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
+                r_widen(m.Rb, T * D, m.cs);
+                basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+                r_narrow(m.Rb, T * D, m.cs);
+            }
+            continue;
+        }
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
             const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";

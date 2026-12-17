@@ -16,15 +16,18 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/weights.hpp"
 
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <algorithm>
 #include <vector>
 
 namespace basalt::core { class PeerExperts; }
+namespace basalt::kernels { struct TpSync; }
 namespace basalt::kernels::cpu { class ExpertPool; }
 
 namespace basalt::prefill {
@@ -45,6 +48,23 @@ struct PrefillStats {
 }  // namespace basalt::prefill
 namespace basalt::core { class MtpDrafter; }
 namespace basalt::prefill {
+
+/// Host-side double-buffered PLE row handoff from TP=2 Rank 0 to Rank 1 so only Rank 0 reads the SSD.
+struct TpPleShare {
+    std::mutex mu;
+    std::condition_variable cv;
+    const float* r0_ptr[2] = {nullptr, nullptr};
+    int64_t r0_ready_c0[2] = {-1, -1};
+    int64_t r1_done_c0[2] = {-1, -1};
+    bool r0_ok[2] = {false, false};
+    bool aborted = false;
+
+    void abort() {
+        std::lock_guard<std::mutex> lk(mu);
+        aborted = true;
+        cv.notify_all();
+    }
+};
 
 class Prefill {
 public:
@@ -81,13 +101,15 @@ public:
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
-    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool host_dest = false) {
         df_taps_ring_.clear();
         df_tap_slot_ = 0;
         df_taps_ = taps;
+        df_tap_slots_.clear();
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
+        df_taps_host_ = host_dest;
     }
     /// Layer split: a ring of mapped tap buffers rotated per chunk on the first stage and handed down to later stages.
     void set_dflash2_taps_ring(std::vector<float*> ring, int64_t ld, int64_t rows, std::vector<int> layers) {
@@ -103,11 +125,31 @@ public:
     void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         set_dflash2_taps(taps, ld, rows, std::move(layers));
     }
+    /// Pipelined multi-stage remote taps (pinned host buffers, one per in-flight stage slot).
+    void set_dflash2_tap_slots(std::vector<float*> slots, int64_t ld, int64_t rows, std::vector<int> layers) {
+        df_taps_ = nullptr;
+        df_tap_slots_ = std::move(slots);
+        df_n_slots_ = (int) df_tap_slots_.size();
+        df_ld_ = ld;
+        df_rows_ = rows;
+        df_layers_ = std::move(layers);
+        df_taps_host_ = true;
+    }
+    /// Number of pipelined tap slots propagated from stage 0 across stages (set on all stages when remote taps exist).
+    void set_dflash2_n_slots(int n_slots) { df_n_slots_ = n_slots; }
+    int dflash2_tap_slot() const { return df_slot_; }
     /// The rows of a chunk of T the taps hold (its last ones).
-    int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
+    int64_t dflash2_tap_rows(int64_t T) const {
+        return (df_taps_ != nullptr || !df_tap_slots_.empty()) ? std::min(T, df_rows_) : 0;
+    }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
+
+    /// Tensor mode: this rank's half of every layer, its FP32 partials summed with the other rank's over `sync`.
+    void set_tp(const kernels::TpSync* sync);
+    /// Share Rank 0's gathered PLE host rows with Rank 1 so TP=2 never double-reads the PLE table from SSD.
+    void set_tp_ple_share(TpPleShare* share);
 
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all); sizes the prompt path's
     /// lend cap.
@@ -132,14 +174,16 @@ public:
     static double pinned_share();
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
-    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
+    /// `tp`: use the TP=2 shared scratch layout and omit the staging ring for resident experts.
+    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                 bool tp = false);
 
     /// Lays every buffer of a chunk of `chunk` tokens out over a region of exactly `bytes_needed` bytes without
     /// touching device memory (the pointers are never dereferenced) and reports the bytes the layout took; false when
     /// a buffer, or one of the sets that share the scratch region, does not fit.  `with_source`: the layout streams
     /// experts.  For tests of the sizing.
     static bool layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                            uint64_t* used, uint64_t* capacity);
+                            uint64_t* used, uint64_t* capacity, bool tp = false);
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
@@ -194,6 +238,8 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
+    /// When false, `on_chunk` ignores `R_rows` (e.g., DFlash 2 only), so chunk finish skips widening `Rb` to FP32.
+    bool on_chunk_needs_r = true;
 
     /// Called on the host before each layer of a chunk with the layers done so far, the layer count, the chunk's
     /// length and first position.  No device work is added; the MoE layers' routing readback keeps the host in step
@@ -250,10 +296,13 @@ private:
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    std::vector<float*> df_tap_slots_;   ///< set_dflash2_tap_slots
     std::vector<float*> df_taps_ring_;
     size_t df_tap_slot_ = 0;
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
+    bool df_taps_host_ = false;
+    int df_slot_ = 0, df_n_slots_ = 0;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
