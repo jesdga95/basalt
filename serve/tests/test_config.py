@@ -21,6 +21,7 @@ from serve.config import (  # noqa: E402
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
     SAMPLING_KEYS,
+    bench_args,
     budget_count,
     build_parser,
     cost_rate,
@@ -119,12 +120,56 @@ def built_flag_mismatch(listed: set[str]) -> tuple[set[str], set[str]] | None:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_bench_takes_only_engine_settings_and_gpu_selection(self):
+        path = conf({"server": {"port": 9000, "open": True},
+                     "engine": {"gpu": [0, 1], "gpu-mode": "split", "gpu-share": [3, 1], "kv": "int8",
+                                "resident-experts": True, "control-vector-layer-range": [3, 9]},
+                     "models": [{"model": "my pack.basalt", "alias": "demo", "seed": 7, "vision": "cpu",
+                                 "max-running": 2, "kv-pool": "full", "resident-experts": False, "kv": "fp16"}]})
+        flags = {"--control-vector-layer-range", "--kv", "--max-running", "--kv-pool"}
+        with mock.patch("serve.config.engine_flags_of", return_value=flags):
+            self.assertEqual(bench_args(path, "basalt"),
+                             ["--model", str(Path(path).parent / "my pack.basalt"), "--gpu", "0,1", "--gpu-mode",
+                              "split", "--gpu-share", "3,1", "--control-vector-layer-range", "3", "9",
+                              "--kv", "fp16", "--max-running", "2", "--kv-pool", "full"])
+
+    def test_bench_requires_a_working_flag_check(self):
+        path = conf({"models": [{"model": "m.basalt", "typo": 42}]})
+        with mock.patch("serve.config.engine_flags_of", return_value=None):
+            with self.assertRaisesRegex(ValueError, "--list-flags"):
+                bench_args(path, "basalt")
+        with mock.patch("serve.config.engine_flags_of", return_value={"--spec"}):
+            with self.assertRaisesRegex(ValueError, "--typo is not an engine flag"):
+                bench_args(path, "basalt")
+
     def test_line_comments_in_the_config(self):
         alias = 'https://example.test/a"//b\\'
         entry = json.dumps({"model": "m.basalt", "alias": alias})
         path = write('// whole line\n{"models": [\n  ' + entry + ' // "unfinished\n]} // end')
         (a, _, _, _), = model_settings(build_parser(), ["--config", path])
         self.assertEqual(a.alias, alias)
+
+    def test_utf8_bom_in_the_config(self):
+        cases = (
+            ("bom-plain.json", b'\xef\xbb\xbf{"version": 2, "models": [{"model": "m.basalt", "alias": "a"}]}', "a"),
+            ("bom-comment.json", b'\xef\xbb\xbf// header\n{"version": 2, "models": [{"model": "m.basalt", "alias": "b"}]}', "b"),
+        )
+        for name, raw, expected in cases:
+            with self.subTest(name=name):
+                path = Path(TMP.name) / name
+                path.write_bytes(raw)
+                (a, _, _, _), = model_settings(build_parser(), ["--config", str(path)])
+                self.assertEqual(a.alias, expected)
+        bad = '{"models": [// models\n@]}'
+        plain_path = Path(TMP.name) / "plain-bad.json"
+        bom_path = Path(TMP.name) / "bom-bad.json"
+        plain_path.write_bytes(bad.encode("utf-8"))
+        bom_path.write_bytes(b"\xef\xbb\xbf" + bad.encode("utf-8"))
+        with self.assertRaises(ValueError) as plain_err:
+            load_config_file(str(plain_path), build_parser())
+        with self.assertRaises(ValueError) as bom_err:
+            load_config_file(str(bom_path), build_parser())
+        self.assertEqual(str(bom_err.exception), str(plain_err.exception))
 
     def test_error_positions_after_comments(self):
         prefix, comment = '{"models": [', '// models'
@@ -188,6 +233,15 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(flag_value(qfile, "--max-running"), "4")
         self.assertEqual(flag_value(qfile, "--max-context"), "262144")     # every slot reaches the whole context
         self.assertEqual(flag_value(dfile, "--max-context"), "1048576")
+
+    def test_disk_write_queue_is_independent_of_disk_budget(self):
+        p = conf({"engine": {"conversation-cache-disk-mib": 32768, "conversation-cache-disk-queue-mib": 16384},
+                  "models": [{"model": "a.basalt"}, {"model": "b.basalt", "conversation-cache-disk-queue-mib": 0}]})
+        (_, _, inherited, _), (_, _, overridden, _) = model_settings(build_parser(), ["--config", p])
+        for words in (inherited, overridden):
+            self.assertEqual(flag_value(words, "--conversation-cache-disk-mib"), "32768")
+        self.assertEqual(flag_value(inherited, "--conversation-cache-disk-queue-mib"), "16384")
+        self.assertEqual(flag_value(overridden, "--conversation-cache-disk-queue-mib"), "0")
 
     def test_pool_max_running_per_card(self):
         # "16,8": one slot count per pool card; the rest of the server sees the largest, the replicas each their own

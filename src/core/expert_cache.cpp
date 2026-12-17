@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <utility>
 #include <cstring>
 
@@ -16,6 +17,11 @@ namespace basalt::core {
 
 bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_expert,
                          std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
+    if (n_layers <= 0 || n_expert <= 0 ||
+        (uint64_t) n_layers > (uint64_t) std::numeric_limits<size_t>::max() / (uint64_t) n_expert) {
+        err = "read_expert_profile: invalid model expert geometry";
+        return false;
+    }
     const std::string& path = range.path;
     std::vector<uint8_t> raw_file;
     std::string rerr;
@@ -44,15 +50,21 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
         err = "read_expert_profile: the header claims more ranked pairs than slots";
         return false;
     }
-    ranked.assign(n_ranked, {0, 0});
+    const uint64_t max_pairs = (uint64_t) n_layers * (uint64_t) n_expert;
+    if ((uint64_t) n_ranked > max_pairs) {
+        err = "read_expert_profile: the header claims more ranked pairs than experts";
+        return false;
+    }
+    if (n_ranked > (raw_file.size() - at) / (2 * sizeof(uint16_t))) {
+        err = "read_expert_profile: the ranked list is truncated";
+        return false;
+    }
+    std::vector<std::pair<int32_t, int32_t>> parsed(n_ranked, {0, 0});
     std::vector<uint16_t> raw((size_t) n_ranked * 2);
     if (n_ranked > 0) {
-        if (raw_file.size() - at < raw.size() * 2) {
-            err = "read_expert_profile: the ranked list is truncated";
-            return false;
-        }
         std::memcpy(raw.data(), raw_file.data() + at, raw.size() * 2);
     }
+    std::vector<uint8_t> seen((size_t) max_pairs, 0);
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
         if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
@@ -62,8 +74,17 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
             err = buf;
             return false;
         }
-        ranked[(size_t) i] = {l, e};
+        const size_t idx = (size_t) l * (size_t) n_expert + (size_t) e;
+        if (seen[idx]) {
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "read_expert_profile: duplicate pair %u (layer %d, expert %d)", i, l, e);
+            err = buf;
+            return false;
+        }
+        seen[idx] = 1;
+        parsed[(size_t) i] = {l, e};
     }
+    ranked = std::move(parsed);
     slots = (int64_t) want;
     (void) version;   // a future format bumps it; the layout check above is what protects this reader today
     return true;
@@ -113,7 +134,12 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
             err = "write_expert_profile: a ranked pair is out of range";
             return false;
         }
-        table[(size_t) (l * n_expert + e)] = (int32_t) r;
+        const size_t index = (size_t) (l * n_expert + e);
+        if (table[index] >= 0) {
+            err = "write_expert_profile: duplicate ranked pair";
+            return false;
+        }
+        table[index] = (int32_t) r;
         pairs.push_back((uint16_t) l);
         pairs.push_back((uint16_t) e);
     }
@@ -320,7 +346,7 @@ int64_t ExpertCache::elastic_bytes() const {
 }
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
-                       std::string& err) {
+                       std::string& err, void* zero_stream) {
     close();
     if (n_slots <= 0) {
         err = "ExpertCache: n_slots must be positive";
@@ -366,7 +392,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
+    const cudaError_t me = zero_stream ? cudaMemsetAsync(base_, 0, (size_t) want, (cudaStream_t) zero_stream)
+                                       : cudaMemset(base_, 0, (size_t) want);
+    if (me != cudaSuccess) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
         close();
         return false;
@@ -393,7 +421,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 }
 
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
-                             std::string& err) {
+                             std::string& err, void* zero_stream) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
@@ -405,7 +433,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     // one allocation of the summed size and kReadPast more, through the uniform path's checks: n "slots" of 1 byte. open()
     // zeroes all of it: a kernel's last loads read past a blob into the next slot (or past the last one) and multiply what
     // they find by zero activations, so an empty slot must hold finite values
-    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err)) return false;
+    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err, zero_stream)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
     blob_ = mx;
