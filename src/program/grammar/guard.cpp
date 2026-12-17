@@ -562,7 +562,9 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
     std::vector<int32_t> prefs;
     std::vector<uint32_t> fp_buf;
     auto cap_forced_prefix = [&](const uint32_t*& bits_ptr, std::vector<uint32_t>& buf) {
-        if (!has_grammar_ || state_.thinking || (state_.blocks && state_.phase != Phase::answer)) return;
+        // Before a reply may open its own thinking, the grammar's forced prefix is only one legal continuation.
+        if (!has_grammar_ || state_.thinking || state_.can_open_think ||
+            (state_.blocks && state_.phase != Phase::answer)) return;
         const std::string fp = state_.st.forced_prefix(64);
         if (fp.empty()) return;
         pv_.vocab->prefix_matches(fp, prefs);
