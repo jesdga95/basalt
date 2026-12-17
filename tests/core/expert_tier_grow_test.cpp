@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +20,17 @@
 #include <vector>
 
 using namespace basalt;
+
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+// Report a failed completion after the real sync drains the work, without poisoning the CUDA context for the retry.
+static std::atomic_bool fail_bulk_sync = false;
+extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t stream);
+extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
+    const cudaError_t result = __real_cudaStreamSynchronize(stream);
+    if (result == cudaSuccess && fail_bulk_sync.exchange(false)) return cudaErrorUnknown;
+    return result;
+}
+#endif
 
 static int g_fail = 0;
 #define CHECK(c)                                                              \
@@ -173,15 +185,43 @@ int main() {
         int32_t warm[2] = {kBaseTarget, kBaseTarget + 1};
         core::ExpertTier::Lookup lk;
         for (int l = 0; l < kLayers; ++l) CHECK(tier.lookup(l, warm, 2, lk, err));
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+        // Put a non-profile expert in an ext slot so the retry must preserve the recall, not just reseed the profile.
+        int32_t bases[kBaseTarget] = {0, 1, 2, 3};
+        int32_t extra = kExperts - 1;
+        CHECK(tier.lookup(0, bases, kBaseTarget, lk, err));
+        for (int i = 0; i < 2; ++i) {
+            tier.begin_token(1);
+            CHECK(tier.lookup(0, &extra, 1, lk, err));
+            tier.promote(0, lk);
+            tier.settle();
+        }
+        CHECK(tier.locate(0, extra).dev != nullptr);
+#endif
         tier.shrink();
         const int64_t base_slots = tier.slots();
         CHECK(base_slots > 0 && full_slots - base_slots > 128);
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+        CHECK(tier.locate(0, extra).dev == nullptr && tier.locate(0, extra).pinned != nullptr);
         tier.grow_start();
-        tier.grow_finish();
+        fail_bulk_sync = true;
+        CHECK(!tier.grow_finish());
+        CHECK(!fail_bulk_sync && tier.slots() == base_slots);
+        int base_resident = 0;
+        CHECK(verify_all_resident(tier, 0, data, blob, base_resident));
+        CHECK(base_resident == base_slots);
+        CHECK(tier.lookup(0, &extra, 1, lk, err) && lk.dev[0] == nullptr && lk.host[0] != nullptr);
+        CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + (size_t) extra * blob, (size_t) blob) == 0);
+#endif
+        tier.grow_start();
+        CHECK(tier.grow_finish());
         CHECK(tier.slots() == full_slots);
         int n_res = 0;
         CHECK(verify_all_resident(tier, 0, data, blob, n_res));
         CHECK(n_res == full_slots);
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+        CHECK(tier.locate(0, extra).dev != nullptr);
+#endif
         for (int l = 0; l < kLayers; ++l) {
             CHECK(tier.lookup(l, warm, 2, lk, err));
             CHECK(lk.dev[0] != nullptr && lk.dev[1] != nullptr);

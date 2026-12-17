@@ -56,10 +56,12 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
             core::OnDevice here(cs_[(size_t) c].dev);
             t[c]->grow_start();
         }
+        bool grew = true;
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
-            t[c]->grow_finish();
+            if (!t[c]->grow_finish()) grew = false;
         }
+        if (!grew) return {model::Status::Error, "failed to grow the VRAM expert tiers"};
     }
     for (int c = 0; c < nc_; ++c) expert_slots += t[c]->gpu_slots();
     return {};

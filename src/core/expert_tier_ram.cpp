@@ -186,7 +186,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
 
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
-    if (homes_.main == 0) seed_copies(0, /*base_shares=*/true);
+    if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
+        err = s_.name + ": failed to seed the VRAM expert tier";
+        return false;
+    }
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
@@ -577,10 +580,7 @@ void ExpertTier::set_base(int64_t per_layer) {
 
 // Copies the most routed RAM tier experts the main card does not hold yet into `n` slots of each layer.
 void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
-    if (base_zero_pending_) {
-        cudaDeviceSynchronize();
-        base_zero_pending_ = false;
-    }
+    if (!base_ready()) return;
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t n = base_shares ? base_n(l) : n_each;
@@ -596,9 +596,9 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
     }
 }
 
-void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
+bool ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
     seed_copies_enqueue(n_each, base_shares);
-    finish_bulk();
+    return finish_bulk();
 }
 
 }  // namespace basalt::core
