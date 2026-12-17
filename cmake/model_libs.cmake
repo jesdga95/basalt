@@ -18,6 +18,23 @@ target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" 
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model PUBLIC artifact warnings)
 
+if(BASALT_MODEL_NEMOCHONK)
+  add_library(model_nemochonk STATIC src/models/nemochonk/adapter.cpp
+      src/models/nemochonk/session.cpp src/models/nemochonk/tokenizer.cpp
+      src/models/nemochonk/kernels.cu src/models/nemochonk/experts.cu
+      src/models/nemochonk/attention.cu src/models/nemochonk/forward.cpp)
+  set_target_properties(model_nemochonk PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+  target_include_directories(model_nemochonk PRIVATE ${_gpu_include_directories} src src/program/tokenizer)
+  target_link_libraries(model_nemochonk PUBLIC model tokenizer core kernels session_core tiers ${_gpu_runtime_target})
+  if(BUILD_TESTING)
+    foreach(part experts attention)
+      add_executable(nemochonk_${part}_parity tests/models/nemochonk/${part}.cu)
+      target_include_directories(nemochonk_${part}_parity PRIVATE src)
+      target_link_libraries(nemochonk_${part}_parity PRIVATE model_nemochonk ${_gpu_runtime_target})
+    endforeach()
+  endif()
+endif()
+
 if(BASALT_MODEL_QWEN4EXP)
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
   src/models/qwen4exp/load/engine_local.cpp

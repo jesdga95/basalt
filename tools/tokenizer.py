@@ -64,6 +64,12 @@ INKLING2_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
+# Tekken v15 (tekken.json): cased words without apostrophe contractions, numbers grouped from the right.
+TEKKEN_V15_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 # `glm4` and `glm5` (GLM-4.6, GLM-5.x, whose GGUFs name either): ChatGLM 4's one regex, digit runs of up to three
 # (llama.cpp LLAMA_VOCAB_PRE_TYPE_CHATGLM4, which it also gives `ignore_merges`). Transcribed as it stands, letter
 # class `\p{L}` without the `\p{M}` of the qwen35 pattern.
@@ -77,11 +83,11 @@ GLM4_PATTERNS = [
     r"|\s+",
 ]
 PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS,
-                "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS}
+                "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS, "tekken-v15": [TEKKEN_V15_PATTERN]}
 PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4"}   # qwen4: the qwen35 split, tiktoken-encoded
+IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4", "tekken-v15"}   # qwen4: the qwen35 split, tiktoken-encoded
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
@@ -396,6 +402,7 @@ def extract_metadata(md: dict, out_dir) -> dict:
         cfg["pre_patterns"] = PRE_PATTERNS[tk.pre]
         cfg["pre_pattern_source"] = ("the checkpoint's tokenizer.json: SentencePiece-style BPE, a span between special tokens one piece"
                                      if tk.pre in SENTENCEPIECE else
+                                     "tekken.json config.pattern" if tk.pre == "tekken-v15" else
                                      "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_%s), applied in order" % PRE_SOURCES[tk.pre])
     else:
         cfg["pre_pattern"] = QWEN35_PATTERN

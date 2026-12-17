@@ -15,6 +15,9 @@
 #include "unicode_flags.hpp"
 
 // The Qwen pre-tokenizer is shared (the tokenizer library); the others belong to the models this build contains.
+#ifdef BASALT_MODEL_NEMOCHONK
+#include "models/nemochonk/tokenizer.hpp"
+#endif
 #ifdef BASALT_MODEL_DEEPSEEK41
 #include "models/deepseek41/adapter.hpp"
 #endif
@@ -28,6 +31,11 @@ using PreTok = void (*)(const char*, size_t, std::vector<size_t>&);
 constexpr PreTok kJoyai = basalt::models::deepseek41::pretok_joyai;
 #else
 constexpr PreTok kJoyai = nullptr;
+#endif
+#ifdef BASALT_MODEL_NEMOCHONK
+constexpr PreTok kTekken = basalt::models::nemochonk::pretok_tekken;
+#else
+constexpr PreTok kTekken = nullptr;
 #endif
 constexpr PreTok kQwen35 = basalt::program::tokenizer::pretok_qwen35;
 constexpr PreTok kGlm4 = basalt::program::tokenizer::pretok_glm4;
@@ -538,6 +546,27 @@ void glm4_pieces() {
     }
 }
 
+// UTF-8 byte offsets from the tekken.json expression.
+void tekken_pieces() {
+#ifdef BASALT_MODEL_NEMOCHONK
+    struct Case { const char* text; std::vector<size_t> ends; };
+    const Case cases[] = {
+        {"", {}},
+        {"I'm WE'VE 1234567", {1, 3, 6, 9, 10, 11, 14, 17}},
+        {"Version2.12.34567890", {7, 8, 9, 11, 12, 14, 17, 20}},
+        {"A\xcc\x81\xcc\x80 Foo12345 \n\t /:/\r\n/", {5, 9, 11, 14, 16, 17, 24}},
+        {"K\xc3\xa4seF\xc3\xbc\xc3\x9f" "e_\xc3\x96l\r\nBerlin \xf0\x9f\x90\xb8", {5, 11, 15, 17, 23, 28}},
+        {"a\xef\xbc\x91\xef\xbc\x92\xef\xbc\x93\xef\xbc\x94\xef\xbc\x95" "67b", {1, 4, 13, 18, 19}},
+    };
+    for (const Case& c : cases) {
+        const std::string s(c.text);
+        std::vector<size_t> got;
+        kTekken(s.data(), s.size(), got);
+        CHECK(got == c.ends);
+    }
+#endif
+}
+
 int parity(const std::string& dir, const std::string& golden) {
     Tokenizer t;
     std::string err;
@@ -548,13 +577,14 @@ int parity(const std::string& dir, const std::string& golden) {
                        : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
                        : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
                        : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
+                       : cfg.find("\"pre\": \"tekken-v15\"") != std::string::npos ? kTekken
                        : kQwen35;
     if (pre == nullptr) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
         return 1;
     }
     t.set_pretokenize(pre);
-    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
+    t.set_ignore_merges(pre == kTekken || cfg.find("\"pre\": \"qwen4\"") != std::string::npos);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;
@@ -810,6 +840,7 @@ int main(int argc, char** argv) {
     synthetic();
     sentencepiece();
     glm4_pieces();
+    tekken_pieces();
     json_scan_edges();
     memo_and_map_edges();
     if (failures) return 1;

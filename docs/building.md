@@ -88,6 +88,7 @@ all: its C++ and CUDA sources, its kernels and its tests are skipped, which is m
 
 | Model | Id |
 | --- | --- |
+| Mistral 5 Nano Preview | `nemochonk` |
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `qwen4exp` |
 | DeepSeek-V4.1-Flash | `deepseek41` |
 | Qwen3.8-27B | `qwen35` |

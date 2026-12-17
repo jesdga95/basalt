@@ -94,11 +94,18 @@ def main():
         return 77
     tk = load_reference(tdir)
     cases = corpus(tk, big)
+    return run_cases(exe, tdir, ((name, text, special, plain, cuts,
+                                  tk.encode(text, parse_special=special, plain=plain, cuts=cuts))
+                                 for name, text, special, plain, cuts in cases))
+
+
+def run_cases(exe, tdir, cases):
+    """Run the C++ test against (name, text, parse_special, plain, cuts, expected_ids) cases."""
     with tempfile.TemporaryDirectory() as d:
         g = pathlib.Path(d) / "golden.bin"
         with open(g, "wb") as f:
-            for name, text, special, plain, cuts in cases:
-                ids = tk.encode(text, parse_special=special, plain=plain, cuts=cuts)
+            count = 0
+            for count, (name, text, special, plain, cuts, ids) in enumerate(cases, 1):
                 raw = text.encode("utf-8")
                 spans = ",".join("%d:%d" % (len(text[:a].encode()), len(text[:b].encode())) for a, b in plain)
                 f.write(("CASE %s %d %d %d %d\n" % (name.replace(" ", "_"), int(special), len(raw), len(ids), len(plain))).encode())
@@ -107,7 +114,7 @@ def main():
                 f.write((",".join(str(len(text[:c].encode())) for c in cuts) + "\n").encode())
                 f.write((",".join(map(str, ids)) + "\n").encode())
         r = subprocess.run([exe, str(tdir), str(g)])
-    print("%d cases" % len(cases))
+    print("%d cases" % count)
     return r.returncode
 
 

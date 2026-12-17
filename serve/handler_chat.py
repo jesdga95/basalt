@@ -31,7 +31,7 @@ class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
 
     def _openai(self, req):
-        messages, tools, kw = openai_to_messages(req)
+        messages, tools, kw = openai_to_messages(req, multiple_system=self.svc.dialect.multiple_system)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
         check_format(req.get("response_format"))
         self.svc.require_grammar(req.get("response_format"))
@@ -187,7 +187,7 @@ class ChatRoutes:
 
     def _responses_prepare(self, req):
         responses_api.check_request(req)
-        messages = responses_api.input_messages(req)
+        messages = responses_api.input_messages(req, multiple_system=self.svc.dialect.multiple_system)
         items = req.get("input")
         if (not getattr(self.svc, "foreign_compaction_noted", False) and isinstance(items, list)
                 and any(item.get("type") in responses_api.COMPACTION_ITEMS for item in items)):

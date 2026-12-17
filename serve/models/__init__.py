@@ -20,6 +20,7 @@ def chat_protocol(kv: dict) -> str | None:
 class Dialect:
     name = ""
     uses_template_source = True             # template() reads the supplied Jinja source
+    multiple_system = False                 # the template accepts several leading system messages
     stop_texts: tuple[str, ...] = ()        # texts that end the model's turn
     reasoning_close = ""                    # closes thinking the model left open, or that repeats one token
     reasoning_wrap_up = ""                  # closes thinking that reached its budget: a short wrap-up, then the close
@@ -36,6 +37,7 @@ class Dialect:
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
+    control_marks = frontend.LITERAL_TAGS   # private-use marks for those tokens, local to the protocol
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
@@ -110,6 +112,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
+    if arch == "nemochonk":
+        from serve.models.nemochonk import NemoChonk
+        return NemoChonk()
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
         from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, is_qwen4_template

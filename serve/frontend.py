@@ -560,10 +560,12 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
     return "".join(out), spans
 
 
-def _late_system_to_user(messages: list[dict]) -> list[dict]:
-    """Turn system messages after the first into user messages in place; the template allows system only first,
-    and merging would change the prompt start and lose the cache."""
-    return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
+def _late_system_to_user(messages: list[dict], multiple_system: bool = False) -> list[dict]:
+    """Keep the template's leading system message(s) and turn later ones into users in place."""
+    first = 1
+    if multiple_system:
+        first = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))
+    return [dict(m, role="user") if m.get("role") == "system" and i >= first else m for i, m in enumerate(messages)]
 
 
 def _object_list(value, name: str) -> list[dict]:
@@ -681,7 +683,7 @@ def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     return {**call, "function": {"name": name, "arguments": args}}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, *, multiple_system=False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
     for m in _object_list(req.get("messages"), "messages"):
@@ -747,7 +749,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
     kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))
-    return _late_system_to_user(messages), tools, kwargs
+    return _late_system_to_user(messages, multiple_system), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"

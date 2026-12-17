@@ -63,6 +63,7 @@ int main(int argc, char** argv) {
     // the shape of each model, by name
     struct Shape { const char* model; const char* arch; const char* prefix; int layers, width, experts; const char* kv; };
     const Shape shapes[] = {
+        {"NemoChonk-Nano-95B-A7B", "nemochonk", "nemochonk", 72, 3072, 512, "bf16"},
         {"Qwen4-35B-A3B", "qwen4exp", "qwen4exp", 40, 2048, 256, ""},      {"Qwen3.8-Flash-Next", "qwen4exp", "qwen4exp", 48, 2560, 512, ""},
         {"Qwen3.6-35B-A3B", "qwen35moe", "qwen35moe", 40, 2048, 256, ""},   {"Qwen3.8-27B", "qwen35", "qwen35", 64, 5120, -1, ""},
         {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, ""},         {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, -1, ""},

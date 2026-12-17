@@ -554,6 +554,8 @@ inline size_t match_words_at(const uint8_t* s, size_t limit, const uint16_t* tab
     return pos;
 }
 
+}  // namespace
+
 size_t emit_digits_left3(const uint8_t* s, size_t size, const uint16_t* table,
                          size_t next_pos, std::vector<size_t>& ends) {
     size_t q = next_pos;
@@ -628,6 +630,8 @@ size_t emit_digits_right3(const uint8_t* s, size_t size, const uint16_t* table,
     }
     return q;
 }
+
+namespace {
 
 template <bool RightAlignDigits, bool ResplitCjk, bool GroupUnmatched>
 void pretok_cjk_stream(const char* text, size_t size, std::vector<size_t>& ends) {

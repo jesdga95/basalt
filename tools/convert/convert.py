@@ -801,6 +801,13 @@ def main():
             ap.error(f"missing input: {a.chat_template}")
         from_exl3(a)
         return
+    if a.checkpoint and (Path(a.checkpoint) / "params.json").is_file() and (Path(a.checkpoint) / "tekken.json").is_file():
+        if a.gguf or a.sections_from or a.mmproj or a.mtp_source or a.drafter or a.trunk or a.head or a.dry_run \
+                or a.dense_q8_0 or a.dflash2 or a.experts_mxfp8 or a.nvfp4 or a.head_i8 or a.dense_i8 or a.mlp_nvfp4:
+            ap.error("NemoChonk takes --checkpoint, --out, --name and --force")
+        import checkpoint_nemochonk
+        checkpoint_nemochonk.build(a)
+        return
     if a.checkpoint and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "deepseek_v41":
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run or a.drafter \
                 or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 or a.head_i8 or a.dense_i8 \
