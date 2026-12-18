@@ -572,7 +572,8 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     out = Video{};
     out.total = total;
     out.fps = fps;
-    out.indices = sample_indices(total, fps, o);
+    out.indices = o.sample ? o.sample(total, fps) : sample_indices(total, fps, o);
+    if (out.indices.empty()) { err = "the video has no frames to sample"; return false; }
     const int64_t n = (int64_t) out.indices.size();
     // Sampled frames go to converters on worker threads (to RGB with the frame's own colour matrix, then resized
     // to the canvas); a frame NVDEC decoded is copied to the host first, the others never leave the device.
@@ -595,7 +596,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             out.decoder = ff::field<int>(rd.frm, ff::kFrameFormat) == a.pix_fmt_cuda ? "nvdec"
                         : o.gpu < 0 ? "cpu"
                         : "cpu, " + (rd.nvdec_why.empty() ? std::string("NVDEC refused the stream") : rd.nvdec_why);
-            out.canvas = fit_video((int) n, w, h, o);
+            out.canvas = o.source_size ? Size{w, h} : fit_video((int) n, w, h, o);
             if (out.canvas.w == 0) { err = "the video's frames are " + std::to_string(w) + "x" + std::to_string(h) + ", too narrow"; break; }
             if (n * out.canvas.w * (int64_t) out.canvas.h > o.max_held_pixels) {
                 err = "the video's sampled frames would hold " + std::to_string((long long) (n * out.canvas.w * (int64_t) out.canvas.h >> 20)) +
