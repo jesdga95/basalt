@@ -63,6 +63,9 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector
 struct BatchScratch {
     Work w;
     float* logits = nullptr;            // [kBatchRows][V]
+    uint64_t* draw_ids = nullptr;       // [2][kBatchRows]: each slot's draw seed, then its draw index (one call draws every slot)
+    int32_t* picks = nullptr;           // [kBatchRows]: the picks of that call
+    int32_t* picks_h = nullptr;         // pinned [kBatchRows]
     std::vector<void*> bufs;
     ~BatchScratch();
 };

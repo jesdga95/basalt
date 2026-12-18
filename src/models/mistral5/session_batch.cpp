@@ -9,6 +9,8 @@
 
 #include <algorithm>
 
+namespace bk = basalt::kernels;
+
 namespace basalt::models::mistral5 {
 
 // The windows reqs[0..n) of the distinct sessions[0..n) (this one first), one row each, as one forward over n rows run on this
@@ -100,6 +102,22 @@ model::Result Session::decode_batch(model::ModelSession* const* sessions, const 
     // each slot's row of the window: its state for the drafter, its logits, its pick
     const size_t V = (size_t) g_.n_vocab;
     bool want[kBatchRows];
+    // One call draws every slot's pick when each slot wants one, samples a list past the narrow path, and all draw the same
+    // way but for their seed and draw index (each slot's pick is then the one its own call makes, bit for bit); else each
+    // slot draws on its own.
+    bk::SamplerParams shared;
+    bk::SamplerParams own[kBatchRows];
+    bool one_call = n >= 2;
+    for (int i = 0; one_call && i < n; ++i) {
+        const model::DecodeRequest& r = reqs[i];
+        one_call = (r.row_tokens || r.next_token || r.logits) && r.sampling != nullptr &&
+                   (r.history == nullptr || r.history_len <= 0);
+        if (!one_call) break;
+        own[i] = *r.sampling;
+        own[i].logit_bias = ss[i]->draws_.bias();
+        one_call = bk::sampler_rows_batchable(own[i]) && bk::sampler_list_len(own[i].top_k, g_.n_vocab) > bk::kSamplerNarrowMax &&
+                   (i == 0 || bk::sampler_rows_share(own[0], own[i]));
+    }
     for (int i = 0; i < n; ++i) {
         Session& s = *ss[i];
         const model::DecodeRequest& r = reqs[i];
@@ -107,9 +125,31 @@ model::Result Session::decode_batch(model::ModelSession* const* sessions, const 
         want[i] = r.row_tokens || r.next_token || r.logits;
         if (!want[i]) continue;
         cudaMemcpyAsync(s.logits_, lg + (size_t) i * V, V * 4, cudaMemcpyDeviceToDevice, stream_);
+        if (one_call) continue;
         if (!s.draw(r, 0, 1, err, stream_)) return {model::Status::Error, "mistral5: " + err};
     }
+    BatchScratch& bs = *m_.batch();
+    if (one_call) {
+        uint64_t ids[2 * kBatchRows] = {};
+        for (int i = 0; i < n; ++i) {
+            ids[i] = own[i].seed;
+            ids[kBatchRows + i] = own[i].counter;
+            ss[i]->history_len_ = 0;   // as draw() leaves it with no history
+            ss[i]->sampling_ = own[i];
+        }
+        shared = own[0];
+        shared.row_seeds = bs.draw_ids;
+        shared.row_counters = bs.draw_ids + kBatchRows;
+        if (cudaMemcpyAsync(bs.draw_ids, ids, 2 * kBatchRows * 8, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            return {model::Status::Error, "mistral5: the pick failed"};
+        }
+        bk::sample_tokens(lg, n, g_.n_vocab, nullptr, 0, shared, bs.picks, stream_);
+        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: the pick failed"};
+    }
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
+    if (one_call)
+        for (int i = 0; i < n; ++i) ss[i]->pick_h_[0] = bs.picks_h[i];
     for (int i = 0; i < n; ++i) {
         Session& s = *ss[i];
         const model::DecodeRequest& r = reqs[i];

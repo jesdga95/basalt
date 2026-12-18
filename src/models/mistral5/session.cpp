@@ -150,6 +150,7 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
 
 BatchScratch::~BatchScratch() {
     for (void* p : bufs) cudaFree(p);
+    if (picks_h != nullptr) cudaFreeHost(picks_h);
 }
 
 uint64_t batch_scratch_bytes(const Geometry& g, int64_t context) {
@@ -162,6 +163,14 @@ uint64_t batch_scratch_bytes(const Geometry& g, int64_t context) {
 bool batch_scratch_init(BatchScratch& b, const Geometry& g, int64_t context, std::string& err) {
     bool ok = work_layout(b.w, g, kBatchRows, context, &b.bufs, nullptr);
     if (ok) b.logits = (float*) core::device_take(b.bufs, (size_t) kBatchRows * g.n_vocab * 4, ok);
+    if (ok) {
+        b.draw_ids = (uint64_t*) core::device_take(b.bufs, (size_t) kBatchRows * (2 * 8 + 4), ok);
+        if (ok) b.picks = (int32_t*) (b.draw_ids + 2 * kBatchRows);
+    }
+    if (ok && cudaHostAlloc((void**) &b.picks_h, kBatchRows * 4, cudaHostAllocDefault) != cudaSuccess) {
+        b.picks_h = nullptr;
+        ok = false;
+    }
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the batch window's scratch";

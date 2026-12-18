@@ -91,6 +91,23 @@ struct SamplerParams {
     int n_drawn = 0;
 };
 
+// Rows of different requests can go in one wide-path call (`row_seeds`, `row_counters`) when each is a plain sampled row and
+// they all draw the same way but for their seed and draw index.  `sampler_rows_batchable`: no greedy, no penalty window, no
+// thinking phase, no bias, mask, kept-list output, drawn drafts or per-row array of its own (those are per request).
+// `sampler_rows_share`: the two rows' sampler settings are equal.  Both are host checks on the params the call would get.
+inline bool sampler_rows_batchable(const SamplerParams& p) {
+    return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f && p.logit_bias == nullptr &&
+           p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 && p.drafts == nullptr && p.q_ids == nullptr &&
+           p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts && p.xtc_prob <= 0.0f && p.row_offsets == nullptr &&
+           p.row_seeds == nullptr && p.row_counters == nullptr;
+}
+inline bool sampler_rows_share(const SamplerParams& a, const SamplerParams& b) {
+    return a.top_k == b.top_k && a.top_p == b.top_p && a.min_p == b.min_p && a.temperature == b.temperature &&
+           a.min_keep == b.min_keep && a.tfs_z == b.tfs_z && a.typical_p == b.typical_p && a.top_a == b.top_a &&
+           a.xtc_prob == b.xtc_prob && a.xtc_thresh == b.xtc_thresh && a.dyna_low == b.dyna_low && a.dyna_high == b.dyna_high &&
+           a.dyna_exp == b.dyna_exp && a.smooth_factor == b.smooth_factor && a.smooth_curve == b.smooth_curve;
+}
+
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
 //
 // **`logits` AND `out` ARE DEVICE POINTERS.**  This is a CUDA kernel launch, not a host function, and nothing
