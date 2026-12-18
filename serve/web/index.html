@@ -11,6 +11,7 @@
 <link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/manage.css">
 <link rel="stylesheet" href="web/config.css">
 <link rel="stylesheet" href="web/rtl.css">
 <script src="web/i18n-en.js"></script>
@@ -36,6 +37,7 @@
 <script defer src="web/console-panes.js"></script>
 <script defer src="web/app.js"></script>
 <script defer src="web/monitor.js"></script>
+<script defer src="web/manage.js"></script>
 <script defer src="web/shell.js"></script>
 </head>
 <body>
@@ -122,6 +124,24 @@
   </div>
 </main>
 
+<!-- model management: the configured models, the packs the repos offer, and the settings the config file holds -->
+<main id="view-manage" tabindex="-1" aria-label="Manage" data-i18n-aria-label="topbar.manage" hidden>
+  <div class="mgr">
+    <section class="mgr-col" aria-label="Model packs" data-i18n-aria-label="manage.packs">
+      <nav class="tabs" role="tablist" id="mgr-tabs">
+        <button type="button" role="tab" data-t="installed" aria-selected="true" data-i18n="manage.installed">Installed</button>
+        <button type="button" role="tab" data-t="catalog" aria-selected="false" data-i18n="manage.download">Download</button>
+        <button type="button" role="tab" data-t="settings" aria-selected="false" data-i18n="manage.settings">Settings</button>
+      </nav>
+      <div class="mgr-body" id="mgr-body">
+        <section class="mgr-pane" id="mgr-installed" role="tabpanel"></section>
+        <section class="mgr-pane" id="mgr-catalog" role="tabpanel" hidden></section>
+        <section class="mgr-pane" id="mgr-settings" role="tabpanel" hidden></section>
+      </div>
+    </section>
+  </div>
+</main>
+
 <!-- always on screen: the newest log line (opens Logs) and the session totals -->
 <footer class="tail" id="foot-console">
   <button type="button" class="ticker" id="ticker" title="Open the logs (L)" data-i18n-title="static.main.openLogsTitle"><span id="ticker-t"></span></button>
@@ -132,6 +152,10 @@
 <footer class="tail" id="foot-requests" hidden>
   <span class="grow" id="foot" data-i18n="static.monitor.connecting">Connecting</span>
   <span class="tot mon-keys"><b>j</b> <b>k</b> <span data-i18n="static.monitor.move">move</span> · <b>1</b>–<b>4</b> <span data-i18n="static.monitor.tabs">tabs</span> · <b>c</b> <span data-i18n="static.monitor.copyHint">copy</span></span>
+</footer>
+
+<footer class="tail" id="foot-manage" hidden>
+  <span class="grow" id="mgr-foot" data-i18n="static.monitor.connecting">Connecting</span>
 </footer>
 
 </body>

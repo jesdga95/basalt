@@ -1,0 +1,325 @@
+"use strict";
+/* The Manage view: the configured models (load, unload, sleep, the same controls the top bar's menu has), the packs the
+   Hugging Face repos offer (a download with progress and sha256 checks, then registered into the config) and the
+   settings the config file holds (edited and saved through the server's own config checks; every setting applies when
+   the server restarts). Registers with shell.js like monitor.js: start() when shown, stop() when hidden; the catalog
+   and the download job are polled here, the model rows come from the one state stream. */
+(globalThis.BTViews ??= {}).manage = (() => {
+const $ = s => document.querySelector(s);
+const apiKey = () => BTLock.key();
+const headers = () => apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {};
+let active = false;                    // shown: the only time the polls run
+let tab = "installed";                 // installed, catalog, settings
+let packs = null, packsErr = null;     // the catalog's last answer, and what reading it said
+let job = null;                        // the download job's last snapshot
+let registering = null;                // the finished pack waiting for its alias: {file, alias, bytes}
+let cfg = null, cfgErr = null;         // the config as on disk, and what reading it said
+let dirty = false, savedNote = null;   // unsaved edits, and the last save's changed list
+let timer = 0, round = 0;
+
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const set = (el, h) => { if (el._h !== h) { el.innerHTML = h; el._h = h; } };
+const gib = n => typeof n === "number" && n > 0 ? BTI18N.num(Math.round(n / 1024 ** 3)) : null;
+const speed = n => typeof n === "number" && n > 0 ? `${BTI18N.num(Math.round(n / 1024 ** 2))} MB/s` : "";
+const bar = f => `<div class="mgr-bar"><i style="width:${(Math.min(Math.max(f || 0, 0), 1) * 100).toFixed(1)}%"></i></div>`;
+
+async function get(path) {
+  const r = await fetch(path, { cache: "no-store", headers: headers() });
+  if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t("manage.needsApiKey")); }
+  const body = await r.json();
+  if (!r.ok) throw new Error(body.error?.message ?? `HTTP ${r.status}`);
+  BTLock.hide();
+  return body;
+}
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", cache: "no-store",
+    headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t("manage.needsApiKey")); }
+  const out = await r.json();
+  if (!r.ok) throw new Error(out.error?.message ?? `HTTP ${r.status}`);
+  BTLock.hide();
+  return out;
+}
+
+/* ---------- installed: the configured models, the top bar's controls ---------- */
+function drawInstalled() {
+  const M = typeof BTBar !== "undefined" && BTBar ? BTBar.snapshot() : null;
+  const models = (M && M.models) || [];
+  const el = $("#mgr-installed");
+  if (!models.length) { set(el, `<p class="mgr-none">${esc(BTI18N.t("manage.noModels"))}</p>`); return; }
+  set(el, models.map(m => {
+    const c = m.basalt || {}, word = m.asleep && m.status.value === "loaded" ? BTI18N.t("ui.asleep")
+      : BTI18N.t(m.status.value === "loaded" ? "ui.loaded" : m.status.value === "loading" ? "ui.loading"
+        : m.status.value === "failed" ? "ui.failed" : "ui.unloaded");
+    const busy = m.status.value === "loading" || m.status.value === "starting";
+    const loaded = m.status.value === "loaded";
+    const off = busy ? " disabled" : "";
+    return `<div class="mgr-row">
+      <div class="mgr-name"><b>${esc(m.id)}</b><span class="state" data-s="${esc(m.status.value)}">${esc(word)}</span></div>
+      <div class="mgr-facts">${[m.context_length ? BTI18N.num(m.context_length) : "", c.kv ? `KV ${esc(c.kv)}` : "",
+        c.gpus ? `${esc(c.gpus)} GPU` : ""].filter(Boolean).map(s => `<span>${esc(s)}</span>`).join("")}</div>
+      <div class="mgr-acts">
+        ${loaded ? `<button type="button" class="btn q sm" data-do="unload" data-m="${esc(m.id)}"${off}>${esc(BTI18N.t("topbar.unload"))}</button>` : ""}
+        ${!loaded && m.status.value !== "loading" ? `<button type="button" class="btn sm" data-do="load" data-m="${esc(m.id)}">${esc(BTI18N.t("ui.load"))}</button>` : ""}
+        ${loaded && !m.asleep ? `<button type="button" class="btn q sm" data-do="sleep" data-m="${esc(m.id)}"${off}>${esc(BTI18N.t("topbar.sleepModel"))}</button>` : ""}
+        ${loaded && m.asleep ? `<button type="button" class="btn q sm" data-do="wake" data-m="${esc(m.id)}"${off}>${esc(BTI18N.t("topbar.wakeModel"))}</button>` : ""}
+      </div></div>`;
+  }).join("")
+    + `<p class="mgr-note">${esc(BTI18N.t("manage.installedNote"))}</p>`);
+}
+
+/* ---------- catalog: the packs the repos offer ---------- */
+function packName(p) { return p.model || p.file.replace(/\.basalt$/, ""); }
+function partsNote(p) {
+  return p.part_count > 1 ? BTI18N.t("manage.parts", { n: p.part_count }) : "";
+}
+function drawCatalog() {
+  const el = $("#mgr-catalog");
+  if (packsErr && !packs) { set(el, `<p class="mgr-none">${esc(packsErr)}</p>`); return; }
+  if (!packs) { set(el, `<p class="mgr-none">${esc(BTI18N.t("manage.readingCatalog"))}</p>`); return; }
+  const byRepo = new Map();
+  for (const p of packs.packs) {
+    if (!byRepo.has(p.repo)) byRepo.set(p.repo, []);
+    byRepo.get(p.repo).push(p);
+  }
+  let h = "";
+  const badge = (text, ok) => `<span class="mgr-badge${ok ? " ok" : ""}">${esc(text)}</span>`;
+  for (const [repo, list] of byRepo) {
+    h += `<h3 class="mgr-repo">${esc(repo.split("/")[0])}<span>${esc(repo.split("/")[1])}</span></h3>`;
+    h += list.map(p => {
+      const size = gib(p.bytes) ? `${gib(p.bytes)} GB` : "";
+      const tags = [p.official ? badge(BTI18N.t("manage.official")) : "",
+        p.installed ? badge(BTI18N.t("manage.onDisk"), true) : "",
+        p.alias ? badge(BTI18N.t("manage.registeredAs", { alias: p.alias }), true) : "",
+        partsNote(p) ? badge(partsNote(p)) : ""].join("");
+      const pulls = job && job.state === "downloading";
+      const jobFor = pulls && job.files.some(f => packs.packs.some(q => q.repo === p.repo && q.files.some(x => x.name === f.name)));
+      const name = `<div class="mgr-name"><b>${esc(packName(p))}</b>` +
+        (p.max_context ? `<span>${esc(BTI18N.num(p.max_context))}</span>` : "") + "</div>";
+      const facts = `<div class="mgr-facts"><span>${esc(size)}</span>` +
+        (p.input || []).filter(x => x !== "text").map(x => `<span>${esc(x)}</span>`).join("") + "</div>";
+      const prog = !jobFor ? "" : `<div class="mgr-prog">${bar(job.done / (job.total || 1))}<span>` +
+        esc(BTI18N.t("manage.downloading", { percent: job.percent ?? 0 })) + " " + esc(speed(job.bytes_per_s)) + "</span></div>";
+      const dl = p.installed ? "" : `<button type="button" class="btn sm" data-do="pull" data-repo="${esc(p.repo)}" data-file="${esc(p.file)}"` +
+        (pulls ? " disabled" : "") + `>${esc(BTI18N.t("manage.download"))}</button>`;
+      return `<div class="mgr-row">${name}${facts}${prog}<div class="mgr-acts">${tags}${dl}</div></div>`;
+    }).join("");
+  }
+  set(el, (h || `<p class="mgr-none">${esc(BTI18N.t("manage.noPacks"))}</p>`));
+  if (registering) {
+    h += "";
+    set(el, el.innerHTML + `<div class="mgr-reg">
+      <h3>${esc(BTI18N.t("manage.registerTitle"))}</h3>
+      <p>${esc(registering.file)}</p>
+      <label class="mgr-field"><span>${esc(BTI18N.t("manage.registerAlias"))}</span>
+        <input id="mgr-alias" type="text" value="${esc(registering.alias)}" autocomplete="off" spellcheck="false"></label>
+      <div class="mgr-acts"><button type="button" class="btn" data-do="register">${esc(BTI18N.t("manage.register"))}</button>
+        <button type="button" class="btn q" data-do="dismiss">${esc(BTI18N.t("manage.later"))}</button></div>
+      <p class="mgr-note">${esc(BTI18N.t("manage.registerNote"))}</p></div>`);
+  }
+}
+
+/* ---------- settings: the config file's object, edited in place ---------- */
+const EDITABLE = new Set(["alias", "kv", "max-context", "spec", "gpu", "gpu-mode", "gpu-share", "max-running",
+  "vision", "drafter", "kv-pool", "idle-unload", "idle-sleep", "min-free-vram-mib", "temperature", "top-p", "top-k",
+  "min-p", "seed", "reasoning-effort"]);
+function field(sector, path, key, value) {
+  const id = `mgr-f-${sector}-${path}-${key}`.replace(/[^\w-]/g, "_");
+  const name = `${sector}${path !== "" ? `[${path}]` : ""}.${key}`;
+  if (typeof value === "boolean") {
+    return `<label class="mgr-field sw" for="${id}"><span>${esc(key)}</span><span data-edit="${esc(name)}" data-was="${value}">
+      <input id="${id}" type="checkbox" data-key="${esc(name)}" ${value ? "checked" : ""}></span></label>`;
+  }
+  return `<label class="mgr-field" for="${id}"><span>${esc(key)}</span>
+    <input id="${id}" type="text" data-key="${esc(name)}" data-was="${esc(JSON.stringify(value ?? ""))}"
+      value="${esc(value == null ? "" : String(value))}" autocomplete="off" spellcheck="false"></label>`;
+}
+function objectRows(sector, obj, path = "", skip = ["model"]) {
+  return Object.keys(obj || {}).filter(k => !skip.includes(k) && EDITABLE.has(k)).sort()
+    .map(k => field(sector, path, k, obj[k])).join("");
+}
+function drawSettings() {
+  const el = $("#mgr-settings");
+  if (cfgErr && !cfg) { set(el, `<p class="mgr-none">${esc(cfgErr)}</p>`); return; }
+  if (!cfg || !cfg.config) { set(el, `<p class="mgr-none">${esc(BTI18N.t("manage.noConfig"))}</p>`); return; }
+  const c = cfg.config;
+  const section = (title, body) => `<h3 class="mgr-repo">${esc(title)}</h3>${body}`;
+  let h = "";
+  (c.models || []).forEach((m, i) => {
+    const extra = Object.keys(m).filter(k => !EDITABLE.has(k) && k !== "model");
+    h += section(BTI18N.t("manage.modelN", { alias: m.alias || `#${i + 1}` }),
+      `<p class="mgr-note mono">${esc(m.model || "")}</p>`
+      + objectRows("models", m, String(i))
+      + (extra.length ? `<p class="mgr-note">${esc(BTI18N.t("manage.otherKeys", { keys: extra.join(", ") }))}</p>` : ""));
+  });
+  h += section(BTI18N.t("manage.engineSection"), objectRows("engine", c.engine));
+  h += section(BTI18N.t("manage.serverSection"), objectRows("server", c.server, "", ["models-dir", "mock-engine", "script", "tokenizer"]));
+  h += `<div class="mgr-acts"><button type="button" class="btn" data-do="save"${dirty ? "" : " disabled"}>${esc(BTI18N.t("manage.save"))}</button></div>`;
+  if (savedNote && savedNote.changed.length) {
+    h += `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
+      <p>${esc(BTI18N.t("manage.restartNote"))}</p>
+      <p class="mono">${esc(savedNote.changed.join(", "))}</p></div>`;
+  } else if (savedNote) {
+    h += `<p class="mgr-note">${esc(BTI18N.t("manage.savedNothing"))}</p>`;
+  }
+  set(el, h);
+}
+
+/* a change marks the page dirty and keeps the value's original JSON type (a number stays a number, a path a string) */
+function onEdit(input) {
+  const key = input.dataset.key, was = input.dataset.was;
+  const apply = obj => {
+    const parts = key.split(/[\[\].]/).filter(Boolean);
+    let o = obj;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const p = parts[i];
+      o = Array.isArray(o) ? (o[+p] ??= {}) : (o[p] ??= {});
+    }
+    o[parts[parts.length - 1]] = typeOf(input, was);
+  };
+  if (!cfg || !cfg.config) return;
+  apply(cfg.config);
+  dirty = true;
+  const btn = $('[data-do="save"]'); if (btn) btn.disabled = false;
+}
+function typeOf(input, was) {
+  if (input.type === "checkbox") return input.checked;
+  const text = input.value.trim();
+  let old = null;
+  try { old = JSON.parse(was); } catch (_) { /* absent */ }
+  if (typeof old === "number" && /^-?\d+(\.\d+)?$/.test(text)) return Number(text);
+  if (text === "" && typeof old === "number") return old;   // emptied: keep the number's place until Save says otherwise
+  return text;
+}
+
+/* ---------- data ---------- */
+async function refreshCatalog() {
+  const mine = ++round;
+  try {
+    const r = await get("api/manage/catalog");
+    if (!active || mine !== round) return;
+    packs = r; packsErr = null;
+  } catch (err) { if (!active || mine !== round) return; packsErr = err.message; }
+  drawCatalog(); drawFoot();
+}
+async function refreshJob() {
+  try {
+    const r = await get("api/manage/pull/status");
+    if (!active) return;
+    job = r.job;
+  } catch (err) { if (!active) return; job = null; packsErr = err.message; }
+  drawCatalog(); drawFoot();
+}
+async function refreshConfig() {
+  const mine = ++round;
+  try {
+    const r = await get("api/manage/config");
+    if (!active || mine !== round) return;
+    cfg = r; cfgErr = null;
+    if (!dirty) { drawSettings(); }
+  } catch (err) { if (!active || mine !== round) return; cfgErr = err.message; if (!dirty) drawSettings(); }
+}
+
+/* the alias the register form starts from: the pack's name, free among the configured models */
+function aliasFor(file) {
+  const M = BTBar.snapshot(), taken = new Set(((M && M.models) || []).map(m => m.id.toLowerCase()));
+  let stem = file.replace(/\.basalt$/, "").toLowerCase().replace(/[^\w]+/g, "-").replace(/^-+|-+$/g, "");
+  let alias = stem, n = 1;
+  while (taken.has(alias)) { n += 1; alias = `${stem}-${n}`; }
+  return alias;
+}
+
+async function startPull(repo, file) {
+  const p = (packs && packs.packs || []).find(q => q.repo === repo && q.file === file);
+  const names = p ? p.files.map(f => f.name) : [file];
+  try {
+    await post("api/manage/pull", { repo, files: names });
+    await refreshJob();
+    pollJob();
+  } catch (err) { packsErr = err.message; drawCatalog(); drawFoot(); }
+}
+function pollJob() {
+  clearTimeout(timer);
+  if (!active) return;
+  timer = setTimeout(async () => {
+    await refreshJob();
+    if (active && job && job.state === "downloading") pollJob();
+    else if (active && job && job.state === "success" && registering === null) {
+      const file = job.files[0]?.name || "";
+      const pack = (packs && packs.packs || []).find(q => q.files.some(f => f.name === file));
+      registering = { file: pack ? pack.file : file, alias: aliasFor(pack ? pack.file : file) };
+      packs = null; await refreshCatalog();     // the pack is on disk now: the catalog's badge turns over
+    } else if (active) pollJob();               // an error or a cancel stays on screen until the next start
+  }, 700);
+}
+
+function drawFoot() {
+  const line = job && job.state === "downloading"
+    ? BTI18N.t("manage.footDownloading", { percent: job.percent ?? 0, speed: speed(job.bytes_per_s) })
+    : packsErr ? packsErr
+    : packs ? BTI18N.t("manage.footLine", { n: packs.packs.length })
+    : BTI18N.t("manage.readingCatalog");
+  $("#mgr-foot").textContent = line;
+}
+
+/* ---------- clicks ---------- */
+document.addEventListener("click", async e => {
+  const t = e.target.closest("[data-do],[data-t]");
+  if (!t) return;
+  if (t.dataset.t) {
+    tab = t.dataset.t;
+    document.querySelectorAll("#mgr-tabs [data-t]").forEach(b => b.setAttribute("aria-selected", String(b === t)));
+    ["installed", "catalog", "settings"].forEach(n => { $(`#mgr-${n}`).hidden = n !== tab; });
+    if (tab === "catalog" && !packs) refreshCatalog();
+    if (tab === "settings") refreshConfig();
+    return;
+  }
+  const act = t.dataset.do;
+  if (act === "load" || act === "unload" || act === "sleep" || act === "wake") {
+    BTBar.control(act === "load" ? "v1/load" : act === "unload" ? "v1/unload" : act, t.dataset.m);
+    setTimeout(drawInstalled, 400);
+  } else if (act === "pull") startPull(t.dataset.repo, t.dataset.file);
+  else if (act === "cancel") { await post("api/manage/pull/cancel", {}).catch(() => {}); }
+  else if (act === "register") {
+    const alias = ($("#mgr-alias") || {}).value || registering.alias;
+    try {
+      const out = await post("api/manage/register", { file: registering.file, alias });
+      registering = null;
+      savedNote = { changed: out.changed };
+      tab = "settings";
+      document.querySelectorAll("#mgr-tabs [data-t]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.t === "settings")));
+      ["installed", "catalog", "settings"].forEach(n => { $(`#mgr-${n}`).hidden = n !== "settings"; });
+      refreshConfig(); refreshCatalog();
+    } catch (err) { packsErr = err.message; drawCatalog(); drawFoot(); }
+  } else if (act === "dismiss") { registering = null; drawCatalog(); }
+  else if (act === "save") {
+    try {
+      const out = await post("api/manage/config", { config: cfg.config });
+      dirty = false; savedNote = { changed: out.changed };
+      drawSettings();
+    } catch (err) { cfgErr = err.message; savedNote = null; drawSettings(); }
+  }
+});
+document.addEventListener("input", e => { if (e.target.closest("#mgr-settings") && e.target.dataset.key) onEdit(e.target); });
+document.addEventListener("change", e => { if (e.target.closest("#mgr-settings") && e.target.type === "checkbox") onEdit(e.target); });
+
+/* ---- a language switch redraws every tab from the state held ---- */
+BTI18N.onChange(() => { drawInstalled(); drawCatalog(); drawSettings(); drawFoot(); });
+
+/* ---- the shell's calls ---- */
+function start() {
+  active = true;
+  drawInstalled(); refreshCatalog(); refreshConfig();
+  if (job === null) refreshJob().then(() => { if (job && job.state === "downloading") pollJob(); });
+  else if (job.state === "downloading") pollJob();
+}
+function stop() {
+  active = false;
+  ++round;
+  clearTimeout(timer);
+}
+function unlocked() { packs = null; cfg = null; job = null; start(); }
+// a state from the stream: the installed rows follow the models' states
+function state() { if (active) drawInstalled(); }
+return { start, stop, unlocked, state };
+})();

@@ -20,7 +20,9 @@
    Static labels opt in with data-i18n (text) or data-i18n-title /
    data-i18n-placeholder / data-i18n-aria-label (attributes). Dynamic
    strings go through BTI18N.t(key, params): one whole sentence per key
-   with named {placeholders}, plain text only. Markup stays in the
+   with named {placeholders}, plain text only. A key the active
+   dictionary lacks is read from the English one, so a translation that
+   lags a new feature still shows words. Markup stays in the
    calling code, which passes the result through esc() before it goes
    into html; values are inserted into the sentence, so other languages
    can reorder words freely. */
@@ -40,12 +42,14 @@
     lang: lang,
     tag: tags[lang],
     t: function (key, params) {
-      var s = (dict.strings && dict.strings[key]) || key;
+      var en = lang !== 'en' && locales.en && locales.en.strings;
+      var s = (dict.strings && dict.strings[key]) || (en && en[key]) || key;
       if (params) s = s.replace(/\{(\w+)\}/g, function (m, k) { return params[k] != null ? params[k] : m; });
       return s;
     },
     stateLabel: function (state) {
-      var label = dict.states && dict.states[state];
+      var en = lang !== 'en' && locales.en && locales.en.states;
+      var label = (dict.states && dict.states[state]) || (en && en[state]);
       if (label) return label;
       var base = state || 'idle';
       return base.charAt(0).toUpperCase() + base.slice(1);

@@ -1,6 +1,6 @@
 "use strict";
-/* The top bar, one copy for the Console and the Requests page: wordmark, the model control, Console / Requests with the count
-   of running requests, Share (a menu: Best this session, Bench) and the "..." menu. Both menus are one popover style (.pp).
+/* The top bar, one copy for every view: wordmark, the model control, Console / Requests / Manage (Requests with the count
+   of running requests), Share (a menu: Best this session, Bench) and the "..." menu. Both menus are one popover style (.pp).
    The bar reads the state object streamed from api/state/stream: BTBar.follow opens the one stream for the whole shell. Each row of the model menu loads (POST v1/load) or unloads
    (POST v1/unload) its model and puts it to sleep or wakes it (POST sleep / wake naming it); the language list is BTI18N's switcher, and Share opens the best-since-start card or Bench (bench.js, the rig fixtures) over share.js's card. */
 
@@ -264,7 +264,7 @@ const BTBar = (function () {
     const menu = (k, label, svg, pop) => `<div class="dd"${open === k ? " data-open" : ""}>${icon(k, label, svg, `data-dd="${k}" aria-haspopup="menu" aria-expanded="${open === k}"`)}${open === k ? pop(v) : ""}</div>`;
     const chatOpen = typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen();
     return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a>${verTag()}<span class="sep"></span>`
-      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a></nav>`
+      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a><a href="manage" data-view="manage"${cur("manage")}>${esc(t("topbar.manage"))}</a></nav>`
       + `<span class="grow"></span><div class="dd model"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="sep"></span>`
       + `<div class="tools">${icon("chat", t("topbar.chat"), ICO.chat, `data-act="chat" aria-expanded="${chatOpen}" aria-controls="chat"`)}${menu("share", t("topbar.share"), ICO.share, sharePop)}`
       + (restart ? icon("restart", t("topbar.restart"), ICO.restart, 'data-act="config" aria-haspopup="dialog"', Date.now() - restart < 500 ? " rs in" : " rs") : "")
