@@ -33,10 +33,18 @@ void Request::respell_prompt() {
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
     int64_t best_cap = 0;
+    HeldMeet left;            // the longest spelling the cells alone left
+    std::string left_from;
     const auto offer = [&](const std::vector<int32_t>& held, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
         const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
-        if (!respell_offer(m, n, want, ctx, req_clip, first_image, meet, best_cap)) return false;
+        const RespellRefusal refusal = respell_refusal(m, meet, n, want, ctx, req_clip, first_image, runtime_.admit_backed);
+        if (refusal == RespellRefusal::PastCells && m.held > left.held) {
+            left = m;
+            left_from = name();
+        }
+        if (refusal != RespellRefusal::Eligible) return false;
+        respell_offer(m, n, want, ctx, req_clip, first_image, runtime_.admit_backed, meet, best_cap);   // Eligible past the check above: commits meet and best_cap
         best = &held;
         from = name();
         return true;
@@ -69,8 +77,13 @@ void Request::respell_prompt() {
                 best = &stored;
             }
         });
+    if (left.held > meet.held)
+        basalt::log::info("basalt serve",
+                          "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
+                          "past the %lld the admission backed",
+                          left_from.c_str(), (long long) respell_grown(left, n), (long long) runtime_.admit_backed);
     if (best == nullptr || !respell_before_media(meet, first_image)) return;
-    const int64_t grown = meet.held + n - meet.resume;
+    const int64_t grown = respell_grown(meet, n);
     want = best_cap;
     const int64_t at = std::mismatch(best->begin(), best->begin() + std::min<int64_t>((int64_t) best->size(), n), ids32.begin()).first - best->begin();
     splice_held(best->data(), meet, ids32.data(), n, ids);
