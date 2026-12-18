@@ -37,11 +37,17 @@ public:
     /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap). A no-op until
     /// the model holds a drafter.
     void drafter_tap(int j, const float* x, int rows) { (void) j, (void) x, (void) rows; }
+    /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
+    /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and act_rows() (layer l0's attention input,
+    /// bf16). After it, x_rows() holds the residual and, l1 < n_layers, act_rows() layer l1's attention input.
+    void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
+                 bool paced);
+    float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
+    void* act_rows() const { return act_; }    ///< the bf16 rows [kChunk][max(E, qd)]
 
 private:
     struct Carve;
     void layout(Carve& c, const Geometry& g);
-    void forward(int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st, bool paced);
 
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;

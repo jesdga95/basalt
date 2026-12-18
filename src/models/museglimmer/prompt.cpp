@@ -117,14 +117,14 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     const Mat& em = m.embedding();
     embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
-    forward(rows, pos0, pos, caches, st, paced);
+    forward(0, g.n_layers, rows, pos0, pos, caches, st, paced);
 }
 
 // The chunk's layers. The attention's products are A16: the release's NVFP4 weights against the bf16 rows decode packs,
 // on the BF16 tensor cores (cuBLAS, FP32 accumulation) from the matrix's values written out as bf16 for the call (exact),
 // its tensor scale applied to the sums.
-void PromptPath::forward(int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                          bool paced) {
+void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
+                         cudaStream_t st, bool paced) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
@@ -139,9 +139,9 @@ void PromptPath::forward(int rows, int64_t pos0, const int32_t* pos, const std::
                                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
     };
-    wg::norm_pack(x_, m.layer(0).attn_norm, g.rms_eps, E, rows, act_, nullptr, st);
+    if (l0 == 0) wg::norm_pack(x_, m.layer(0).attn_norm, g.rms_eps, E, rows, act_, nullptr, st);
     constexpr int kSlice = 4;
-    for (int l = 0; l < g.n_layers; ++l) {
+    for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
             const int i = l / kSlice;
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
@@ -176,7 +176,7 @@ void PromptPath::forward(int rows, int64_t pos0, const int32_t* pos, const std::
         ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows);
-        if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+        if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }
 
