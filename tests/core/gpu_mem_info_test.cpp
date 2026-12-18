@@ -42,6 +42,10 @@ int main() {
     // the 256 MiB WDDM stall floor)
     check(paged_free_after_reserve(rt_free, nvml_free, card_total, res_700) == rt_free - kPagedRuntimeFloor,
           "WDDM idle card with 700 MiB reserve keeps 256 MiB runtime floor and recovers the rest");
+    const size_t pipe = size_t(280) << 20;
+    check(paged_free_after_reserve(rt_free, card_total, card_total, res_700 + pipe) ==
+              paged_free_after_reserve(rt_free, card_total, card_total, res_700),
+          "releasing a pipe reserve buys no slots when the runtime budget binds");
     // peer card with 0 reserve (128 MiB floor): keeps full 128 MiB below runtime_free so allocations never exceed WDDM budget
     check(paged_free_after_reserve(rt_free, nvml_free, card_total, res_128) == rt_free - res_128,
           "WDDM small reserve stays below runtime_free by that reserve");

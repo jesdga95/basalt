@@ -119,11 +119,11 @@ inline size_t paged_free_after_reserve(size_t runtime_free, size_t nvml_free, si
 /// On non-paging platforms, integrated GPUs, or without NVML this is `gpu_mem_info()` minus `reserve`.
 inline cudaError_t gpu_mem_info_after_reserve(size_t reserve, size_t* avail_bytes, size_t* total_bytes) {
     size_t rt_free = 0, total = 0;
-    const cudaError_t e = cudaMemGetInfo(&rt_free, &total);
-    if (e != cudaSuccess) return e;
-    if (!current_device_integrated() && basalt::platform::gpu_memory_pages()) {
+    if (basalt::platform::gpu_memory_pages() && !current_device_integrated()) {
         size_t nvml_free = 0, nvml_total = 0;
         if (nvml_device_memory(nvml_free, nvml_total)) {
+            const cudaError_t e = cudaMemGetInfo(&rt_free, &total);
+            if (e != cudaSuccess) return e;
             *avail_bytes = paged_free_after_reserve(rt_free, nvml_free, total, reserve);
             if (total_bytes) *total_bytes = total;
             return e;
