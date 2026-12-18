@@ -280,8 +280,21 @@ bool split_text_branches(const JsonValue* node, const JsonValue* root, bool& has
         return true;
     }
 
+    // A parameter that is a string whose allOf only adds string checks (pattern, length, format) is text, like the same
+    // string without it. Inside a union it stays JSON, which is how the server decodes such a branch.
+    const JsonValue* all = node->get("allOf");
+    const bool string_checks = depth == 0 && all && all->is(Type::Array) && !all->items.empty() &&
+                               std::all_of(all->items.begin(), all->items.end(), [](const JsonValue& b) {
+                                   if (!b.is(Type::Object)) return false;
+                                   for (const auto& m : b.members)
+                                       if (m.first != "pattern" && m.first != "minLength" && m.first != "maxLength" &&
+                                           m.first != "format" && m.first != "description" && m.first != "title" &&
+                                           !(m.first == "type" && m.second.is(Type::String) && m.second.s == "string"))
+                                           return false;
+                                   return true;
+                               });
     const bool has_struct = node->get("enum") || node->get("const") || node->get("anyOf") || node->get("oneOf") ||
-                            node->get("allOf") || node->get("properties") || node->get("items");
+                            (all && !string_checks) || node->get("properties") || node->get("items");
     if (const JsonValue* ty = node->get("type")) {
         if (ty->is(Type::String)) {
             if (ty->s == "string" && !has_struct) {
