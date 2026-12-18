@@ -321,6 +321,38 @@ void test_mixed_union_and_param_close_exclusion() {
         return ds.param_open + name + (is_str ? ds.param_mid_text : ds.param_mid_value) + val + ds.param_close;
     };
 
+    // Claude Code's SendMessage `to`: a string held by an allOf of patterns. It is text like any string, so the model
+    // writes it as its template does (string="true"), never as a "JSON string" whose pattern admits raw quotes and tags.
+    {
+        const char* send_to = R"([{"name": "SendMessage", "parameters": {"type": "object", "properties": {
+            "to": {"type": "string", "allOf": [{"pattern": "^[^\\n\\r]*$"}, {"pattern": "^[\\s\\S]{0,300}$"}]},
+            "message": {"type": "string"}}, "required": ["to", "message"], "additionalProperties": false}}])";
+        auto g = Grammar::parse(tool_call_gbnf(send_to, ToolGrammarOptions{}, err), err);
+        CHECK(g);
+        if (g) {
+            const std::string msg = ds_param("message", true, "hello");
+            CHECK(call_ok(g, ds_wrap("SendMessage", ds_param("to", true, "main") + msg)));
+            CHECK(!pre(g, ds.call_open + ds.fn_open + "SendMessage" + ds.fn_mid + ds.param_open + "to" + ds.param_mid_value));
+            CHECK(!call_ok(g, ds_wrap("SendMessage", ds_param("to", false, R"(">main")") + msg)));
+            CHECK(!call_ok(g, ds_wrap("SendMessage", ds_param("to", false, R"("to": "delete-advocate")") + msg)));
+            // a type that is not a string keeps its JSON value
+            auto n = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"n":{"type":"integer","allOf":[{"minimum":1}]}},"required":["n"]}}])",
+                                                   ToolGrammarOptions{}, err), err);
+            CHECK(n && call_ok(n, ds_wrap("f", ds_param("n", false, "3"))) && !call_ok(n, ds_wrap("f", ds_param("n", true, "3"))));
+            // an allOf with a structural branch keeps the JSON value, so its const still binds
+            auto c = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"type":"string","allOf":[{"const":"main"}]}},"required":["p"]}}])",
+                                                   ToolGrammarOptions{}, err), err);
+            CHECK(c && call_ok(c, ds_wrap("f", ds_param("p", false, R"("main")"))));
+            CHECK(c && !call_ok(c, ds_wrap("f", ds_param("p", false, R"("gamma")"))));
+            CHECK(c && !call_ok(c, ds_wrap("f", ds_param("p", true, "gamma"))));
+            // an empty allOf is not a list of string checks
+            std::string e_err;
+            auto e = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"type":"string","allOf":[]}},"required":["p"]}}])",
+                                                   ToolGrammarOptions{}, e_err), e_err);
+            CHECK(!e || !call_ok(e, ds_wrap("f", ds_param("p", true, "main"))));
+        }
+    }
+
     // Exact #1194 shape (Claude Code SendMessage): anyOf [string, anyOf [objects]]
     {
         const char* send_msg = R"([{
