@@ -54,6 +54,14 @@ Flow Request::read_prompt() {
     turn_at = runtime_.o.prompt_cache > 0 ? turn_boundary(ids, turn_end, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
                                                           turn_checkpoint_at_last_token())
                                           : -1;
+    // A prompt ending with an empty prefilled think block omits that block on the next turn's assistant
+    // history; checkpoint before `think_open` so the next turn reuses it.
+    if (turn_at > resume + 1 && turn_at == turn_end - 1 && runtime_.grammar_vocab &&
+        runtime_.grammar_vocab->think_open >= 0 && runtime_.grammar_vocab->think_close >= 0 &&
+        ids[(size_t) (turn_at - 1)] == runtime_.grammar_vocab->think_open &&
+        ids[(size_t) turn_at] == runtime_.grammar_vocab->think_close) {
+        turn_at -= 1;
+    }
     // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
     // trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another effort, or the
     // next turn of the chat - finds the conversation without it

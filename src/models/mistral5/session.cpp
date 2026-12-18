@@ -249,6 +249,7 @@ int64_t Session::keys_of(int64_t last) const {
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
+        win_pos_ = 0;
         win_rows_ = 0;
         mtp_next_ = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
@@ -264,6 +265,10 @@ bool Session::settle(int64_t pos, std::string& err) {
         return true;
     }
     const int64_t kept = pos - win_pos_;
+    if (kept == 0) {
+        win_rows_ = 0;
+        return true;
+    }
     if (kept < 1 || kept > win_rows_) {
         err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
         return false;
