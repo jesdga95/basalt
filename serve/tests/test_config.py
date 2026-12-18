@@ -521,6 +521,12 @@ class Precedence(unittest.TestCase):
 class SamplingOptions(unittest.TestCase):
     """The sampling keys are server options: consumed here, never passed to the engine."""
 
+    def test_vision_cache_budget(self):
+        self.assertEqual(parse([])[0].vision_cache_mib, 1024)
+        self.assertEqual(parse(["--vision-cache-mib", "0"])[0].vision_cache_mib, 0)
+        with self.assertRaises(SystemExit):
+            parse(["--vision-cache-mib", "-1"])
+
     def test_command_line_values(self):
         a, _, _, cli_words = parse(["--temperature", "0.8", "--top-k", "20", "--top-p=0.95", "--min-p", "0.05",
                                     "--presence-penalty", "0.5", "--frequency-penalty", "0.1",
