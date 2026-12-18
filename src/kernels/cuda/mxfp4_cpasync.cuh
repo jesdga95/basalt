@@ -319,18 +319,76 @@ __global__ void __launch_bounds__(256, 4) native_down_mxfp4_cpasync_kernel(
 // then, for lanes 0 to 15, its call of the tail, and the same warp sum, so each value is bit-identical to it.
 constexpr int kGu768RowB = 408, kGu768PairB = 2 * kGu768RowB, kGu768WarpB = kGu768PairB + 16;   // the slack: a funnel shift's last word
 
+// The warp sums of a pass's 2 * NC values as one reduce-scatter. Each value takes the generic kernel's xor tree (offsets
+// 16, 8, 4, 2, 1; the two operands of a step are the same pair of partial sums whichever lane adds them, and a float sum
+// of two values does not depend on their order), but a step sends half of the values still to be reduced and keeps the
+// other half, so 2 * NC values cost about 2 * NC shuffles in place of five each.
+template<int N>
+__device__ __forceinline__ void gu768_scatter_step(float (&v)[N], int lane, int offset) {
+    const bool upper = (lane & offset) != 0;
+#pragma unroll
+    for (int i = 0; i < N / 2; ++i) {
+        const float send = upper ? v[i] : v[i + N / 2];
+        const float keep = upper ? v[i + N / 2] : v[i];
+        v[i] = keep + __shfl_xor_sync(0xffffffffu, send, offset);
+    }
+}
+
+// Value `lane >> (5 - log2 P)` of the 32-lane sums of v[0..P), in every lane whose low bits are zero (P is 2, 4, 8 or 16).
+template<int P>
+__device__ __forceinline__ float gu768_scatter_sum(float (&v)[P], int lane) {
+    static_assert(P == 2 || P == 4 || P == 8 || P == 16, "a power of two from 2 to 16");
+    gu768_scatter_step<P>(v, lane, 16);
+    float r;
+    if constexpr (P == 2) {
+        r = v[0];
+        r += __shfl_xor_sync(0xffffffffu, r, 8);
+        r += __shfl_xor_sync(0xffffffffu, r, 4);
+        r += __shfl_xor_sync(0xffffffffu, r, 2);
+        r += __shfl_xor_sync(0xffffffffu, r, 1);
+    } else {
+        float h[P / 2];
+#pragma unroll
+        for (int i = 0; i < P / 2; ++i) h[i] = v[i];
+        gu768_scatter_step<P / 2>(h, lane, 8);
+        if constexpr (P == 4) {
+            r = h[0];
+            r += __shfl_xor_sync(0xffffffffu, r, 4);
+            r += __shfl_xor_sync(0xffffffffu, r, 2);
+            r += __shfl_xor_sync(0xffffffffu, r, 1);
+        } else {
+            float q[P / 4];
+#pragma unroll
+            for (int i = 0; i < P / 4; ++i) q[i] = h[i];
+            gu768_scatter_step<P / 4>(q, lane, 4);
+            if constexpr (P == 8) {
+                r = q[0];
+                r += __shfl_xor_sync(0xffffffffu, r, 2);
+                r += __shfl_xor_sync(0xffffffffu, r, 1);
+            } else {
+                float z[P / 8];
+#pragma unroll
+                for (int i = 0; i < P / 8; ++i) z[i] = q[i];
+                gu768_scatter_step<P / 8>(z, lane, 2);
+                r = z[0];
+                r += __shfl_xor_sync(0xffffffffu, r, 1);
+            }
+        }
+    }
+    return r;
+}
+
 template<int NC, bool EXACT_N>
 __device__ __forceinline__ void mxfp4_gu768_pass(const uint8_t* __restrict__ sw_w, const block_q8_1* __restrict__ xq,
                                                  const int (&off)[NC], int n, int lane, float* __restrict__ dst, int e,
                                                  int64_t n_ff, int r0) {
     const int kbx_l = lane >> 1;
     const int iqs = (lane & 1) << 1;
-    float s0[NC], s1[NC];
+    constexpr int K = 2 * NC;   // one sum per entry and row
+    constexpr int P = K <= 2 ? 2 : K <= 4 ? 4 : K <= 8 ? 8 : 16;
+    float v[P];   // entry c's rows are v[2c] and v[2c + 1]; the rest stays zero
 #pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        s0[c] = 0.0f;
-        s1[c] = 0.0f;
-    }
+    for (int i = 0; i < P; ++i) v[i] = 0.0f;
     {
         const Split<39>::W w0 = mxfp4_load_smem(sw_w, kbx_l, iqs);
         const Split<39>::W w1 = mxfp4_load_smem(sw_w + kGu768RowB, kbx_l, iqs);
@@ -338,8 +396,8 @@ __device__ __forceinline__ void mxfp4_gu768_pass(const uint8_t* __restrict__ sw_
         for (int c = 0; c < NC; ++c) {
             if (EXACT_N || c < n) {
                 const Mxfp4Q8Half xh = mxfp4_load_q8_half(xq + off[c] + kbx_l, iqs);
-                s0[c] += mxfp4_apply_q8_half(w0, xh);
-                s1[c] += mxfp4_apply_q8_half(w1, xh);
+                v[2 * c] += mxfp4_apply_q8_half(w0, xh);
+                v[2 * c + 1] += mxfp4_apply_q8_half(w1, xh);
             }
         }
     }
@@ -350,19 +408,17 @@ __device__ __forceinline__ void mxfp4_gu768_pass(const uint8_t* __restrict__ sw_
         for (int c = 0; c < NC; ++c) {
             if (EXACT_N || c < n) {
                 const Mxfp4Q8Half xh = mxfp4_load_q8_half(xq + off[c] + 16 + kbx_l, iqs);
-                s0[c] += mxfp4_apply_q8_half(w0, xh);
-                s1[c] += mxfp4_apply_q8_half(w1, xh);
+                v[2 * c] += mxfp4_apply_q8_half(w0, xh);
+                v[2 * c + 1] += mxfp4_apply_q8_half(w1, xh);
             }
         }
     }
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (EXACT_N || c < n) {
-            const float v0 = warp_sum(s0[c]);
-            const float v1 = warp_sum(s1[c]);
-            if (lane == 0) dst[static_cast<size_t>(e + c) * n_ff + r0 + 0] = v0;
-            if (lane == 1) dst[static_cast<size_t>(e + c) * n_ff + r0 + 1] = v1;
-        }
+    constexpr int kSteps = P == 2 ? 1 : P == 4 ? 2 : P == 8 ? 3 : 4;
+    const float sum = gu768_scatter_sum<P>(v, lane);
+    const int idx = lane >> (5 - kSteps);   // the value this lane's group holds
+    if ((lane & ((1 << (5 - kSteps)) - 1)) == 0 && idx < K) {
+        const int c = idx >> 1;
+        if (EXACT_N || c < n) dst[static_cast<size_t>(e + c) * n_ff + r0 + (idx & 1)] = sum;
     }
 }
 
