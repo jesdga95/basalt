@@ -1,0 +1,62 @@
+# Muse Glimmer 1.5
+
+Meta's Muse Glimmer 1.5 30B (Apache-2.0), the text model. Runs with the same command as any model: `basalt serve PACK`.
+What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/museglimmer.md).
+
+## Pack
+
+No pack is published. `Muse-Glimmer-1.5-30B-NVFP4.basalt` (14.6 GiB) is built from Meta's NVFP4 release with
+`tools/convert/convert.py --checkpoint DIR`, and every tensor in it is the release's bytes
+([model file](../model-file/museglimmer.md)).
+
+## Architecture
+
+The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.
+
+- **Attention:** 32 query heads, 2 key/value heads of 128. Every fourth layer (3, 7, ..., 51) attends every position with
+  no rotary positions; the other 39 attend a window of 2,048 with NeoX rotary positions. Queries and keys pass a weightless
+  RMS norm, the queries scaled by a learned constant; a sigmoid gate per query channel on the attention's output.
+- **MLP:** SwiGLU, 19,968 wide.
+- **Norms:** centered RMS norms (weight 1 + w) before and after the attention and the MLP; the embedding's rows pass a
+  weightless RMS norm.
+- **Head:** 202,048 tokens, softcapped (`20 tanh(x / 20)` after a fixed scale).
+
+## Arithmetic
+
+- **Weights:** every product reads the release's NVFP4 codes, E4M3 scales and FP32 tensor scale as stored.
+- **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
+  the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
+  and merges them, so a row's result does not depend on the rows beside it.
+- **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece of 16 rows or fewer runs as a
+  decode window), so a prompt's rows get the same arithmetic however it is split. The MLP runs W4A4 on the FP4 tensor
+  cores, its activations rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one
+  kernel); the attention's projections expand their NVFP4 weights to bf16 and run on the bf16 tensor cores; the attention
+  runs flash style on the fp16 tensor cores. The chunk does not run the head.
+
+## Memory
+
+Weights 14.6 GiB on the main card. Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
+a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with `--max-context`, up to 1,048,576:
+
+| `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
+| --- | --- | --- |
+| `fp16` (default) | 13 KiB | 512 bytes |
+| `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an fp16 scale per 64 channels |
+| `fp8` | 6.5 KiB | 256 bytes, unit-scale E4M3 |
+
+The slots' caches come from the KV pool ([continuous batching](../architecture/continuous.md)); one request runs at a
+time unless `--max-running N` asks for up to 64.
+
+## Chat
+
+The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included. A reply
+is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` a tool call
+written as `<atem:function_calls>`, `<atem:invoke name="...">` and `<atem:parameter name="...">` blocks; the parser turns
+them into JSON arguments. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
+is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+## Not supported
+
+- Images and video: the vision tower is not converted.
+- A drafter: `--spec` is 0.
+- More than one card: `--gpu-mode peer` and `split` are refused.
