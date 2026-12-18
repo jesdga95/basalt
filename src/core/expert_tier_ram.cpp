@@ -4,6 +4,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -204,9 +205,9 @@ bool ExpertTier::attach(std::string& err) {
 // rather than activating a tiny bank that would starve wide-window fetches.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr) return;
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return;
+    bool vram_known = false;
+    const uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+    if (!vram_known) return;
     const uint64_t headroom = after_reclaim ? (64ull << 20) : (192ull << 20);
     const uint64_t keep = free_floor_ + headroom;
     if (free_b <= keep) return;

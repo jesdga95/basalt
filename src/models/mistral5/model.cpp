@@ -9,6 +9,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -387,8 +388,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);

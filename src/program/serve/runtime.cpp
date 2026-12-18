@@ -301,7 +301,7 @@ void Runtime::clear_conversation_cache() {
                 gone.conversations, (unsigned long long) (gone.bytes >> 20));
     std::fflush(stdout);
     report_conversations();
-}.
+}
 
 void Runtime::shed_if_low() {
     if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok) {

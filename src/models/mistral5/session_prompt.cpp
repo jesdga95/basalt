@@ -3,6 +3,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -129,8 +130,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     std::string err;
     core::ExpertTier* tier = m_.tier();
     const uint64_t room = enc.region_bytes();
-    size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
+    const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
     const bool lend = tier && free_b < tier->free_floor() + room;
     if (lend) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||

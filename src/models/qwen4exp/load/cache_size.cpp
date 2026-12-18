@@ -127,7 +127,7 @@ int cache_size(Context& context) {
         // the budget's remaining when budgeted, the card's free VRAM (host truth) otherwise; the reserve is
         // subtracted below as before (a margin inside the budget)
         bool vram_known = false;
-        const uint64_t free_b = basalt::core::vram_room(&vram_known);
+        uint64_t free_b = basalt::core::vram_room(&vram_known);
         if (!vram_known) return fatal_start_error(basalt::core::vram_room_refusal("the expert cache"));
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
@@ -250,11 +250,18 @@ int cache_size(Context& context) {
         if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
             chain_b_off(context, 0);
             reserve -= (int64_t) *context.kPairMib0 << 20;
-            // A smaller physical reserve need not buy any more room in the runtime budget.
+            // A smaller physical reserve need not buy any more room in the runtime budget.  Beside a VRAM budget the
+            // primary card's re-read is the budget's remaining (the released reserve is a margin inside it); off it
+            // is the card's free VRAM less the smaller reserve, as before.
             const size_t reduced = (size_t) o.vram_reserve_mib << 20;
-            if (basalt::core::gpu_mem_info_after_reserve(reduced, &avail_b, &total_b) != cudaSuccess)
-                return fatal_start_error("cannot read free VRAM after releasing the pipe reserve");
-            free_b = avail_b + reduced;
+            if (basalt::core::vram_budget_on()) {
+                free_b = basalt::core::vram_room();
+            } else {
+                size_t avail_b = 0, total_b = 0;
+                if (basalt::core::gpu_mem_info_after_reserve(reduced, &avail_b, &total_b) != cudaSuccess)
+                    return fatal_start_error("cannot read free VRAM after releasing the pipe reserve");
+                free_b = avail_b + reduced;
+            }
             slots = ((int64_t) free_b - reserve) / blob;
         }
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());

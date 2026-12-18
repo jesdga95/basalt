@@ -275,8 +275,7 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
     model::SplitSpec s = split_bytes(pack_, *req_, core::vmm::supported() ? core::vmm::granularity() : 1);
     for (const model::GpuCards::Card& card : c.cards) {
         cudaSetDevice(card.device);
-        size_t free_b = 0, total_b = 0;
-        s.room.push_back(basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0);
+        s.room.push_back(basalt::core::vram_room());   // 0 when the reading is unreadable, as before
     }
     cudaSetDevice(device_);
     return s;
@@ -582,8 +581,9 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
     // that leaves less than the flag asks is refused rather than served at a smaller reserve, so a --vram-reserve-mib
     // that cannot be met is never silently served
     if (spare_) {
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
+        bool read_ok = false;
+        const uint64_t free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted
+        if (read_ok && free_b < spare_) {
             return {model::Status::Error,
                     basalt::core::refuse_settings("inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) +
                                                   " MiB cannot be met after loading: only " + std::to_string(free_b / kMiB) +

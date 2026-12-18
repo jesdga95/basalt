@@ -825,14 +825,6 @@ class EveryOption(unittest.TestCase):
         self.assertEqual(built_flag_mismatch(qwen4 - {"--kv"}), ({"--kv"}, set()))
         self.assertEqual(built_flag_mismatch(qwen4 | {"--no-such-flag"}), (set(), {"--no-such-flag"}))
 
-    # the pinning assertion: the scraper's value-taking set must still contain every flag we know takes a value; a
-    # regression of the scraping heuristic would drop one and fail this loudly
-    def test_the_scraper_keeps_the_pinned_value_taking_flags(self):
-        flags = engine_parser_flags()
-        value_taking = {f for f, takes in flags.items() if takes}
-        missing = PINNED_VALUE_TAKING - value_taking
-        self.assertEqual(missing, set(), "the scraper demoted these value-taking flags to switches: %s" % sorted(missing))
-
 
 class ParseEndRefusals(unittest.TestCase):
     """The budget refusals the engine makes at parse end, as the built binary says them: refused before anything

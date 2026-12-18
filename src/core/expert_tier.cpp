@@ -239,9 +239,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         } else {
             a = host_now;
         }
-        // host_cache_keep is not a margin: bytes the model will claim after sizing (the n-gram table), still inside
-        // the budget's remainder at this read, so they are subtracted in budget mode too
-        a = a > s_.host_cache_keep ? a - s_.host_cache_keep : 0;
         // A split tier's sibling plans before this one and its spans commit only when the load reads them, so the OS still
         // shows the RAM they will take: the free RAM a tier sizes itself against is less what the tiers before this one
         // planned (0 for the first tier, so a single tier's own reading is unchanged).
@@ -254,6 +251,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
     uint64_t avail = available();
+    uint64_t total_b = 0;
+    std::string why;
     if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
         main_homes = std::min(main_homes, main_homes_in(free_b));
         copies = std::min(copies, copies_in(free_b));

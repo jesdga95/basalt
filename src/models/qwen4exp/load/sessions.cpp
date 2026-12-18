@@ -495,8 +495,13 @@ int sessions(Context& context) {
                 // Non-lazy slots allocate their full K/V up front; stop before starving the reserve, runtime
                 // workspaces and minimum working expert cache on this card.
                 if (lazy == nullptr) {
-                    size_t fb = 0, tb = 0;
-                    if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
+                    // the primary card's reading is the budget's remaining when budgeted (a slot session must fit
+                    // beside it, as everything else plans); a stage's card is a peer and keeps the host truth
+                    const uint64_t fb = k == 0 ? basalt::core::vram_room() : [&] {
+                        size_t h = 0, t2 = 0;
+                        return basalt::core::gpu_mem_info(&h, &t2) == cudaSuccess ? h : ~size_t{0};
+                    }();
+                    if (fb != ~size_t{0}) {
                         const uint64_t keep_b = keep_for_slots(b + 1);
                         if (!slot_fits_vram((uint64_t) fb, bytes, keep_b)) {
                             basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "

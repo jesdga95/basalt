@@ -2,6 +2,7 @@
 // memory of its own, and gives them back.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
@@ -299,8 +300,9 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk) {
     const uint64_t need = chunk > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk) : 0;
     if (need == 0) return std::nullopt;
     if (p.own_bytes >= need) return 0;
-    size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+    bool read_ok = false;
+    const uint64_t free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted, host-truth otherwise
+    if (!read_ok) {
         (void) cudaGetLastError();
         return std::nullopt;
     }
