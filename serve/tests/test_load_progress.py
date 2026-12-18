@@ -192,7 +192,7 @@ class LoadProgress(unittest.TestCase):
         bars.finish()
         lines = out.getvalue().splitlines()
         self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith("[server] loaded   weights 100.0GiB "))
+        self.assertTrue(lines[0].startswith("[server] loaded   100.0GiB "))
 
     def test_unfinished_start_is_not_reported(self):
         from serve.engine.progress import LoadBars
@@ -305,7 +305,7 @@ class LoadProgress(unittest.TestCase):
         self.assertEqual(len({r.index(" [") for r in rows}), 1, rows)   # the bar starts in one column throughout
         loaded = [x.split("\x1b[2K")[-1] for x in out.getvalue().splitlines() if "[server] loaded" in x]
         self.assertEqual(len(loaded), 1)
-        self.assertRegex(loaded[0], r"^\[server\] loaded   weights 76\.8GiB \d+\.\ds  cuda0=12\.5GiB ram=64\.3GiB$")
+        self.assertRegex(loaded[0], r"^\[server\] loaded   76\.8GiB \d+\.\ds  cuda0=12\.5GiB ram=64\.3GiB$")
 
     def test_two_cards_the_result_names_each_card_as_nvidia_smi_numbers_it(self):
         out = Tty()
@@ -331,7 +331,7 @@ class LoadProgress(unittest.TestCase):
         self.assertEqual(len(lines), 3, lines)                            # no sample of the whole load reads as a stage
         self.assertRegex(lines[0], r"^\[server\] placed   cuda0 23\.2GiB \d+\.\ds$")
         self.assertRegex(lines[1], r"^\[server\] placed   ram 55\.6GiB \d+\.\ds$")
-        self.assertRegex(lines[2], r"^\[server\] loaded   weights 78\.8GiB \d+\.\ds  cuda0=23\.2GiB cuda1=0\.0GiB ram=55\.6GiB$")
+        self.assertRegex(lines[2], r"^\[server\] loaded   78\.8GiB \d+\.\ds  cuda0=23\.2GiB cuda1=0\.0GiB ram=55\.6GiB$")
         self.assertNotIn("\x1b", out.getvalue())
 
     def test_the_result_parts_add_up_to_the_total_as_printed(self):
@@ -394,7 +394,7 @@ class LoadProgress(unittest.TestCase):
         bars.set_share("n-gram table", 3 << 30, 3 << 30)
         bars.update("weights", 5 << 30, 5 << 30)
         bars.finish()
-        self.assertRegex(out.getvalue(), r"\[server\] loaded   weights 5\.0GiB \S+s  cuda2=2\.0GiB n-gram table=3\.0GiB\n")
+        self.assertRegex(out.getvalue(), r"\[server\] loaded   5\.0GiB \S+s  cuda2=2\.0GiB n-gram table=3\.0GiB\n")
 
     @staticmethod
     def _screen(raw: str) -> list[str]:
@@ -453,7 +453,7 @@ class LoadProgress(unittest.TestCase):
         self.assertTrue(lines[0].startswith("[server] placed   cuda0 40.0GiB "), lines)
         self.assertTrue(lines[1].startswith("[server] placed   n-gram table 18.0GiB "), lines)
         self.assertTrue(lines[2].startswith("[server] auto "), lines)
-        self.assertRegex(lines[3], r"^\[server\] loaded   weights 58\.0GiB \S+s  cuda0=40\.0GiB n-gram table=18\.0GiB$")
+        self.assertRegex(lines[3], r"^\[server\] loaded   58\.0GiB \S+s  cuda0=40\.0GiB n-gram table=18\.0GiB$")
         self.assertNotIn("\x1b", out.getvalue())
 
     def test_kv_is_a_line_after_the_result_and_not_a_load(self):
@@ -472,7 +472,7 @@ class LoadProgress(unittest.TestCase):
         bars.update("weights", 2 << 30, 2 << 30)
         bars.finish()
         first, second = out.getvalue().splitlines()
-        self.assertTrue(first.startswith("[server] loaded   weights 2.0GiB "))   # the allocation is not in the total
+        self.assertTrue(first.startswith("[server] loaded   2.0GiB "))   # the allocation is not in the total
         self.assertEqual(second, "[server] kv       4.0GiB cuda2 tokens=262144")
 
     def test_kv_line_sums_solo_slots_and_draft_per_device(self):
@@ -558,7 +558,7 @@ class LoadProgress(unittest.TestCase):
         lines = out.getvalue().splitlines()
         self.assertEqual(lines[0], "[server] warning: model 1.0 GiB, free VRAM + RAM 0.5 GiB: slow")
         self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[1].startswith("[server] loaded   weights 0.0GiB "))
+        self.assertTrue(lines[1].startswith("[server] loaded   0.0GiB "))
 
     def test_narrator_shows_the_ram_floor_line(self):
         from serve.engine.progress import engine_ram_floor, narrate_start
