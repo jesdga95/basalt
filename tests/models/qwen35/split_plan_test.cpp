@@ -5,6 +5,7 @@
 // a card keeps of its layers and the prompt split moves between the cards.
 #include "basalt/dense/model.hpp"
 #include "basalt/model/multi_gpu.hpp"
+#include "basalt/models/qwen35/session_room.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -115,6 +116,11 @@ void cells() {
 }  // namespace
 
 int main() {
+    using basalt::models::qwen35::session_refusal;
+    const auto why = session_refusal(1, 128, 1140ull << 20, 128ull << 20, 1152ull << 20);
+    check(why.find("628 MiB short") != std::string::npos && why.find("max-running") == std::string::npos,
+          "the reserve and margin count even when the session alone fits");
+    check(session_refusal(1, 128, 1140ull << 20, 128ull << 20, 1780ull << 20).empty(), "exact fit");
     constexpr uint64_t fp16_8k = 33555456, fp16_262k = 1073742848, int8_128k = 276825088, int8_262k = 553649152;
     constexpr uint64_t nvfp4_262k = 262144 * 1152;                     // a cell 1,152 B over 16 attention layers
     constexpr uint64_t kMainFixedNvfp4 = kMainFixed + 262144 * 2112;   // and the int8 copy of a layer's positions a prompt reads

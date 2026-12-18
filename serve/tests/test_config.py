@@ -521,6 +521,14 @@ class Precedence(unittest.TestCase):
 class SamplingOptions(unittest.TestCase):
     """The sampling keys are server options: consumed here, never passed to the engine."""
 
+    def test_unfiltered_penalty(self):
+        from serve.config import unfiltered_penalty
+        defaults = {"temperature": 1, "repetition_penalty": 1.1, "penalty_last_n": 128, "top_k": -1}
+        self.assertTrue(unfiltered_penalty(defaults))
+        for change in (dict(top_k=40), dict(top_p=.95), dict(min_p=.1), dict(temperature=0),
+                       dict(repetition_penalty=1), dict(penalty_last_n=0)):
+            self.assertFalse(unfiltered_penalty({**defaults, **change}))
+
     def test_command_line_values(self):
         a, _, _, cli_words = parse(["--temperature", "0.8", "--top-k", "20", "--top-p=0.95", "--min-p", "0.05",
                                     "--presence-penalty", "0.5", "--frequency-penalty", "0.1",
@@ -605,6 +613,18 @@ class ThinkingBudget(unittest.TestCase):
         for bad in ("-1", "-3072", "lots", "1.5", ""):
             with self.subTest(value=bad), self.assertRaises(SystemExit):
                 parse(["--reasoning-budget-tokens", bad])
+
+    def test_reasoning_wrap_up_defaults_to_model_and_command_line_wins(self):
+        self.assertEqual(parse([])[0].reasoning_wrap_up, "model")
+        path = conf({"version": CONFIG_VERSION, "engine": {"reasoning-wrap-up": "bare"}, "models": [
+            {"model": "a.basalt"}, {"model": "b.basalt", "reasoning-wrap-up": "model"},
+        ]})
+        cli = ["--config", path]
+        self.assertEqual([a.reasoning_wrap_up for a, *_ in model_settings(build_parser(), cli)], ["bare", "model"])
+        self.assertEqual([a.reasoning_wrap_up for a, *_ in model_settings(build_parser(), cli + ["--reasoning-wrap-up", "model"])],
+                         ["model", "model"])
+        with self.assertRaises(SystemExit):
+            parse(["--reasoning-wrap-up", "unknown"])
 
 
 class SlotContext(unittest.TestCase):

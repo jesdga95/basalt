@@ -4,6 +4,10 @@ A request's sampling fields win. A field it leaves out takes the server option o
 default, then the engine's. A greedy request (`temperature` 0) takes no penalty from those defaults, only its own. `/props`
 reports what is in effect. An out-of-range value is a 400 that names the field.
 
+If sampled replies drift into unrelated languages or incoherent text after raising `repetition_penalty`, try
+`top_p=0.95` or `top_k=40`. Penalizing recent tokens leaves more probability for unlikely tokens. The server warns
+when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_p` off. Request overrides still win.
+
 | Field | Type, values | What it does |
 | --- | --- | --- |
 | `temperature` | number >= 0 | `0` is greedy. Greedy requests stay exact under every other setting. |
@@ -40,6 +44,16 @@ cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoni
 A conversation whose last message is the assistant's own text (no tool calls), with thinking off, is a prefill: the reply goes on
 from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, or on a template whose thinking
 off still opens a short thinking block, such a message stays a finished turn and the reply starts after it.
+
+### Varying the thinking budget in a Qwen4 conversation
+
+The Qwen4 encoder puts the effort before your system message. Switching from `high` to `low`
+changes the start of the prompt, so even an unchanged history can require a full read.
+To limit thinking on shorter turns while keeping the same prefix, keep `reasoning_effort` fixed
+and vary `reasoning_budget_tokens`. For example, send `"reasoning_effort": "high"` with
+`"reasoning_budget_tokens": 512` for a lookup and `8192` for an edit. This caps the number
+of thinking tokens. It does not change the effort instruction. If you need different instructions,
+keep a separate conversation for each level.
 
 ## Prompt progress
 
@@ -88,6 +102,9 @@ them, and decode speed stays within a few percent.
     `--answer-room 100`. A negative number, `true`, `false` or any other text is refused at start.
   Examples: `"answer-room": "auto"`, `"answer-room": 2048` (think longer at large caps), `"answer-room": 0` (no reserve).
   - A request's explicit budget of 0 or less opts out in every mode.
+- **Budget close:** `--reasoning-wrap-up bare` closes thinking with the model's closing marker when a budget is reached.
+  The default, `model`, uses the model's wrap-up sentence when it defines one and there is room for it. In a config file use
+  `"reasoning-wrap-up": "bare"` under `engine` or in a model entry.
 
 ## Answer now
 
@@ -136,6 +153,10 @@ For tag-delimited tool parameters with one shared value opener, a union of plain
 unquoted text or a schema-checked JSON object. A leading `{` selects the object grammar, even after whitespace;
 a string that starts with a brace can use a quoted JSON string. Other constrained value unions keep their existing
 grammar.
+
+Qwen raw parameter values can contain a literal `</parameter>`. A following parameter or function close makes the tag
+structural even across ASCII whitespace. Unicode spaces such as a nonbreaking space remain part of the value.
+While required parameters remain, the grammar also restricts closing tags on their own lines.
 
 `POST /v1/completions` and the KoboldCpp API (`POST /api/v1/generate`, `POST /api/extra/generate/stream`) continue the
 prompt as plain text: no chat template, no thinking, no tool parsing, so a grammar there is held from the first

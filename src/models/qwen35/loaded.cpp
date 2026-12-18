@@ -376,13 +376,8 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                           "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
                           (double) host_b / 1073741824.0);
     const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
-    const uint64_t spare_b = reserve + (512ull << 20);
-    if (need_b + spare_b > free_b) {
-        err = basalt::core::refuse_settings("qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " +
-                                            std::to_string((long long) o.max_context) + " cells need " +
-                                            std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
-                                            std::to_string((unsigned long long) (free_b >> 20)) +
-                                            " MiB are free; lower --max-context or --max-running");
+    if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, free_b); !why.empty()) {
+        err = basalt::core::refuse_settings(why);
         return false;
     }
     model_ = dense::make_model(g, w, o, err);
