@@ -538,6 +538,65 @@ void test_topk_split() {
 }
 
 // ---- 4. the vision glue ---------------------------------------------------------------------------------------------
+// idx_topk against a host reference over row lengths around the block and warp sizes, scores that tie in bulk or all alike,
+// rows too short to need a selection (their output stays as it was), and keys past a row's end that a read must not see; once
+// as rows a block each and once with the rows' keys split across blocks.
+void test_topk_lengths() {
+    const int top_k = 64, ld = 70000, LK = 70000;
+    auto order = [](float f) {   // the kernel's order of a score
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    };
+    const int lens[] = {1, 63, 64, 65, 66, 100, 1023, 1024, 1025, 2047, 2048, 2049, 3071, 4097, 32767, 32768, 32769, 65535, 70000};
+    for (const int mode : {0, 1, 2, 3}) {   // 0 random, 1 ties in bulk, 2 all alike, 3 many ties above the rest
+        for (const int path : {0, 1}) {    // 0 a block a row, 1 split
+            const int rows = path ? 2 : 40;
+            std::vector<float> v((size_t) rows * ld);
+            const auto rv = rnd(v.size(), -1, 1, 300 + mode);
+            for (size_t i = 0; i < v.size(); ++i) {
+                v[i] = rv[i];
+                if (mode == 1) v[i] = std::floor(rv[i] * 8.f) / 8.f;
+                if (mode == 2) v[i] = 0.25f;
+                if (mode == 3) v[i] = i % 11 == 0 ? 2.f : std::floor(rv[i] * 4.f) / 4.f;
+            }
+            std::vector<int32_t> pos(rows);
+            for (int r = 0; r < rows; ++r) pos[r] = lens[(r * 5 + mode) % (int) (sizeof lens / sizeof lens[0])] - 1;
+            for (int r = 0; r < rows; ++r)   // past the row's end: a score that would win, and one that would tie
+                for (int i = pos[r] + 1; i < ld; ++i) v[(size_t) r * ld + i] = (i & 1) ? 1e30f : 0.25f;
+            float* d_s = dev(v);
+            int32_t* d_p = dev(pos);
+            int32_t* d_sel = zeros<int32_t>((size_t) rows * top_k);
+            std::vector<int32_t> mark((size_t) rows * top_k, -7);
+            cudaMemcpy(d_sel, mark.data(), mark.size() * 4, cudaMemcpyHostToDevice);
+            void* scr = zeros<uint8_t>(idx_topk_scratch_bytes(rows, top_k, LK) + 256);
+            idx_topk(d_s, ld, d_p, rows, top_k, path ? LK : 33000, d_sel, scr, nullptr);
+            cudaDeviceSynchronize();
+            const auto got = host(d_sel, (size_t) rows * top_k);
+            bool ok = true;
+            for (int r = 0; r < rows; ++r) {
+                const int n = pos[r] + 1;
+                if (!path && n > 33000) continue;   // longer than the call's declared keys
+                if (n <= top_k) {
+                    for (int j = 0; j < top_k; ++j) ok = ok && got[(size_t) r * top_k + j] == -7;
+                    continue;
+                }
+                std::vector<int> k((size_t) n);
+                std::iota(k.begin(), k.end(), 0);
+                std::stable_sort(k.begin(), k.end(), [&](int x, int y) { return order(v[(size_t) r * ld + x]) > order(v[(size_t) r * ld + y]); });
+                k.resize(top_k);
+                std::sort(k.begin(), k.end());
+                ok = ok && std::equal(k.begin(), k.end(), got.begin() + (size_t) r * top_k);
+            }
+            char what[96];
+            std::snprintf(what, sizeof what, "idx_topk lengths vs the reference (data %d, %s)", mode, path ? "split" : "a block a row");
+            expect(ok, what);
+            for (void* q : {(void*) d_s, (void*) d_p, (void*) d_sel, scr}) cudaFree(q);
+        }
+    }
+}
+
+
 void test_vision() {
     const int gx = 6, gy = 4, rows = gx * gy, heads = 2, hd = 64;
     const float theta = 10000.f;
@@ -627,6 +686,7 @@ int main() {
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_topk_split();
+        test_topk_lengths();
         test_vision();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

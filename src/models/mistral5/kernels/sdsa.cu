@@ -248,7 +248,6 @@ struct TopShared {
     uint32_t prefix, want;
     int warp_cnt[kTopThreads / 32];
     int wt[kTopThreads / 32];
-    int base;
 };
 
 // The `take` elements of the n that rank first (a larger key first, the lower index on a tie): out(rank, i) for each, ranks
@@ -281,43 +280,43 @@ __device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t ta
         mask |= 255u << shift;
         __syncthreads();
     }
-    // pre: the threshold key; want: the ties to take (the lowest indices first)
+    // pre: the threshold key; want: the ties to take (the lowest indices first). Each warp takes one contiguous slice of the n
+    // in index order: it counts the keys above the threshold and the ties in it, the block adds the counts of the slices
+    // before it, and the warp writes its kept elements. An element's rank is the keys above the threshold before it plus
+    // the ties kept before it (the first `want` ties), so the ranks are those of one pass in index order.
     const uint32_t thr = pre;
-    if (threadIdx.x == 0) sm.base = 0;
-    __syncthreads();
-    int ties_taken = 0;   // block-uniform
-    for (int64_t c0 = 0; c0 < n; c0 += kTopThreads) {
-        const int64_t i = c0 + threadIdx.x;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int64_t slice = (((n + 31) / 32) + 31) / 32 * 32;
+    const int64_t begin = min(n, (int64_t) w * slice), end = min(n, begin + slice);
+    int above_n = 0, tie_n = 0;
+    for (int64_t i0 = begin; i0 < end; i0 += 32) {
+        const int64_t i = i0 + lane;
         uint32_t k = 0;
-        const bool valid = i < n && elem(i, k);
+        const bool valid = i < end && elem(i, k);
+        above_n += __popc(__ballot_sync(0xffffffffu, valid && k > thr));
+        tie_n += __popc(__ballot_sync(0xffffffffu, valid && k == thr));
+    }
+    if (lane == 0) {
+        sm.warp_cnt[w] = above_n;
+        sm.wt[w] = tie_n;
+    }
+    __syncthreads();
+    int above_before = 0, ties_before = 0;
+    for (int j = 0; j < w; ++j) {
+        above_before += sm.warp_cnt[j];
+        ties_before += sm.wt[j];
+    }
+    const unsigned lt = (1u << lane) - 1u;
+    for (int64_t i0 = begin; i0 < end; i0 += 32) {
+        const int64_t i = i0 + lane;
+        uint32_t k = 0;
+        const bool valid = i < end && elem(i, k);
         const bool above = valid && k > thr, tie = valid && k == thr;
-        // the ties before this one in the chunk
-        const unsigned tb = __ballot_sync(0xffffffffu, tie);
-        const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-        if (lane == 0) sm.wt[w] = __popc(tb);
-        __syncthreads();
-        int before_t = 0, all_t = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before_t += sm.wt[j];
-            all_t += sm.wt[j];
-        }
-        const unsigned lt = (1u << lane) - 1u;
-        const int my_t = ties_taken + before_t + __popc(tb & lt);
-        const bool keep = above || (tie && my_t < (int) want);
-        const unsigned kb = __ballot_sync(0xffffffffu, keep);
-        __syncthreads();
-        if (lane == 0) sm.warp_cnt[w] = __popc(kb);
-        __syncthreads();
-        int before = 0, total = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before += sm.warp_cnt[j];
-            total += sm.warp_cnt[j];
-        }
-        if (keep) out(sm.base + before + __popc(kb & lt), i);
-        ties_taken += all_t;
-        __syncthreads();
-        if (threadIdx.x == 0) sm.base += total;
-        __syncthreads();
+        const unsigned ab = __ballot_sync(0xffffffffu, above), tb = __ballot_sync(0xffffffffu, tie);
+        const int tied = ties_before + __popc(tb & lt);   // the ties before this element
+        if (above || (tie && tied < (int) want)) out(above_before + __popc(ab & lt) + min(tied, (int) want), i);
+        above_before += __popc(ab);
+        ties_before += __popc(tb);
     }
 }
 
