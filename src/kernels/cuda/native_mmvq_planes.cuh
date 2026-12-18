@@ -94,14 +94,16 @@ constexpr int kQcStride = 144;   // a column's or a row's 4 blocks a step (144 /
 template<int CT, int CG, int RW> constexpr int kQcStageBytes = (8 * CT * CG + 16 * RW) * kQcStride + 16 * RW * 8;
 // past the stages: the current step's scales as floats, the columns' [4][8 CT CG] then the rows' [16 RW][4] (converted once
 // a step, not once a fragment)
-template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
+template<int CT, int CG, int RW, int NS = kQcStages<CT, CG>> constexpr int kQcSmemBytes = NS * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
 
-template<int CT, int CG, int RW, int MT>
+template<int CT, int CG, int RW, int MT, int NS = kQcStages<CT, CG>>
 __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8Planes w, SegArgs a, int n_in, int ncols, float softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int NS = kQcStages<CT, CG>, ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
+    constexpr int ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
     extern __shared__ __align__(128) uint8_t qc_smem[];
     const SegPick p = seg_pick(a, int(blockIdx.y));
+    const int8_t* const wcodes = p.codes != nullptr ? p.codes : w.codes;
+    const float* const wrs = p.row_scales != nullptr ? p.row_scales : w.row_scales;
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int nb = n_in / 32, steps = nb / 4;
     const int c0 = int(blockIdx.x) * COLS, nc = min(COLS, ncols - c0);
@@ -111,7 +113,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
     // piece i of a step is thread i % NT's; the rows' sources sit in shared memory and the columns' piece offsets in
     // registers, so a step's requests do no index arithmetic
     __shared__ const int8_t* s_wrow[ROWS];
-    for (int i = tid; i < ROWS; i += NT) s_wrow[i] = w.codes + (size_t) (p.row0 + min(row0 + i, p.n_out - 1)) * n_in;
+    for (int i = tid; i < ROWS; i += NT) s_wrow[i] = wcodes + (size_t) (p.row0 + min(row0 + i, p.n_out - 1)) * n_in;
     __syncthreads();
     constexpr int AP = (9 * COLS + NT - 1) / NT, WPC = (8 * ROWS + NT - 1) / NT;
     int aoff[AP], adst[AP];   // a column piece's source offset (-1: none) and slot offset
@@ -121,7 +123,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
         aoff[k] = c < nc ? c * nb * 36 + part * 16 : -1;
         adst[k] = c * kQcStride + part * 16;
     }
-    const half* const ssrc = w.scales + (w.row_scales != nullptr ? 0 : (size_t) (p.row0 + min(row0 + tid, p.n_out - 1)) * nb);
+    const half* const ssrc = w.scales + (wrs != nullptr ? 0 : (size_t) (p.row0 + min(row0 + tid, p.n_out - 1)) * nb);
     const auto request = [&](int st, int slot, bool acts) {
         uint8_t* sm = qc_smem + slot * SB;
         if (acts) {
@@ -135,7 +137,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
                 if (8 * ROWS % NT == 0 || i < 8 * ROWS)
                     qc_copy16(sm + COLS * kQcStride + (i >> 3) * kQcStride + (i & 7) * 16, s_wrow[i >> 3] + 128 * st + (i & 7) * 16);
             }
-            if (tid < ROWS && w.row_scales == nullptr) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
+            if (tid < ROWS && wrs == nullptr) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
         }
     };
     for (int j = 0; j < NS && j < steps; ++j) request(j, j, false);
@@ -160,7 +162,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
             const int c = i >> 2, kb = i & 3;
             dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const half2*>(xs + c * kQcStride + kb * 36));
         }
-        if (w.row_scales != nullptr)
+        if (wrs != nullptr)
             for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = 1.0f;
         else
             for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
@@ -219,7 +221,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
             if (row < p.n_out && col < nc) {
                 const float v = __fadd_rn(__fadd_rn(acc[0][mi][ct][q], acc[1][mi][ct][q]), __fadd_rn(acc[2][mi][ct][q], acc[3][mi][ct][q]));
                 p.y[(size_t) (c0 + col) * p.n_out + row] =
-                    w.row_scales != nullptr ? __fmul_rn(v, w.row_scales[p.row0 + row]) : qc_out(v, softcap);
+                    wrs != nullptr ? __fmul_rn(v, wrs[p.row0 + row]) : qc_out(v, softcap);
             }
         }
 #elif defined(__CUDA_ARCH__)
@@ -378,19 +380,22 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     }
 }
 
-template<int CT, int CG, int RW, int MT>
+template<int CT, int CG, int RW, int MT, int NS = kQcStages<CT, CG>>
 void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
-    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
-            throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
-        raised[dev].store(true, std::memory_order_release);
+    constexpr int kBytes = kQcSmemBytes<CT, CG, RW, NS>;
+    if constexpr (kBytes > 48 * 1024) {
+        static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (!raised[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes) != cudaSuccess)
+                throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
+            raised[dev].store(true, std::memory_order_release);
+        }
     }
     constexpr int COLS = 8 * CT * CG;
-    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
-               kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
+    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, NS>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
+               kBytes, s, w, a, n_in, ncols, softcap);
 }
 
 // The card's SMs, once per device

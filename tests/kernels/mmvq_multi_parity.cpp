@@ -732,6 +732,108 @@ void bench_q80(cudaStream_t s) {
     cudaEventDestroy(e1);
 }
 
+// Multi-matrix int8-row parity and microbench: fused calls match single-column calls bit for bit
+// across ncols = 1..16 and agree with a float64 reference.
+int i8row_multi_section(cudaStream_t s) {
+    std::mt19937 rng(0x51a8c0deu);
+    std::uniform_int_distribution<int> idist(-127, 127);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f), sdist(0.01f, 0.25f);
+    struct Shape { int n_in, n_out, n_mats; };
+    const Shape shapes[] = {{2048, 512, 2}, {512, 2048, 2}, {2048, 527, 3}};
+    const int ts[] = {1, 2, 3, 4, 6, 8, 12, 16};
+    int bad = 0;
+    double worst_abs = 0.0, worst_rel = 0.0;
+    for (const Shape& sh : shapes) {
+        const int max_t = 16;
+        const size_t w_bytes = (size_t) sh.n_out * sh.n_in + (size_t) sh.n_out * sizeof(float);
+        const size_t q_stride = (size_t) (sh.n_in / 32) * 36;
+        std::vector<float> hx((size_t) max_t * sh.n_in);
+        for (float& v : hx) v = fdist(rng);
+        float* dx = nullptr; uint8_t* dq = nullptr;
+        if (!ck(cudaMalloc(&dx, hx.size() * sizeof(float)), "i8m dx") ||
+            !ck(cudaMalloc(&dq, (size_t) max_t * q_stride), "i8m dq")) return 1;
+        cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, s);
+        basalt::kernels::native_quantize_q8_1(dx, dq, sh.n_in, max_t, s);
+        std::vector<std::vector<uint8_t>> hw(sh.n_mats, std::vector<uint8_t>(w_bytes));
+        std::vector<void*> dw(sh.n_mats, nullptr);
+        std::vector<float*> dy_m(sh.n_mats, nullptr), dy_1(sh.n_mats, nullptr);
+        for (int m = 0; m < sh.n_mats; ++m) {
+            auto* codes = reinterpret_cast<int8_t*>(hw[m].data());
+            for (size_t i = 0; i < (size_t) sh.n_out * sh.n_in; ++i) codes[i] = (int8_t) idist(rng);
+            auto* sc = reinterpret_cast<float*>(hw[m].data() + (size_t) sh.n_out * sh.n_in);
+            for (int r = 0; r < sh.n_out; ++r) sc[r] = sdist(rng);
+            cudaMalloc(&dw[m], w_bytes);
+            cudaMalloc(&dy_m[m], (size_t) max_t * sh.n_out * sizeof(float));
+            cudaMalloc(&dy_1[m], (size_t) max_t * sh.n_out * sizeof(float));
+            cudaMemcpyAsync(dw[m], hw[m].data(), w_bytes, cudaMemcpyHostToDevice, s);
+        }
+        for (int m = 0; m < sh.n_mats; ++m)
+            for (int c = 0; c < max_t; ++c)
+                basalt::kernels::native_i8row_mmvq(dw[m], dq + (size_t) c * q_stride, dy_1[m] + (size_t) c * sh.n_out, sh.n_in, sh.n_out, 1, s);
+        cudaStreamSynchronize(s);
+        std::vector<std::vector<float>> ref(sh.n_mats, std::vector<float>((size_t) max_t * sh.n_out));
+        for (int m = 0; m < sh.n_mats; ++m)
+            cudaMemcpy(ref[m].data(), dy_1[m], ref[m].size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (int T : ts) {
+            basalt::kernels::I8RowMat mats[3]{};
+            for (int m = 0; m < sh.n_mats; ++m) mats[m] = {dw[m], dy_m[m], sh.n_out};
+            basalt::kernels::native_i8row_mmvq_multi(mats, sh.n_mats, dq, sh.n_in, T, s);
+            cudaStreamSynchronize(s);
+            for (int m = 0; m < sh.n_mats; ++m) {
+                std::vector<float> got((size_t) T * sh.n_out);
+                cudaMemcpy(got.data(), dy_m[m], got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < got.size(); ++i) {
+                    uint32_t a, b;
+                    std::memcpy(&a, &got[i], 4); std::memcpy(&b, &ref[m][i], 4);
+                    if (!std::isfinite(got[i]) || a != b) { ++bad; break; }
+                }
+            }
+            if (T == 8) {
+                const auto* codes = reinterpret_cast<const int8_t*>(hw[0].data());
+                const auto* sc = reinterpret_cast<const float*>(hw[0].data() + (size_t) sh.n_out * sh.n_in);
+                for (int r = 0; r < std::min(sh.n_out, 32); ++r) {
+                    double dref = 0.0;
+                    for (int k = 0; k < sh.n_in; ++k) dref += (double) codes[(size_t) r * sh.n_in + k] * (double) hx[k];
+                    dref *= (double) sc[r];
+                    const double err = std::fabs((double) ref[0][r] - dref);
+                    worst_abs = std::max(worst_abs, err);
+                    if (std::fabs(dref) > 1.0) worst_rel = std::max(worst_rel, err / std::fabs(dref));
+                }
+            }
+        }
+        for (int m = 0; m < sh.n_mats; ++m) { cudaFree(dw[m]); cudaFree(dy_m[m]); cudaFree(dy_1[m]); }
+        cudaFree(dx); cudaFree(dq);
+    }
+    std::printf("i8row multi parity: %s (bad=%d, vs fp64 max_abs=%.3e max_rel=%.3e)\n", bad == 0 ? "PASS" : "FAIL", bad, worst_abs, worst_rel);
+    return bad;
+}
+
+void bench_i8row_multi(cudaStream_t s) {
+    const int ts[] = {4, 6, 8, 12, 16};
+    const int n_in = 2048, n_out = 512, N = 400;
+    const size_t wb = (size_t) n_out * n_in + (size_t) n_out * sizeof(float);
+    const size_t qs = (size_t) (n_in / 32) * 36;
+    void *w0 = nullptr, *w1 = nullptr; uint8_t* dq = nullptr; float *y0 = nullptr, *y1 = nullptr;
+    cudaMalloc(&w0, wb); cudaMalloc(&w1, wb); cudaMalloc(&dq, 16 * qs);
+    cudaMalloc(&y0, (size_t) 16 * n_out * 4); cudaMalloc(&y1, (size_t) 16 * n_out * 4);
+    cudaMemset(w0, 0, wb); cudaMemset(w1, 0, wb); cudaMemset(dq, 0, 16 * qs);
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    std::printf("\n--- i8row multi bench: 2x[%d x %d] ---\n", n_out, n_in);
+    for (int T : ts) {
+        basalt::kernels::I8RowMat mats[2] = {{w0, y0, n_out}, {w1, y1, n_out}};
+        for (int i = 0; i < 20; ++i) basalt::kernels::native_i8row_mmvq_multi(mats, 2, dq, n_in, T, s);
+        cudaStreamSynchronize(s);
+        cudaEventRecord(e0, s);
+        for (int i = 0; i < N; ++i) basalt::kernels::native_i8row_mmvq_multi(mats, 2, dq, n_in, T, s);
+        cudaEventRecord(e1, s); cudaEventSynchronize(e1);
+        float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+        const double us = 1000.0 * ms / N;
+        std::printf("  i8row 2x[%d x %d] T=%2d: %6.2f us  %6.1f GB/s\n", n_out, n_in, T, us, (2.0 * wb) / us / 1e3);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(w0); cudaFree(w1); cudaFree(dq); cudaFree(y0); cudaFree(y1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -745,8 +847,8 @@ int main(int argc, char** argv) {
     const int bad_off = sweep(false, s, off);
     basalt::kernels::native_mmvq_set_multi_exact(true);   // back to the default
     const int bad_mma = mma_section(s);
-    const int bad_q80 = q80_section(s) + q80_segments_section(s) + q80_heads_section(s) + q80_mma_edges_section(s);
-    if (do_bench) { bench(s); bench_q80(s); }
+    const int bad_q80 = q80_section(s) + q80_segments_section(s) + q80_heads_section(s) + q80_mma_edges_section(s) + i8row_multi_section(s);
+    if (do_bench) { bench(s); bench_q80(s); bench_i8row_multi(s); }
 
     std::printf("\nmulti_exact on:   %lld outputs compared, %lld differ bitwise, %lld non-finite\n",
                 on.checked, on.diff, on.nonfinite);

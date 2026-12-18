@@ -303,17 +303,23 @@ struct SegArgs {
     int row0[3], n_out[3];    // its first row in the matrix and its rows
     const Q81Block* x[3];
     float* y[3];
+    const int8_t* codes[3];      // optional per-segment i8row matrix pointer (null: use w.codes)
+    const float* row_scales[3];  // optional per-segment i8row row scales (null: use w.row_scales)
 };
 struct SegPick {
     int bx, row0, n_out;
     const Q81Block* x;
     float* y;
+    const int8_t* codes;
+    const float* row_scales;
 };
 __device__ __forceinline__ SegPick seg_pick(const SegArgs& a, int b) {
     const int i = b < a.end[0] ? 0 : b < a.end[1] ? 1 : 2;
     return {b - (i == 0 ? 0 : i == 1 ? a.end[0] : a.end[1]), i == 0 ? a.row0[0] : i == 1 ? a.row0[1] : a.row0[2],
             i == 0 ? a.n_out[0] : i == 1 ? a.n_out[1] : a.n_out[2], i == 0 ? a.x[0] : i == 1 ? a.x[1] : a.x[2],
-            i == 0 ? a.y[0] : i == 1 ? a.y[1] : a.y[2]};
+            i == 0 ? a.y[0] : i == 1 ? a.y[1] : a.y[2],
+            i == 0 ? a.codes[0] : i == 1 ? a.codes[1] : a.codes[2],
+            i == 0 ? a.row_scales[0] : i == 1 ? a.row_scales[1] : a.row_scales[2]};
 }
 
 template<int NCOLS>

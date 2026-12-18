@@ -497,6 +497,35 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
     validate_stream(stream);
+    // Fuse multi-matrix int8-row projections (e.g. shared-expert gate + up) into one 4-stage tensor-core launch.
+    if (n > 1 && ncols >= 4 && ncols <= 16 && n_in % 256 == 0 && ((uintptr_t) x_q8_1 & 15) == 0) {
+        SegArgs a{};
+        int end = 0;
+        constexpr int rows = 32;
+        const auto* xs = static_cast<const Q81Block*>(x_q8_1);
+        for (int i = 0; i < 3; ++i) {
+            const int k = i < n ? i : n - 1;
+            validate_pointer(mats[k].w);
+            validate_pointer(mats[k].y);
+            if (mats[k].n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+            if (i < n) end += (mats[k].n_out + rows - 1) / rows;
+            a.end[i] = end;
+            a.row0[i] = 0;
+            a.n_out[i] = mats[k].n_out;
+            a.x[i] = xs;
+            a.y[i] = mats[k].y;
+            a.codes[i] = static_cast<const int8_t*>(mats[k].w);
+            a.row_scales[i] = reinterpret_cast<const float*>(a.codes[i] + std::size_t(mats[k].n_out) * n_in);
+        }
+        if (ncols <= 8)
+            launch_q8p_chain_as<1, 1, 2, 1, 4>({a.codes[0], nullptr, a.row_scales[0]}, a, end, n_in, ncols,
+                                               static_cast<cudaStream_t>(stream), 0.0f);
+        else
+            launch_q8p_chain_as<2, 1, 2, 1, 4>({a.codes[0], nullptr, a.row_scales[0]}, a, end, n_in, ncols,
+                                               static_cast<cudaStream_t>(stream), 0.0f);
+        launch_check();
+        return;
+    }
     if (ncols > 3 || n_in % 512 != 0) {   // the tensor-core tiles (or the 8-block steps): the same chain, a launch each
         for (int i = 0; i < n; ++i) native_i8row_mmvq(mats[i].w, x_q8_1, mats[i].y, n_in, mats[i].n_out, ncols, stream);
         return;
