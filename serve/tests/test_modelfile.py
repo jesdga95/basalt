@@ -1,4 +1,5 @@
 """--model FILE.basalt: the config derived from the file, the tokenizer read in memory, the peer card, vision."""
+import errno
 import io
 import json
 import sys
@@ -76,6 +77,26 @@ class Derivation(Tmp):
         key = ModelFile(path).sections["meta"][2].hex()[:16]
         cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
         self.assertEqual(Path(cfg["log"]), self.dir / "cache" / key / "engine.log")
+
+    def test_inaccessible_cache_error_names_the_log_and_how_to_fix_it(self):
+        path = self.build()
+        cache = modelfile.cache_dir(ModelFile(path))
+        spec = modelfile.ModelSpec(path)
+        for exc in (PermissionError(errno.EACCES, "Permission denied"), PermissionError(errno.EPERM, "Operation not permitted"),
+                    OSError(errno.EROFS, "Read-only file system")):
+            with self.subTest(errno=exc.errno), mock.patch.object(Path, "mkdir", side_effect=exc):
+                with self.assertRaises(type(exc)) as error:
+                    modelfile.model_config(spec, str(self.engine_bin))
+                self.assertEqual(error.exception.errno, exc.errno)
+                self.assertEqual(error.exception.filename, str(cache))
+                self.assertIs(error.exception.__cause__, exc)
+                for text in (exc.strerror, "engine.log", "write access", "/data"):
+                    self.assertIn(text, str(error.exception))
+
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(Path, "mkdir", side_effect=full), self.assertRaises(OSError) as error:
+            modelfile.model_config(spec, str(self.engine_bin))
+        self.assertIs(error.exception, full)
 
     def test_conversation_dir_follows_the_budget(self):
         path = self.build()
