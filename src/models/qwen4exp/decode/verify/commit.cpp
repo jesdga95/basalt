@@ -116,8 +116,7 @@ void Verifier::order_after_commit(bool solo) {
 
 // The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
 // blocks that claim them one at a time (the next window's finisher claims what is left).
-bool Verifier::capture_commit(int T, std::string& err) {
-    const int b = commit_bucket(T);
+bool Verifier::capture_commit_bucket(int b, std::string& err) {
     cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0][b];
     bool& stale_c = stale_commit_[lazy_on() ? 1 : 0][b];
     if (exec_c != nullptr && !stale_c) return true;
@@ -183,6 +182,15 @@ bool Verifier::capture_commit(int T, std::string& err) {
     return true;
 }
 
+// Every bucket this window can commit into: a commit keeps at most T rows, so its bucket is one of those up to T's
+// (the kept rows are not known before the window runs; capture the lower buckets too, else a rejected draft launches
+// a null or stale graph).
+bool Verifier::capture_commit(int T, std::string& err) {
+    for (int b = 0, last = commit_bucket(T); b <= last; ++b)
+        if (!capture_commit_bucket(b, err)) return false;
+    return true;
+}
+
 void Verifier::set_commit_async(bool on) { g_commit_async = on; }
 
 // a one-row solo window keeps its row, and the window already wrote what the commit graph would: every GDN layer's
@@ -234,7 +242,8 @@ bool Verifier::commit_early(std::string& err) {
     static const bool on = basalt::core::exp_flag("commit_early", 0) != 0;
     // the previous epoch's graph has read h_commit_ once its begin kernel ran (h_pend_)
     if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || !g_commit_async || gs_split_ ||
-        commit_deferred_ != 0 || commit_exec_[lazy_on() ? 1 : 0][0] == nullptr || !commit_begun())
+        commit_deferred_ != 0 || commit_exec_[lazy_on() ? 1 : 0][0] == nullptr || stale_commit_[lazy_on() ? 1 : 0][0] ||
+        !commit_begun())
         return true;
     if (!commit(1, err, 1)) return false;
     early_ = true;
