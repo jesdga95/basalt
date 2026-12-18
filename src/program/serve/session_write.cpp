@@ -114,6 +114,7 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
             return false;
         }
         if (failed != nullptr && writes_beside(src)) return write_beside(src, e, *failed);
+        // no window runs in this write, so nothing trims the checkpoints `src` points at: checks_read is write_beside's
         return disk.write(src, e, [] { basalt::core::progress_beat(); });
     } catch (const std::bad_alloc&) {
         e = "allocation failed";
