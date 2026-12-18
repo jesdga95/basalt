@@ -142,6 +142,8 @@ class Mistral5Template:
                     rc = a.get("reasoning_content")
                     if rc and (preserve_thinking is not False or n > last_user):
                         pieces.append((rc,))
+                    if None in _text(a.get("content")):
+                        raise frontend.TemplateRequestError("an assistant message cannot hold an image")
                     text = "".join(p for p in _text(a.get("content")) if p)
                     _join(pieces, [text] if text else [])
                 if pieces and isinstance(pieces[-1], str):
@@ -163,7 +165,11 @@ class Mistral5Template:
                 ctl(EOS)
             elif role == "tool":
                 ctl(RESULTS)
-                data("".join(p for p in _text(m.get("content")) if p))
+                for p in _text(m.get("content")):
+                    if p is None:
+                        ctl(IMAGE)               # a picture in a result keeps its place, like one in a user turn
+                    else:
+                        data(p)
                 ctl(RESULTS_END)
             else:
                 raise frontend.TemplateRequestError(f"unknown role {role!r}")

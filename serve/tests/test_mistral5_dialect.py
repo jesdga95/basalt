@@ -70,6 +70,18 @@ class RenderTests(unittest.TestCase):
                                          {"role": "user", "content": [picture, {"type": "text", "text": "c"}]}])
         self.assertTrue(out.endswith("[INST]a[IMG]b[IMG]c[/INST]"))
 
+    def test_a_picture_in_a_tool_result_keeps_its_place_and_one_in_a_reply_is_refused(self):
+        from serve.frontend import TemplateRequestError
+        picture = {"type": "image"}
+        call = {"role": "assistant", "content": "", "tool_calls": [tc("a", "f", "{}")]}
+        for effort in ("high", "max"):
+            out = Mistral5Template().render([{"role": "user", "content": "x"}, call,
+                                             {"role": "tool", "content": [{"type": "text", "text": "a"}, picture, {"type": "text", "text": "b"}]}],
+                                            reasoning_effort=effort)
+            self.assertTrue(out.endswith("[TOOL_RESULTS]a[IMG]b[/TOOL_RESULTS]"))
+        with self.assertRaises(TemplateRequestError):
+            Mistral5Template().render([{"role": "user", "content": "x"}, {"role": "assistant", "content": [picture]}])
+
     def test_thinking_off_asks_for_low(self):
         out = Mistral5Template().render([{"role": "user", "content": "x"}], enable_thinking=False)
         self.assertIn('{"reasoning_effort": "low"}', out)

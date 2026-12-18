@@ -86,6 +86,23 @@ class Pictures(unittest.TestCase):
         text = self.tok.decode(self.engine.last_prompt)
         self.assertLess(text.index("hello"), text.index(IMAGE))
 
+    def test_a_picture_in_a_tool_result(self):
+        call = {"id": "c1", "type": "function", "function": {"name": "shot", "arguments": "{}"}}
+        tools = [{"type": "function", "function": {"name": "shot", "description": "d", "parameters": {"type": "object", "properties": {}}}}]
+        for effort in (None, "low", "max"):
+            body = {"model": "m5", "max_tokens": 60, "tools": tools, "messages": [
+                {"role": "user", "content": "look"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "c1", "content": [{"type": "image_url", "image_url": {"url": URL}}]}]}
+            if effort:
+                body["reasoning_effort"] = effort
+            req = urllib.request.Request(self.base + "/v1/chat/completions", headers={"Content-Type": "application/json"},
+                                         data=json.dumps(body).encode())
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+            self.assertEqual(self.pads(), 6)
+            self.assertLess(self.tok.decode(self.engine.last_prompt).index("[TOOL_RESULTS]"),
+                            self.tok.decode(self.engine.last_prompt).index(IMAGE))
+
     def test_text_that_spells_the_marker_stays_text(self):
         self.chat([self.picture({"type": "text", "text": "the template writes " + IMAGE + " per picture"},
                                 {"type": "image_url", "image_url": {"url": URL}})])
