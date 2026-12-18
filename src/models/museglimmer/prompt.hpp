@@ -54,9 +54,11 @@ private:
     void* a4_ = nullptr;                                        // the MLP's FP4 activations
     float* gs_ = nullptr;                                       // and their scales [C]
     void* act_ = nullptr;                                       // bf16 rows [C][max(E, qd)]
-    float* wpart_ = nullptr;                                    // the window products' workspace
-    int32_t* wtick_ = nullptr;
-    size_t wpart_n_ = 0, wtick_n_ = 0;
+    uint16_t* wb_ = nullptr;                                    // a matrix's values as bf16, for its product
+    static constexpr size_t kBlasWorkspace = 32u << 20;
+    void* blas_ = nullptr;                                      // cublasHandle_t
+    void* blas_ws_ = nullptr;
+    float* zero_ = nullptr;                                     // the products' beta
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
 };
