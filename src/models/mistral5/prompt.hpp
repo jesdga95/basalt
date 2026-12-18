@@ -26,6 +26,7 @@ struct RouterArgs;
 
 namespace basalt::models::mistral5 {
 
+class PromptPeer;
 class Session;
 struct Work;
 
@@ -99,6 +100,13 @@ public:
     /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// The active peer card of MoE layer `l`'s prompt experts, or -1 (main card's staging).
+    int peer_card(int l) const;
+    /// A peer layer's chunk: its latent rows, choices and weights to its card, which computes the products and their
+    /// latent combine; peer_join brings the combined rows into the session's latn.
+    void experts_peer(int l, const float* lat, const int32_t* ids, const float* rw, int rows, cudaStream_t st);
+    void peer_join(int l, int rows, float* latn, cudaStream_t st);
+    bool failed(std::string& err) const;
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -110,7 +118,8 @@ private:
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
-
+    std::unique_ptr<PromptPeer> peer_;
+    std::vector<const float*> lat_norm_;   // [moe layer] the latent norm on the main card
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;

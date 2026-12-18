@@ -2,6 +2,7 @@
 // of the experts off the card (prompt.hpp).
 #include "models/mistral5/prompt.hpp"
 
+#include "models/mistral5/prompt_peer.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/memcpy_batch.hpp"
@@ -17,6 +18,7 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -42,6 +44,10 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
     free_all();
+    if (peer_) {
+        peer_->end(nullptr);
+        peer_.reset();
+    }
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
@@ -112,7 +118,23 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
-    return open_bounce(err);
+    if (!open_bounce(err)) return false;
+    core::ExpertTier* tier = m_.tier();
+    std::vector<int> peer_devs;
+    if (tier && tier->peers().size() >= 2)
+        for (const auto& p : tier->peers()) peer_devs.push_back(p->device());
+    peer_ = std::make_unique<PromptPeer>();
+    if (!peer_->init(m_.geo(), m_.device(), peer_devs, kMaxChunk, err)) return false;
+    const Geometry& g = m_.geo();
+    lat_norm_.assign((size_t) g.n_moe, nullptr);
+    for (const BlockWeights& b : m_.blocks())
+        if (b.moe.layer >= 0 && b.moe.layer < g.n_moe) lat_norm_[(size_t) b.moe.layer] = b.moe.lat_norm;
+    for (int l = 0; l < g.n_moe; ++l)
+        if (!lat_norm_[(size_t) l]) {
+            err = "the prompt path has no latent norm for MoE layer " + std::to_string(l);
+            return false;
+        }
+    return true;
 }
 
 // The bytes of the buffers alloc_all takes (the staging apart).
@@ -159,6 +181,7 @@ cudaError_t PromptPath::alloc_all() {
 }
 
 void PromptPath::free_all() {
+    if (peer_) peer_->free_all();
     for (void* p : bufs_) cudaFree(p);
     bufs_.clear();
     if (staging_) cudaFree(staging_);
@@ -192,6 +215,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return false;
     }
     tier->settle();
+    const auto fail_read = [&](std::string why) {
+        free_all();
+        std::string rerr;
+        restore_tier(st, rerr);
+        err = std::move(why);
+        return false;
+    };
+    if (peer_) {
+        peer_->classify(*tier);
+        if (!peer_->open(rows_, err)) {
+            if (err.empty()) err = "the prompt's peer compute did not open";
+            return fail_read(err);
+        }
+    }
     const auto fallback = [&] {
         free_all();
         if (!restore_tier(st, err)) return false;
@@ -202,6 +239,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const auto most_off = [&] {
         int most = 0;
         for (int l = 0; l < NL; ++l) {
+            if (peer_card(l) >= 0) continue;
             int n = 0;
             for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
             most = std::max(most, n);
@@ -215,8 +253,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-            err = "cannot query free memory for the prompt path";
-            return false;
+            return fail_read("cannot query free memory for the prompt path");
         }
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
         if (avail >= need) break;
@@ -246,15 +283,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (most > 0 && rows_ < want) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-            err = "cannot query free memory for prompt passes";
-            return false;
+            return fail_read("cannot query free memory for prompt passes");
         }
         const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
         const uint64_t spare = free_b > need ? free_b - need : 0;
         pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
                                         (uint64_t) ((rows + rows_ - 1) / rows_)});
     }
-    if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
+    if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
+        return fail_read(err.empty() ? "the prompt stream failed" : err);
+    }
     cudaError_t status = alloc_all();
     stage_n_ = most;
     if (status == cudaSuccess && most > 0) {
@@ -265,9 +303,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (status != cudaSuccess) {
         cudaGetLastError();
         if (status == cudaErrorMemoryAllocation) return fallback();
-        free_all();
-        err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
-        return false;
+        return fail_read(std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status));
     }
     pass_streams_.assign(1, w_->streams);
     pass_io_.assign(1, w_->io);
@@ -277,9 +313,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         int32_t* io = ok ? (int32_t*) core::device_take(bufs_, (size_t) 2 * rows_ * 4, ok) : nullptr;
         if (!ok) {   // fewer chunks a pass: those that fit
             if (cudaGetLastError() == cudaErrorMemoryAllocation) break;
-            free_all();
-            err = "cannot allocate the prompt pass";
-            return false;
+            return fail_read("cannot allocate the prompt pass");
         }
         pass_streams_.push_back(sb);
         pass_io_.push_back(io);
@@ -292,6 +326,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
+        if (peer_card(l) >= 0) continue;
         int k = 0, nb = 0;
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
@@ -302,9 +337,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
                 if (!x.host) {   // a second card's home
                     if (!src.peer || nb >= bounce_.n) {
-                        free_all();
-                        err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
-                        return false;
+                        return fail_read("expert " + std::to_string(e) + " of layer " + std::to_string(l) +
+                                         " has no place to copy from");
                     }
                     x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
                 }
@@ -317,21 +351,31 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     if (cudaStreamSynchronize(st) != cudaSuccess) {
-        free_all();
-        err = "cannot write the prompt's expert tables";
-        return false;
+        return fail_read("cannot write the prompt's expert tables");
     }
     began_ = true;
     return true;
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
-    if (!began_) return true;
+    if (!began_) {
+        if (peer_) peer_->free_all();
+        return true;
+    }
     began_ = false;
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
+    if (peer_) peer_->end(st);
     free_all();
-    return restore_tier(st, err);
+    bool ok = restore_tier(st, err);
+    if (peer_) {
+        std::string perr;
+        if (peer_->failed(perr)) {
+            if (ok) err = perr;
+            ok = false;
+        }
+    }
+    return ok;
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
@@ -550,6 +594,8 @@ void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
 }
 
 void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    if (peer_card(l) >= 0)
+        throw std::runtime_error("mistral5 prompt: layer " + std::to_string(l) + " computes on a peer card");
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
@@ -560,6 +606,25 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
     }
+}
+
+int PromptPath::peer_card(int l) const { return peer_ ? peer_->layer_card(l) : -1; }
+
+bool PromptPath::failed(std::string& err) const { return peer_ && peer_->failed(err); }
+
+void PromptPath::experts_peer(int l, const float* lat, const int32_t* ids, const float* rw, int rows, cudaStream_t st) {
+    if (!peer_) throw std::runtime_error("mistral5 prompt: no peer compute path");
+    if (peer_card(l) < 0)
+        throw std::runtime_error("mistral5 prompt: layer " + std::to_string(l) + " is not on a peer card");
+    if (l < 0 || (size_t) l >= lat_norm_.size() || !lat_norm_[(size_t) l])
+        throw std::runtime_error("mistral5 prompt: layer " + std::to_string(l) + " has no latent norm");
+    peer_->launch(l, lat, ids, rw, lat_norm_[(size_t) l], rows, st);
+}
+
+void PromptPath::peer_join(int l, int rows, float* latn, cudaStream_t st) {
+    if (!peer_ || peer_card(l) < 0)
+        throw std::runtime_error("mistral5 prompt: layer " + std::to_string(l) + " has no peer work to join");
+    peer_->join(rows, latn, st);
 }
 
 }  // namespace basalt::models::mistral5
