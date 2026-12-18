@@ -61,7 +61,8 @@ public:
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
-    bool begin(cudaStream_t st, int rows, std::string& err);
+    /// On a memory shortage, restore the tier and set windows for the rest of this read.
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// The room back to the tier (its copies refilled); before a window decodes.
@@ -98,7 +99,8 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
-    bool alloc_all(std::string& err);
+    cudaError_t alloc_all();
+    bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
 
