@@ -127,6 +127,11 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 
 - WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
   table is on a rotational disk appears there whatever the drive is.
+- WSL2's guest kernel limits CUDA page-locked host memory (`cudaHostAlloc` and `cudaHostRegister` refusals, with
+  `hv_vmbus: Failed to establish GPADL` in the kernel log), far below the guest's RAM. Basalt falls back to pageable host
+  memory for resident experts and the image encoder's weights; if the GPU sidecar or the default pools hit mapped or pinned
+  allocation errors, lower `--conversation-cache-mib` / `--checkpoint-pool-mib` or run with `--vision cpu`. Under systemd,
+  make sure `/usr/lib/wsl/lib` is on `PATH` so `nvidia-smi` is found.
 
 ## Windows limitations
 
