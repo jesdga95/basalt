@@ -120,7 +120,7 @@ struct GdnCommitSeg {
     int C = 0, h_k = 0, h_v = 0, n_layers = 0, n_rows = 0;
     int single_in_place = 0;   // a one-row segment's window wrote its state: its commit is the conv history alone
 };
-void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks = 32);
+void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks = 32, int max_n = kVerifySegMaxT);
 /// The PLE history of each row's slot as data: `slots[slot]` is that slot's history (`n` floats).  Gather: work row t =
 /// the slot's history; scatter: the slot's history = row (row0 + n_keep - 1) of `work` for each segment's first row
 /// (n_keep <= 0 leaves it).
