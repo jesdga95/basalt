@@ -297,8 +297,9 @@ What such a peer does:
   experts on the FP4 tensor cores, so beside it the peer's share binds a chunk sooner: Flash-Next's peer takes NVFP4 chunks up to
   767 rows (RTX 5090 with an RTX 4080 peer: x1.36 at 512 rows; with 2,559 rows the share was x0.85 at 1,000 rows and x0.69 at 2,048).
 - Flash-Next's two-stage verify head gives the peer its share of the vocabulary (`q80p_vhead`), as on an sm_120 peer.
-- Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 or sm_86 peer (DeepSeek and Hy4-flash stage their prompt-share
-  activation there too); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
+- Flash-Next, GLM-5.3-Flash, DeepSeek, Hy4-flash and Mistral 5 Nano take an sm_89 or sm_86 peer (DeepSeek and Hy4-flash stage their
+  prompt-share activation there too; Mistral 5 Nano's peer computes decode experts only, a prompt copies the peer's experts to the
+  main card); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
   Split and tensor need sm_120 cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 
