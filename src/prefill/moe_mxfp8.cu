@@ -110,17 +110,11 @@ __device__ __forceinline__ float gelu_tanh(float g) {
     return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g)));
 }
 
-// One warp's 128 contiguous elements of row r (4 MXFP8 32-element blocks, 4 elements a lane) as E4M3 codes and UE8M0
-// block scales: packed uint32_t (4x E4M3) stores and one coalesced uint32_t (4x UE8M0) scale store a warp.
-__device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols, int g, int lane, uint8_t* __restrict__ codes,
-                                              uint8_t* __restrict__ scales) {
-    const int col = (g << 7) + (lane << 2);
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-#pragma unroll
-    for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
-
-    uint8_t sb = 0u;
-    float inv = 0.0f;
+// The UE8M0 scale byte of a 32-element block whose largest magnitude is `amax` (0 for an all-zero block) and the factor
+// that brings its values into E4M3's range.
+__device__ __forceinline__ void mx_block_scale(float amax, uint8_t& sb, float& inv) {
+    sb = 0u;
+    inv = 0.0f;
     if (amax > 0.0f) {
         const float ratio = amax * (1.0f / 448.0f);
         const uint32_t bits = __float_as_uint(ratio);
@@ -130,6 +124,26 @@ __device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols,
         sb = (uint8_t) (e + 127);
         inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
     }
+}
+
+// The squared ReLU of a soft-capped value.
+__device__ __forceinline__ float relu2_capped(float t, float cap) {
+    const float c = fmaxf(cap * tanhf(t / cap), 0.0f);
+    return c * c;
+}
+
+// One warp's 128 contiguous elements of row r (4 MXFP8 32-element blocks, 4 elements a lane) as E4M3 codes and UE8M0
+// block scales: packed uint32_t (4x E4M3) stores and one coalesced uint32_t (4x UE8M0) scale store a warp.
+__device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols, int g, int lane, uint8_t* __restrict__ codes,
+                                              uint8_t* __restrict__ scales) {
+    const int col = (g << 7) + (lane << 2);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+
+    uint8_t sb;
+    float inv;
+    mx_block_scale(amax, sb, inv);
 
     const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
     const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
@@ -206,11 +220,8 @@ __global__ void relu2_mxfp8_kernel(const float* __restrict__ x, int64_t rows, in
     const int lane = threadIdx.x & 31;
     const int col = (g << 7) + (lane << 2);
     const float4 v = *reinterpret_cast<const float4*>(x + r * ld + col);
-    const auto act = [cap](float t) {
-        const float c = fmaxf(cap * tanhf(t / cap), 0.0f);
-        return c * c;
-    };
-    store_mxfp8_4(make_float4(act(v.x), act(v.y), act(v.z), act(v.w)), r, cols, g, lane, codes, scales);
+    store_mxfp8_4(make_float4(relu2_capped(v.x, cap), relu2_capped(v.y, cap), relu2_capped(v.z, cap), relu2_capped(v.w, cap)), r,
+                  cols, g, lane, codes, scales);
 }
 
 // ---------------------------------------------------------------------------------------- GEMM
@@ -252,6 +263,8 @@ struct GemmArgs {
     int n, w_cols, half;
     float gate_softcap, up_softcap;
     bool gelu;
+    uint8_t *q_codes, *q_scales;   // RQ: the squared ReLU of the soft-capped output as MXFP8 planes (rows of 2 * half values)
+    float q_cap;
 };
 
 template <bool SWIGLU>
@@ -297,7 +310,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     }
 }
 
-template <bool GATHER, bool SWIGLU, bool W4>
+template <bool GATHER, bool SWIGLU, bool W4, bool RQ = false>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBT];
@@ -445,6 +458,40 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                     else
                         *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) = make_float2(v0, v1);
                 }
+            }
+        }
+    } else if constexpr (RQ) {
+        // relu2_mxfp8_kernel's arithmetic on the accumulators: a warp's 32 columns of a row are one MX block (4 lanes x 4 x 2),
+        // so its amax is the lane's 8 values and two quad shuffles; the shuffles are taken by every lane, the stores by those of rows
+        // the expert has.
+        const float cap = a.q_cap;
+        const int64_t cols = (int64_t) a.half * 2;
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int lr = base_m + mt * 16 + h * 8;
+                float v[4][2];
+                float amax = 0.0f;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    v[r][0] = relu2_capped(acc[mt][r][2 * h], cap);
+                    v[r][1] = relu2_capped(acc[mt][r][2 * h + 1], cap);
+                    amax = fmaxf(amax, fmaxf(fabsf(v[r][0]), fabsf(v[r][1])));
+                }
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                uint8_t sb;
+                float inv;
+                mx_block_scale(amax, sb, inv);
+                if (first + lr >= cnt) continue;
+                const int64_t out_row = (int64_t) (brow0 + lr);
+                uint8_t* crow = a.q_codes + out_row * cols + rb * kBR + warp_n * 32 + 2 * tig;
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    *reinterpret_cast<uint16_t*>(crow + r * 8) =
+                        (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v[r][0] * inv, v[r][1] * inv), __NV_SATFINITE, __NV_E4M3);
+                if (tig == 0) a.q_scales[out_row * (cols >> 5) + rb * 4 + warp_n] = sb;
             }
         }
     } else {
@@ -616,6 +663,8 @@ void run(const Product& p, void* stream) {
         if (cudaFuncSetAttribute(gemm_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
+                cudaSuccess ||
+            cudaFuncSetAttribute(gemm_kernel<true, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess) {
             basalt::log::error("basalt", "prefill mxfp8: shared-memory opt-in failed");
             std::exit(1);
@@ -649,7 +698,17 @@ void run(const Product& p, void* stream) {
             basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product");
             std::exit(1);
         }
-        if (p.ids) gemm_kernel<true, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
+        if (p.q_act) {
+            if (!p.ids) {
+                basalt::log::error("basalt", "prefill mxfp8: the squared ReLU output takes the gathered product");
+                std::exit(1);
+            }
+            auto* qc = static_cast<uint8_t*>(p.q_act);
+            a.q_codes = qc;
+            a.q_scales = qc + scale_off(p.q_rows, p.w_rows);
+            a.q_cap = p.q_cap;
+            gemm_kernel<true, false, true, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
+        } else if (p.ids) gemm_kernel<true, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
         else       gemm_kernel<false, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
     }
     else if (p.ids && p.swiglu)  gemm_kernel<true, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);

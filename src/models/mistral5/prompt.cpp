@@ -317,12 +317,14 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     up.blk_off = blk_;
     up.blocks = prefill::mxfp8::max_blocks(P, NE);
     up.ids = tok_;
-    up.dst = h_;
     up.ld_dst = F;
     up.w_mxfp4 = true;
+    up.q_act = xq_h_;   // the squared ReLU of the soft-capped products, quantized as they leave the tile
+    up.q_rows = P;
+    up.q_cap = g.clamp;
     prefill::mxfp8::run(up, st);
-    prefill::mxfp8::relu2_quantize(h_, P, F, F, g.clamp, xq_h_, st);
     prefill::mxfp8::Product dn = up;
+    dn.q_act = nullptr;
     dn.blobs = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
     dn.w_rows = LT;
     dn.w_cols = F;

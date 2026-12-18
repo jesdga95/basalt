@@ -72,6 +72,10 @@ struct Product {
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
+    void* q_act = nullptr;              ///< with w_mxfp4 and ids: relu2_quantize(dst, q_rows, w_rows, w_rows, q_cap) in the product's
+                                        ///< pass, into act planes (act_bytes(q_rows, w_rows)); `dst` is not written
+    int64_t q_rows = 0;
+    float q_cap = 0.0f;
 };
 
 void run(const Product& p, void* stream);
