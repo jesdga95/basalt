@@ -179,6 +179,11 @@ Flow Request::complete() {
                 sl.decode_timing->adapt0 = runtime_.slot_session(runtime_.admit_slot).decode_adapt_stats();
                 sl.decode_timing->first_tokens = sl.produced;
             }
+            // a token the slot writes first ends this pass's first-token clock
+            sl.first_token_timing = std::move(first_token_timing);
+            first_token_timing.reset();
+            if (sl.first_token_timing && !sl.first_token_timing->emitted)
+                sl.first_token_timing->mark(FirstTokenTiming::Setup, sl.t0);
             sl.sum_prompt = prompt_txt;
             sl.sum_ms = decode_ms;
             sl.sum_drafts_accepted = draft_accepted;
@@ -252,6 +257,8 @@ Flow Request::complete() {
     }
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary
         if (gguard != nullptr) Runtime::log_grammar_counts(*gguard, grammar_resamples);
+        if (first_token_timing && first_token_timing->emitted)
+            basalt::log::info("basalt serve", "%s", first_token_timing->line().c_str());
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
                           prompt_txt, (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");

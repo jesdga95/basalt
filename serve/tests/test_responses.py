@@ -701,6 +701,34 @@ class ToolRoundTrip(Server):
         self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]],
                          ["multi_agent_v1.spawn_agent", "apply_patch"])
 
+    def test_hosted_search_round_trip_advertises_the_discovered_namespace(self):
+        self.engine.scripts = [self.tok.encode(
+            "</think>\n\n<tool_call>\n<function=tool_search>\n<parameter=query>\ngoal\n</parameter>\n"
+            "</function>\n</tool_call><|im_end|>", parse_special=True), self.tok.encode(
+            "</think>\n\n<tool_call>\n<function=goals.update_goal>\n<parameter=status>\ncomplete\n</parameter>\n"
+            "</function>\n</tool_call><|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        tools = [{"type": "tool_search", "execution": "client"}]
+        user = {"role": "user", "content": "Complete the goal."}
+        code, events = self.post({"model": "basalt", "input": [user], "tools": tools, "stream": True})
+        self.assertEqual(code, 200, events)
+        self.assertFalse(any("function_call_arguments" in e["type"] for e in events))
+        search, = events[-1]["response"]["output"]
+        self.assertEqual((search["type"], search["execution"], search["arguments"]),
+                         ("tool_search_call", "client", {"query": "goal"}))
+        result = {"type": "tool_search_output", "call_id": search["call_id"], "execution": "client",
+                  "tools": [{"type": "namespace", "name": "goals", "tools": [
+                      {"type": "function", "name": "update_goal", "parameters": {
+                          "type": "object", "properties": {"status": {"type": "string"}}}}]}]}
+        with mock.patch.object(self.svc, "grammar_for", wraps=self.svc.grammar_for) as grammar:
+            code, response = self.post({"model": "basalt", "input": [user, search, result], "tools": tools})
+        self.assertEqual(code, 200, response)
+        offered = grammar.call_args.args[0]
+        self.assertEqual(sorted(t["name"] for t in offered), ["goals.update_goal", "tool_search"])
+        call, = response["output"]
+        self.assertEqual((call["type"], call["namespace"], call["name"], json.loads(call["arguments"])),
+                         ("function_call", "goals", "update_goal", {"status": "complete"}))
+
 
 class InterruptedToolCall(Server):
     script = ("</think>\n\n<tool_call>\n<function=read_forecast>\n"

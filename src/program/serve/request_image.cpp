@@ -36,6 +36,7 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
 }
 
 Flow Request::prepare_prompt() {
+    runtime_.admit_backed = 0;   // zero first: a missed record refuses every respell instead of trusting the last request's
     if (const Flow flow = prepare_image(); flow != Flow::proceed) return flow;
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;   // a slot's request: its own max_new
