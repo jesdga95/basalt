@@ -189,7 +189,6 @@ private:
         return {model::Status::Error, "gemma4: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
     // session_forward.cpp
-    void* alloc(size_t bytes, bool& ok);
     static int64_t full_keys_of(int64_t last);
     int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
@@ -211,7 +210,7 @@ private:
     Gemma4Model& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr, main_stream_ = nullptr, second_stream_ = nullptr;
-    std::vector<std::pair<int, void*>> bufs_;
+    std::array<std::vector<void*>, 2> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
     std::array<core::PooledKv, 2> pooled_;   // each card's full cells, rings, and fixed regions

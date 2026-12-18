@@ -2,6 +2,7 @@
 // buffers, and make_session.
 #include "models/gemma4/session_internal.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/device_take.hpp"
 
 namespace basalt::models::gemma4 {
 
@@ -161,9 +162,9 @@ Session::~Session() {
         if (second_stream_) cudaStreamDestroy(second_stream_);
     }
     graphs_.clear();
-    for (auto [device, p] : bufs_) {
-        const core::OnDevice here(device);
-        cudaFree(p);
+    for (int part = 0; part < (m_.split() ? 2 : 1); ++part) {
+        const core::OnDevice here(m_.card_device(part));
+        for (void* p : bufs_[part]) cudaFree(p);
     }
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
@@ -241,12 +242,12 @@ bool Session::init(std::string& err) {
         dwid.n_head = dw->layers[0].sh.n_head;
         for (const DrafterLayer& l : dw->layers) dwid.qmax = std::max<int64_t>(dwid.qmax, (int64_t) l.sh.n_head * l.sh.hd);
     }
-    const auto take = [&](size_t bytes) { return alloc(bytes, ok); };
     if (m_.split() && tap_bytes) {
         const core::OnDevice on(m_.card_device(1));
-        lay_own(ds_, pick_, lp_, g_, &dwid, false, take);
+        lay_own(ds_, pick_, lp_, g_, &dwid, false, [&](size_t bytes) { return core::device_take(bufs_[1], bytes, ok); });
     }
-    lay_own(ds_, pick_, lp_, g_, !m_.split() && m_.drafter() ? &dwid : nullptr, true, take);
+    lay_own(ds_, pick_, lp_, g_, !m_.split() && m_.drafter() ? &dwid : nullptr, true,
+            [&](size_t bytes) { return core::device_take(bufs_[0], bytes, ok); });
     if (m_.drafter()) {
         if (ok && cudaMallocHost((void**) &ds_.io_h, (2 + kRows + 1) * 4) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(ds_.io_h);
@@ -255,7 +256,7 @@ bool Session::init(std::string& err) {
     }
     draws_.init((int) g_.n_vocab, [this](size_t bytes) {
         bool took = true;
-        void* p = alloc(bytes, took);
+        void* p = core::device_take(bufs_[0], bytes, took);
         if (!took) cudaGetLastError();
         return p;
     });

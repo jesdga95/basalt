@@ -1,20 +1,9 @@
 // src/models/gemma4/session_forward.cpp - a Gemma 4 session's forward: a call's staging, the window's graph, the layers'
 // body, the drafter's chain and the draw.
 #include "models/gemma4/session_internal.hpp"
+#include "basalt/core/device_take.hpp"
 
 namespace basalt::models::gemma4 {
-
-void* Session::alloc(size_t bytes, bool& ok) {
-    void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-        ok = false;
-        return nullptr;
-    }
-    int device = m_.device();
-    if (m_.split()) cudaGetDevice(&device);
-    bufs_.push_back({device, p});
-    return p;
-}
 
 // The full layers' launch bound: a power of two at least the keys of the call's last position.
 int64_t Session::full_keys_of(int64_t last) {
@@ -401,7 +390,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
         const size_t n = (size_t) kRows * history_len_;
         if (d_hist_len_ < n) {
             bool ok = true;
-            d_hist_ = (int32_t*) alloc(n * 4, ok);
+            d_hist_ = (int32_t*) core::device_take(bufs_[0], n * 4, ok);
             if (!ok) {
                 cudaGetLastError();
                 err = "out of device memory for the sampling history";

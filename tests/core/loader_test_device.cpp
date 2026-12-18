@@ -512,9 +512,12 @@ void pinned_fallback(const TestFile& f) {
                 void* p = nullptr;
                 return cudaMalloc(&p, bytes) == cudaSuccess ? p : nullptr;
             };
-            const bool ready = alloc_mapped_or_vram(kBytes, main, "basalt split test", "the token embedding",
-                                                     alloc_vram, first, split_err, always_fail_pin);
-            check(ready && first.in_vram(), "split fallback: pin failure places embedding in first card VRAM");
+            const bool needs_vram = pin_mapped_table(kBytes, "the token embedding", first, split_err, always_fail_pin) &&
+                                    !first.host && !first.dev;
+            check(needs_vram, "split fallback: planning knows it needs VRAM before placement");
+            const bool ready = needs_vram && place_mapped_table(kBytes, main, "basalt split test", "the token embedding",
+                                                                alloc_vram, first, split_err);
+            check(ready && first.in_vram(), "split fallback: places embedding in first card VRAM");
 
             void* other = nullptr;
             bool second_ready = false;
