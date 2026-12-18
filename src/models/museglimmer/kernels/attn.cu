@@ -10,6 +10,7 @@
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -97,10 +98,41 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         *reinterpret_cast<float4*>(o) = make_float4(x[0], x[1], x[2], x[3]);
         return;
     }
-    const int64_t off = kv_elem(kind == 2 ? c.vcs : c.cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D;
-    __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(kind == 2 ? c.v : c.k) + off);
-    o[0] = __floats2half2_rn(x[0], x[1]);
-    o[1] = __floats2half2_rn(x[2], x[3]);
+    const int64_t cs = kind == 2 ? c.vcs : c.cs;
+    uint8_t* base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
+    if (p.kv_type == KvType::F16) {
+        __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
+        o[0] = __floats2half2_rn(x[0], x[1]);
+        o[1] = __floats2half2_rn(x[2], x[3]);
+        return;
+    }
+    uint8_t* codes = base + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 1) + lane * D;
+    if (p.kv_type == KvType::F8) {   // unit scale, saturating
+        uint32_t w = 0;
+#pragma unroll
+        for (int i = 0; i < D; ++i) w |= (uint32_t) __nv_cvt_float_to_fp8(x[i], __NV_SATFINITE, __NV_E4M3) << (8 * i);
+        *reinterpret_cast<uint32_t*>(codes) = w;
+        return;
+    }
+    // I8: the 64-channel group's scale (lanes 0..15, 16..31) rounded to fp16, the codes against it
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < D; ++i) amax = fmaxf(amax, fabsf(x[i]));
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const __half sh16 = __float2half_rn(amax / 127.0f);
+    const float sd = __half2float(sh16), inv = sd > 0.f ? 1.0f / sd : 0.f;
+    uint32_t w = 0;
+#pragma unroll
+    for (int i = 0; i < D; ++i) {
+        const int q = max(-127, min(127, __float2int_rn(x[i] * inv)));
+        w |= (uint32_t) (uint8_t) (int8_t) q << (8 * i);
+    }
+    *reinterpret_cast<uint32_t*>(codes) = w;
+    if ((lane & 15) == 0) {
+        __half* sc = reinterpret_cast<__half*>(base + kv_elem(cs, cell, sh.n_kv, 0, kHeadDim, 1) + (int64_t) sh.n_kv * kHeadDim);
+        sc[head * (kHeadDim / kKvGroup) + (lane >> 4)] = sh16;
+    }
 }
 
 // ---- decode attention: the chunks on the tensor cores (attn_mma.cu), then their merge
