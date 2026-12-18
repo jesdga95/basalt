@@ -28,9 +28,13 @@ constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
+constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeMxfp8 = 46;
 
-uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+uint64_t mx8_bytes(int type, int64_t rows, int64_t K) {
+    return type == kTypeQ8_0 ? (uint64_t) rows * (uint64_t) (K / 32) * 34
+                             : (uint64_t) rows * (uint64_t) (K / 128) * 132;
+}
 
 }  // namespace
 
@@ -83,8 +87,12 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
                         std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    const bool q8 = t && t->type == kTypeQ8_0;
+    const bool ok = t && (t->type == kTypeMxfp8 || q8) && (K % (q8 ? 32 : 128) == 0) && (rows % 16 == 0) &&
+                    t->bytes == mx8_bytes(t->type, rows, K);
+    if (!ok) {
+        err = name + (t ? " is neither MXFP8 nor Q8_0 [" + std::to_string(rows) + "][" + std::to_string(K) + "]"
+                        : " is missing");
         return false;
     }
     void* p = device_buf(t->bytes);
@@ -99,7 +107,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
+    m = {static_cast<const uint8_t*>(p), rows, K, t->type};
     weight_bytes_ += t->bytes;
     return true;
 }

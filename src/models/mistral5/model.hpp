@@ -20,10 +20,11 @@ constexpr int64_t kDefaultContext = 32768;
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// A dense matrix on the card: MXFP8 (type 46) or Q8_0 (type 8), [rows][K].
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 46;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {

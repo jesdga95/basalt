@@ -44,7 +44,7 @@ from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "mistral5"
 MXFP4, MXFP8 = 39, 46
-TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
+TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
 EXPERTS_PER_JOB = 16
 ROWS_PER_JOB = 2048
 N_SPECIAL = 1000
@@ -219,8 +219,8 @@ def _bf16_raw(ck, name, shape=None):
 class Plan:
     """The gguf section: (name, type, shape [rows, cols] or [n], byte producer)."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool):
-        self.ck, self.g = ck, g
+    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool, dense_q8: bool = False):
+        self.ck, self.g, self.dense_q8 = ck, g, dense_q8
         self.items: list[tuple[str, str, list[int], object, str]] = []
         H = g.n_embd
         conv_q, conv_k, conv_v = g.gdp_heads * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_v
@@ -304,8 +304,13 @@ class Plan:
         """MXFP8 from BF16: the release's qscale_weight when it has one (own=False), else the computed scales."""
         for s, r in zip(srcs, rows):
             self.ck.need(s, "BF16", [r, cols])
-            if not own:
+            if not own and not self.dense_q8:
                 self.ck.need(s.replace(".weight", ".qscale_weight"), "F32", [r, cols // 32])
+        if self.dense_q8:
+            if cols % 32:
+                raise S.ConvertError(f"{name}: {cols} columns cannot be Q8_0")
+            self.add(name, "Q8_0", [sum(rows), cols], ("q8", srcs, rows, cols), "q8_0")
+            return
         self.add(name, "MXFP8", [sum(rows), cols], ("mx", srcs, rows, cols, own),
                  "mxfp8_own" if own else "mxfp8_release")
 
@@ -361,9 +366,15 @@ class Plan:
     @staticmethod
     def type_bytes(type_name, shape):
         n = int(np.prod(shape))
-        return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
+        return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132, "Q8_0": n // 32 * 34}[type_name]
 
     def mx_jobs(self, spec):
+        if spec[0] == "q8":
+            _, srcs, rows, cols = spec
+            for s, r in zip(srcs, rows):
+                for r0 in range(0, r, ROWS_PER_JOB):
+                    yield ("q8", self.ck.t[s], r0, min(r, r0 + ROWS_PER_JOB), cols)
+            return
         _, srcs, rows, cols, own = spec
         for s, r in zip(srcs, rows):
             for r0 in range(0, r, ROWS_PER_JOB):
@@ -395,6 +406,12 @@ def _job(args):
             return mxfp8_scaled(w, s)
         except S.ConvertError as e:
             return str(e)
+    if kind == "q8":
+        _, (wp, woff, _, _, _), r0, r1, cols = args
+        w = bf16_to_f32(_pread(wp, woff + r0 * cols * 2, (r1 - r0) * cols * 2), [r1 - r0, cols])
+        if not np.isfinite(w).all():
+            return "a non-finite weight"
+        return S.q8_0(w)
     return f"unknown job {kind}"
 
 
@@ -584,7 +601,7 @@ def build(a, Job, fingerprint, die) -> None:
     try:
         ck = Checkpoint(a.checkpoint)
         g = Geometry(ck.params)
-        plan = Plan(ck, g, vision)
+        plan = Plan(ck, g, vision, dense_q8=a.dense_q8_0)
         experts = Experts(ck, g)
         name = a.name or "Mistral-5-Nano-Preview MXFP4"
         kv = model_kv(ck, g, name, vision)
@@ -649,6 +666,11 @@ def build(a, Job, fingerprint, die) -> None:
                     "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
                 },
             }
+            if plan.dense_q8:
+                meta["checkpoint"].pop("mxfp8_release", None)
+                meta["checkpoint"].pop("mxfp8_own", None)
+                meta["checkpoint"]["q8_0"] = ("BF16 rounded once with ggml reference rounding, blocks of 32 "
+                                              "(fp16 d = amax / 127), in place of MXFP8")
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
