@@ -89,6 +89,28 @@ them, and decode speed stays within a few percent.
   Examples: `"answer-room": "auto"`, `"answer-room": 2048` (think longer at large caps), `"answer-room": 0` (no reserve).
   - A request's explicit budget of 0 or less opts out in every mode.
 
+## Thinking off
+
+`no-think-sampling` gives a reply with thinking off its own sampling defaults, over the entry's. Qwen4-35B-A3B publishes
+two presets: for thinking, temperature 1.0, top_p 0.95, top_k 20; for thinking off, temperature 0.7, top_p 0.8, top_k
+20, presence_penalty 1.5. With one set per entry, a reply with thinking off would get the thinking preset. Set the
+second one beside the first:
+
+```json
+{"models": [{"model": "qwen4.basalt", "temperature": 1.0, "top-p": 0.95, "top-k": 20,
+             "no-think-sampling": "temperature=0.7,top-p=0.8,top-k=20,presence-penalty=1.5"}]}
+```
+
+The value is `KEY=VALUE` pairs, comma-separated (an object of the same pairs also works). The keys are `temperature`,
+`top-p`, `top-k`, `min-p`, `presence-penalty`, `frequency-penalty` and `repetition-penalty`, written with `-` or `_`;
+each value is checked as the request field of that name is, and an unknown or repeated key or a bad value stops the
+start. On the command line: `--no-think-sampling temperature=0.7,top-p=0.8`. An empty string sets none. The start line
+shows it as `no-think:`.
+
+Precedence, for a reply with thinking off: request field, then `no-think-sampling`, then the entry's own default, then
+the model file's `sampling`. A reply with thinking on never reads `no-think-sampling`. A greedy request (`temperature`
+0) still takes no penalty default.
+
 ## Answer now
 
 A client can end a reply's thinking while it runs: `POST /v1/answer_now` closes the thinking and the reply goes on to its answer

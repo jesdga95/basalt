@@ -29,6 +29,7 @@ from serve.config import (  # noqa: E402
     engine_flags_of,
     load_config_file,
     model_settings,
+    no_think_sampling_setting,
     running_count,
     parse_settings,
     sampling_defaults_from_config,
@@ -728,6 +729,8 @@ class EveryOption(unittest.TestCase):
             return "1"
         if act.type is video_tokens:
             return 1024
+        if act.type is no_think_sampling_setting:
+            return "temperature=0.7"
         if act.type is float or act.type is cost_rate:   # --cost-*: a price per million tokens
             return 0.25
         if act.dest in SAMPLING_KEYS:                      # the model file's checks apply

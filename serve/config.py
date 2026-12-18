@@ -154,6 +154,16 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
         if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value):
             raise ValueError(f"{where}.{key}: a number, a list of numbers or a string")
         return [flag, ",".join(str(x) for x in value)]
+    if name == "no-think-sampling":                    # KEY=VALUE pairs, or an object of them, checked as the flag is
+        if isinstance(value, dict):
+            value = ",".join(f"{k}={v}" for k, v in value.items())
+        if not isinstance(value, str):
+            raise ValueError(f'{where}.{key}: "KEY=VALUE,..." or an object of them, not {value!r}')
+        try:
+            no_think_sampling_setting(value)
+        except argparse.ArgumentTypeError as e:
+            raise ValueError(f"{where}.{key}: {e}") from None
+        return [flag, value]
     if name == "kv-pool":                              # true, "full" or a count of tokens (300000, "300k", "1M")
         if value is True:
             return [flag, "on"]
@@ -769,10 +779,36 @@ def video_tokens(text: str) -> int:
     return n
 
 
+# the sampling keys a reply with thinking off may default (no-think-sampling); each is checked as its request field is
+NO_THINK_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty")
+
+
+def no_think_sampling_setting(text: str) -> dict:
+    """argparse type: KEY=VALUE pairs, comma-separated, of the sampling defaults for a reply with thinking off, keyed by
+    the request field names (top-p or top_p). An empty string sets none; a key outside NO_THINK_KEYS, a repeated key or a
+    value the request field would refuse is an ArgumentTypeError."""
+    out: dict = {}
+    for item in text.split(",") if text.strip() else []:
+        key, sep, value = item.partition("=")
+        name = key.strip().replace("-", "_")
+        if not sep or not key.strip() or not value.strip():
+            raise argparse.ArgumentTypeError(f"expected KEY=VALUE, not {item!r}")
+        if name not in NO_THINK_KEYS:
+            raise argparse.ArgumentTypeError(f"{key.strip()!r} is not one of "
+                                             f"{', '.join(k.replace('_', '-') for k in NO_THINK_KEYS)}")
+        if name in out:
+            raise argparse.ArgumentTypeError(f"{key.strip()!r} is given twice")
+        try:
+            out[name] = sampling_option(name)(value.strip())
+        except argparse.ArgumentTypeError as e:
+            raise argparse.ArgumentTypeError(f"{key.strip()}: {e}") from None
+    return out
+
+
 # the converters a server option's `type` names in the flag table
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
               "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
-              "cost": cost_rate, "video-tokens": video_tokens}
+              "cost": cost_rate, "video-tokens": video_tokens, "no-think-sampling": no_think_sampling_setting}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 
 

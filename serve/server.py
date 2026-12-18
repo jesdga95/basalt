@@ -451,6 +451,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             drop_sidecar_vision(cfg)
         shown = [x for x in cfg["items"] if x not in cfg.get("shared_items", ())]
         shown += sampling_items(sampling_defaults) + [x for x in [vision_item(cfg.get("vision"), cfg)] if x]
+        if a.no_think_sampling:
+            shown.append("no-think: " + " ".join(sampling_items(a.no_think_sampling)))
         print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
         for line in cfg["start_lines"]:
             print(line, flush=True)
@@ -512,7 +514,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect,
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
-                  more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
+                  more_samplers=more_samplers, gbnf_grammar=gbnf_grammar,
+                  no_think_sampling=a.no_think_sampling)
     svc.logs = logs
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
