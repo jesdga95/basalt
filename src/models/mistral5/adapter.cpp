@@ -59,8 +59,8 @@ public:
         p.ignore_merges = true;
         return p;
     }
-    // one card, or the experts' blocks of layers on peer cards
-    program::GpuModes gpu_modes() const override { return {2, 0, 0}; }
+    // one card, or the experts' blocks of layers on up to kMaxSecondCards peer cards
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0}; }
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window; a round of more rows runs several windows
     // every slot's cells and state come from the model's KV pool (session_state.cpp)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
