@@ -293,6 +293,9 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             if (L.n_ff == 2304) {
                 if (dep) launch_dependent(native_down_mxfp4_cpasync_kernel<72, true>, gd16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_down_mxfp4_cpasync_kernel<72, false><<<gd16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            } else if (L.n_ff == 4096) {   // the chunk's activations staged in shared memory
+                if (dep) launch_dependent(native_down_mxfp4_xs_kernel<128, true>, gd16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_mxfp4_xs_kernel<128, false><<<gd16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             } else {
                 if (dep) launch_dependent(native_down_mxfp4_cpasync_kernel<64, true>, gd16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_down_mxfp4_cpasync_kernel<64, false><<<gd16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);

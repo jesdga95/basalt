@@ -276,6 +276,134 @@ static int check_gateless_groups(cudaStream_t s) {
     return failures;
 }
 
+// A decode's shape: the tokens' ten experts drawn from a pool of 360, so a window of 64 tokens has about 300 groups of 2.1
+// entries on average (the groups check above has 12 groups of about 53). Every group has its own copy of the weights, so the
+// weights are read from memory as in a model. The build's kernels against the generic ones, bit for bit, and the plan's time.
+static int check_gateless_spread(cudaStream_t s) {
+    constexpr int64_t GH = 768, GF = 4096;
+    constexpr int NP = 360, K = 10;
+    constexpr float cap = 16.f;
+    const int t39 = GGML_TYPE_MXFP4;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(t39, t39, GH, GF, f, err)) {
+        std::printf("gateless spread: %s\n", err.c_str());
+        return 1;
+    }
+    cpu::native_fmt_gateless(f, cap);
+    auto L = basalt::kernels::native_expert_layout(t39, t39, GH, GF);
+    basalt::kernels::native_expert_gateless(L, cap);
+    const size_t stride = (L.bytes + 255) / 256 * 256;
+    std::mt19937 rng(23);
+    std::normal_distribution<float> nd(0.f, 0.05f), xd(0.f, 8.f);
+    const auto* tf = ggml_get_type_traits((ggml_type) t39);
+    std::vector<uint8_t> blob(f.bytes);
+    std::vector<float> row((size_t) std::max(GH, GF));
+    for (int64_t r = 0; r < GF; ++r) {
+        for (int64_t i = 0; i < GH; ++i) row[i] = nd(rng);
+        tf->from_float_ref(row.data(), blob.data() + r * f.up_row, GH);
+    }
+    for (int64_t r = 0; r < GH; ++r) {
+        for (int64_t i = 0; i < GF; ++i) row[i] = nd(rng);
+        tf->from_float_ref(row.data(), blob.data() + f.down_off + r * f.d_row, GF);
+    }
+    uint8_t* dblob = nullptr;
+    if (cudaMalloc((void**) &dblob, stride * NP) != cudaSuccess) {
+        std::printf("gateless spread: no room for %d experts\n", NP);
+        (void) cudaGetLastError();
+        return 0;
+    }
+    for (int b = 0; b < NP; ++b) cudaMemcpy(dblob + stride * b, blob.data(), blob.size(), cudaMemcpyHostToDevice);
+    int failures = 0;
+    for (int n : {1, 2, 4, 8, 16, 32, 64}) {
+        const int pairs = n * K;
+        std::vector<float> x((size_t) n * GH);
+        for (auto& v : x) v = xd(rng);
+        std::vector<std::vector<int>> by(NP);
+        for (int t = 0; t < n; ++t) {
+            std::vector<int> perm(NP);
+            for (int i = 0; i < NP; ++i) perm[i] = i;
+            for (int k = 0; k < K; ++k) {
+                std::swap(perm[k], perm[k + (int) (rng() % (uint32_t) (NP - k))]);
+                by[perm[k]].push_back(t * K + k);
+            }
+        }
+        std::vector<unsigned long long> ptr;
+        std::vector<int32_t> start{0}, dst, tok;
+        for (int e = 0; e < NP; ++e) {
+            if (by[e].empty()) continue;
+            ptr.push_back((unsigned long long) (dblob + stride * e));
+            for (int p : by[e]) {
+                tok.push_back(p / K);
+                dst.push_back(p);
+            }
+            start.push_back((int32_t) tok.size());
+        }
+        const int32_t ng = (int32_t) ptr.size();
+        void *dx, *dxq, *dscr;
+        float* dout;
+        unsigned long long* dptr;
+        int32_t *dstart, *dn, *ddst, *dtok;
+        cudaMalloc(&dx, x.size() * 4);
+        cudaMalloc(&dxq, (size_t) n * GH / 32 * 36);
+        cudaMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(L, pairs));
+        cudaMalloc((void**) &dout, (size_t) pairs * GH * 4);
+        cudaMalloc((void**) &dptr, NP * 8);
+        cudaMalloc((void**) &dstart, (NP + 1) * 4);
+        cudaMalloc((void**) &dn, 4);
+        cudaMalloc((void**) &ddst, pairs * 4);
+        cudaMalloc((void**) &dtok, pairs * 4);
+        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dptr, ptr.data(), ptr.size() * 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(dstart, start.data(), start.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dn, &ng, 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddst, dst.data(), dst.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice);
+        basalt::kernels::quantize_q8_1_rows((const float*) dx, n, GH, dxq, s);
+        const auto run = [&] {
+            basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, ng, pairs, dxq, dscr, dout, s);
+        };
+        std::vector<float> got((size_t) pairs * GH), gen(got.size());
+        run();
+        cudaStreamSynchronize(s);
+        cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
+        basalt::kernels::iq_set_old_kernels(true);
+        run();
+        cudaStreamSynchronize(s);
+        basalt::kernels::iq_set_old_kernels(false);
+        cudaMemcpy(gen.data(), dout, gen.size() * 4, cudaMemcpyDeviceToHost);
+        const bool same = std::memcmp(got.data(), gen.data(), got.size() * 4) == 0;
+        float us[4];
+        for (int i = 0; i < 4; ++i) {
+            basalt::kernels::iq_set_old_kernels(i == 0 || i == 3);
+            for (int w = 0; w < 3; ++w) run();
+            cudaStreamSynchronize(s);
+            cudaEvent_t t0, t1;
+            cudaEventCreate(&t0);
+            cudaEventCreate(&t1);
+            cudaEventRecord(t0, s);
+            for (int w = 0; w < 20; ++w) run();
+            cudaEventRecord(t1, s);
+            cudaEventSynchronize(t1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, t0, t1);
+            us[i] = ms * 1e3f / 20;
+            cudaEventDestroy(t0);
+            cudaEventDestroy(t1);
+        }
+        basalt::kernels::iq_set_old_kernels(false);
+        const float g_us = (us[0] + us[3]) / 2, n_us = (us[1] + us[2]) / 2;
+        std::printf("gateless mxfp4 spread, %2d tokens (%3d groups, %3d entries, %.1f a group): %s the generic kernels;"
+                    " bench G N N G %.1f %.1f %.1f %.1f us, %+.1f%% (%.0f GB/s)\n",
+                    n, (int) ng, pairs, (double) pairs / ng, same ? "bitwise equal to" : "MISMATCH against", us[0], us[1],
+                    us[2], us[3], 100.0 * (n_us / g_us - 1.0), ng * (double) L.bytes / n_us / 1e3);
+        if (!same || cudaGetLastError() != cudaSuccess) ++failures;
+        for (void* q : {dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok}) cudaFree(q);
+    }
+    cudaFree(dblob);
+    return failures;
+}
+
 int check_gateless(cudaStream_t s) {
     constexpr int64_t GH = 768, GF = 4096;
     constexpr float cap = 16.f;
@@ -421,7 +549,15 @@ int check_gateless(cudaStream_t s) {
         for (void* q : {dblob, dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok})
             cudaFree(q);
     }
-    return failures + check_gateless_groups(s);
+    // the groups on the dependent launches (the build's default where the device takes them) and on the plain ones
+    for (const bool dep : {true, false}) {
+        const bool prev = basalt::kernels::native_grouped_set_dependents(dep);
+        std::printf("gateless mxfp4 groups, dependent launches %s\n", dep ? "on" : "off");
+        failures += check_gateless_groups(s);
+        failures += check_gateless_spread(s);
+        basalt::kernels::native_grouped_set_dependents(prev);
+    }
+    return failures;
 }
 
 }  // namespace native_expert_parity_test
