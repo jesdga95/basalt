@@ -795,3 +795,7 @@ target_link_libraries(mtp_rows_parity PRIVATE model_qwen4exp_kernels ${_gpu_runt
 basalt_gpu_test(NAME mtp_rows_parity COMMAND mtp_rows_parity)
 set_tests_properties(mtp_rows_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+# Mistral 5 Nano's routed experts at decode, L2-cold: the time a layer and the outputs' hash (synthetic, GPU, no model)
+add_executable(m5_expert_bench tests/kernels/m5_expert_bench.cu)
+target_include_directories(m5_expert_bench PRIVATE ${_gpu_include_directories})
+target_link_libraries(m5_expert_bench PRIVATE kernels ${_gpu_runtime_target})
