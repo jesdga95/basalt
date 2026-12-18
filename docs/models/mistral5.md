@@ -78,9 +78,7 @@ layer on a 32 GB card), placed by the shared expert tier.
   the card in place of the ones it stopped using.
 - **Prompt:** a chunk reads every expert on the card: each layer's RAM experts are copied to a staging on the card two
   layers ahead of the products. The chunk's buffers and the staging borrow part of the copies while a prompt is read and
-  give them back before the conversation decodes. When RAM holds all experts and only some copies fit back, the
-  tier leaves room for kernel modules without reserving the session a second time.
-  If even a 512-row chunk cannot fit, the engine returns the borrowed
+  give them back before the conversation decodes. If even a 512-row chunk cannot fit, the engine returns the borrowed
   memory and reads the remaining text or image rows in smaller decode windows. This is slower and logs a warning.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
@@ -88,7 +86,8 @@ layer on a 32 GB card), placed by the shared expert tier.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
   of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
-  first launch, the prompt products' pools and the graphs.
+  first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
+  after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
 
 ## Chat format
 
