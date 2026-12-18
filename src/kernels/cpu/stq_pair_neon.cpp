@@ -381,6 +381,78 @@ void prep_stq_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
     }
 }
 
+void prep_exl3_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+    float sum = 0.0f;
+    for (int b = 0; b < n / kExl3Had; ++b) {
+        float32x4_t r[32];
+        for (int i = 0; i < 32; ++i)
+            r[i] = vmulq_f32(vld1q_f32(x + b * kExl3Had + 4 * i), f16x4(suh_f16 + 2 * (b * kExl3Had + 4 * i)));
+        fwht128(r);
+        float32x4_t m = vabsq_f32(r[0]);
+        for (int i = 1; i < 32; ++i) m = vmaxq_f32(m, vabsq_f32(r[i]));
+        const float amax = vmaxvq_f32(m);
+        const bool live = amax >= kExl3MinAmax;
+        const float32x4_t inv = vdupq_n_f32(live ? 32767.0f / amax : 0.0f);
+        a.d[b] = live ? amax / 32767.0f : 0.0f;
+        int32_t qs = 0;
+        for (int i = 0; i < 16; ++i) {
+            const int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(r[2 * i], inv));
+            const int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(r[2 * i + 1], inv));
+            const int16x8_t q = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            int16_t tmp[8];
+            vst1q_s16(tmp, q);
+            for (int j = 0; j < 8; ++j) qs += tmp[j];
+            vst1q_s16(a.qi + b * kExl3Had + 8 * i, q);
+        }
+        a.qs[b] = qs;
+        sum = std::fma((float) qs, a.d[b], sum);
+        for (int kt = 0; kt < 8; ++kt) {
+            int16_t* qp = a.qp[8 * b + kt];
+            for (int s = 0; s < 32; ++s) qp[s] = a.qi[b * kExl3Had + 16 * kt + kExl3Slot[s]];
+        }
+    }
+    a.off = sum * kExl3Offset;
+}
+
+void rows_neon(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
+    const int kt_n = n_in / 16;
+    const size_t tile_bytes = (size_t) 16 * k2;
+    uint16_t states[256];
+    int16_t weights[16][16];
+    for (int band = r0 / 16; band < r1 / 16; ++band) {
+        const uint8_t* wb = w + (size_t) band * kt_n * tile_bytes;
+        float acc[16][kExl3MaxTokens] = {};
+        for (int b = 0; b < kt_n / 8; ++b) {
+            int32_t sums[16][kExl3MaxTokens] = {};
+            for (int kt = 8 * b; kt < 8 * b + 8; ++kt) {
+                exl3_tile_states(wb + (size_t) kt * tile_bytes, k2, states);
+                for (int s = 0; s < 256; ++s) {
+                    const int in = kExl3Perm[s] / 16, o = kExl3Perm[s] % 16;
+                    weights[o][in] = (int16_t)(exl3_bytesum(states[s]) - 510);
+                }
+                int16x8_t q0[kExl3MaxTokens], q1[kExl3MaxTokens];
+                for (int t = 0; t < nt; ++t) {
+                    q0[t] = vld1q_s16(a[t]->qi + 16 * kt);
+                    q1[t] = vld1q_s16(a[t]->qi + 16 * kt + 8);
+                }
+                for (int o = 0; o < 16; ++o) for (int t = 0; t < nt; ++t) {
+                    int32x4_t lo = vdupq_n_s32(0), hi = vdupq_n_s32(0);
+                    const int16x8_t w0 = vld1q_s16(weights[o]), w1 = vld1q_s16(weights[o] + 8);
+                    lo = vmlal_s16(lo, vget_low_s16(w0), vget_low_s16(q0[t]));
+                    lo = vmlal_high_s16(lo, w0, q0[t]);
+                    hi = vmlal_s16(hi, vget_low_s16(w1), vget_low_s16(q1[t]));
+                    hi = vmlal_high_s16(hi, w1, q1[t]);
+                    sums[o][t] += vaddvq_s32(vaddq_s32(lo, hi));
+                }
+            }
+            for (int o = 0; o < 16; ++o) for (int t = 0; t < nt; ++t)
+                acc[o][t] = std::fma((float)sums[o][t], a[t]->d[b], acc[o][t]);
+        }
+        for (int o = 0; o < 16; ++o) for (int t = 0; t < nt; ++t)
+            out[t][16 * band + o] = std::fma(acc[o][t], kExl3KInv, a[t]->off);
+    }
+}
+
 void finish_neon(float* v, const uint8_t* svh_f16, int r0, int r1) {
     for (int b = r0; b < r1; b += kExl3Had) {
         float32x4_t r[32];

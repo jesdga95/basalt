@@ -1,0 +1,35 @@
+{
+  "submitter": "Dron1x",
+  "date": "2026-12-17",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti Laptop GPU",
+      "vram_gib": 12,
+      "power_w": 140,
+      "pcie": "4.0 x8"
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 9 9955HX, 16 cores",
+  "ram_gbps": 60.4,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7346.3,
+  "prefill_64k_tps": 8445.4,
+  "decode_tps": 312.7,
+  "decode_conv_tps": 155.5,
+  "decode_struct_tps": 431.2,
+  "decode_prose_tps": 160.1,
+  "accept_conv_pct": 54.9,
+  "accept_struct_pct": 93.6,
+  "accept_prose_pct": 52.1,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
