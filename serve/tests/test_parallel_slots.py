@@ -27,6 +27,25 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.assertEqual(kinds, ["BGEN", "BGEN"], kinds)
         self.assertFalse(any(self.engine.slot_busy))
 
+    def test_wrap_up_passes_return_to_the_slot_their_last_pass_ended_in(self):
+        """Four short conversations fill four slots; each one's next pass keeps only part of what its slot holds (the
+        last pass ran on past it), so no slot looks like a continuation, yet every pass goes back to its own slot."""
+        self.start(4, slot_cache=True, continuous=True, share_head=True)
+        cancel = threading.Event()
+        stamps = [{} for _ in range(4)]
+        prompts = [list(bytes([65 + i]) * 100) for i in range(4)]          # far under SHARED_HEAD_MIN
+        outs = []
+        for i in range(4):
+            outs.append([t for t in self.engine.generate_batched(prompts[i], 64, {}, cancel, stamps=stamps[i]) if t is not None])
+            self.assertIn("last_slot", stamps[i])
+        first = [s["last_slot"][0] for s in stamps]
+        self.assertEqual(sorted(first), [0, 1, 2, 3], first)
+        for i in (3, 0, 2, 1):                                               # the wrap-up passes arrive out of order
+            for _ in self.engine.generate_batched(prompts[i] + outs[i][:5] + list(b" wrap"), 16, {}, cancel, stamps=stamps[i]):
+                pass
+            self.assertIn("last_slot", stamps[i])
+            self.assertEqual(stamps[i]["last_slot"][0], first[i], (i, first))
+
     def test_next_turn_goes_back_to_its_slot(self):
         self.start(2)
         a = list(b"conversation A, first turn")
