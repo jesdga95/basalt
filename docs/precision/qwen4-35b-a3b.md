@@ -32,13 +32,14 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Stage | Format |
 | --- | --- |
 | Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
+| Routed experts, JQ4_K pack (`--experts-jq4`) | JQ4_K (16-level fitted codebook with a phase bit, 6-bit scales per 16 values, one fp16 superblock scale per 256 values): rounded once from BF16, weights `x²`; `--expert-stats` adds each expert's routed inputs' mean squares ([The JQ4_K pack](#the-jq4_k-pack)) |
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
 | Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
-| n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`): one signed fp16 scale per 32 values, the best of 16 candidates by least squares weighted by x², so a positive peak can take the codebook's -127 end; else Q8_0 |
+| n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`): one signed fp16 scale per 32 values, the best of 16 candidates by least squares weighted by x², so a positive peak can take the codebook's -127 end; else Q8_0. The JQ4_K pack uses JQ4_K (`--ple-q jq4_k`): two 128-value rows share one 144-byte superblock, byte-neutral against IQ4_NL |
 | Output head | int8 rows, one FP32 scale per row (amax / 127), rounded once from BF16 (`head_i8`), its only copy |
 | Token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
@@ -65,6 +66,24 @@ n-gram table's format; their dense projections are Q6_K or Q8_0, where the publi
 Paired against the first row, error feedback lowers KLD by 0.0225 ± 0.0013 and raises top-1 by 0.99 ± 0.08 points. The last row is
 the published pack's expert rounding and table format. The calibration conversations come from smoltalk (chat), aya_dataset (its
 non-English rows) and self-oss-instruct-sc2 (code), none of them a quality-suite source.
+
+### The JQ4_K pack
+
+The opt-in JQ4_K pack's routed experts and n-gram table, paired against the published NVFP4 pack in one run over the same
+reference: `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), 410
+conversations / 201,448 assistant rows at a 5,120-token context, all 417 / 205,459 rows at 32,768. One engine revision, one card
+pinned at 145 W, 2,000 conversation-bootstrap resamples; the scorer leaves `--kv` at the model default `fp16`.
+
+| Context | KLD JQ4_K | KLD NVFP4 | Δ (paired) | Top-1 JQ4_K | Top-1 NVFP4 | Δ (paired) | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5,120 (410 convs) | 0.0622 ± 0.0032 | 0.0711 ± 0.0037 | −0.0090 ± 0.0009 | 94.04% ± 0.24% | 93.66% ± 0.26% | +0.38 pp ± 0.06 pp | 1.0376 ± 0.0021 |
+| 32,768 (417 convs) | 0.0619 ± 0.0032 | 0.0709 ± 0.0038 | −0.0091 ± 0.0009 | 94.05% ± 0.24% | 93.67% ± 0.25% | +0.38 pp ± 0.06 pp | 1.0374 ± 0.0021 |
+
+In weight space plain JQ4_K measured 6.46% relative RMS against plain NVFP4's 8.60% on 12 real expert matrices; the verdict above
+rests on output error, not on weight RMS. Speed in the same ABBA (one card at 145 W, `--spec 0`): decode 130.8 against 149.3 tok/s
+and the 16k prefill 4,465 against 7,393 tok/s. Both packs are 4.5 bpw and 16.875 GiB of experts, so the difference is a kernel
+path, not a bitrate — and the two packs also differ in dense format (`hc8` and Q8_0 dense against `hc_fp8` and `dense_i8`), which
+that run does not attribute to the rounding alone.
 
 ### The published pack, every kind
 
