@@ -105,6 +105,11 @@ context from the start prints its size and tokens. A model whose KV grows with t
   backs the slot's own state, so conversations spread over many slots hold somewhat fewer tokens than one long one.
 - DeepSeek's line states the caches of one whole conversation.
 
+The configured `--max-context` limits one conversation. It does not reserve that many tokens. If the elastic KV
+ceiling is lower, even one conversation can run out of room before that limit. Qwen4 and ERNIE warn at startup
+when the estimate falls short. Allow room for generated tokens and other active slots. Reduce the context limit
+or free VRAM. A larger `--kv-pool` floor reserves space up front at the cost of expert cache capacity.
+
 Each request ends with one `done` line:
 
 ```
