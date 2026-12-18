@@ -5,6 +5,7 @@
 //                     the INT8 cache and its host copy (kv_append_q8_step); the indexer tail snapshot, then the rows'
 //                     indexer keys in order (native_qsa_indexer_append)
 //   qsa_dec_q_post    the query heads out of q_full with norm + RoPE, the indexer query heads with norm + RoPE
+//   qsa_dec_idx_post  the indexer query heads and the indexer snapshot + appends (both posts' part 2) in one launch
 //
 // INT8 K/V without rotation, or resident FP16 K/V in a batch window. Resident NVFP4 K/V
 // also runs in a batch window: the 4-bit pools come from each row's slot in the segment table, not the launch args.
@@ -64,5 +65,9 @@ struct QsaDecQPost {
 bool qsa_dec_fused_supported(const QsaShapes& s);
 void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const RopeScaling& scaling, void* stream);
 void qsa_dec_q_post(const QsaDecQPost& a, int n, const QsaShapes& s, const RopeScaling& scaling, void* stream);
+/// The indexer halves of both (part 2 of each) in one launch, the same bits: the indexer query heads of q, then the tail
+/// snapshot and the indexer appends of k. Launched programmatically inside a PdlScope (pdl.hpp).
+void qsa_dec_idx_post(const QsaDecKvPost& k, const QsaDecQPost& q, int n, const QsaShapes& s, const RopeScaling& scaling,
+                      void* stream);
 
 }  // namespace basalt::kernels
