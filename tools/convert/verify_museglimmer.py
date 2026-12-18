@@ -8,7 +8,7 @@ tools/convert/convert.py --verify PACK --checkpoint DIR.
     the tokenizer sections against theirs;
   * the release's bits, independently of the converter: every pack tensor's moves undone (the stacked matrices split, the
     zero padding rows checked and dropped, the block scales taken back out of their tiles) and compared byte for byte with
-    the release's tensors, and every text tensor of the release found in the pack;
+    the release's tensors, and every text and vision tensor of the release found in the pack;
   * with --drafter DIR (the pack carries dflash.*), the drafter release likewise: its file and config against the meta,
     every dflash.* tensor repeated from it, and every drafter tensor byte for byte.
 Writes nothing; returns True when everything agrees. Needs numpy.
@@ -30,6 +30,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint_museglimmer as M  # noqa: E402
 import checkpoint_museglimmer_drafter as D  # noqa: E402
+import checkpoint_museglimmer_vision as V  # noqa: E402
 import convert_job  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
@@ -150,6 +151,8 @@ def release_bits(meta: dict, gmap, goff: int, ck, bad, dck=None) -> int:
         how = t.get("how")
         if name.startswith("dflash."):
             continue                                  # the drafter's, below
+        if name.startswith("v."):
+            continue                                  # the vision tower's, below
         if t["type"] == "NVFP4_PLANES":
             continue                                  # with its .scale below
         if how == "as_stored":
@@ -199,6 +202,10 @@ def release_bits(meta: dict, gmap, goff: int, ck, bad, dck=None) -> int:
     text = {k for k in ck.t if k.startswith((M.TEXT, "lm_head"))}
     for k in sorted(text - covered)[:8]:
         bad(f"{k}: a release text tensor the pack lacks")
+    V.release_bits(meta, tensor, ck, same, bad, untile)
+    vision = V.release_names(ck)
+    for k in sorted(vision - covered)[:8]:
+        bad(f"{k}: a release vision tensor the pack lacks")
     n = len(covered)
     if dck is not None:
         n += len(D.release_bits(meta, tensor, dck, bad, untile))
