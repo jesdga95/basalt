@@ -33,9 +33,12 @@ void Request::respell_prompt() {
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
     int64_t best_cap = 0;
+    int64_t longest_shared = -1;
     const auto offer = [&](const std::vector<int32_t>& held, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
-        const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
+        int64_t shared;
+        const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes, &shared);
+        longest_shared = std::max(longest_shared, shared);
         if (!respell_offer(m, n, want, ctx, req_clip, first_image, meet, best_cap)) return false;
         best = &held;
         from = name();
@@ -69,6 +72,13 @@ void Request::respell_prompt() {
                 best = &stored;
             }
         });
+    if (first_token_timing) {
+        const char* outcome = best ? (meet.exact ? "exact" : "same bytes") :
+                              longest_shared < 0 ? "no candidate" : "no eligible continuation";
+        basalt::log::info("basalt serve", "prompt continuation: %s, longest shared ID prefix %lld, "
+                          "eligible held tokens %lld", outcome, (long long) std::max<int64_t>(0, longest_shared),
+                          (long long) meet.held);
+    }
     if (best == nullptr || !respell_before_media(meet, first_image)) return;
     const int64_t grown = meet.held + n - meet.resume;
     want = best_cap;

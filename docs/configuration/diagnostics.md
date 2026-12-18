@@ -60,6 +60,12 @@ as decode windows, their count in parentheses), `commit`, `checkpoint`, `prompt 
 back) and `other`; then `decode setup` and `first window`. A request that waits for room or gives way starts a new
 pass; the server's queue is not counted.
 
+With `--decode-timing`, the prompt continuation check reports the longest token ID prefix among the
+candidates it examined and the eligible history length. An exact match uses the same IDs. A same-bytes
+match can keep different token cuts of the same rendered text. Markers without bytes must match by ID.
+A changed reply, an image boundary or insufficient context can rule out a continuation. The prompt read
+line gives actual reuse, which can still include a shorter shared prefix. The check logs counts only.
+
 ## Dumps and speculation tests
 
 <!-- flag rows: engine -->

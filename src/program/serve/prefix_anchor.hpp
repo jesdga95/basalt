@@ -33,9 +33,12 @@ inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
 /// at any length: a prompt token may span held ids and the other way, but an id without bytes meets only its
 /// equal at a token boundary on both sides.
 template <class Bytes>
-HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
+HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes,
+                   int64_t* shared = nullptr) {
+    if (shared) *shared = 0;
     if (h < 1 || n < 1) return {};
     const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
+    if (shared) *shared = k;
     if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
     if (!respell || k == 0) return {};
     int64_t i = k, j = k;
