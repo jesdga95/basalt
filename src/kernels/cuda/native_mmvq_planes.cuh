@@ -432,8 +432,7 @@ int sm_count() {
 // matrix: the shared expert's). The wider blocks read the columns' activations once for more rows (a warp 32 rows x 16
 // columns); every shape gives a value the same chain. `tiles`: 1 to 3 columns take the 32 x 8 blocks too. Segment i's
 // rows are rows of w[i]; the four-row blocks take one matrix's segments. Past 8 columns a launch of one matrix takes the
-// kernel that reads it from its parameters (no per-block select); up to 8 every launch takes the per-segment one (its K
-// loop keeps the thread index in a register).
+// kernel that reads it from its parameters (no per-block select); up to 8 every launch takes the per-segment one.
 void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap, bool tiles = false) {
     const bool gemv = ncols <= 3 && !tiles;
