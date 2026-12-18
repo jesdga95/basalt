@@ -103,6 +103,22 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         compact_ram_total += layer_bytes(l);
     }
     fetch_scratch_max_blob_ = max_blob;
+    // On platforms with bounded host registration, hold a temporary VRAM guard matching fetch_scratch across
+    // open_base()/load_ram() so large host VMM mappings do not starve peer/split device allocations, then release it
+    // before attach()/open_fetch_scratch().
+    void* early_vram_guard = nullptr;
+    if constexpr (platform::kBoundHostRegistration) {
+        if (s_.fetch_scratch > 0 && max_blob > 0) {
+            if (cudaMalloc(&early_vram_guard, (size_t) s_.fetch_scratch * (size_t) max_blob) != cudaSuccess) {
+                (void) cudaGetLastError();
+                early_vram_guard = nullptr;
+            }
+        }
+    }
+    struct EarlyGuardRelease {
+        void*& p;
+        ~EarlyGuardRelease() { if (p) { cudaFree(p); p = nullptr; } }
+    } early_guard_release{early_vram_guard};
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) {
@@ -531,6 +547,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
+    // Host VMM spans physically commit RAM during load_ram(), so the OS already deducts them from subsequent
+    // free-RAM readings; leave only uncommitted bytes in planned_ram_bytes so later split tiers do not double-count.
+    uint64_t committed_vmm = 0;
+    for (const core::RamAllocation& a : ram_allocations_)
+        if (a.allocation_pinned()) committed_vmm += a.capacity();
+    const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
+    reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && cover_ > 0) {
         // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
         // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and

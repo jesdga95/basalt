@@ -321,6 +321,39 @@ void test_mixed_union_and_param_close_exclusion() {
         return ds.param_open + name + (is_str ? ds.param_mid_text : ds.param_mid_value) + val + ds.param_close;
     };
 
+    // SendMessage `to` from Claude Code (#3132): a string under an allOf of patterns is text like any string, written
+    // string="true" as the template writes it. As a JSON string its pattern let raw quotes and tags into the value.
+    {
+        const char* send_to = R"([{"name": "SendMessage", "parameters": {"type": "object", "properties": {
+            "to": {"type": "string", "allOf": [{"pattern": "^[^\\n\\r]*$"}, {"pattern": "^[\\s\\S]{0,300}$"}]},
+            "message": {"type": "string"}}, "required": ["to", "message"], "additionalProperties": false}}])";
+        auto g = Grammar::parse(tool_call_gbnf(send_to, ToolGrammarOptions{}, err), err);
+        CHECK(g);
+        if (g) {
+            const std::string msg = ds_param("message", true, "hello");
+            CHECK(call_ok(g, ds_wrap("SendMessage", ds_param("to", true, "main") + msg)));
+            CHECK(!pre(g, ds.call_open + ds.fn_open + "SendMessage" + ds.fn_mid + ds.param_open + "to" + ds.param_mid_value));
+            CHECK(!call_ok(g, ds_wrap("SendMessage", ds_param("to", false, R"(">main")") + msg)));
+            CHECK(!call_ok(g, ds_wrap("SendMessage", ds_param("to", false, R"("to": "delete-advocate")") + msg)));
+        }
+    }
+
+    // an allOf that does more than check a string keeps the JSON value
+    {
+        auto tool = [&](const std::string& p) {
+            return Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":)" + p +
+                                                     R"(},"required":["p"]}}])", ToolGrammarOptions{}, err), err);
+        };
+        auto n = tool(R"({"type":"integer","allOf":[{"minimum":1}]})");                  // not a string
+        CHECK(n && call_ok(n, ds_wrap("f", ds_param("p", false, "3"))) && !call_ok(n, ds_wrap("f", ds_param("p", true, "3"))));
+        auto c = tool(R"({"type":"string","allOf":[{"const":"main"}]})");                // the const still binds
+        CHECK(c && call_ok(c, ds_wrap("f", ds_param("p", false, R"("main")"))));
+        CHECK(c && !call_ok(c, ds_wrap("f", ds_param("p", false, R"("gamma")"))));
+        CHECK(c && !call_ok(c, ds_wrap("f", ds_param("p", true, "gamma"))));
+        auto e = tool(R"({"type":"string","allOf":[]})");                                // an empty allOf checks nothing
+        CHECK(!e || !call_ok(e, ds_wrap("f", ds_param("p", true, "main"))));
+    }
+
     // Exact #1194 shape (Claude Code SendMessage): anyOf [string, anyOf [objects]]
     {
         const char* send_msg = R"([{
@@ -487,6 +520,13 @@ void test_mixed_union_and_param_close_exclusion() {
             CHECK(call_ok(g, R"(<|tool_call>call:send{msg:{"t":"hi"},opt:<|"|>yes<|"|>}<tool_call|>)"));
             CHECK(!call_ok(g, R"(<|tool_call>call:send{msg:"plain"}<tool_call|>)"));
         }
+        // SendMessage `to` (#3132): a string under an allOf of patterns is text here too, between <|"|> marks
+        const char* gm_send = R"([{"name": "SendMessage", "parameters": {"type": "object", "properties": {
+            "to": {"type": "string", "allOf": [{"pattern": "^[^\\n\\r]*$"}, {"pattern": "^[\\s\\S]{0,300}$"}]},
+            "message": {"type": "string"}}, "required": ["to", "message"], "additionalProperties": false}}])";
+        auto gs = Grammar::parse(tool_call_gbnf(gm_send, ToolGrammarOptions{}, err), err);
+        CHECK(gs && call_ok(gs, R"(<|tool_call>call:SendMessage{message:<|"|>hi<|"|>,to:<|"|>main<|"|>}<tool_call|>)"));
+        CHECK(gs && !call_ok(gs, R"(<|tool_call>call:SendMessage{message:<|"|>hi<|"|>,to:"main"}<tool_call|>)"));
     }
 
     // 3. Equal-mid XML form (Qwen / ERNIE): JSON string parameters still reject text_end ("</parameter>")
