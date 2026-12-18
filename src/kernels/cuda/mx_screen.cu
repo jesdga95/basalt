@@ -19,12 +19,12 @@ constexpr int kMxBlock = 132;   // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 co
 
 // One thread per 32-weight group: the group's MXFP8 values fitted into the copy.
 template <int N_IN>
-__global__ void mx_screen_pack_kernel(const uint8_t* __restrict__ head, int64_t n_rows, uint4* __restrict__ wq,
-                                      uint16_t* __restrict__ sc) {
+__global__ void mx_screen_pack_kernel(const uint8_t* __restrict__ head, int64_t n_rows, int64_t row0, int64_t n,
+                                      uint4* __restrict__ wq, uint16_t* __restrict__ sc) {
     constexpr int NB = N_IN / 32;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_rows * NB) return;
-    const int64_t row = i / NB;
+    if (i >= n * NB) return;
+    const int64_t row = row0 + i / NB;
     const int g = (int) (i % NB);
     const uint8_t* blk = head + (size_t) row * (N_IN / 128) * kMxBlock + (size_t) (g / 4) * kMxBlock;
     const float d = mxmma::ue8m0_f32(blk[g % 4]);
@@ -121,18 +121,31 @@ size_t mx_screen_bytes(int n_in, int64_t n_rows) { return px::bytes(n_rows, n_in
 
 size_t mx_screen_scratch_bytes(int64_t n_rows) { return picked_at(n_rows) + sizeof(Picked); }
 
+namespace {
+void pack(const void* head_mxfp8, int n_in, int64_t n_rows, int64_t row0, int64_t n, void* screen, cudaStream_t s) {
+    const unsigned blocks = (unsigned) ((n * (n_in / 32) + 127) / 128);
+    const uint8_t* h = (const uint8_t*) head_mxfp8;
+    uint16_t* sc = px::scales(screen, n_rows, n_in);
+    if (n_in == 2048) mx_screen_pack_kernel<2048><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
+    else if (n_in == 3072) mx_screen_pack_kernel<3072><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
+    else mx_screen_pack_kernel<4096><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
+}
+}  // namespace
+
 void mx_screen_pack(const void* head_mxfp8, int n_in, int64_t n_rows, void* screen, void* stream) {
     check_width(n_in, "mx_screen_pack");
     const cudaStream_t s = (cudaStream_t) stream;
     cudaMemsetAsync(screen, 0, px::bytes(n_rows, n_in), s);   // the last tile's rows past n_rows score as zeros
-    const int64_t total = n_rows * (n_in / 32);
-    const unsigned blocks = (unsigned) ((total + 127) / 128);
-    const uint8_t* h = (const uint8_t*) head_mxfp8;
-    uint16_t* sc = px::scales(screen, n_rows, n_in);
-    if (n_in == 2048) mx_screen_pack_kernel<2048><<<blocks, 128, 0, s>>>(h, n_rows, (uint4*) screen, sc);
-    else if (n_in == 3072) mx_screen_pack_kernel<3072><<<blocks, 128, 0, s>>>(h, n_rows, (uint4*) screen, sc);
-    else mx_screen_pack_kernel<4096><<<blocks, 128, 0, s>>>(h, n_rows, (uint4*) screen, sc);
+    pack(head_mxfp8, n_in, n_rows, 0, n_rows, screen, s);
     check("mx_screen_pack");
+}
+
+void mx_screen_pack_rows(const void* head_mxfp8, int n_in, int64_t n_rows, int64_t row0, int64_t n, void* screen,
+                         void* stream) {
+    check_width(n_in, "mx_screen_pack_rows");
+    if (n <= 0) return;
+    pack(head_mxfp8, n_in, n_rows, row0, n, screen, (cudaStream_t) stream);
+    check("mx_screen_pack_rows");
 }
 
 namespace {

@@ -89,6 +89,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         int k = n[i];
         if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) return r;
         if (k == 0) continue;
+        m_.draft_ctx(nullptr, 0, anchors[i], stream_);
         s->ds_.pending = k;
         on.push_back(s), at.push_back(i);
         most = std::max(most, k);
@@ -195,6 +196,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
+    m_.draft_ctx(nullptr, 0, anchor, stream_);
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};

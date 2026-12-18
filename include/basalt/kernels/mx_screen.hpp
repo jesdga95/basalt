@@ -17,6 +17,9 @@ size_t mx_screen_bytes(int n_in, int64_t n_rows);
 size_t mx_screen_scratch_bytes(int64_t n_rows);
 /// Packs the copy (mx_screen_bytes) from the head's rows.
 void mx_screen_pack(const void* head_mxfp8, int n_in, int64_t n_rows, void* screen, void* stream);
+/// Repacks rows row0 .. row0 + n of a copy of `n_rows` rows (a head's rows rewritten in place). Capturable.
+void mx_screen_pack_rows(const void* head_mxfp8, int n_in, int64_t n_rows, int64_t row0, int64_t n, void* screen,
+                         void* stream);
 /// out_id = the head's argmax over x_q8_1 (n_in values as q8_1 blocks), the lowest row on a tie; `map` (device, may be
 /// null): a subset head's rows' tokens, out_id the pick's token.  out_prob / out_logprob, when given: the pick's softmax
 /// probability over the head's rows (its log), the copy's approximate terms with the rescored rows' exact ones.

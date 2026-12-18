@@ -91,10 +91,19 @@ bool Mistral5Model::draft_vocab(std::string& err) {
         return true;
     }
     ids.resize(ids.size() / 16 * 16);
+    // spare rows after the list's: a request's tokens the list lacks (draft_ctx). Until given a token they repeat the
+    // list's last row and token, which ties lose to the row itself.
+    dbase_ = (int64_t) ids.size();
+    dctx_.init(V, ids.data(), dbase_, kDraftCtxRows, kDraftCtxPromptRows);
+    ids.resize((size_t) (dbase_ + kDraftCtxRows), ids.back());
     const int64_t n = (int64_t) ids.size(), K = head_.K;
     auto* w = static_cast<uint8_t*>(device_buf(mx8_bytes(n, K)));
     auto* map = static_cast<int32_t*>(device_buf((uint64_t) n * 4));
     if (!w || !map || cudaMemcpy(map, ids.data(), (size_t) n * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "out of device memory for the draft head";
+        return false;
+    }
+    if (!(dctx_ids_ = static_cast<int32_t*>(device_buf((uint64_t) kDraftCtxRows * 4)))) {
         err = "out of device memory for the draft head";
         return false;
     }
@@ -103,6 +112,23 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     basalt::log::info("basalt mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
                       (double) mx8_bytes(n, K) / 1048576.0);
     return true;
+}
+
+void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream) {
+    if (!dctx_.on() || !head_screen_) return;
+    const std::lock_guard<std::mutex> lock(dctx_mu_);
+    if (prompt) dctx_.prompt(prompt, n);
+    if (pick >= 0) dctx_.note(pick);
+    const int64_t at = dbase_ + dctx_.rows();
+    const std::vector<int32_t> ids = dctx_.take(prompt ? 1 : kDraftCtxMin, 1);
+    if (ids.empty()) return;
+    const int64_t k = (int64_t) ids.size(), rb = (int64_t) mx8_bytes(1, head_.K);
+    const cudaStream_t s = (cudaStream_t) stream;
+    // the rows first, then the map: a draft read in between scores a token's row as its old token, some token's own row
+    cudaMemcpyAsync(dctx_ids_ + (at - dbase_), ids.data(), (size_t) k * 4, cudaMemcpyHostToDevice, s);
+    kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
+    basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
+    cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
 }
 
 void* Mistral5Model::device_buf(uint64_t bytes) {

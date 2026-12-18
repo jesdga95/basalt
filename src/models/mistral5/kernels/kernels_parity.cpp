@@ -7,6 +7,7 @@
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -18,8 +19,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include "basalt/kernels/mx_screen.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
 #include <numeric>
 #include <random>
 #include <vector>
@@ -809,6 +808,23 @@ void test_head_screen() {
     std::printf("head screen: %d/%d picks the full head's, log prob within %.2e; listed rows %s\n", found, trials, worst_lp,
                 rows_same ? "the bits of the head" : "DIFFER");
     expect(rows_same, "native_mxfp8_mmvq_rows: the bits of native_mxfp8_mmvq");
+    {   // rows rewritten in place and repacked: the copy a whole pack of the new head makes
+        std::vector<uint8_t> h2(head.rbegin(), head.rend());   // another head of the same size
+        const int64_t rb = K / 128 * kBlk, row0 = 1000, n = 37;
+        uint8_t* d_h2 = dev(h2);
+        uint8_t *d_s2 = zeros<uint8_t>(sb), *d_s3 = zeros<uint8_t>(sb);
+        basalt::kernels::mx_screen_pack(d_h2, K, N, d_s2, st);
+        std::copy(head.begin() + row0 * rb, head.begin() + (row0 + n) * rb, h2.begin() + row0 * rb);
+        cudaMemcpyAsync(d_h2 + row0 * rb, d_head + row0 * rb, (size_t) (n * rb), cudaMemcpyDeviceToDevice, st);
+        basalt::kernels::mx_screen_pack_rows(d_h2, K, N, row0, n, d_s2, st);
+        basalt::kernels::mx_screen_pack(d_h2, K, N, d_s3, st);
+        cudaStreamSynchronize(st);
+        const auto a = host(d_s2, sb), b = host(d_s3, sb);
+        const bool same = std::memcmp(a.data(), b.data(), sb) == 0;
+        std::printf("head screen: rows repacked in place %s\n", same ? "the whole pack's bytes" : "DIFFER");
+        expect(same, "mx_screen_pack_rows: the bytes of a whole pack");
+        for (void* p : {(void*) d_h2, (void*) d_s2, (void*) d_s3}) cudaFree(p);
+    }
     for (void* p : {(void*) d_head, (void*) d_screen, (void*) d_scr, (void*) d_y, (void*) d_xq, (void*) d_id, (void*) d_lp,
                     (void*) d_list, (void*) d_cnt, (void*) d_ex})
         cudaFree(p);
