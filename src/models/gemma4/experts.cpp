@@ -1,6 +1,7 @@
 // src/models/gemma4/experts.cpp - see experts.hpp.
 #include "models/gemma4/experts.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
@@ -234,9 +235,9 @@ struct TierExperts::Impl {
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
 TierExperts::~TierExperts() = default;
 
-uint64_t TierExperts::device_bytes(int layers, int experts, uint64_t gran) {
-    return core::kv_pages((uint64_t) layers * experts * sizeof(unsigned long long), gran) +
-           core::kv_pages((uint64_t) layers * kMoePairs * sizeof(int32_t), gran) + core::kv_pages(sizeof(uint32_t), gran);
+uint64_t TierExperts::device_bytes(int layers, int experts) {
+    return core::cuda_malloc_bytes((uint64_t) layers * experts * sizeof(unsigned long long)) +
+           core::cuda_malloc_bytes((uint64_t) layers * kMoePairs * sizeof(int32_t)) + core::cuda_malloc_bytes(sizeof(uint32_t));
 }
 
 std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::ExpertTier& tier, int part, float* rows,

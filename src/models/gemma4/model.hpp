@@ -253,6 +253,6 @@ uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, bool head = true);
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int64_t context, int sessions, uint64_t gran, int lo = 0,
                                   int hi = -1, bool head = true);
 /// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
-void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets, int rows = kRows);
+void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets, int rows);
 
 }  // namespace basalt::models::gemma4

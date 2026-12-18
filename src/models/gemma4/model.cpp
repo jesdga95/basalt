@@ -139,10 +139,10 @@ void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& 
     dn.fmt = wg::Format::Nvfp4;
     dn.K = n_ff_pad;
     dn.m[0].rows = g.n_embd;
+    const size_t groups = (size_t) std::max(1, (rows + wg::kRows - 1) / wg::kRows);
     for (const wg::Call* c : {&gu, &dn}) {
         size_t p = 0, t = 0;
         wg::workspace_need(*c, p, t);
-        const size_t groups = (size_t) std::max(1, (rows + kRows - 1) / kRows);
         partial = std::max(partial, p * groups);
         tickets = std::max(tickets, t * groups);
     }
@@ -154,13 +154,18 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
     const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4; };
     const auto experts = [&](uint64_t R) { return g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (64ull << 20) : 0; };
     const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;   // (in groups of kRows rows)
-    size_t ws_p = 0, ws_t = 0;
-    mlp_workspace(g, n_ff_pad, mlp_nvfp4, ws_p, ws_t);
     // batch windows of the sessions' rows (window_rows: up to kBatchRows) and a decode window's rows for a short prompt
     // piece read beside them (no head); one session runs no batch window: neither their logits nor the scratch beside them
-    const uint64_t R = (uint64_t) window_rows(sessions, true);
+    const int R = window_rows(sessions, true);
+    size_t ws_p = 0, ws_t = 0;
+    mlp_workspace(g, n_ff_pad, mlp_nvfp4, ws_p, ws_t, R);
     const bool windows = sessions > 1;
-    const uint64_t side = windows ? rowbuf(kRows) + experts(kRows) + attn + (ws_p + ws_t) * 4 : 0;
+    uint64_t side = 0;
+    if (windows) {
+        size_t side_p = 0, side_t = 0;
+        mlp_workspace(g, n_ff_pad, mlp_nvfp4, side_p, side_t, kRows);
+        side = rowbuf(kRows) + experts(kRows) + attn + (side_p + side_t) * 4;
+    }
     return rowbuf(R) + experts(R) + attn + side + (ws_p + ws_t) * 4 + (windows ? R * (uint64_t) g.n_vocab * 4 : 0) + 256 * kMiB +
            PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
 }
@@ -175,7 +180,7 @@ Gemma4Model::RangeBudget Gemma4Model::range_budget(int part, int cut) const {
     b.floor.label = "CUDA" + std::to_string(part);
     b.work = attach_bytes(pack_, n_ff_pad_, mlp_nvfp4_, ctx_, kv_, mxfp8_experts_, drafter, sessions(), lo, hi,
                           part == 0, gemma4::window_rows(sessions(), true), false) + pool_spare_[part];
-    if (geo().moe()) b.work += TierExperts::device_bytes(hi - lo, geo().n_expert, gran_[part]);
+    if (geo().moe()) b.work += TierExperts::device_bytes(hi - lo, geo().n_expert);
     const uint64_t floor = b.floor.plan.bytes(kv_floor_), one = b.floor.plan.conv(ctx_);
     b.extra = floor > one ? floor - one : 0;
     return b;
