@@ -44,7 +44,7 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
 
 void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scratch, float* out, int cap, void* stream) {
     const DmGlueArgs& a = a_in;
-    if (a.n_tok * a.k > kDmCap || cap < 1 || cap > kDmCap || a.n_tok > kDmGlueTokens || a.n_expert > kDmGlueExperts ||
+    if (a.n_tok * a.k > kDmGlueCap || cap < 1 || cap > kDmGlueCap || a.n_tok > kDmGlueTokens || a.n_expert > kDmGlueExperts ||
         (a.ring_on && a.ring.pub_ctr != nullptr && 2 * a.n_expert > kDmGlueExperts)) {
         basalt::log::error("basalt", "dec_moe_glue: %d entries, cap %d, %d tokens, %d experts", a.n_tok * a.k, cap, a.n_tok,
                      a.n_expert);
@@ -224,10 +224,12 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows) {
 }
 
 size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff) {
-    // two rows buffers (the warm-up alternates them): q8_1 rows, or f16 rows (the bigger) for the tile kernels
+    // two rows buffers (the warm-up alternates them): q8_1 rows, or f16 rows (the bigger) for the tile kernels,
+    // followed by out_dev [kDmCap][n_embd] fp32 for peer-side exact weighted pre-combine
     return (size_t) kDmCap * n_ff * 2 * sizeof(float) + dec_moe_xh_bytes(n_embd) +
            sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyDmMaxRows * kDmPredExperts * sizeof(float) +
-           kDmCap * sizeof(unsigned long long) + dec_moe_xh_bytes(n_embd) + 256;
+           kDmCap * sizeof(unsigned long long) + dec_moe_xh_bytes(n_embd) +
+           (size_t) kDmCap * (size_t) n_embd * sizeof(float) + 256;
 }
 
 std::string dec_moe_peer_diag(const uint32_t* d) {

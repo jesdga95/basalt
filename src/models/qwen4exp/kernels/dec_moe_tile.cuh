@@ -16,6 +16,7 @@ using DmTileDn = xt::Cfg<xt::kNvfp4, 512, 8, 128, 2>;
 static_assert(DmTileGu::NT == kDmThreads && DmTileDn::NT == kDmThreads, "an item is one block");
 constexpr int kDmTileSmem = DmTileGu::SMEM > DmTileDn::SMEM ? DmTileGu::SMEM : DmTileDn::SMEM;
 static_assert(DmTileGu::TT == kDmTileEnt8 && DmTileDn::TT == kDmTileEnt8, "an item takes the planner's tile of entries");
+__device__ __forceinline__ int dm_tile_warm_smem(std::true_type) { return kDmTileSmem; }
 
 struct DmTileNoFinish {
     int* tickets = nullptr;
@@ -29,7 +30,8 @@ struct DmTileNoFinish {
 // items (tile, 64 + 64 rows) b, b + nb, ..., each counted in done[tile] when finished, then down items (tile, 128 rows)
 // the same way, a tile's first down item on a block waiting until done[tile] holds all of its gate/up items. A block never
 // waits during its gate/up items, so with a co-resident grid every wait ends. h: f16 [entry][n_ff] in global memory.
-__device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh, const NativeExpertLayout& L, uint16_t* h,
+template<class SmT>
+__device__ void dm_tile_experts(std::true_type, SmT& sm, const uint16_t* xh, const NativeExpertLayout& L, uint16_t* h,
                                 float* out, unsigned int* done, int b, int nb, const DmWatch* watch, uint8_t* tsmem) {
     const int tid = threadIdx.x;
     xt::Plan P;

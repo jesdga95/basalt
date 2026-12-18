@@ -83,9 +83,9 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
                                                              float* __restrict__ gate, float* __restrict__ up,
                                                              block_q8_1* __restrict__ hq) {
     (void) hq;
-    __shared__ int32_t s_ids[kDmCap], s_start[kDmCap + 1], s_tok[kDmCap];
-    __shared__ unsigned long long s_ptr[kDmCap];
-    constexpr int kDmWarps = kDmCap / 32;
+    __shared__ int32_t s_ids[kDmGlueCap], s_start[kDmGlueCap + 1], s_tok[kDmGlueCap];
+    __shared__ unsigned long long s_ptr[kDmGlueCap];
+    constexpr int kDmWarps = kDmGlueCap / 32;
     __shared__ uint32_t s_tab[kDmGlueExperts];
     __shared__ uint16_t s_gs[kDmGlueExperts];
     __shared__ int2 s_wtot[kDmWarps];

@@ -8,17 +8,17 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kPkSpan = 64;                         // output columns per down item
-constexpr int kPkSyncArrive = 0, kPkSyncShared = 1, kPkSyncGroups = 2, kPkSyncSpans = 2 + kDmCap;
+constexpr int kPkSyncArrive = 0, kPkSyncShared = 1, kPkSyncGroups = 2, kPkSyncSpans = 2 + kDmGlueCap;
 static_assert(kPkSyncSpans + 64 <= kPkSyncWords, "sync words");
 
 struct PkShared {
     alignas(16) uint32_t grid[2048];
     alignas(16) block_q8_1 hq[kDmTileEnt * 20];     // one group's SwiGLU rows (n_ff == 640)
     alignas(16) float out[kDmTileEnt * kPkSpan];    // one down item's rows per entry
-    alignas(16) int32_t key[kDmCap];
-    int32_t ids[kDmCap], kind[kDmCap], first[kDmCap], cnt[kDmCap], gstart[kDmCap], gidx[kDmCap], pos[kDmCap];
-    int32_t start[kDmCap + 1], tok[kDmCap], dst[kDmCap];
-    unsigned long long p[kDmCap], gptr[kDmCap];
+    alignas(16) int32_t key[kDmGlueCap];
+    int32_t ids[kDmGlueCap], kind[kDmGlueCap], first[kDmGlueCap], cnt[kDmGlueCap], gstart[kDmGlueCap], gidx[kDmGlueCap], pos[kDmGlueCap];
+    int32_t start[kDmGlueCap + 1], tok[kDmGlueCap], dst[kDmGlueCap];
+    unsigned long long p[kDmGlueCap], gptr[kDmGlueCap];
     int32_t ng, ne, last;
 };
 
@@ -65,7 +65,7 @@ __device__ __forceinline__ void pk_plan(PkShared& sm, const PkMoeArgs& a, int ti
         sm.kind[tid] = p != 0ull ? 0 : -1;
         key = p != 0ull ? e0 : -1;
     }
-    if (tid < kDmCap) sm.key[tid] = key;
+    if (tid < kDmGlueCap) sm.key[tid] = key;
     __syncthreads();
     int first = 0, rank = 0;
     dm_group_keys(sm.key, n, tid, sm.first, sm.cnt, sm.gstart, sm.gidx, sm.start, &sm.ng, &sm.ne, first, rank);
@@ -254,13 +254,13 @@ bool pk_moe_ok(const NativeExpertLayout& L) {
     }
 }
 
-size_t pk_moe_scratch_bytes(int n_ff) { return (size_t) kDmCap * n_ff * 2 * sizeof(float) + 256; }
+size_t pk_moe_scratch_bytes(int n_ff) { return (size_t) kDmGlueCap * n_ff * 2 * sizeof(float) + 256; }
 
 void pk_moe_experts(const NativeExpertLayout& L, const PkMoeArgs& a, void* scratch, void* stream) {
     float* gate = (float*) scratch;
-    float* up = gate + (size_t) kDmCap * L.n_ff;
+    float* up = gate + (size_t) kDmGlueCap * L.n_ff;
     const int n = a.n_tok * a.k;
-    if (n > kDmCap || a.k != 10 || a.n_tok < 1 || a.n_tok > kDmTileEnt || L.up_type != L.gu_type) {
+    if (n > kDmGlueCap || a.k != 10 || a.n_tok < 1 || a.n_tok > kDmTileEnt || L.up_type != L.gu_type) {
         basalt::log::error("basalt", "pk_moe_experts: %d tokens, k %d, gate %d / up %d", a.n_tok, a.k, L.gu_type,
                            L.up_type);
         std::exit(1);

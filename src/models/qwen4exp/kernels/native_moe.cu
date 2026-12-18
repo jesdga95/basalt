@@ -140,7 +140,7 @@ __device__ __forceinline__ void st_release_gpu(unsigned* p, unsigned v) {
 // own arrival (a dword still holding the tag word is not yet written).  WAITC (with TAG, not DEP): no wait kernel runs
 // before this one; when the layer has CPU entries one thread of the launch waits for the CPU pool's word (cpu_done)
 // and passes the ring on through cpu_seen (device), and the others read the tiers' rows once it has.
-template<int KM, bool DEP, bool TAG = false, bool WAITC = false>
+template<int KM, bool DEP, bool TAG = false, bool WAITC = false, bool PRECOMB = false>
 __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                    const DmPlan* __restrict__ plan, const float* __restrict__ weights,
                                    const float* __restrict__ shared,
@@ -177,14 +177,22 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
     auto mapped_row = [&](int j, int kd) {
         return reinterpret_cast<const float4*>((kd >= 2 ? peer_rows : cpu_rows) + (tk * k + j) * n_embd + col);
     };
+    const float4* const pre_row = reinterpret_cast<const float4*>(peer_rows + tk * n_embd + col);
+    bool has_peer = false;
+    float4 pv = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
     for (int j = 0; j < KM; ++j) {
         if (j >= k) break;
         if ((unsigned) s_kind[j] <= 1u)   // CUDA0's own and its PCIe share
             v[j] = make_float4(__fadd_rn(0.0f, v[j].x), __fadd_rn(0.0f, v[j].y), __fadd_rn(0.0f, v[j].z),
                                __fadd_rn(0.0f, v[j].w));
-        else if (TAG && s_kind[j] >= 2)
-            v[j] = __ldcv(mapped_row(j, 2));
+        else if (s_kind[j] >= 2) {
+            has_peer = true;
+            if constexpr (TAG && !PRECOMB) v[j] = __ldcv(mapped_row(j, 2));
+        }
+    }
+    if constexpr (TAG && PRECOMB) {
+        if (has_peer) pv = __ldcv(pre_row);
     }
     if (shared && sh_gate)   // the shared expert's gate, as its own kernel applied it
         h = make_float4(sh_mul(h.x, gt), sh_mul(h.y, gt), sh_mul(h.z, gt), sh_mul(h.w, gt));
@@ -212,48 +220,82 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
     for (int j = 0; j < KM; ++j) {
         if (j >= k) break;
         const int kd = s_kind[j];
-        if ((unsigned) kd > 1u && !(TAG && kd >= 2)) v[j] = __ldcv(mapped_row(j, kd));
+        if constexpr (PRECOMB) {
+            if (kd < 0) v[j] = __ldcv(mapped_row(j, kd));
+        } else {
+            if ((unsigned) kd > 1u && !(TAG && kd >= 2)) v[j] = __ldcv(mapped_row(j, kd));
+        }
+    }
+    if constexpr (PRECOMB && !TAG) {
+        if (has_peer) pv = __ldcv(pre_row);
     }
     if constexpr (TAG) {
         // a peer row still holding the tag word is read again until none is; a released window (tag_done past ring)
-        // ends the poll after one more read, with whatever the rows hold.  After a row that had to be waited for, the
-        // later peer rows still waiting are read again together, so their landing costs one round trip, not one each.
+        // ends the poll after one more read, with whatever the rows hold.
         constexpr unsigned tag = 0x7fa5a5a5u;
         auto waiting = [&](const float4& x) {
             return __float_as_uint(x.x) == tag || __float_as_uint(x.y) == tag || __float_as_uint(x.z) == tag ||
                    __float_as_uint(x.w) == tag;
         };
-#pragma unroll
-        for (int j = 0; j < KM; ++j) {
-            if (j >= k) break;
-            if (s_kind[j] < 2) continue;
-            float4* const src = const_cast<float4*>(mapped_row(j, 2));
-            unsigned spins = 0;
-            bool rel = false;
-            while (waiting(v[j])) {
-                if (rel) break;
-                if ((++spins & 63u) == 0u && *tag_done >= ring) { __threadfence_system(); rel = true; }
-                v[j] = __ldcv(src);
-            }
-            if (spins > 0) {
-#pragma unroll
-                for (int i = j + 1; i < KM; ++i) {
-                    if (i >= k) break;
-                    if (s_kind[i] >= 2 && waiting(v[i])) v[i] = __ldcv(mapped_row(i, 2));
+        if constexpr (PRECOMB) {
+            if (has_peer) {
+                float4* const src = const_cast<float4*>(pre_row);
+                unsigned spins = 0;
+                bool rel = false;
+                while (waiting(pv)) {
+                    if (rel) break;
+                    if ((++spins & 63u) == 0u && *tag_done >= ring) { __threadfence_system(); rel = true; }
+                    pv = __ldcv(src);
                 }
+                __stcs(src, make_float4(__uint_as_float(tag), __uint_as_float(tag), __uint_as_float(tag), __uint_as_float(tag)));
             }
-            __stcs(src, make_float4(__uint_as_float(tag), __uint_as_float(tag), __uint_as_float(tag), __uint_as_float(tag)));
+        } else {
+#pragma unroll
+            for (int j = 0; j < KM; ++j) {
+                if (j >= k) break;
+                if (s_kind[j] < 2) continue;
+                float4* const src = const_cast<float4*>(mapped_row(j, 2));
+                unsigned spins = 0;
+                bool rel = false;
+                while (waiting(v[j])) {
+                    if (rel) break;
+                    if ((++spins & 63u) == 0u && *tag_done >= ring) { __threadfence_system(); rel = true; }
+                    v[j] = __ldcv(src);
+                }
+                if (spins > 0) {
+#pragma unroll
+                    for (int i = j + 1; i < KM; ++i) {
+                        if (i >= k) break;
+                        if (s_kind[i] >= 2 && waiting(v[i])) v[i] = __ldcv(mapped_row(i, 2));
+                    }
+                }
+                __stcs(src, make_float4(__uint_as_float(tag), __uint_as_float(tag), __uint_as_float(tag), __uint_as_float(tag)));
+            }
         }
         if (pmark && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) st_release_gpu(cpu_seen, ring);   // its rows are in
     }
-    float sx = v[0].x * w[0], sy = v[0].y * w[0], sz = v[0].z * w[0], sw = v[0].w * w[0];
+    float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
+    if constexpr (PRECOMB) {
 #pragma unroll
-    for (int j = 1; j < KM; ++j) {
-        if (j >= k) break;
-        sx += v[j].x * w[j];
-        sy += v[j].y * w[j];
-        sz += v[j].z * w[j];
-        sw += v[j].w * w[j];
+        for (int j = 0; j < KM; ++j) {
+            if (j >= k) break;
+            if (s_kind[j] >= 2) continue;
+            sx += v[j].x * w[j];
+            sy += v[j].y * w[j];
+            sz += v[j].z * w[j];
+            sw += v[j].w * w[j];
+        }
+        if (has_peer) { sx += pv.x; sy += pv.y; sz += pv.z; sw += pv.w; }
+    } else {
+        sx = v[0].x * w[0]; sy = v[0].y * w[0]; sz = v[0].z * w[0]; sw = v[0].w * w[0];
+#pragma unroll
+        for (int j = 1; j < KM; ++j) {
+            if (j >= k) break;
+            sx += v[j].x * w[j];
+            sy += v[j].y * w[j];
+            sz += v[j].z * w[j];
+            sw += v[j].w * w[j];
+        }
     }
     if (shared) { sx += h.x; sy += h.y; sz += h.z; sw += h.w; }
     *reinterpret_cast<float4*>(output + tk * n_embd + col) = make_float4(sx, sy, sz, sw);
@@ -265,7 +307,7 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                      const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k, int n_tok,
                      const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m, uint32_t ring,
                      void* stream, bool dep, const volatile uint32_t* tag_done, const volatile uint32_t* cpu_done,
-                     unsigned* cpu_seen, const float* shared_gate) {
+                     unsigned* cpu_seen, const float* shared_gate, bool peer_precombine) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 ||
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
         throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
@@ -282,7 +324,20 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;
-        if (cpu_done != nullptr)
+        if (peer_precombine) {
+            if (cpu_done != nullptr)
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
+                                          weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
+            else if (dep && tag_done != nullptr)
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true, true, false, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
+                                          shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate);
+            else if (dep)
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true, false, false, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
+                                          shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+            else
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, false, false, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
+                                          shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+        } else if (cpu_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
                                       weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
         else if (dep && tag_done != nullptr)

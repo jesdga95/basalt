@@ -253,6 +253,12 @@ bool Verifier::dm_init(std::string& err) {
         }
     }
     if (d->pdev >= 0) {
+        d->precombine = d->ptile && d->xp.empty() && (g.n_embd % 4 == 0) && ss_->k <= 10;
+        if (d->precombine) {
+            d->rows_words = (size_t) (T * N);
+            for (size_t i = 0; i < d->rows_words; ++i)
+                ((volatile uint32_t*) d->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
+        }
         hs_init();
         gs_init();
     }
@@ -273,7 +279,7 @@ bool Verifier::dm_init(std::string& err) {
         served = ", the peer card served by a persistent kernel (" + std::to_string(d->pblocks) + " blocks";
         for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
         served += ")";
-        if (d->ptile) served += " on the 16-bit tiles";
+        if (d->ptile) served += d->precombine ? " on the 16-bit tiles (exact FP32 peer pre-combine)" : " on the 16-bit tiles";
     }
     basalt::log::info("basalt verify", "the MoE tail planned on the device%s%s", served.c_str(),
                  all_resident_ ? ", for the windows with experts out of VRAM" : "");
