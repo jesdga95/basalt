@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <iterator>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -40,6 +41,15 @@ constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 constexpr int kAdmitMargin = 2;
+// The main card's copies by layer (core::ExpertTierSpec::layer_weights): the 28 routed layers, then the MTP block. The early
+// layers route more widely and miss far more often (at equal copies layers 0-5 give 43% of the CPU's expert work). Derived
+// from plain decode routing traces of coding, tool-call, document and chat prompts (not the bench fixtures): per layer, the
+// misses an LRU of each size leaves, the copies given 16 at a time where they save the most, and half of that move kept
+// (0.5 + 0.5 x copies over their mean), the way the other 512-expert models' tables were made. The MTP block's drafts run
+// every step and skip an expert that is off the card, so it keeps all of its experts there.
+constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f, 1.294f, 1.0f,   0.971f, 1.088f, 0.824f,
+                                         0.882f, 0.824f, 0.912f, 0.853f, 1.0f,   0.735f, 0.971f, 0.794f, 1.059f, 1.0f,
+                                         0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
@@ -458,6 +468,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    if (layers == (int) std::size(kLayerSlotWeights)) s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
