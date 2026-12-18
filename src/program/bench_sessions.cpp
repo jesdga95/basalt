@@ -245,11 +245,25 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
             while (std::getline(lg, l))
                 if (l.find("peer GPU") != std::string::npos && l.find("experts") != std::string::npos) peer_line = l;
         }
-        const std::string eng_primary_bus = eng.info.count("gpus") ? eng.info["gpus"].substr(0, eng.info["gpus"].find(',')) : std::string();
-        auto snap_primary = [&]() {
-            Nvml::Snap s;
-            if (!eng_primary_bus.empty() && nvml.snap_bus(eng_primary_bus, s)) return s;
-            return nvml.snap(0);
+        const std::vector<std::string> eng_buses = basalt::program::split_gpu_ids(eng.info.count("gpus") ? eng.info["gpus"] : "");
+        const std::string eng_primary_bus = eng_buses.empty() ? std::string() : eng_buses[0];
+        auto snap_clocks = [&](Result& r) {
+            bool primary_sampled = false;
+            for (const std::string& id : eng_buses) {
+                Nvml::Snap g;
+                if (!nvml.snap_bus(id, g)) continue;
+                r.gpu_clocks.push_back({basalt::program::normalize_bus_id(id), g.sm_mhz, g.mem_mhz});
+                if (id == eng_primary_bus) {
+                    r.sm_mhz = g.sm_mhz;
+                    r.mem_mhz = g.mem_mhz;
+                    primary_sampled = true;
+                }
+            }
+            if (!primary_sampled) {
+                const Nvml::Snap d = nvml.snap(0);
+                r.sm_mhz = d.sm_mhz;
+                r.mem_mhz = d.mem_mhz;
+            }
         };
         for (int run = 1; run <= o.reps && !failed; ++run) {
             for (size_t i = 0; i < kDecodeCount && !failed; ++i) {
@@ -267,9 +281,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                     failed = true;
                     break;
                 }
-                const Nvml::Snap s = snap_primary();
-                r.sm_mhz = s.sm_mhz;
-                r.mem_mhz = s.mem_mhz;
+                snap_clocks(r);
                 ++n_requests;
                 ++n_decode_requests;
                 basalt::log::raw("  run %d %-7s %.1f tok/s, %lld tokens\n", run, r.name.c_str(), tok_s(r.d), r.d.generated);
@@ -298,9 +310,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                     failed = true;
                     break;
                 }
-                const Nvml::Snap s = snap_primary();
-                r.sm_mhz = s.sm_mhz;
-                r.mem_mhz = s.mem_mhz;
+                snap_clocks(r);
                 ++n_requests;
                 basalt::log::raw("  run %d pp%lld %lld tokens, %.0f t/s engine, %.0f t/s wall\n", run, depth, r.d.prompt,
                              prefill_engine_ts(r.d), prefill_wall_ts(r.d));

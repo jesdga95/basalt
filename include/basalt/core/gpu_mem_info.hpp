@@ -95,6 +95,48 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
     return e;
 }
 
+/// Minimum WDDM per-process runtime headroom kept free when subtracting a caller's reserve from NVML's physical free
+/// memory (matches the paged-driver stall floor in serve/state.hpp).
+inline constexpr size_t kPagedRuntimeFloor = size_t(256) << 20;
+
+/// Free memory on a discrete GPU with driver paging (WDDM) available for allocations, given `reserve` bytes of
+/// unallocated headroom the caller keeps free on the card.
+///
+/// WDDM's `runtime_free` is a per-process budget that already withholds the driver's fallback reserve, while
+/// `nvml_free` is the card's physical free memory. Subtracting `reserve` from `nvml_free` and capping at
+/// `runtime_free - min(reserve, runtime_floor)` avoids subtracting both full reserves while keeping WDDM's
+/// per-process budget above the stall floor.
+inline size_t paged_free_after_reserve(size_t runtime_free, size_t nvml_free, size_t total, size_t reserve,
+                                       size_t runtime_floor = kPagedRuntimeFloor) {
+    const size_t card_free = std::min(nvml_free, total);
+    const size_t after_reserve = card_free > reserve ? card_free - reserve : 0;
+    const size_t rt_reserve = std::min(reserve, runtime_floor);
+    const size_t after_rt = runtime_free > rt_reserve ? runtime_free - rt_reserve : 0;
+    return std::min({after_rt, after_reserve, total});
+}
+
+/// Device memory available for allocations after setting aside `reserve` bytes of unallocated headroom.
+/// On non-paging platforms, integrated GPUs, or without NVML this is `gpu_mem_info()` minus `reserve`.
+inline cudaError_t gpu_mem_info_after_reserve(size_t reserve, size_t* avail_bytes, size_t* total_bytes) {
+    size_t rt_free = 0, total = 0;
+    if (basalt::platform::gpu_memory_pages() && !current_device_integrated()) {
+        size_t nvml_free = 0, nvml_total = 0;
+        if (nvml_device_memory(nvml_free, nvml_total)) {
+            const cudaError_t e = cudaMemGetInfo(&rt_free, &total);
+            if (e != cudaSuccess) return e;
+            *avail_bytes = paged_free_after_reserve(rt_free, nvml_free, total, reserve);
+            if (total_bytes) *total_bytes = total;
+            return e;
+        }
+    }
+    size_t free_b = 0;
+    const cudaError_t ge = gpu_mem_info(&free_b, &total);
+    if (ge != cudaSuccess) return ge;
+    *avail_bytes = free_b > reserve ? free_b - reserve : 0;
+    if (total_bytes) *total_bytes = total;
+    return ge;
+}
+
 /// Whether the current device shares the host's physical RAM pool (an integrated GPU without a dedicated carve-out
 /// reported by NVML, such as GB10 / DGX Spark).
 inline bool current_device_unified_memory() {
