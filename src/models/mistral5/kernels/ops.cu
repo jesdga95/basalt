@@ -55,14 +55,29 @@ __device__ float block_sum(float v) {
 
 __device__ __forceinline__ float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
-__global__ void __launch_bounds__(kThreads) embed_streams_kernel(const uint16_t* table, const int32_t* __restrict__ tokens,
+// The table may sit in host memory (a read there is one round trip over the bus), so a thread issues all its row's loads
+// before its first store, kUnroll values at a time.
+__global__ void __launch_bounds__(kThreads) embed_streams_kernel(const uint16_t* __restrict__ table, const int32_t* __restrict__ tokens,
                                                                   int width, int copies, float* __restrict__ out) {
+    constexpr int kUnroll = 12;
     const int r = blockIdx.x;
     const uint16_t* row = table + (size_t) tokens[r] * width;
     float* o = out + (size_t) r * copies * width;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
-        const float v = __uint_as_float((uint32_t) row[i] << 16);
-        for (int s = 0; s < copies; ++s) o[(size_t) s * width + i] = v;
+    for (int base = 0; base < width; base += kThreads * kUnroll) {
+        uint16_t b[kUnroll];
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            const int i = base + u * kThreads + threadIdx.x;
+            b[u] = i < width ? row[i] : (uint16_t) 0;
+        }
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            const int i = base + u * kThreads + threadIdx.x;
+            if (i < width) {
+                const float v = __uint_as_float((uint32_t) b[u] << 16);
+                for (int s = 0; s < copies; ++s) o[(size_t) s * width + i] = v;
+            }
+        }
     }
 }
 
