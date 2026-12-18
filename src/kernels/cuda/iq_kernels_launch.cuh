@@ -310,8 +310,9 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             return;
         }
         if (mxfp4_down_staged_usable(L)) {
-            if (dep) launch_dependent(native_down_staged_kernel<true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else native_down_staged_kernel<false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            const dim3 gd16((unsigned) ((L.n_embd + 15) / 16), grid.y);
+            if (dep) launch_dependent(native_down_staged_kernel<true>, gd16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else native_down_staged_kernel<false><<<gd16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             return;
         }
         if (dep) launch_dependent(native_down_multi_kernel<39, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
