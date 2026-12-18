@@ -708,8 +708,7 @@ public:
         return budget_holds(enabled(), budget_, prefault_bytes(), incoming, held, warm_credit);
     }
 
-    // Reserve before allocating a snapshot. held is an incoming image removed
-    // with take() but still alive during the exchange; count it against RAM too.
+    // Reserve before allocating a snapshot. held (an image still alive after take()) counts against RAM too.
     // Every parked conversation counts toward the budget, idle slots' included: over it, the oldest leaves
     // first across both kinds (the budgeted ones before the slots'), to the tier below when spilling.
     bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0) {
