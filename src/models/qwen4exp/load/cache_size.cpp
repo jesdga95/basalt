@@ -115,7 +115,10 @@ int cache_size(Context& context) {
         // the peer's splits hold one window's rows, not the batch window's total: segments for a slot run, the
         // whole width for a solo one - what hs_init and gs_init price against at the decode stage
         const int max_t = basalt::kernels::solo_window_rows(o.batch, o.spec);
-        const int64_t hs = native_head.loaded()
+        // the head and GDN mixer splits load with the device-planned MoE tail: a pack whose formats keep that tail
+        // off (EXL3/STQ beside a peer) never loads them, so no card reserves room for them
+        const bool tail = peer_moe_tail_ok();
+        const int64_t hs = (tail && native_head.loaded())
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
         const int64_t peer_room = (int64_t) f1 - (((int64_t) std::max(o.peer_reserve_for(0), 128) << 20) +
@@ -125,9 +128,9 @@ int cache_size(Context& context) {
         const int64_t cache0 = std::max<int64_t>(0, (int64_t) f0 - (((int64_t) o.vram_reserve_mib + 1024) << 20));
         const int64_t outside = std::max<int64_t>(0, (int64_t) expert_total_bytes - cache0 - std::max<int64_t>(peer_room, 0));
         peer_room_bytes = std::max<int64_t>(peer_room, 0);
-        const int64_t split = basalt::core::Verifier::gs_peer_bytes(wt, g, d0, o.peer_device);
+        const int64_t split = tail ? basalt::core::Verifier::gs_peer_bytes(wt, g, d0, o.peer_device) : 0;
         gs_budget = std::min(split, outside);
-        basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, max_t, gs_budget);
+        if (tail) basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, max_t, gs_budget);
     }
     basalt::core::ExpertCache xcache;
     // the sessions' unbacked KV, what their cells beyond the floor would take: the KV's part of the cache's elastic tail
@@ -201,7 +204,7 @@ int cache_size(Context& context) {
         la.draft_bind = (uint64_t) draft_bind;
         la.peer_prompt = peer_prompt.main;
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
-        if (o.peer_device >= 1) gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
+        if (o.peer_device >= 1 && peer_moe_tail_ok()) gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
         const auto window_b = [&](int rows) -> int64_t { return (int64_t) window_bytes(la, rows); };
@@ -218,7 +221,7 @@ int cache_size(Context& context) {
             // the drafter loaded at the wider --spec: its draft row buffers follow the window, not the flag
             if (context.mtp != nullptr) context.mtp->narrow_rows(rows);
             // the peer split's price follows the narrowed window, so CUDA0 and the peer keep only what these rows use
-            if (o.peer_device >= 1) {
+            if (o.peer_device >= 1 && peer_moe_tail_ok()) {
                 basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, rows, gs_budget);
                 gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
             }
