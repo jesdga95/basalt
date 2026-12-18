@@ -177,7 +177,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, Session
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
         float* in = rec_in_ + (size_t) b.state * kRows * cc;
-        float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
+        float* conv = w.conv;   // not kept: a partly kept window makes it again from `in` (settle)
         cudaMemcpy2DAsync(in, (size_t) cc * 4, w.proj, (size_t) P * 4, (size_t) cc * 4, (size_t) rows, cudaMemcpyDeviceToDevice, stream_);
         gdp_conv(in, cc, b.gdp.conv, cst, rows, s, conv, stream_);
         gdp_prep(conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);   // the records keep the prepared rows

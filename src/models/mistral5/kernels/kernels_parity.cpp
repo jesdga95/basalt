@@ -709,6 +709,63 @@ void test_gdp_segments() {
         cudaFree(q);
 }
 
+// A window's records without the prepared convolution rows: the rows again from the recorded inputs (the convolution of
+// them from the state before the window, and the same norms beside a scratch copy of the decay inputs) are the ones the window
+// made, and every partly kept window scans them to the state the records gave. A one-row window kept in place leaves the
+// state and the convolution state the recorded one did.
+void test_gdp_replay() {
+    const GdpShape s;
+    const int R = 16;
+    const int64_t cols = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), sf = (int64_t) s.heads * kGdpV * kGdpK;
+    const int64_t cs = (int64_t) (s.conv - 1) * cols, ov = (int64_t) s.heads * kGdpV;
+    auto in = rnd((size_t) R * cols, -1, 1, 300), ab = rnd((size_t) R * abw, -1, 1, 301), junk = rnd((size_t) R * abw, -3, 3, 302);
+    auto w = rnd((size_t) cols * s.conv, -0.5f, 0.5f, 303), a_log = rnd(s.heads, -1, 0.5f, 304), dt = rnd(s.heads, -0.5f, 0.5f, 305);
+    auto cst = rnd((size_t) cs, -1, 1, 306), st = rnd((size_t) sf, -0.3f, 0.3f, 307);
+    float *d_in = dev(in), *d_w = dev(w), *d_alog = dev(a_log), *d_dt = dev(dt), *d_cst = dev(cst), *d_st = dev(st);
+    float *conv_w = zeros<float>((size_t) R * cols), *ab_w = dev(ab), *y_w = zeros<float>((size_t) R * ov);
+    float *st_win = zeros<float>((size_t) sf);
+    gdp_conv(d_in, cols, d_w, d_cst, R, s, conv_w, nullptr);
+    gdp_prep(conv_w, ab_w, abw, d_alog, d_dt, R, s, nullptr);
+    gdp_scan(conv_w, ab_w, abw, d_st, st_win, R, s, y_w, nullptr);
+    float *conv_r = zeros<float>((size_t) R * cols), *ab_junk = dev(junk);
+    gdp_conv(d_in, cols, d_w, d_cst, R, s, conv_r, nullptr);
+    gdp_prep(conv_r, ab_junk, abw, d_alog, d_dt, R, s, nullptr);
+    cudaDeviceSynchronize();
+    expect(host(conv_w, (size_t) R * cols) == host(conv_r, (size_t) R * cols), "gdp replay: the prepared rows again");
+    for (int n : {1, 2, 7, 15, 16}) {
+        float *o_rec = zeros<float>((size_t) sf), *o_new = zeros<float>((size_t) sf);
+        gdp_scan(conv_w, ab_w, abw, d_st, o_rec, n, s, nullptr, nullptr);
+        gdp_scan(conv_r, ab_w, abw, d_st, o_new, n, s, nullptr, nullptr);
+        cudaDeviceSynchronize();
+        expect(host(o_rec, (size_t) sf) == host(o_new, (size_t) sf), "gdp replay: the state of the kept rows");
+        if (n == R) expect(host(o_new, (size_t) sf) == host(st_win, (size_t) sf), "gdp replay: all rows are the window's state");
+        cudaFree(o_rec);
+        cudaFree(o_new);
+    }
+    // one row kept in place (the convolution, its commit, the norms, the scan onto the state) against the recorded window
+    {
+        float *conv_a = zeros<float>((size_t) cols), *conv_b = zeros<float>((size_t) cols);
+        float *ab_a = dev(ab), *ab_b = dev(ab);
+        float *st_a = dev(st), *st_b = zeros<float>((size_t) sf), *cs_a = dev(cst), *cs_b = dev(cst);
+        gdp_conv(d_in, cols, d_w, cs_a, 1, s, conv_a, nullptr);   // in place: the convolution state moves on at once
+        gdp_conv_commit(d_in, cols, 0, cs_a, 1, 1, s, nullptr);
+        gdp_prep(conv_a, ab_a, abw, d_alog, d_dt, 1, s, nullptr);
+        gdp_scan(conv_a, ab_a, abw, st_a, st_a, 1, s, nullptr, nullptr);
+        gdp_conv(d_in, cols, d_w, cs_b, 1, s, conv_b, nullptr);   // recorded: the state is set aside, moved on when kept
+        gdp_prep(conv_b, ab_b, abw, d_alog, d_dt, 1, s, nullptr);
+        gdp_scan(conv_b, ab_b, abw, d_st, st_b, 1, s, nullptr, nullptr);
+        gdp_conv_commit(d_in, cols, (int64_t) R * cols, cs_b, 1, 1, s, nullptr);
+        cudaDeviceSynchronize();
+        expect(host(st_a, (size_t) sf) == host(st_b, (size_t) sf), "gdp replay: one row in place, the state");
+        expect(host(cs_a, (size_t) cs) == host(cs_b, (size_t) cs), "gdp replay: one row in place, the convolution state");
+        for (void* q : {(void*) conv_a, (void*) conv_b, (void*) ab_a, (void*) ab_b, (void*) st_a, (void*) st_b, (void*) cs_a, (void*) cs_b})
+            cudaFree(q);
+    }
+    for (void* q : {(void*) d_in, (void*) d_w, (void*) d_alog, (void*) d_dt, (void*) d_cst, (void*) d_st, (void*) conv_w, (void*) ab_w,
+                    (void*) y_w, (void*) st_win, (void*) conv_r, (void*) ab_junk})
+        cudaFree(q);
+}
+
 // ---- 4. the vision glue ---------------------------------------------------------------------------------------------
 void test_vision() {
     const int gx = 6, gy = 4, rows = gx * gy, heads = 2, hd = 64;
@@ -801,6 +858,7 @@ int main() {
         test_topk_split();
         test_segments();
         test_gdp_segments();
+        test_gdp_replay();
         test_vision();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

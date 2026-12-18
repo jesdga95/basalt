@@ -71,7 +71,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
 struct Own {
     std::vector<SdsaCache> caches;
     SdsaCache mtp;
-    float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
+    float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_ab = nullptr;
     float *logits = nullptr, *lp = nullptr, *tap = nullptr, *h_last = nullptr;
     int32_t* pick = nullptr;
 };
@@ -94,7 +94,7 @@ void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&&
     }
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
-    o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
+    o.rec_in = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
     o.logits = f((int64_t) kRows * g.n_vocab);
     o.lp = f((int64_t) bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (int64_t) kRows * bk::kLogprobStride);
     o.tap = f(kRows * E), o.h_last = f(E);
@@ -226,7 +226,7 @@ bool Session::init(std::string& err) {
     }
     caches_ = o.caches;
     mtp_cache_ = o.mtp;
-    gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
+    gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = o.lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
     // every cache zeroed once: a key the indexer scores is always written before it is read, the zeros keep a stray read
@@ -317,9 +317,17 @@ bool Session::settle(int64_t pos, std::string& err) {
         cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
     } else {
         for (const BlockWeights& b : m_.blocks())
-            if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
-                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+            if (b.b.kind == Kind::Gdp) {
+                // the window's prepared inputs again: the convolution of its recorded inputs from the state before it (the
+                // state is moved on below) and the same norms; the decay and betas are kept as prepared (rec_ab_), so the
+                // norms run beside a scratch copy of them
+                float* conv = w_.conv;
+                gdp_conv(rec_in_ + (size_t) b.state * kRows * cc, cc, b.gdp.conv, gconv_ + (size_t) b.state * (gs.conv - 1) * cc,
+                         win_rows_, gs, conv, stream_);
+                gdp_prep(conv, w_.ab, abw, b.gdp.a_log, b.gdp.dt_bias, win_rows_, gs, stream_);
+                gdp_scan(conv, rec_ab_ + (size_t) b.state * kRows * abw, abw, gs_ + (size_t) b.state * sf,
+                         gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+            }
     }
     if (!win_in_place_) gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
