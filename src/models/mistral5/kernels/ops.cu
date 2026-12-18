@@ -4,6 +4,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/doorbell.cuh"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_runtime.h>
 
@@ -26,6 +27,33 @@ __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+}
+
+// A q8_1 activation block as native_quantize_q8_1 stores it: the scale and the sum as fp16, then 32 int8 codes.
+struct Q81Out {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Out) == 36, "a q8_1 block is 36 bytes");
+
+// The warp's 32 values (one a lane) into one q8_1 block, the bits native_quantize_q8_1 gives them: the same maximum and sum in
+// the same butterfly order. That kernel is built with fast math, where a division is __fdividef; it is spelled out here so
+// the bits do not depend on this file's flags.
+__device__ __forceinline__ void q8_1_store(const float xi, const int lane, Q81Out* blk) {
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = ::basalt::kernels::q8_1_finite(__fdividef(amax, 127.0f));
+    float q = 0.0f;
+    if (amax != 0.0f) {
+        q = roundf(__fdividef(xi, d));
+        q = q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q;
+    }
+    blk->qs[lane] = (int8_t) q;
+    if (lane == 0) blk->ds = ::basalt::kernels::q8_1_ds(d, sum);
 }
 
 // The block's sum of v (every thread gets it), in a fixed order.
@@ -110,11 +138,22 @@ __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ str
     }
 }
 
+__device__ __forceinline__ float relu2_value(const float x, const float cap) {
+    const float v = fmaxf(cap * tanhf(x / cap), 0.0f);
+    return v * v;
+}
+
 __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n, float cap) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
-        y[i] = v * v;
-    }
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = relu2_value(x[i], cap);
+}
+
+// A warp a q8_1 block of the squared ReLU's output.
+__global__ void relu2_q8_1_kernel(const float* __restrict__ x, Q81Out* __restrict__ y, int64_t blocks, float cap) {
+    const int64_t b = (int64_t) blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    if (b >= blocks) return;
+    const int lane = threadIdx.x & 31;
+    q8_1_store(relu2_value(x[b * 32 + lane], cap), lane, y + b);
 }
 
 __global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int64_t n) {
@@ -287,9 +326,11 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
     for (int i = 0; i < 4; ++i) orow[lane + 32 * i] = s[i];
 }
 
-// A warp per (row, head): kGdpV values, 2 a lane.
+// A warp per (row, head): kGdpV values, 2 a lane. Q8: the output as q8_1 blocks (two a head) into yq, else fp32 into y.
+template <bool Q8>
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
-                                     const float* __restrict__ w, float eps, int heads, float* __restrict__ y) {
+                                     const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
+                                     Q81Out* __restrict__ yq) {
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     if (h >= heads) return;
@@ -303,9 +344,14 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
         ss += t[i] * t[i];
     }
     const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
-    float* yr = y + ((size_t) r * heads + h) * kGdpV;
 #pragma unroll
-    for (int i = 0; i < 2; ++i) yr[lane + 32 * i] = t[i] * inv * w[h * kGdpV + lane + 32 * i];
+    for (int i = 0; i < 2; ++i) {
+        const float o = t[i] * inv * w[h * kGdpV + lane + 32 * i];
+        if constexpr (Q8)
+            q8_1_store(o, lane, yq + ((size_t) r * heads + h) * 2 + i);
+        else
+            y[((size_t) r * heads + h) * kGdpV + lane + 32 * i] = o;
+    }
 }
 
 // ---- the experts off the card
@@ -405,6 +451,13 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
     check("relu2");
 }
 
+void relu2_q8_1(const float* x, void* xq, int rows, int n_in, float cap, void* stream) {
+    const int64_t blocks = (int64_t) rows * (n_in / 32);
+    if (blocks <= 0) return;
+    relu2_q8_1_kernel<<<(unsigned) ((blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, (Q81Out*) xq, blocks, cap);
+    check("relu2_q8_1");
+}
+
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream) {
     if (rows <= 0) return;
@@ -487,9 +540,17 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                    float* y, void* stream) {
     if (rows <= 0) return;
-    gdp_gate_norm_kernel<<<dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
-        x, gate, ld, w, eps, s.heads, y);
+    gdp_gate_norm_kernel<false><<<dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+        x, gate, ld, w, eps, s.heads, y, nullptr);
     check("gdp_gate_norm");
+}
+
+void gdp_gate_norm_q8_1(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                        void* xq, void* stream) {
+    if (rows <= 0) return;
+    gdp_gate_norm_kernel<true><<<dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+        x, gate, ld, w, eps, s.heads, nullptr, (Q81Out*) xq);
+    check("gdp_gate_norm_q8_1");
 }
 
 }  // namespace basalt::models::mistral5

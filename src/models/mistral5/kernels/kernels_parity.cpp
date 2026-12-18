@@ -7,6 +7,8 @@
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include "basalt/kernels/native_mmvq.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -100,6 +102,30 @@ double time_us(F&& f, int reps = 20) {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
 }
 
+// The stream native_quantize_q8_1 requires (it refuses the default one).
+void* q8_stream() {
+    static cudaStream_t st = [] {
+        cudaStream_t t = nullptr;
+        cudaStreamCreate(&t);
+        return t;
+    }();
+    return st;
+}
+
+// Whether the fused q8_1 blocks of `rows` x `n_in` values are the bytes native_quantize_q8_1 gives the plain kernel's output.
+bool same_q8(const float* d_plain, const void* d_fused, int rows, int n_in) {
+    const size_t bytes = basalt::kernels::native_q8_1_bytes(n_in, rows);
+    void* d_ref = nullptr;
+    cudaMalloc(&d_ref, bytes);
+    basalt::kernels::native_quantize_q8_1(d_plain, d_ref, n_in, rows, q8_stream());
+    cudaStreamSynchronize((cudaStream_t) q8_stream());
+    std::vector<uint8_t> a(bytes), b(bytes);
+    cudaMemcpy(a.data(), d_ref, bytes, cudaMemcpyDeviceToHost);
+    cudaMemcpy(b.data(), d_fused, bytes, cudaMemcpyDeviceToHost);
+    cudaFree(d_ref);
+    return a == b;
+}
+
 // ---- 1. the wide residual and the glue -------------------------------------------------------------------------------
 void test_residual() {
     const int R = 5, W = 3072;
@@ -142,6 +168,35 @@ void test_residual() {
         r2[i] = v * v;
     }
     expect(rel_err(host(d_y, r2.size()), r2, 1e-3) < 1e-5, "relu2");
+
+    // relu2_q8_1: blocks whose scale runs over many octaves, and blocks that are all zero (every input negative)
+    {
+        const int K = 4096, RW = 16;
+        auto xw = rnd((size_t) RW * K, -1, 1, 8);
+        std::mt19937 g(9);
+        for (size_t b = 0; b < xw.size() / 32; ++b) {
+            const float scale = std::ldexp(1.0f, (int) (g() % 15) - 12);
+            const bool neg = g() % 8 == 0;
+            for (int i = 0; i < 32; ++i) xw[b * 32 + i] = (neg ? -std::fabs(xw[b * 32 + i]) : xw[b * 32 + i]) * scale * 40.f;
+        }
+        float *d_xw = dev(xw), *d_yw = zeros<float>(xw.size());
+        void* d_q = nullptr;
+        cudaMalloc(&d_q, basalt::kernels::native_q8_1_bytes(K, RW));
+        relu2(d_xw, d_yw, (int64_t) xw.size(), 16.f, nullptr);
+        for (const int rows : {1, 3, 16}) {
+            cudaMemset(d_q, 0, basalt::kernels::native_q8_1_bytes(K, RW));
+            relu2_q8_1(d_xw, d_q, rows, K, 16.f, nullptr);
+            expect(same_q8(d_yw, d_q, rows, K), "relu2_q8_1 is relu2 then native_quantize_q8_1");
+        }
+        std::printf("bench relu2 + native_quantize_q8_1, 8 rows x 4096: %.1f us\n", time_us([&] {
+                        relu2(d_xw, d_yw, 8 * K, 16.f, q8_stream());
+                        basalt::kernels::native_quantize_q8_1(d_yw, d_q, K, 8, q8_stream());
+                    }));
+        std::printf("bench relu2_q8_1, 8 rows x 4096: %.1f us\n", time_us([&] { relu2_q8_1(d_xw, d_q, 8, K, 16.f, q8_stream()); }));
+        cudaFree(d_xw);
+        cudaFree(d_yw);
+        cudaFree(d_q);
+    }
 
     // latent_combine over k = 10 slots of 768
     const int K = 10, L = 768;
@@ -276,6 +331,33 @@ void test_gdp() {
             for (int v = 0; v < kGdpV; ++v) yref[((size_t) r * H + h) * kGdpV + v] = t[v] / std::sqrt(ss / kGdpV + 1e-5) * gw[h * kGdpV + v];
         }
     expect(rel_err(host(d_y, yref.size()), yref, 1e-2) < 1e-4, "gdp_gate_norm");
+
+    // gdp_gate_norm_q8_1 against gdp_gate_norm then native_quantize_q8_1, over window and chunk row counts
+    {
+        const int K = H * kGdpV;
+        void* d_q = nullptr;
+        cudaMalloc(&d_q, basalt::kernels::native_q8_1_bytes(K, R));
+        for (const int rows : {1, 3, 16, R}) {
+            gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, rows, s, d_y, nullptr);
+            cudaMemset(d_q, 0, basalt::kernels::native_q8_1_bytes(K, R));
+            gdp_gate_norm_q8_1(d_out, d_g, ld, d_gw, 1e-5f, rows, s, d_q, nullptr);
+            expect(same_q8(d_y, d_q, rows, K), "gdp_gate_norm_q8_1 is gdp_gate_norm then native_quantize_q8_1");
+        }
+        cudaFree(d_q);
+        GdpShape full;
+        const int RW = 8, KF = full.heads * kGdpV;
+        float *f_x = dev(rnd((size_t) RW * KF, -1, 1, 34)), *f_g = dev(rnd((size_t) RW * KF, -2, 2, 35));
+        float *f_w = dev(rnd(KF, 0.5f, 1.5f, 36)), *f_y = zeros<float>((size_t) RW * KF);
+        void* f_q = nullptr;
+        cudaMalloc(&f_q, basalt::kernels::native_q8_1_bytes(KF, RW));
+        std::printf("bench gdp_gate_norm + native_quantize_q8_1, 8 rows x 24 heads: %.1f us\n", time_us([&] {
+                        gdp_gate_norm(f_x, f_g, KF, f_w, 1e-5f, RW, full, f_y, q8_stream());
+                        basalt::kernels::native_quantize_q8_1(f_y, f_q, KF, RW, q8_stream());
+                    }));
+        std::printf("bench gdp_gate_norm_q8_1, 8 rows x 24 heads: %.1f us\n",
+                    time_us([&] { gdp_gate_norm_q8_1(f_x, f_g, KF, f_w, 1e-5f, RW, full, f_q, q8_stream()); }));
+        for (void* p : {(void*) f_x, (void*) f_g, (void*) f_w, (void*) f_y, f_q}) cudaFree(p);
+    }
 
     // microbench: a 2,048-row chunk of the release's 24 heads
     GdpShape full;
