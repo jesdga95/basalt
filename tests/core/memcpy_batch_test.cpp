@@ -35,6 +35,7 @@ uint8_t byte_at(int i, size_t off) { return (uint8_t) ((off * 2654435761u) >> 13
 // by one, and compares both with the host's picture of the bytes. The areas are on that card, or in page-locked host memory
 // when `to_host` (a card's experts out to the bounce).
 void run(const char* what, const uint8_t* src, cudaStream_t stream, bool to_host = false) {
+    const int before = g_fail;
     uint8_t *a = nullptr, *b = nullptr;
     if (to_host) {
         CHECK(cudaHostAlloc((void**) &a, kPicks * kSlot, cudaHostAllocDefault) == cudaSuccess &&
@@ -43,7 +44,7 @@ void run(const char* what, const uint8_t* src, cudaStream_t stream, bool to_host
         std::memset(b, 0xCD, kPicks * kSlot);
     } else {
         CHECK(cudaMalloc(&a, kPicks * kSlot) == cudaSuccess && cudaMalloc(&b, kPicks * kSlot) == cudaSuccess);
-        CHECK(cudaMemset(a, 0xCD, kPicks * kSlot) == cudaSuccess && cudaMemset(b, 0xCD, kPicks * kSlot) == cudaSuccess);
+        CHECK(cudaMemsetAsync(a, 0xCD, kPicks * kSlot, stream) == cudaSuccess && cudaMemsetAsync(b, 0xCD, kPicks * kSlot, stream) == cudaSuccess);
     }
     std::vector<void*> d;
     std::vector<const void*> s;
@@ -76,7 +77,8 @@ void run(const char* what, const uint8_t* src, cudaStream_t stream, bool to_host
             if (ha[(size_t) j * kSlot + o] != want) { right = false; break; }
         }
     CHECK(right);
-    std::printf("memcpy_batch_test: %s: %d copies, %s, bytes equal\n", what, kPicks, batched ? "one batched call" : "one by one (no batch)");
+    std::printf("memcpy_batch_test: %s: %d copies, %s, %s\n", what, kPicks, batched ? "one batched call" : "one by one (no batch)",
+                g_fail == before ? "bytes equal" : "FAILED");
     if (to_host) {
         cudaFreeHost(a);
         cudaFreeHost(b);
