@@ -329,16 +329,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // On unified memory, carve a small pinned RAM LRU cache from main_homes when experts spill to the file so the
         // async file reader and VRAM promotion stay active (avoiding unpromotable synchronous mmap faults).
         if (unified && s_.diag_tier_ram != 0) {
-            const int left = n_expert_ - std::min(peer_slots, n_expert_);
             const int min_main = std::max(s_.top_k, 1);
-            int want_ram = 0;
-            if (s_.diag_tier_ram > 0) {
-                want_ram = std::min(left, s_.diag_tier_ram);
-            } else {
-                want_ram = core::policy::unified_file_cache_slots(n_expert_, main_homes, peer_slots, s_.top_k);
-                if (s_.resident_budget > 0)
-                    want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / one_each_ram);
-            }
+            const int want_ram = core::policy::unified_ram_target(n_expert_, main_homes, peer_slots, s_.top_k,
+                                                                   s_.diag_tier_ram, s_.resident_budget, one_each_ram);
             const int carve = any_per_expert || reserve.per_off > 0
                 ? core::policy::unified_carve_homes_by_bytes(avail, main_homes, homes_commit, one_each_ram,
                                                              unified_gpu_reserve, tier_reserve, want_ram, min_main)

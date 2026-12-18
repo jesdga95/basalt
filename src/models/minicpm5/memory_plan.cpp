@@ -83,6 +83,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
     t.n_expert = spec.n_expert;
     t.top_k = spec.top_k;
     t.copies = plan.reserve.copies;
+    t.unified = plan.unified;
     t.keep_homes = spec.keep_homes;
     t.resident_budget = spec.resident_budget;
     t.diag_tier_ram = spec.diag_tier_ram;
@@ -94,7 +95,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
     platform::HostMemory hm;
     const uint64_t available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
     t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
-    t.host_buffers = p.host.pinned + core::pin_tracking_bytes(p.host.pinned);
+    // On a shared pool the card runtime already includes the pinned allocation.
+    t.host_buffers = (plan.unified ? 0 : p.host.pinned) + core::pin_tracking_bytes(p.host.pinned);
     t.host_available = available > t.host_buffers ? available - t.host_buffers : 0;
     t.ram_reserve = platform::ram_reserve();
     model::plan_tier_card(c, t, spec.n_layers, "minicpm5: insufficient space for the expert tier", p);

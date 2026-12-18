@@ -72,9 +72,6 @@ StartPlan Model::measure(const model::LoadRequest& r, const core::ModelFile& fil
     spec.area = "basalt minicpm5";
     spec.name = "minicpm5";
     spec.n_layers = Layers - 1;
-    // Expert profiles use the original transformer layer numbers.
-    spec.profile_layers = Layers;
-    spec.profile_layer_lo = 1;
     spec.n_expert = Experts;
     spec.top_k = Used;
     spec.n_embd = H;

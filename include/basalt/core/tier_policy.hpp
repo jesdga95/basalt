@@ -165,6 +165,15 @@ inline int unified_file_cache_slots(int n_expert, int main_homes, int peer_slots
     return want > 0 ? want : 0;
 }
 
+inline int unified_ram_target(int experts, int homes, int peers, int top_k, int requested, uint64_t budget, uint64_t bytes) {
+    if (requested >= 0) {
+        const int left = peers < experts ? experts - peers : 0;
+        return requested < left ? requested : left;
+    }
+    const int want = unified_file_cache_slots(experts, homes, peers, top_k);
+    return budget && bytes && budget / bytes < (uint64_t) want ? (int) (budget / bytes) : want;
+}
+
 /// Main-card home slots to yield on a unified-memory GPU so `want_ram` pinned RAM slots (plus one swap spare and the
 /// 1/37th pinned-page tracking overhead of `ram_tier_room`) fit above `tier_reserve` in `host_avail`. Never shrinks
 /// `main_homes` below `min_main`.
