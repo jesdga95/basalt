@@ -228,16 +228,17 @@ __global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld,
 
 // A row's DeltaProduct inputs made ready for the scan, in place: each head's q and each step's k L2-normed (a warp a
 // vector, 4 values a lane, the reduction order the scan's own norms had), the decay input to the decay and the step
-// inputs to their betas.
+// inputs to their betas. A warp takes one vector and a thread one scalar of the row, so the row's vectors are not a
+// warp's chain of loads, reductions and stores; the grid's x spans the vectors.
 constexpr int kPrepThreads = 256;
 __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restrict__ conv, float* __restrict__ ab, int64_t ld_ab,
                                                                 const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                                                                 int heads, int n) {
-    const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int r = blockIdx.y, lane = threadIdx.x & 31;
+    const int vec = blockIdx.x * (kPrepThreads / 32) + (threadIdx.x >> 5), nvec = heads * (1 + n);
     const int qc = heads * kGdpK, kc = heads * n * kGdpK, cols = qc + kc + heads * n * kGdpV;
-    float* cr = conv + (size_t) r * cols;
-    for (int vec = warp; vec < heads * (1 + n); vec += kPrepThreads / 32) {   // q of each head, then k of each (head, step)
-        float* x = cr + (size_t) vec * kGdpK;
+    if (vec < nvec) {   // q of each head, then k of each (head, step)
+        float* x = conv + (size_t) r * cols + (size_t) vec * kGdpK;
         float v[4], ss = 0.f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -248,8 +249,9 @@ __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restric
 #pragma unroll
         for (int i = 0; i < 4; ++i) x[lane + 32 * i] = v[i] * inv;
     }
-    float* abr = ab + (size_t) r * ld_ab;
-    for (int i = threadIdx.x; i < heads * (1 + n); i += kPrepThreads) {
+    const int i = blockIdx.x * kPrepThreads + threadIdx.x;
+    if (i < nvec) {
+        float* abr = ab + (size_t) r * ld_ab;
         const float x = abr[i];
         abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
     }
@@ -514,7 +516,9 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream) {
     if (rows <= 0) return;
-    gdp_prep_kernel<<<rows, kPrepThreads, 0, (cudaStream_t) stream>>>(conv, ab, ld_ab, a_log, dt_bias, s.heads, s.n);
+    const int nvec = s.heads * (1 + s.n);
+    gdp_prep_kernel<<<dim3((nvec + kPrepThreads / 32 - 1) / (kPrepThreads / 32), rows), kPrepThreads, 0, (cudaStream_t) stream>>>(
+        conv, ab, ld_ab, a_log, dt_bias, s.heads, s.n);
     check("gdp_prep");
 }
 

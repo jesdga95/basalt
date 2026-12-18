@@ -269,6 +269,22 @@ void test_gdp() {
         }
     expect(rel_err(conv, cref, 1e-2) < 1e-5, "gdp_conv");
 
+    // gdp_prep: one call over the rows is bitwise the rows one at a time, on the shape above and the release's 24 heads
+    for (const int Hp : {H, 24}) {
+        GdpShape gs;
+        gs.heads = Hp;
+        const int Cp = gs.conv_cols(), ABp = Hp * (1 + gs.n);
+        auto cv = rnd((size_t) R * Cp, -3, 3, 28), abv = rnd((size_t) R * ABp, -2, 2, 29);
+        auto alp = rnd(Hp, -1, 1, 30), dtp = rnd(Hp, -1, 1, 31);
+        float *c_all = dev(cv), *c_one = dev(cv), *a_all = dev(abv), *a_one = dev(abv), *d_alp = dev(alp), *d_dtp = dev(dtp);
+        gdp_prep(c_all, a_all, ABp, d_alp, d_dtp, R, gs, nullptr);
+        for (int r = 0; r < R; ++r)
+            gdp_prep(c_one + (size_t) r * Cp, a_one + (size_t) r * ABp, ABp, d_alp, d_dtp, 1, gs, nullptr);
+        expect(host(c_all, cv.size()) == host(c_one, cv.size()) && host(a_all, abv.size()) == host(a_one, abv.size()),
+               "gdp_prep rows one at a time are bitwise the call");
+        for (void* p : {(void*) c_all, (void*) c_one, (void*) a_all, (void*) a_one, (void*) d_alp, (void*) d_dtp}) cudaFree(p);
+    }
+
     // the scan: FP64 reference from the GPU's conv rows
     std::vector<double> S(S0.begin(), S0.end()), oref((size_t) R * H * kGdpV);
     const int qc = H * kGdpK, kc = H * N * kGdpK;
