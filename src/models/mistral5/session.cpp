@@ -38,7 +38,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
     w.proj = f(R * proj_width(g));
     w.conv = f((int64_t) R * g.gdp.conv_cols());
-    w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n));
+    w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.gram_n()));   // a prompt slice's rows also hold their inner products
     w.go = f((int64_t) R * g.gdp.out_cols()), w.gn = f((int64_t) R * g.gdp.out_cols());
     w.xln = f(R * E), w.iq = f((int64_t) R * g.idx_heads * g.idx_dim), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = f((int64_t) R * g.idx_heads * g.idx_dim), w.qw = f((int64_t) R * kIdxMaxHeads);

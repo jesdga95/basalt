@@ -366,6 +366,22 @@ void test_gdp() {
     expect(host(d_o1, oref.size()) == out, "gdp_scan row by row is bitwise the call");
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan state row by row is bitwise the call");
 
+    {   // the prompt scan: the inner products of gdp_gram and one reduction a row, the same recurrence (the sums associate differently)
+        const int LW = ABW + H * s.gram_n();
+        float* d_abw = zeros<float>((size_t) R * LW);
+        cudaMemcpy2D(d_abw, (size_t) LW * 4, d_ab, (size_t) ABW * 4, (size_t) ABW * 4, R, cudaMemcpyDeviceToDevice);
+        gdp_gram(d_conv, d_abw, LW, R, s, nullptr);
+        float* d_S2 = dev(S0);
+        float* d_o2 = zeros<float>(oref.size());
+        gdp_scan_prompt(d_conv, d_abw, LW, d_S2, d_S2, R, s, d_o2, nullptr);
+        expect(rel_err(host(d_o2, oref.size()), oref, 1e-2) < 1e-3, "gdp_scan_prompt output");
+        expect(rel_err(host(d_S2, S.size()), S, 1e-2) < 1e-3, "gdp_scan_prompt state");
+        std::printf("gdp_scan vs FP64: output %.2e state %.2e; gdp_scan_prompt: output %.2e state %.2e\n", rel_err(out, oref, 1e-2),
+                    rel_err(host(d_S, S.size()), S, 1e-2), rel_err(host(d_o2, oref.size()), oref, 1e-2),
+                    rel_err(host(d_S2, S.size()), S, 1e-2));
+        cudaFree(d_abw), cudaFree(d_S2), cudaFree(d_o2);
+    }
+
     // the gated group norm
     auto gate = rnd((size_t) R * ld, -2, 2, 28), gw = rnd((size_t) H * kGdpV, 0.5f, 1.5f, 29);
     float *d_g = dev(gate), *d_gw = dev(gw), *d_y = zeros<float>(oref.size());
@@ -404,6 +420,16 @@ void test_gdp() {
                 time_us([&] { gdp_prep(b_conv, b_ab, AB, b_al, b_dt, RB, full, nullptr); }, 5));
     std::printf("bench gdp_scan 2048 rows x 24 heads: %.0f us\n",
                 time_us([&] { gdp_scan(b_conv, b_ab, AB, b_S, b_S, RB, full, b_o, nullptr); }, 5));
+    {
+        const int LW = AB + full.heads * full.gram_n();
+        float* b_abw = zeros<float>((size_t) RB * LW);
+        cudaMemcpy2D(b_abw, (size_t) LW * 4, b_ab, (size_t) AB * 4, (size_t) AB * 4, RB, cudaMemcpyDeviceToDevice);
+        gdp_gram(b_conv, b_abw, LW, RB, full, nullptr);
+        std::printf("bench gdp_gram 2048 rows x 24 heads: %.0f us\n", time_us([&] { gdp_gram(b_conv, b_abw, LW, RB, full, nullptr); }, 5));
+        std::printf("bench gdp_scan_prompt 2048 rows x 24 heads: %.0f us\n",
+                    time_us([&] { gdp_scan_prompt(b_conv, b_abw, LW, b_S, b_S, RB, full, b_o, nullptr); }, 5));
+        cudaFree(b_abw);
+    }
     for (void* p : {(void*) d_proj, (void*) d_w, (void*) d_st0, (void*) d_ab, (void*) d_al, (void*) d_dt, (void*) d_conv,
                     (void*) d_S, (void*) d_out, (void*) d_S1, (void*) d_o1, (void*) d_g, (void*) d_gw, (void*) d_y,
                     (void*) b_conv, (void*) b_ab, (void*) b_al, (void*) b_dt, (void*) b_S, (void*) b_o})

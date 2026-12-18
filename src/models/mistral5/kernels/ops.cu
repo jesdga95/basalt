@@ -4,6 +4,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include <cuda_pipeline.h>
 #include "q8_1_put.cuh"
 
 #include "basalt/kernels/doorbell.cuh"
@@ -384,6 +385,200 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_segs_kernel(int64_t 
                  heads, out + (size_t) sg.row0 * heads * kGdpV);
 }
 
+
+// MV values summed over the warp together (MV a power of two at most 16): each stage swaps half of a lane's values with its
+// partner's, so a stage costs half the shuffles of the one before, then the last sums over the lanes left; value j ends in
+// every lane as the sum of all lanes' x[j]. The values' sums associate in this order, not warp_sum's.
+template <int MV>
+__device__ __forceinline__ void warp_sum_multi(float (&x)[MV], int lane) {
+    constexpr int L = MV == 2 ? 1 : MV == 4 ? 2 : MV == 8 ? 3 : 4;
+    int off = 16;
+#pragma unroll
+    for (int c = MV / 2; c >= 1; c >>= 1, off >>= 1) {
+        const bool hi = (lane & off) != 0;
+#pragma unroll
+        for (int i = 0; i < c; ++i) {
+            const float keep = hi ? x[i + c] : x[i];
+            const float send = hi ? x[i] : x[i + c];
+            x[i] = keep + __shfl_xor_sync(0xffffffffu, send, off);
+        }
+    }
+#pragma unroll
+    for (; off >= 1; off >>= 1) x[0] += __shfl_xor_sync(0xffffffffu, x[0], off);
+    float r[MV];
+#pragma unroll
+    for (int j = 0; j < MV; ++j) {
+        int src = 0;
+#pragma unroll
+        for (int t = 0; t < L; ++t) src |= ((j >> (L - 1 - t)) & 1) << (4 - t);
+        r[j] = __shfl_sync(0xffffffffu, x[0], src);
+    }
+#pragma unroll
+    for (int j = 0; j < MV; ++j) x[j] = r[j];
+}
+
+__host__ __device__ constexpr int constexpr_pow2(int n) { return n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
+
+// A warp per (row, head): the inner products k_i . k_j (i < j) and k_j . q of the prepared rows, to the tail of the row's ab.
+template <int N>
+__global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__ conv, float* __restrict__ ab, int64_t ld_ab, int heads) {
+    constexpr int G = N * (N - 1) / 2 + N, MV = constexpr_pow2(G);
+    bk::pdl_wait();
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    if (h >= heads) return;
+    const int qc = heads * kGdpK;
+    const float* cr = conv + (size_t) r * (qc + heads * N * kGdpK + heads * N * kGdpV);
+    float q[4], k[N][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) q[i] = cr[(size_t) h * kGdpK + lane + 32 * i];
+#pragma unroll
+    for (int j = 0; j < N; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) k[j][i] = cr[qc + ((size_t) h * N + j) * kGdpK + lane + 32 * i];
+    float x[MV];
+#pragma unroll
+    for (int g = 0; g < MV; ++g) x[g] = 0.f;
+    int g = 0;
+#pragma unroll
+    for (int a = 0; a < N; ++a)
+#pragma unroll
+        for (int b = a + 1; b < N; ++b, ++g)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[g] += k[a][i] * k[b][i];
+#pragma unroll
+    for (int j = 0; j < N; ++j, ++g)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[g] += k[j][i] * q[i];
+    warp_sum_multi<MV>(x, lane);
+    if (lane < G) {
+        float v = x[0];
+#pragma unroll
+        for (int t = 1; t < G; ++t) v = lane == t ? x[t] : v;
+        ab[(size_t) r * ld_ab + (size_t) heads * (1 + N) + (size_t) h * G + lane] = v;
+    }
+}
+
+// gdp_scan_kernel's recurrence for a prompt slice: a row's dots of the state with k_0..k_{n-1} and q are taken together
+// before the row's steps (the state before the steps, decayed after the sum), the steps' coupling is the inner products
+// of gdp_gram: step j sees k_j . s + sum_{i<j} d_i (k_i . k_j), and the output is q . s + sum_j d_j (k_j . q).
+// A block is kScanWarps value rows of one head: it stages kScanTile rows of the head's q, k, coupling and its own v
+// values in shared memory, a tile ahead (cp.async), so the warps' per-row reads are shared-memory ones, and a lane holds
+// 4 consecutive values of the state row.
+constexpr int kScanTile = 8;
+constexpr int kScanSc = 16;   // a row's decay, betas and inner products in shared memory
+
+template <int N>
+__global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
+                                                                          int64_t ld_ab, const float* __restrict__ state,
+                                                                          float* __restrict__ state_out, int rows, int heads,
+                                                                          float* __restrict__ out) {
+    constexpr int G = N * (N - 1) / 2 + N, MV = constexpr_pow2(N + 1);
+    constexpr int RS = kGdpK * (1 + N) + kScanSc + N * kScanWarps;   // a staged row's floats
+    static_assert(1 + N + G <= kScanSc && RS % 4 == 0, "a row's staging");
+    extern __shared__ __align__(16) float stage[];
+    bk::pdl_wait();
+    const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5;
+    const int h = blockIdx.x / (kGdpV / kScanWarps), v0 = blockIdx.x % (kGdpV / kScanWarps) * kScanWarps, v = v0 + wl;
+    if (h >= heads) return;
+    const int qc = heads * kGdpK, kc = heads * N * kGdpK;
+    const int cols = qc + kc + heads * N * kGdpV;
+    const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
+    float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
+    float s[4];
+    {
+        const float4 t = *reinterpret_cast<const float4*>(srow + lane * 4);
+        s[0] = t.x, s[1] = t.y, s[2] = t.z, s[3] = t.w;
+    }
+    const float qscale = 1.0f / sqrtf((float) kGdpK);
+    const int ntiles = (rows + kScanTile - 1) / kScanTile;
+    // tile t's rows into buffer b (rows past the call's are left as they were)
+    const auto fetch = [&](int t, int b) {
+        float* buf = stage + (size_t) b * kScanTile * RS;
+        const int r0 = t * kScanTile, nr = min(kScanTile, rows - r0);
+        constexpr int n16 = kGdpK / 4 * (1 + N) + N * kScanWarps / 4;   // 16-byte pieces of a row: q, the k's, the block's v's
+        for (int c = threadIdx.x; c < nr * (n16 + 1 + N + G); c += kScanWarps * 32) {
+            const int lr = c / (n16 + 1 + N + G), e = c % (n16 + 1 + N + G);
+            const int r = r0 + lr;
+            float* row = buf + (size_t) lr * RS;
+            const float* cr = conv + (size_t) r * cols;
+            if (e < n16) {
+                const float* src;
+                float* dst;
+                if (e < kGdpK / 4) src = cr + (size_t) h * kGdpK + e * 4, dst = row + e * 4;
+                else if (e < kGdpK / 4 * (1 + N)) {
+                    const int k4 = e - kGdpK / 4, j = k4 / (kGdpK / 4), o = k4 % (kGdpK / 4);
+                    src = cr + qc + ((size_t) h * N + j) * kGdpK + o * 4, dst = row + kGdpK * (1 + j) + o * 4;
+                } else {
+                    const int v4 = e - kGdpK / 4 * (1 + N), j = v4 / (kScanWarps / 4), o = v4 % (kScanWarps / 4);
+                    src = cr + qc + kc + ((size_t) h * N + j) * kGdpV + v0 + o * 4, dst = row + kGdpK * (1 + N) + kScanSc + j * kScanWarps + o * 4;
+                }
+                __pipeline_memcpy_async(dst, src, 16);
+            } else {
+                const int t4 = e - n16;   // 0: the decay, 1..N: the betas, then the inner products
+                const float* abr = ab + (size_t) r * ld_ab;
+                const float* src = t4 == 0 ? abr + h : t4 <= N ? abr + heads + h * N + (t4 - 1) : abr + heads * (1 + N) + h * G + (t4 - 1 - N);
+                __pipeline_memcpy_async(row + kGdpK * (1 + N) + t4, src, 4);
+            }
+        }
+    };
+    fetch(0, 0);
+    __pipeline_commit();
+    for (int t = 0; t < ntiles; ++t) {
+        if (t + 1 < ntiles) fetch(t + 1, (t + 1) & 1);
+        __pipeline_commit();
+        __pipeline_wait_prior(1);
+        __syncthreads();
+        const float* buf = stage + (size_t) (t & 1) * kScanTile * RS;
+        const int nr = min(kScanTile, rows - t * kScanTile);
+        for (int lr = 0; lr < nr; ++lr) {
+            const float* row = buf + (size_t) lr * RS;
+            const float4 q4 = *reinterpret_cast<const float4*>(row + lane * 4);
+            float4 k4[N];
+#pragma unroll
+            for (int j = 0; j < N; ++j) k4[j] = *reinterpret_cast<const float4*>(row + kGdpK * (1 + j) + lane * 4);
+            float sc[kScanSc];
+#pragma unroll
+            for (int i = 0; i < kScanSc / 4; ++i) {
+                const float4 t4 = *reinterpret_cast<const float4*>(row + kGdpK * (1 + N) + i * 4);
+                sc[4 * i] = t4.x, sc[4 * i + 1] = t4.y, sc[4 * i + 2] = t4.z, sc[4 * i + 3] = t4.w;
+            }
+            float x[MV];
+#pragma unroll
+            for (int j = 0; j < MV; ++j) x[j] = 0.f;
+#pragma unroll
+            for (int j = 0; j < N; ++j) x[j] = s[0] * k4[j].x + s[1] * k4[j].y + s[2] * k4[j].z + s[3] * k4[j].w;
+            x[N] = s[0] * q4.x + s[1] * q4.y + s[2] * q4.z + s[3] * q4.w;
+            warp_sum_multi<MV>(x, lane);
+            const float decay = sc[0];
+            float d[N];
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                float sk = decay * x[j];
+#pragma unroll
+                for (int i = 0; i < j; ++i) sk += d[i] * sc[1 + N + i * (2 * N - i - 1) / 2 + (j - i - 1)];
+                d[j] = sc[1 + j] * (row[kGdpK * (1 + N) + kScanSc + j * kScanWarps + wl] - sk);
+            }
+            float o = decay * x[N];
+#pragma unroll
+            for (int j = 0; j < N; ++j) o += d[j] * sc[1 + N + N * (N - 1) / 2 + j];
+            if (lane == 0 && out) out[((size_t) (t * kScanTile + lr) * heads + h) * kGdpV + v] = o * qscale;
+            float kk[N][4];
+#pragma unroll
+            for (int j = 0; j < N; ++j) kk[j][0] = k4[j].x, kk[j][1] = k4[j].y, kk[j][2] = k4[j].z, kk[j][3] = k4[j].w;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float a = s[i] * decay;
+#pragma unroll
+                for (int j = 0; j < N; ++j) a += d[j] * kk[j][i];
+                s[i] = a;
+            }
+        }
+        __syncthreads();
+    }
+    *reinterpret_cast<float4*>(orow + lane * 4) = make_float4(s[0], s[1], s[2], s[3]);
+}
+
 // A warp per (row, head): kGdpV values, 2 a lane.
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
                                      const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
@@ -651,6 +846,39 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
     default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
     }
     check("gdp_scan");
+}
+
+void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream) {
+    if (rows <= 0) return;
+    const dim3 grid((unsigned) ((s.heads + 7) / 8), (unsigned) rows), blk(256);
+    const cudaStream_t st = (cudaStream_t) stream;
+    switch (s.n) {
+    case 1: bk::launch_pdl(gdp_gram_kernel<1>, grid, blk, 0, st, conv, ab, ld_ab, s.heads); break;
+    case 2: bk::launch_pdl(gdp_gram_kernel<2>, grid, blk, 0, st, conv, ab, ld_ab, s.heads); break;
+    case 3: bk::launch_pdl(gdp_gram_kernel<3>, grid, blk, 0, st, conv, ab, ld_ab, s.heads); break;
+    case 4: bk::launch_pdl(gdp_gram_kernel<4>, grid, blk, 0, st, conv, ab, ld_ab, s.heads); break;
+    default: throw std::runtime_error("mistral5 gdp_gram: 1 to 4 Householder steps");
+    }
+    check("gdp_gram");
+}
+
+void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+                     const GdpShape& s, float* out, void* stream) {
+    if (rows <= 0) return;
+    const dim3 grid((unsigned) (s.heads * (kGdpV / kScanWarps)));
+    const cudaStream_t st = (cudaStream_t) stream;
+    const auto go = [&](auto kernel, int n) {
+        const size_t smem = (size_t) 2 * kScanTile * (kGdpK * (1 + n) + kScanSc + n * kScanWarps) * sizeof(float);
+        bk::launch_pdl(kernel, grid, dim3(kScanWarps * 32), smem, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out);
+    };
+    switch (s.n) {
+    case 1: go(gdp_scan_prompt_kernel<1>, 1); break;
+    case 2: go(gdp_scan_prompt_kernel<2>, 2); break;
+    case 3: go(gdp_scan_prompt_kernel<3>, 3); break;
+    case 4: go(gdp_scan_prompt_kernel<4>, 4); break;
+    default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+    }
+    check("gdp_scan_prompt");
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,

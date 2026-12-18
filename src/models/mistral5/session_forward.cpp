@@ -116,7 +116,8 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
     const bool batch = !segs_.empty();
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
-    bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
+    const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.gram_n();   // a prompt slice's rows keep their inner products after the decays
+    bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
@@ -137,8 +138,9 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     } else {
         gdp_conv(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
-        gdp_prep(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
-        gdp_scan(w.conv, ab, abw, st, st, rows, s, w.go, stream_);
+        gdp_prep(w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
+        gdp_gram(w.conv, ab, lab, rows, s, stream_);
+        gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
     mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
