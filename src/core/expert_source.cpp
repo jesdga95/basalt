@@ -181,7 +181,9 @@ uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes) {
 }
 
 uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budget_bytes, uint64_t complement_bytes) {
-    return derived_roof && peer_start ? 0 : budget_lend_room(budget_bytes, complement_bytes);
+    (void) derived_roof;
+    (void) peer_start;
+    return budget_lend_room(budget_bytes, complement_bytes);
 }
 
 uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram) {

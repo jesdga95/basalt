@@ -97,9 +97,8 @@ int64_t select_victim_reserve(const std::vector<std::pair<int32_t, int32_t>>& pr
 /// and the budget keeps the hottest experts it holds with no lend region.
 uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes);
 
-/// The lend region's room for a budget: budget_lend_room, except that the derived 45% roof (`derived_roof`, not a
-/// --resident-budget-gib) keeps no lend region when the experts run on more than one card (`peer_start`): the peer
-/// cards' expert streams are created after the pin and need the RAM the region would take.
+/// The lend region's room for a budget: budget_lend_room for both single-card and peer starts, staying strictly inside
+/// the budget (or the derived 45% pinned arena roof) so peer starts keep their pinned lend region when room allows.
 uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budget_bytes, uint64_t complement_bytes);
 
 /// The share of total RAM a page-locked arena's roof allows (pinned_arena_roof).
