@@ -114,6 +114,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     win_pos_ = r.pos;
     win_rows_ = sg.rows;
+    win_row0_ = sg.row0;
     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
     const int h = v.head[i];

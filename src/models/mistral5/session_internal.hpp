@@ -271,6 +271,7 @@ private:
     float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
+    int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
     Drafts ds_;

@@ -280,6 +280,13 @@ public:
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+    /// The recency of `n` experts of a layer, for stamp_rows to give back.
+    void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
+    /// After the layer's lookup of the window's experts `seen` (their recency before it: `before`): an expert's recency is
+    /// the last of the `keep`-marked rows of `ids` ([rows][k]) that chose it, and unchanged when none did, so it follows
+    /// the order of the rows kept and not how they were grouped into windows.
+    void stamp_rows(int layer, const int32_t* ids, int rows, int k, const uint8_t* keep, const int32_t* seen, int n_seen,
+                    const uint64_t* before);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).

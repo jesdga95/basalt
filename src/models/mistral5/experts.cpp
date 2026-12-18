@@ -42,6 +42,8 @@ struct TierExperts::Impl {
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
+    std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
+    std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
     // mapped: the bell, the experts' inputs [rows_cap][width], the choices [pairs], the host's rows [pairs][width]
     MoeBell* bell = nullptr;
@@ -245,9 +247,11 @@ struct TierExperts::Impl {
                 if (!seen) uniq[nu++] = e;
             }
             if (nu == 0) continue;
+            tier->stamps_of(l, uniq.data(), nu, before.data());
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
             tier->promote(l, lk);
+            tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
         }
         log_rows = 0;
         return true;
@@ -275,6 +279,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.rows_cap = rows_cap;
     p.pairs = rows_cap * g.n_used;
     p.quant.assign((size_t) rows_cap, 0);
+    p.row_kept.assign((size_t) rows_cap, 0);
+    p.before.assign((size_t) p.pairs, 0);
     p.kind.assign((size_t) p.pairs, 0);
     p.uniq.assign((size_t) p.pairs, 0);
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
@@ -384,10 +390,17 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off) return;
     p.log_rows = rows;
+    std::fill(p.row_kept.begin(), p.row_kept.end(), (uint8_t) 0);
     if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, (size_t) p.n_layers * p.pairs * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
+}
+
+void TierExperts::settle_rows(int row0, int kept) {
+    Impl& p = *impl_;
+    if (!p.off || p.log_rows <= 0) return;
+    for (int r = row0; r < row0 + kept && r < p.log_rows; ++r) p.row_kept[(size_t) r] = 1;
 }
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {

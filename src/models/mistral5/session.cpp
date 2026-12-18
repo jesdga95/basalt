@@ -398,6 +398,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         return false;
     }
     const int n = (int) kept;
+    m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
