@@ -305,7 +305,10 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             # the engine's own choice and its own flag rules, printed once here; the engine then sees only these cards,
             # main first
             if isinstance(plan, ValueError):
-                raise ModelError(f"{a.model}: {plan}")
+                words = file_engine + cli_engine
+                hint = (" (--kv q4_0 was removed, use --kv nvfp4 if supported)"
+                        if any(k == "--kv" and v == "q4_0" for k, v in zip(words, words[1:])) else "")
+                raise ModelError(f"{a.model}: {plan}{hint}")
             if isinstance(plan, list):
                 cfg["pool_plans"], plan = plan, plan[0]
             # a per-card slot list ("max-running": "16,8") is a pool setting: one count per replica, in gpu order
@@ -762,7 +765,8 @@ def main() -> int:
                 if not a.mock_engine:
                     warn_tight_ram(engine.info.get("arena_mib"))
                 if getattr(engine, "batch", 0):
-                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool) + ", others queue"),
+                    requested = None if m.max_running_cards else m.max_running
+                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool, requested) + ", others queue"),
                           flush=True)
             print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
                                     f"images={'on' if s.vision else 'off'}"), flush=True)
@@ -799,7 +803,7 @@ def main() -> int:
                 refuse(i, str(e))
         ok = [i for i, c in enumerate(cfgs) if c is not None]
         if not ok:
-            return give_up("no model passed its checks")
+            return no_models()
         width = max(len(cfgs[i].get("model_name") or "") for i in ok) + 1
         shared_items = [x for x in cfgs[ok[0]].get("items", []) if all(x in cfgs[i].get("items", []) for i in ok[1:])] \
             if len(ok) > 1 else []
@@ -850,7 +854,7 @@ def main() -> int:
             router.add_service(s, i, pool)
         services = list(router.services)
         if not services:
-            return give_up("no model passed its checks")
+            return no_models()
         refusal = co_resident_refusal(a.max_loaded_models, {s.model: router.cards(s) for s in services})
         if refusal:
             return give_up(refusal)
@@ -882,6 +886,10 @@ def main() -> int:
         name = registry.slots[index].name
         print(f"[server] error: model '{name}': {why}", file=sys.stderr, flush=True)
         registry.failed(index, why)
+
+    def no_models() -> None:
+        reasons = " | ".join(slot.error for slot in registry.slots if slot.error)
+        give_up(f"no model passed its checks: {reasons}")
 
     def give_up(why) -> None:
         if why:

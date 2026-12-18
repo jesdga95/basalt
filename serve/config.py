@@ -484,9 +484,12 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     return items
 
 
-def slots_text(slots: int, per_slot: int, kv_pool: str) -> str:
+def slots_text(slots: int, per_slot: int, kv_pool: str, requested: int | None = None) -> str:
     """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--kv-pool full)."""
-    return f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
+    line = f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
+    if requested and requested > slots:
+        line += f" (requested --max-running {requested}, check KV capacity with --kv-pool {kv_pool})"
+    return line
 
 
 def with_spec(items: list[str], spec) -> list[str]:
