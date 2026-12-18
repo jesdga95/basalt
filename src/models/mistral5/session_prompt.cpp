@@ -48,6 +48,34 @@ bool Session::chunk(const int32_t* tokens, const float* embeds, int& rows, int64
     return check(err);
 }
 
+bool Session::chunk_pair(const int32_t* tokens, int na, int nb, int64_t pos0, bool& fell, std::string& err) {
+    fell = false;
+    if (!prompt_->begin(stream_, na, err)) return false;
+    if (prompt_->chunk_rows() < na || !prompt_->open_tail(nb, err)) {   // the buffers are narrower, or no room beside them
+        fell = true;
+        err.clear();
+        return false;
+    }
+    Work& wa = prompt_->work();
+    Work& wb = prompt_->tail();
+    const int E = g_.n_embd;
+    const int64_t posb = pos0 + na;
+    prompt_->stage(tokens, na, pos0, stream_);
+    prompt_->stage_tail(tokens + na, nb, posb, stream_);
+    prompt_->start(stream_);
+    try {
+        embed_streams(m_.embedding(), wa.io, na, E, wa.streams, stream_);
+        embed_streams(m_.embedding(), wb.io, nb, E, wb.streams, stream_);
+        body2(wa, na, keys_of(pos0 + na - 1), wb, nb, keys_of(posb + nb - 1));
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    win_pos_ = posb + nb;
+    win_rows_ = 0;
+    return check(err);
+}
+
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
 
@@ -74,6 +102,24 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int left = r.n_tokens - t0;
         int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
+        // a full chunk and a short tail chunk after it (no drafter, experts off the card): block by block, so each layer's
+        // experts are copied in once for both. The tail is kept short so that a stop waits little longer for the pair.
+        if (!m_.mtp() && m_.experts()->off_card() && left > PromptPath::kMaxChunk + chunk_from() &&
+            left <= PromptPath::kMaxChunk + PromptPath::kMaxPairTail) {
+            const int nb = left - PromptPath::kMaxChunk;
+            bool fell = false;
+            if (chunk_pair(r.tokens + t0, n, nb, at, fell, err)) {
+                hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n + nb);
+                t0 += n + nb;
+                done = t0;
+                if (r.progress) {
+                    cudaStreamSynchronize(stream_);
+                    r.progress(t0);
+                }
+                continue;
+            }
+            if (!fell) return {model::Status::Error, "mistral5: " + err};
+        }
         const bool ok = n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err) : forward(r.tokens + t0, n, at, 0, nullptr, err);
         if (!ok) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);

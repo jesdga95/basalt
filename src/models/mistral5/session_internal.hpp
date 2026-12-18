@@ -123,6 +123,10 @@ private:
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window);
+    /// One block of the forward over `rows` rows (body()'s loop body).
+    void block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool window);
+    /// Two prompt chunks through the blocks a block at a time (the first's, then the second's), as two body() calls would.
+    void body2(Work& wa, int ra, int64_t ka, Work& wb, int rb, int64_t kb);
     void gdp(Work& w, const BlockWeights& b, int rows, bool window);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out);
@@ -135,6 +139,9 @@ private:
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err);
+    /// A full chunk of `na` rows and the `nb` rows after it, run block by block on the same staged experts: what two chunk()
+    /// calls give, in one pass over the experts off the card. `fell` set (and nothing run) where the buffers cannot hold both.
+    bool chunk_pair(const int32_t* tokens, int na, int nb, int64_t pos0, bool& fell, std::string& err);
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);

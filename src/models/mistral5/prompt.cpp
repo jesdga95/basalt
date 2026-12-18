@@ -32,7 +32,7 @@ constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the p
 
 }  // namespace
 
-PromptPath::PromptPath(Mistral5Model& m, Session& s) : m_(m), s_(s), w_(std::make_unique<Work>()) {}
+PromptPath::PromptPath(Mistral5Model& m, Session& s) : m_(m), s_(s), w_(std::make_unique<Work>()), w2_(std::make_unique<Work>()) {}
 
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
@@ -54,7 +54,7 @@ bool PromptPath::init(std::string& err) {
             err = "cannot create the prompt's events";
             return false;
         }
-    if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &io_h_, (size_t) 4 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
         return false;
@@ -124,6 +124,13 @@ void PromptPath::free_all() {
     staging_ = nullptr;
     stage_n_ = 0;
     *w_ = Work{};
+    for (void* p : bufs2_) cudaFree(p);
+    bufs2_.clear();
+    *w2_ = Work{};
+    tail_streams_ = nullptr;
+    tail_io_ = nullptr;
+    tail_rows_ = 0;
+    keep_ = false;
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
@@ -247,6 +254,59 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
+void PromptPath::stage_tail(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    int32_t* io = io_h_ + (size_t) 2 * kMaxChunk;   // the open chunk's host rows were synced by its stage()
+    for (int i = 0; i < rows; ++i) {
+        io[i] = tokens[i];
+        io[kMaxChunk + i] = (int32_t) (pos0 + i);
+    }
+    Work& w = *w2_;
+    cudaMemcpyAsync(w.io, io, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(w.io + w.R, io + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
+}
+
+bool PromptPath::open_tail(int rows, std::string& err) {
+    if (!began_ || !staging_ || rows < 1 || rows > rows_) {
+        err = "no prompt buffers or staging for a tail of " + std::to_string(rows) + " rows";
+        return false;
+    }
+    const Geometry& g = m_.geo();
+    if (tail_rows_ < rows) {
+        for (void* p : bufs2_) cudaFree(p);
+        bufs2_.clear();
+        tail_streams_ = nullptr;
+        tail_io_ = nullptr;
+        tail_rows_ = 0;
+        const size_t streams = (size_t) rows * kStreams * g.n_embd * 4, io = (size_t) 2 * rows_ * 4;
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        const uint64_t floor = m_.tier()->free_floor();
+        // the products' launch scratch keeps half of its room
+        if (free_b < floor + streams + io + kMargin / 2) {
+            err = "no room beside the open chunk for a tail of " + std::to_string(rows) + " rows";
+            return false;
+        }
+        bool ok = true;
+        tail_streams_ = (float*) core::device_take(bufs2_, streams, ok);
+        tail_io_ = (int32_t*) core::device_take(bufs2_, io, ok);
+        if (!ok) {
+            for (void* p : bufs2_) cudaFree(p);
+            bufs2_.clear();
+            tail_streams_ = nullptr;
+            tail_io_ = nullptr;
+            cudaGetLastError();
+            err = "no device memory for a tail's streams";
+            return false;
+        }
+        tail_rows_ = rows;
+    }
+    *w2_ = *w_;   // the open chunk's scratch and final rows, shared
+    w2_->streams = tail_streams_;
+    w2_->io = tail_io_;
+    return true;
+}
+
 void PromptPath::issue(int l) {
     const int b = l & 1;
     const uint64_t slot = m_.stage_slot();
@@ -257,6 +317,7 @@ void PromptPath::issue(int l) {
 }
 
 void PromptPath::start(cudaStream_t st) {
+    keep_ = false;
     if (!staging_) return;
     cudaEventRecord(done_[0], st);   // the chunk before's last reads of the staging come first
     cudaEventRecord(done_[1], st);
@@ -334,7 +395,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     dn.dst = out;
     dn.ld_dst = LT;
     prefill::mxfp8::run(dn, st);
-    if (staging_) {   // the buffer is free for the layer after the next
+    if (staging_ && !keep_) {   // the buffer is free for the layer after the next
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
     }

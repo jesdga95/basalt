@@ -218,39 +218,66 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
     mx8(w, mw.sh_down, w.ffh, rows, out);
 }
 
+// One block of the forward over `rows` rows: the mixer, the shared expert and the routed experts, the streams written back.
+void Session::block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool window) {
+    const int E = g_.n_embd;
+    const float eps = g_.rms_eps;
+    const int32_t* pos = w.io + w.R;
+    if (b.b.kind == Kind::Mlp) {
+        read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
+        mx8(w, b.up, w.xf, rows, w.ffh);
+        relu2(w.ffh, w.ffh, (int64_t) rows * b.up.rows, g_.clamp, stream_);
+        mx8(w, b.down, w.ffh, rows, w.upd);
+        write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
+        return;
+    }
+    if (b.moe.layer >= 0) {
+        read_norm(w.streams, b.moe.read, b.moe.norm, eps, rows, E, w.xr, stream_);
+        moe_start(w, b.moe, w.xr, rows, true);
+    }
+    read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_);
+    if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window);
+    else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd);
+    write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
+    if (b.moe.layer < 0) return;
+    read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
+    shared_expert(w, b.moe, w.xf, rows, w.upd);
+    moe_finish(w, b.moe, rows, true, w.routed);
+    add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
+    write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
+
+}
+
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
-    const int32_t* pos = w.io + w.R;
-    for (const BlockWeights& b : m_.blocks()) {
-        if (b.b.kind == Kind::Mlp) {
-            read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
-            mx8(w, b.up, w.xf, rows, w.ffh);
-            relu2(w.ffh, w.ffh, (int64_t) rows * b.up.rows, g_.clamp, stream_);
-            mx8(w, b.down, w.ffh, rows, w.upd);
-            write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
-            continue;
-        }
-        if (b.moe.layer >= 0) {
-            read_norm(w.streams, b.moe.read, b.moe.norm, eps, rows, E, w.xr, stream_);
-            moe_start(w, b.moe, w.xr, rows, true);
-        }
-        read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_);
-        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window);
-        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd);
-        write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
-        if (b.moe.layer < 0) continue;
-        read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
-        shared_expert(w, b.moe, w.xf, rows, w.upd);
-        moe_finish(w, b.moe, rows, true, w.routed);
-        add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
-        write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
-    }
+    for (const BlockWeights& b : m_.blocks()) block(w, b, rows, keys, window);
     read_norm(w.streams, m_.readout(), m_.output_norm(), eps, rows, E, w.hn, stream_);
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+}
+
+// Two prompt chunks through the blocks a block at a time: a block's first chunk, then its second, so the experts a block
+// stages from off the card serve both (the first leaves the staging for the second to give back). They share the work's
+// scratch and keep their own streams and positions; each block finishes with the scratch before the next chunk takes it, in
+// the one stream, as two body() calls would.
+void Session::body2(Work& wa, int ra, int64_t ka, Work& wb, int rb, int64_t kb) {
+    const int E = g_.n_embd;
+    const float eps = g_.rms_eps;
+    struct KeepOff {   // a throwing block leaves the staging as a chunk of its own would
+        PromptPath* p;
+        ~KeepOff() { p->keep(false); }
+    } keep_off{prompt_};
+    for (const BlockWeights& b : m_.blocks()) {
+        prompt_->keep(true);
+        block(wa, b, ra, ka, false);
+        prompt_->keep(false);
+        block(wb, b, rb, kb, false);
+    }
+    read_norm(wa.streams, m_.readout(), m_.output_norm(), eps, ra, E, wa.hn, stream_);
+    read_norm(wb.streams, m_.readout(), m_.output_norm(), eps, rb, E, wb.hn, stream_);
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err) {

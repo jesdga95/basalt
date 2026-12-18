@@ -32,6 +32,7 @@ class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
+    static constexpr int kMaxPairTail = 4096;   ///< rows of a tail chunk that runs beside the last full chunk
 
     PromptPath(Mistral5Model& m, Session& s);
     ~PromptPath();
@@ -51,6 +52,8 @@ public:
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    /// The same for the tail chunk run beside the open one (open_tail), into its own work's io.
+    void stage_tail(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// The first two MoE layers' staging copies, at a chunk's start.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
@@ -60,6 +63,13 @@ public:
     /// The routed experts of MoE layer `l`: latent rows `lat` [rows][n_latent], choices `ids` [rows][k] into `out`
     /// [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// A second chunk of up to `rows` rows to run beside the open one, block by block: a work with the open one's scratch and
+    /// its own streams and positions, so the staged experts of a layer serve both. False, and nothing held, where the
+    /// card has no room for those or there is no staging.
+    bool open_tail(int rows, std::string& err);
+    Work& tail() { return *w2_; }
+    /// While set, experts() leaves its layer's staging in place, for the chunk that runs next in the same block to give back.
+    void keep(bool k) { keep_ = k; }
 
 private:
     void issue(int l);
@@ -69,7 +79,12 @@ private:
 
     Mistral5Model& m_;
     Session& s_;
-    std::unique_ptr<Work> w_;
+    std::unique_ptr<Work> w_, w2_;
+    std::vector<void*> bufs2_;                  // the tail's own streams and positions
+    float* tail_streams_ = nullptr;
+    int32_t* tail_io_ = nullptr;
+    int tail_rows_ = 0;
+    bool keep_ = false;
     std::unique_ptr<prefill::mmq::Context> mmq_;
     std::set<std::pair<int, int64_t>> loaded_;
     cudaStream_t copy_ = nullptr;
