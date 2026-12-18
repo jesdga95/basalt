@@ -274,12 +274,14 @@ private:
     const float* wf(int layer, const char* suffix);
     void dump(const char* name, int layer, int64_t pos, const void* dev, size_t bytes);
     bool engram_at(int il) const;
-    // The Engram projection of layer `il` runs behind the previous layer's head (graphs only); not behind layer 0's,
-    // which starts right after the rows were asked for, and never across a split cut where layer il - 1 ran on card 0
-    // and its tail was already flushed before hand-off.
-    bool engram_ahead(int il) const { return fused_ && il > 1 && !(split_ && il == xcut_) && engram_at(il); }
+    // The Engram projection of layer `il` runs ahead of layer `il` on `eng_st_` (graphs only), never across a split
+    // cut where layer il - 1 ran on card 0 and its tail was already flushed before hand-off.
+    bool engram_ahead(int il) const { return fused_ && il > 0 && !(split_ && il == xcut_) && engram_at(il); }
+    bool need_x0() const { return engram_at(0) || (drafter_ && drafter_->feature_slot(0) >= 0) || !dump_dir_.empty(); }
+    bool engram_ready(size_t k) const;
     void engram_prev(int64_t pos, int32_t* prev) const;
     // session_step.cpp
+    void engram_issue_prev(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first, const int32_t* prev);
     void engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first);
     void finish_read(ngram::PleReader::Ticket& t);
     bool engram_rows_of(size_t k, int T, std::string& err);
@@ -455,7 +457,7 @@ private:
     void *am_ws_ = nullptr, *head_q8_ = nullptr;
     VheadLazyState head_vstate_{};
     bool batch_head_approx_ = false;
-    float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
+    float* h_emb_ = nullptr;    // a window's embeddings (one stream; broadcast to four on device), pinned
     bool fused_ = false;
     void* q8_ = nullptr;
     // the drafter and the main model's side of its feature hand-off

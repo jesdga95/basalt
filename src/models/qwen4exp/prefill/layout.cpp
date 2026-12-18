@@ -51,7 +51,7 @@ bool fused_ring() {
     // buffers; its covered layers still take the fused kernels.
     static const bool all = [&lay] {
         for (const auto& f : lay.fmt)
-            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type)) return false;
+            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type, (int) f.n_embd, (int) f.n_ff)) return false;
         return !lay.fmt.empty();
     }();
     return all;
@@ -170,7 +170,7 @@ const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
         MmqPlan p;
         const auto& lay = basalt::kernels::cpu::expert_layout();
-        // Prefill::peer_bytes calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
+        // Prefill::peer_memory calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
         const auto& sh = basalt::models::qwen4exp::active_shape();
         const int64_t plan_n = sh.embd;
         const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : sh.ff;

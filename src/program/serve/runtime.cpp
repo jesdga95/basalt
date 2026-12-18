@@ -172,7 +172,7 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) 
         o.prompt_cache <= 0 || park_prefault_disabled_.load()) return;
     if (!exact && park_prefault_pos_ >= 0 && positions >= park_prefault_pos_ &&
         positions - park_prefault_pos_ < 256) return;
-    const size_t target = park_prefault_segments(positions);
+    const size_t target = conversations->untiered_prefault_target(park_prefault_segments(positions));
     if (target == 0 && !park_pool_active()) {
         park_prefault_pos_ = positions;
         return;
@@ -249,6 +249,7 @@ void Runtime::start_guard() {
         shed_park_pool();
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
+        (void) conversations->take_freed();   // the guard reclaims the heap below
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
             if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
@@ -282,6 +283,9 @@ void Runtime::clear_conversation_cache() {
         ram_bytes = conversations->clear();
         (void) conversations->take_spilled();   // what leaves is not written to the disk tier
         conversations->segment_pool().clear();
+        (void) conversations->take_freed();
+        (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+        basalt::platform::release_free_heap();
     }
     const basalt::core::ConversationStore::Cleared gone = disk.clear();
     basalt::log::info("basalt serve", "conversation cache cleared: %zu parked conversations (%zu MiB) and %zu on disk "
@@ -309,6 +313,7 @@ void Runtime::shed_if_low() {
     if (conversations) {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
+        (void) conversations->take_freed();   // the guard reclaims the heap below
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
             if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
@@ -327,6 +332,12 @@ void Runtime::shed_if_low() {
     const uint64_t after = basalt::platform::available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+}
+
+void Runtime::release_park_heap() {
+    if (!conversations || conversations->take_freed() == 0) return;
+    (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+    basalt::platform::release_free_heap();
 }
 
 bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
@@ -534,12 +545,17 @@ bool Runtime::slot_turn_checkpoint(int b) {
     const bool has_media_end = media_end != media_prefix && std::any_of(sl.checks.begin(), sl.checks.end(), [&](const ConvCheckpoint& k) {
         return (int64_t) k.ids.size() == media_end && k.imgs == sl.imgs;
     });
-    const size_t most =
-        basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) + (has_media_end ? 1 : 0);
+    // the anchor stays beside the root and the latest turn ends; a new one replaces it
+    if (sl.pend_anchor)
+        for (ConvCheckpoint& k : sl.checks) k.anchor = false;
+    const bool has_anchor = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.anchor; });
+    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) +
+                        (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0);
     while (sl.checks.size() >= most) {
         const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
         sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) oldest);
     }
+    c.anchor = sl.pend_anchor;
     sl.checks.push_back(std::move(c));
     trim_check_pool();
     return true;
@@ -593,6 +609,7 @@ void Runtime::trace_error_dump() {
 }
 
 int Runtime::execute() {
+    init_stay_awake();
     basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
     if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
         std::string rerr;

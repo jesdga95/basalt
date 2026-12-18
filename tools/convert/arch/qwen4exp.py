@@ -39,6 +39,8 @@ NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
 class Qwen4Exp(Arch):
     name = "qwen4exp"
     form_table = FORM
+    # the vision encoder reads the projector's matrices as BF16/F32, llama.cpp writes them as F16 (pack_vision)
+    vision_projector_types = True
     # the PLE table comes from the `gguf` section, never the dense pool
     not_in_dense = frozenset({"per_layer_token_embd.weight"})
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 20}
@@ -89,15 +91,19 @@ class Qwen4Exp(Arch):
         nextn_predict_layers, the per-layer arrays one entry shorter); the drafter comes from --sections-from or there is none.
         Returns the metadata as the rest of the conversion reads it."""
         k, n = int(kv.get("qwen4exp.nextn_predict_layers", 0) or 0), int(kv.get("qwen4exp.block_count", 0) or 0)
+        from model_sections import ConvertError
+        markers = {int(m[1]) for name in model.where if (m := re.match(r"blk\.(\d+)\.nextn\.", name))}
+        for block in sorted(markers):
+            if not n - k <= block < n:
+                raise ConvertError(f"blk.{block} has next-n tensors outside the {k} declared draft blocks of {n}")
         if k <= 0:
             return kv
-        from model_sections import ConvertError
         if k >= n:
             raise ConvertError(f"qwen4exp.nextn_predict_layers {k} leaves no main layer of block_count {n}")
         drop = set(range(n - k, n))
         layer = lambda name: int(m.group(1)) if (m := re.match(r"blk\.(\d+)\.", name)) else None
         for L in sorted(drop):
-            if not any(name.startswith(f"blk.{L}.nextn.") for name in model.where):
+            if L not in markers:
                 raise ConvertError(f"blk.{L} is a next-n layer by qwen4exp.nextn_predict_layers but has no blk.{L}.nextn.* tensors")
         gone = [name for name in model.where if layer(name) in drop]
         for name in gone:
@@ -110,7 +116,9 @@ class Qwen4Exp(Arch):
                     continue
                 if key == "qwen4exp.block_count":
                     v = n - k
-                elif key.startswith("qwen4exp.") and isinstance(v, list) and len(v) == n:
+                # PLE arrays index heads, n-gram positions or selected layers, never the block table.
+                elif (key.startswith("qwen4exp.") and not key.startswith("qwen4exp.ple.")
+                      and isinstance(v, list) and len(v) == n):
                     v = v[:n - k]
                 out[key] = v
             return out

@@ -97,17 +97,6 @@ __global__ void ident_hits_kernel(const int32_t* __restrict__ ids, int n, int32_
     if (i == 0) *count = n;
 }
 
-// E = the widest element the row size divides into (16, 4 or 1 bytes): a Q6_K head row of 2560 values is 2100 bytes
-template<typename E>
-__global__ void gather_rows_kernel(const E* __restrict__ src, long long row_e, const int32_t* __restrict__ ids,
-                                   long long n, E* __restrict__ dst) {
-    const long long total = n * row_e;
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) {
-        const long long r = i / row_e, o = i - r * row_e;
-        dst[i] = src[(long long) ids[r] * row_e + o];
-    }
-}
-
 __global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
     const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n) ids[i] = table[ids[i]];

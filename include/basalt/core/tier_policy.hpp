@@ -453,6 +453,14 @@ inline int64_t slots_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_eac
     return n < (uint64_t) most ? (int64_t) n : most;
 }
 
+/// Homes per layer that fit in `free_bytes` with `keep` left free and `per_off` more for each of the `most` experts a layer
+/// leaves off the card (a prompt's staging of it): h one_each + (most - h) per_off + keep <= free_bytes. A home that
+/// takes no more than the staging it spares fits none, as with no room.
+inline int64_t homes_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_each, uint64_t per_off, int64_t most) {
+    if (most <= 0 || (per_off > 0 && per_off >= one_each)) return 0;
+    return slots_beside(free_bytes, keep + (uint64_t) most * per_off, one_each - per_off, most);
+}
+
 /// Extra slots per layer beside `per_layer` open ones: what `free_bytes` holds above the tier's own room (`room`) and the
 /// reserve (`floor`), within the expert count and the slot cap (`cap` < 0: none).
 inline int64_t grow_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, uint64_t one_each, int64_t per_layer, int n_expert, int64_t cap) {

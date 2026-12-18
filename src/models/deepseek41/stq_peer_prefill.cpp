@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -33,7 +34,6 @@ namespace {
 using basalt::core::OnDevice;
 
 constexpr int kFusedRows = prefillp::kStqPeerFusedRows;
-constexpr int64_t kChunkCandidates[3] = {2048, 1024, prefillp::kStqPeerMinChunkRows};
 constexpr uint64_t kSlackBytes = prefillp::kStqPeerSlackBytes;
 
 // The fused plan the grouped kernel reads: one group of rows over one blob, its entries writing contiguously.
@@ -58,17 +58,12 @@ prefillp::StqPeerDims to_plan_dims(const StqPeerPrefill::Dims& d) {
     return pd;
 }
 
-// The exact device footprint one chunk_rows configuration costs on the peer card (clamped to max_rows): every buffer
-// open() allocates there. The pinned host staging is host RAM, not peer VRAM, and does not count here.
-uint64_t footprint(const StqPeerPrefill::Dims& d, int64_t chunk_rows, bool with_acc) {
-    return prefillp::stq_peer_footprint(to_plan_dims(d), chunk_rows, with_acc);
-}
-
 }  // namespace
 
 struct StqPeerPrefill::Impl {
     StqPeerPrefill::Dims d{};
     bool open_ = false;
+    bool fp16_x_only_ = false;
     int64_t chunk_rows_ = 0;
     int main_device = 0, peer_device = 0;
 
@@ -181,27 +176,26 @@ struct StqPeerPrefill::Impl {
             }
         }
         // the largest chunk whose buffers fit in the peer's free VRAM beside its reserve; prefer peer-side weighted-sum
-        // reduction when the extra [max_tokens][n_embd] accumulator fits, falling back to unreduced row streaming
+        // reduction when the extra [max_tokens][n_embd] accumulator fits and full FP32 activations, falling back to
+        // half-size FP16 activations when tight peer VRAM (e.g. post-plan allocator/driver overhead) leaves less room
         const uint64_t avail = free_b > d.peer_reserve_bytes ? free_b - d.peer_reserve_bytes : 0;
-        int64_t picked = 0;
-        bool with_acc = false;
-        for (const bool try_acc : {true, false}) {
-            if (try_acc && (!d.enable_reduce || (d.n_embd & 3) != 0)) continue;
-            for (const int64_t c : kChunkCandidates) {
-                const uint64_t need = footprint(d, c, try_acc);
-                if (need + kSlackBytes <= avail) {
-                    picked = c;
-                    with_acc = try_acc;
-                    break;
-                }
-            }
-            if (picked > 0) break;
-        }
-        if (picked == 0) {
-            err = "deepseek41: stq peer prefill: not enough free VRAM on the peer card";
+        const prefillp::StqPeerDims pd = to_plan_dims(d);
+        const prefillp::StqPeerConfig cfg = prefillp::stq_peer_pick_config(pd, avail, d.enable_reduce, d.allow_fp16_x);
+        if (cfg.chunk_rows <= 0) {
+            const uint64_t min_need =
+                prefillp::stq_peer_footprint(pd, prefillp::kStqPeerMinChunkRows, false, d.allow_fp16_x) + kSlackBytes;
+            char buf[220];
+            std::snprintf(buf, sizeof buf,
+                          "deepseek41: stq peer prefill: not enough free VRAM on the peer card "
+                          "(free %.1f MiB, reserve %.1f MiB, need %.1f MiB)",
+                          (double) free_b / 1048576.0, (double) d.peer_reserve_bytes / 1048576.0,
+                          (double) min_need / 1048576.0);
+            err = buf;
             return false;
         }
-        chunk_rows_ = std::min<int64_t>(picked, d.max_rows);
+        chunk_rows_ = cfg.chunk_rows;
+        fp16_x_only_ = cfg.fp16_x;
+        const bool with_acc = cfg.with_acc;
 
         // Peer access is opportunistic: where the cards reach each other's memory the copies cross the link directly,
         // elsewhere the runtime stages them through host memory. Track enabled pairs per process so repeated opens do
@@ -231,7 +225,8 @@ struct StqPeerPrefill::Impl {
 
         OnDevice od(peer_device);
         const int64_t n = d.n_embd, ff = d.n_ff, cr = chunk_rows_;
-        bool ok = dv(d_x_, (size_t) d.max_tokens * (size_t) n * 4) &&
+        const size_t x_elem_bytes = fp16_x_only_ ? sizeof(uint16_t) : sizeof(float);
+        bool ok = dv(d_x_, (size_t) d.max_tokens * (size_t) n * x_elem_bytes) &&
                   dv(d_tok_, (size_t) d.max_rows * 4) && dv(d_ident_, (size_t) cr * 4) &&
                   dv(d_xq1_, (size_t) cr * (size_t) n * 2) && dv(d_xq2_, (size_t) cr * (size_t) ff * 2) &&
                   dv(d_gu_, (size_t) cr * 2 * (size_t) ff * 4) &&
@@ -239,10 +234,12 @@ struct StqPeerPrefill::Impl {
                   dv(dq_gu_[0], 2 * (size_t) ff * (size_t) n * 2) && dv(dq_gu_[1], 2 * (size_t) ff * (size_t) n * 2) &&
                   dv(dq_dn_[0], (size_t) n * (size_t) ff * 2) && dv(dq_dn_[1], (size_t) n * (size_t) ff * 2) &&
                   dv(d_out_[0], (size_t) cr * (size_t) n * 4) && dv(d_out_[1], (size_t) cr * (size_t) n * 4) &&
-                  dv(d_fused_scr_, basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
-                  dv(d_fused_plan_, kFusedPlanBytes) && pv(h_fused_plan_[0], sizeof(FusedPlan)) &&
-                  pv(h_fused_plan_[1], sizeof(FusedPlan)) && pv(h_tok_[0], (size_t) d.max_rows * 4) &&
-                  pv(h_tok_[1], (size_t) d.max_rows * 4);
+                  pv(h_tok_[0], (size_t) d.max_rows * 4) && pv(h_tok_[1], (size_t) d.max_rows * 4);
+        if (ok && !fp16_x_only_) {
+            ok = dv(d_fused_scr_, basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
+                 dv(d_fused_plan_, kFusedPlanBytes) && pv(h_fused_plan_[0], sizeof(FusedPlan)) &&
+                 pv(h_fused_plan_[1], sizeof(FusedPlan));
+        }
         if (ok && with_acc) {
             ok = dv(d_acc_, (size_t) d.max_tokens * (size_t) n * 4) &&
                  dv(d_w_, (size_t) d.max_rows * 4) &&
@@ -361,6 +358,7 @@ struct StqPeerPrefill::Impl {
         h_pair_[0] = h_pair_[1] = nullptr;
         job_ = Job();
         stop_ = in_flight_ = false;
+        fp16_x_only_ = false;
         tok_used_[0] = tok_used_[1] = fused_used_[0] = fused_used_[1] = false;
         worker_err_.clear();
     }
@@ -556,7 +554,8 @@ struct StqPeerPrefill::Impl {
         }
         int64_t tok_off = 0;
         for (const StqPeerPrefill::Expert& e : job.experts) {
-            const bool ok = e.n <= kFusedRows ? queue_fused(e, job, tok_off) : queue_large(e, job, tok_off);
+            const bool use_fused = !job.use_f16_x && !fp16_x_only_ && e.n <= kFusedRows;
+            const bool ok = use_fused ? queue_fused(e, job, tok_off) : queue_large(e, job, tok_off);
             if (!ok) return;
             tok_off += e.n;
         }
@@ -595,6 +594,8 @@ int StqPeerPrefill::max_tokens() const { return (m_ && m_->open_) ? m_->d.max_to
 
 bool StqPeerPrefill::has_reduce() const { return m_ && m_->open_ && m_->d_acc_ != nullptr; }
 
+bool StqPeerPrefill::fp16_x_only() const { return m_ && m_->open_ && m_->fp16_x_only_; }
+
 bool StqPeerPrefill::open(const Dims& d, std::string& err) { return m_->open(d, err); }
 
 void StqPeerPrefill::close() { m_->close(); }
@@ -610,6 +611,10 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
     if (experts.empty()) return true;   // nothing for the peer to do this layer
     if (n_tokens <= 0 || (int64_t) n_tokens > m->d.max_tokens) {
         err = "deepseek41: stq peer prefill: token count outside the chunk cap";
+        return false;
+    }
+    if (m->fp16_x_only_ && x_f16_main == nullptr) {
+        err = "deepseek41: stq peer prefill: fp16 activations required in fp16_x_only mode";
         return false;
     }
     const bool reduce_out = (w_main != nullptr && w_len > 0);
@@ -693,7 +698,7 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
     m->job_.x_f16_main = x_f16_main;
     m->job_.w_main = w_main;
     m->job_.w_len = w_len;
-    m->job_.use_f16_x = (x_f16_main != nullptr && !any_fused);
+    m->job_.use_f16_x = m->fp16_x_only_ || (x_f16_main != nullptr && !any_fused);
     m->job_.reduce_out = reduce_out;
     m->job_.dst_main = dst_main;
     m->job_.main_stream = main_stream;

@@ -25,6 +25,7 @@ public:
         size_t max_blob_bytes = 0;        // largest expert blob across layers
         uint64_t peer_reserve_bytes = 0;  // keep at least this free on peer after open()
         bool enable_reduce = false;       // allocate [max_tokens][n_embd] peer accumulator when VRAM permits
+        bool allow_fp16_x = false;        // allow FP16-only d_x_ fallback when FP32 d_x_ does not fit on peer
     };
 
     struct Expert {
@@ -59,6 +60,8 @@ public:
     int max_tokens() const;
     /// True when peer-side weighted-sum reduction buffer [max_tokens][n_embd] is allocated.
     bool has_reduce() const;
+    /// True when open() fell back to half-size FP16 activations (`d_x_`) on tight peer VRAM (callers must pass `x_f16_main`).
+    bool fp16_x_only() const;
 
     /// Launches one layer asynchronously on an internal worker thread (one persistent worker thread created in open(),
     /// joined in close() — never spawn a fresh std::thread per layer!).
