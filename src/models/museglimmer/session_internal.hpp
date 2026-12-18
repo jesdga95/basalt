@@ -111,6 +111,10 @@ public:
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     void images_done() override;
+    model::Result encode_video(const std::string& path, double fps, int max_frames,
+                               const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                               model::ImageGrid& grid, std::vector<double>& times) override;
+    bool reads_video() const override { return m_.encoder().staged(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
     // session_decode.cpp
     model::Result set_logit_bias(const float* bias) override;
@@ -152,6 +156,7 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
 
 private:
+    model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }

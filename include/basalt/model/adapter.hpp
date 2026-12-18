@@ -514,6 +514,17 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_patches() const { return false; }
+    /// For a model that reads video through its own processor instead (reads_video): the video file at `path` sampled
+    /// at `fps` frames a second, at most `max_frames`, encoded a two-frame group at a time: `group(rows, n)` takes each
+    /// group's `n` rows (false: stop, with the writer's error); `groups`, `grid` and `times` (each group's time in
+    /// seconds, as the model's prompt writes it) describe what was given.
+    virtual Result encode_video(const std::string& path, double fps, int max_frames,
+                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                                ImageGrid& grid, std::vector<double>& times) {
+        (void) path; (void) fps; (void) max_frames; (void) group; (void) groups; (void) grid; (void) times;
+        return {Status::NotImplemented, "this model reads no video"};
+    }
+    virtual bool reads_video() const { return false; }
     /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
