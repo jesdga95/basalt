@@ -328,6 +328,9 @@ public:
     virtual int prompt_fold_window() const { return 1; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
+    /// Rows the first decode window of a request may hold when it reads a prompt's tail (the rows past a turn checkpoint).
+    /// A session returning more than 1 reads `history` and draws by window row, also when only next_token is asked.
+    virtual int first_window_rows() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
