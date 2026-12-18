@@ -326,7 +326,8 @@ class TimedEngine(ScriptEngine):
                 yield t
         finally:
             self.last = {"generated": n, "prompt_tokens": len(ids), "prompt_ms": 5.0, "decode_ms": ms_per * n,
-                         "finish": "stop", "reused": 0}
+                         "finish": "stop", "reused": 0, "windows": 4 if len(self.prompts) == 1 else 1,
+                         "drafts_offered": 16 if len(self.prompts) == 1 else 0, "drafts_accepted": 0}
 
 
 class PassesRate(unittest.TestCase):
@@ -343,8 +344,11 @@ class PassesRate(unittest.TestCase):
                                      data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
             self.assertEqual(r.status, 200)
+            timings = json.load(r)["timings"]
         self.assertEqual(len(engine.prompts), 2)
         second = len(engine.prompts[1]) and engine.last["generated"]
+        self.assertEqual(timings["decode_windows"], 5)
+        self.assertEqual(timings["decode_window_tokens"], 20 + second)
         r = svc.metrics()["requests"][0]
         # 20 tokens in 200 ms, then the rest at 1 ms each: every pass's tokens over every pass's time
         self.assertEqual(r["decode_tok_s"], round((20 + second) / ((200 + second) / 1000), 1))

@@ -1,5 +1,9 @@
 """Idle sleep: the engine sleeps between requests (its VRAM released, its process kept) and the next request wakes it."""
+import contextlib
+import io
 import json
+import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -7,11 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from serve.engine.errors import WakeBlocked
+from serve.engine.errors import EngineDied, WakeBlocked
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.service_core import RamShort
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -35,7 +40,7 @@ class SleepyEngine(ProcessEngine):
     def sleep(self, ram_check=None, timeout=120.0):
         why = ram_check() if ram_check is not None else None
         if why is not None:
-            raise ValueError(why)
+            raise why if isinstance(why, ValueError) else ValueError(why)     # as engine/process.py: a RamShort keeps its numbers
         self.asleep = True
         self.sleeps += 1
         return {}
@@ -92,7 +97,7 @@ class IdleSleep(unittest.TestCase):
 
     def test_stays_awake_when_the_gpu_state_would_not_fit_in_ram(self):
         with mock.patch.object(self.svc, "used_vram_mib", return_value=40000), \
-                mock.patch("serve.service.available_ram_mib", return_value=44000):
+                mock.patch("serve.service_sleep.available_ram_mib", return_value=44000):
             self.assertEqual(self.svc.sleep(), "no ram")
         self.assertEqual(self.engine.sleeps, 0)
         self.assertFalse(self.engine.asleep)
@@ -102,8 +107,8 @@ class IdleSleep(unittest.TestCase):
         with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
             self.assertEqual(self.svc.sleep(), "asleep")
         self.svc.WAKE_VRAM_WAIT_S = 0.0
-        with mock.patch("serve.service.vram.free_mib", return_value=1000), \
-                mock.patch("serve.service.vram.holders", return_value="pid 7 (some-program) 25.0 GiB on GPU 0"):
+        with mock.patch("serve.service_load.vram.free_mib", return_value=1000), \
+                mock.patch("serve.service_load.vram.holders", return_value="pid 7 (some-program) 25.0 GiB on GPU 0"):
             body = {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
             req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"})
@@ -115,15 +120,15 @@ class IdleSleep(unittest.TestCase):
         self.assertIn("GPU 0 needs 30000 MiB and has 1000 MiB free", text)
         self.assertEqual(self.engine.wakes, 0)                           # nothing was restored into a full card
         self.assertTrue(self.engine.asleep)                              # and it wakes once the memory is free
-        with mock.patch("serve.service.vram.free_mib", return_value=40000):
+        with mock.patch("serve.service_load.vram.free_mib", return_value=40000):
             self.assertIn(self.chat()["choices"][0]["finish_reason"], ("stop", "length"))
         self.assertEqual(self.engine.wakes, 1)
 
     def test_the_wake_check_is_per_card(self):
         self.svc.WAKE_VRAM_WAIT_S = 0.0
         free = {0: 1000, 1: 60000}                                       # a idle second card must not hide a full main one
-        with mock.patch("serve.service.vram.free_mib", side_effect=lambda g: free[g]), \
-                mock.patch("serve.service.vram.holders", return_value="pid 9 (x) 28.0 GiB on GPU 0"):
+        with mock.patch("serve.service_load.vram.free_mib", side_effect=lambda g: free[g]), \
+                mock.patch("serve.service_load.vram.holders", return_value="pid 9 (x) 28.0 GiB on GPU 0"):
             why = self.svc._wake_vram_check({0: 30000, 1: 5000})
             self.assertIn("GPU 0 needs 30000 MiB and has 1000 MiB free", why)
             self.assertNotIn("GPU 1", why)
@@ -133,17 +138,17 @@ class IdleSleep(unittest.TestCase):
 
     def test_an_unlisted_engine_falls_back_to_the_cards_used_memory(self):
         self.engine.proc = SimpleNamespace(pid=4242)
-        with mock.patch("serve.service.vram.process_mib", return_value=None), \
+        with mock.patch("serve.service_load.vram.process_mib", return_value=None), \
                 mock.patch.object(self.svc, "used_vram_mib", return_value=40000), \
-                mock.patch("serve.service.available_ram_mib", return_value=44000):
+                mock.patch("serve.service_sleep.available_ram_mib", return_value=44000):
             self.assertEqual(self.svc.sleep(), "no ram")                 # NVML cannot see the pid: not taken for 0 MiB
         self.assertEqual(self.engine.sleeps, 0)
 
     def test_the_ram_check_counts_the_engines_own_memory(self):
         self.engine.proc = SimpleNamespace(pid=4242)
-        with mock.patch("serve.service.vram.process_mib", return_value=20000) as own, \
+        with mock.patch("serve.service_load.vram.process_mib", return_value=20000) as own, \
                 mock.patch.object(self.svc, "used_vram_mib", return_value=90000), \
-                mock.patch("serve.service.available_ram_mib", return_value=30000):
+                mock.patch("serve.service_sleep.available_ram_mib", return_value=30000):
             self.assertEqual(self.svc.sleep(), "asleep")                 # another program's 70000 MiB are not the engine's
         own.assert_called_with(4242)
 
@@ -151,7 +156,7 @@ class IdleSleep(unittest.TestCase):
         with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
             self.assertEqual(self.svc.sleep(), "asleep")
         self.svc.WAKE_VRAM_WAIT_S = 0.0
-        with mock.patch("serve.service.vram.free_mib", return_value=1000):   # a card that could not take a wake
+        with mock.patch("serve.service_load.vram.free_mib", return_value=1000):   # a card that could not take a wake
             self.assertEqual(self.svc.unload(), "unloaded")
         self.assertEqual((self.engine.wakes, self.engine.closes), (0, 1))   # close() resumes or kills it itself
 
@@ -164,6 +169,122 @@ class IdleSleep(unittest.TestCase):
     def test_unsupported_without_the_driver(self):
         with mock.patch.object(self.engine, "can_sleep", return_value=False):
             self.assertEqual(self.svc.sleep(), "unsupported")
+
+    def test_a_failed_wake_loads_the_model_again_at_once_and_says_so_in_one_line(self):
+        self.assertIn(self.chat()["choices"][0]["finish_reason"], ("stop", "length"))
+        with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
+            self.assertEqual(self.svc.sleep(), "asleep")
+        engine, up, starts = self.engine, [True], []
+        engine.known_ctx, engine.log_path = 4096, "/tmp/engine.log"    # an engine that ran: a restart is announced
+
+        def failed_wake(timeout=120.0, vram_check=None):
+            engine.asleep, up[0] = False, False                          # ended, as ProcessEngine.wake leaves it
+            raise EngineDied("VRAM: unspecified launch failure")
+
+        def restart(tries=3):
+            starts.append(tries)
+            up[0] = True
+
+        said = io.StringIO()
+        with mock.patch.object(engine, "wake", side_effect=failed_wake), \
+                mock.patch.object(engine, "alive", side_effect=lambda: up[0]), \
+                mock.patch.object(engine, "restart", side_effect=restart, create=True), \
+                mock.patch.object(engine, "death_note", return_value="waking the model failed (VRAM: unspecified "
+                                  "launch failure)"), contextlib.redirect_stdout(said):
+            self.assertIn(self.chat()["choices"][0]["finish_reason"], ("stop", "length"))   # the same request is served
+        self.assertEqual(len(starts), 1)
+        warnings = [line for line in said.getvalue().splitlines() if "warning" in line]
+        self.assertEqual(warnings, ["[server] warning: waking the model failed (VRAM: unspecified launch failure); "
+                                    "loading it again now, log /tmp/engine.log"])
+
+
+class FailedWake(unittest.TestCase):
+    """A WAKE the engine refuses ends it with the wake as its death note, not a silence."""
+
+    def test_the_death_note_names_the_wake(self):
+        engine = ProcessEngine.__new__(ProcessEngine)
+        engine.proc, engine.sleep_lock, engine.asleep, engine.parked = mock.Mock(), threading.RLock(), True, None
+        engine.proc.poll.return_value = None
+        with mock.patch("serve.engine.process.suspend.resume", return_value=None), \
+                mock.patch.object(engine, "_vram_command", side_effect=ValueError("VRAM: unspecified launch failure")):
+            with self.assertRaises(EngineDied):
+                engine.wake()
+        engine.proc.kill.assert_called_once()
+        self.assertFalse(engine.asleep)
+        self.assertFalse(engine.alive())                                 # the load that follows starts it again
+        self.assertEqual(engine.death_note(), "waking the model failed (VRAM: unspecified launch failure)")
+
+    def test_a_restore_the_driver_refuses_is_named_too(self):
+        engine = ProcessEngine.__new__(ProcessEngine)
+        engine.proc, engine.sleep_lock, engine.asleep, engine.parked = mock.Mock(), threading.RLock(), True, None
+        engine.proc.poll.return_value = None
+        why = "the driver could not restore the engine's GPU state (CUresult 2)"
+        with mock.patch("serve.engine.process.suspend.resume", return_value=why):
+            with self.assertRaises(EngineDied):
+                engine.wake()
+        self.assertEqual(engine.death_note(), f"waking the model failed ({why})")
+
+
+class RefusingEngine(SleepyEngine):
+    """SleepyEngine whose engine.sleep always refuses, counting every ask."""
+
+    def sleep(self, ram_check=None, timeout=120.0):
+        self.sleeps += 1
+        raise ValueError("driver said no")
+
+
+class IdleSleepRefusal(unittest.TestCase):
+    """An idle sleep the engine refused stays refused (87e35086c): the idle rounds after it answer without
+    asking again, and only a request in between re-arms the retry. Before it every idle round sent the engine
+    a SLEEP it would refuse and printed its warning again."""
+
+    def test_a_refused_idle_sleep_is_not_retried_until_the_next_request(self):
+        tok = ByteTokenizer()
+        engine = RefusingEngine(tok)
+        svc = Service(engine, tok, ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja"))
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(svc.sleep(idle_for=0), "unsupported")            # asked the engine, refused
+            self.assertEqual(svc.sleep(idle_for=0), "unsupported")            # answered without asking again
+        self.assertEqual(engine.sleeps, 1, "the second idle round asked the engine again")
+        warnings = [line for line in said.getvalue().splitlines() if "stays awake" in line]
+        self.assertEqual(len(warnings), 1, warnings)                          # warned once, not per round
+        svc.last_request_at = time.time()                                     # a request happened: retry once
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(svc.sleep(idle_for=0), "unsupported")
+        self.assertEqual(engine.sleeps, 2, "the sleep was never retried after the next request")
+        warnings = [line for line in said.getvalue().splitlines() if "stays awake" in line]
+        self.assertEqual(len(warnings), 1, warnings)
+
+
+class ProcessSleepRefusal(unittest.TestCase):
+    """ProcessEngine.sleep itself, not the fake above: a RAM refusal keeps its numbers and the engine is woken again."""
+
+    def engine(self, calls):
+        eng = ProcessEngine.__new__(ProcessEngine)
+        eng.sleep_lock = threading.Lock()
+        eng.parked, eng.asleep = None, False
+        eng._vram_command = lambda cmd, timeout=120.0: calls.append(cmd) or {}
+        return eng
+
+    def test_a_ram_refusal_keeps_its_numbers_and_wakes_the_engine(self):
+        calls = []
+        eng = self.engine(calls)
+        with self.assertRaises(RamShort) as cm:
+            eng.sleep(ram_check=lambda: RamShort(1, 2, 3))
+        self.assertEqual(cm.exception.fields, {"ram_free_mib": 1, "state_mib": 2, "keep_mib": 3})
+        self.assertEqual(calls, ["SLEEP", "WAKE"])
+        self.assertFalse(eng.asleep)
+
+    def test_any_other_refusal_stays_a_plain_value_error(self):
+        calls = []
+        eng = self.engine(calls)
+        with self.assertRaises(ValueError) as cm:
+            eng.sleep(ram_check=lambda: "driver said no")
+        self.assertNotIsInstance(cm.exception, RamShort)
+        self.assertEqual(str(cm.exception), "driver said no")
+        self.assertEqual(calls, ["SLEEP", "WAKE"])
 
 
 if __name__ == "__main__":

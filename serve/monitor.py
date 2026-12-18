@@ -24,6 +24,47 @@ def _truncate(value: str) -> tuple[str, bool]:
     return value[:CHARS], len(value) > CHARS
 
 
+_SUMMARY_SKIP = frozenset(("input", "output", "reasoning", "response", "tools", "tool_calls"))
+
+
+class _TextBuf:
+    """Bounded chunk buffer for one streamed text field."""
+
+    __slots__ = ("chunks", "length")
+
+    def __init__(self, text: str = "") -> None:
+        self.chunks: list[str] = [text] if text else []
+        self.length: int = len(text)
+
+    def append(self, value: str) -> bool:
+        rem = CHARS - self.length
+        if rem <= 0:
+            return True
+        n = len(value)
+        if n > rem:
+            self.chunks.append(value[:rem])
+            self.length = CHARS
+            return True
+        self.chunks.append(value)
+        self.length += n
+        return False
+
+    def reset(self, value: str) -> tuple[str, bool]:
+        text, cut = _truncate(value)
+        self.chunks = [text] if text else []
+        self.length = len(text)
+        return text, cut
+
+    def text(self) -> str:
+        if not self.chunks:
+            return ""
+        if len(self.chunks) == 1:
+            return self.chunks[0]
+        joined = "".join(self.chunks)
+        self.chunks = [joined]
+        return joined
+
+
 def _line(value, limit: int = TOOL_TEXT) -> str:
     """A description cut to one bounded line."""
     text = " ".join(str(value or "").split())
@@ -108,7 +149,8 @@ class Monitor:
                   "tool_calls": [], "tool_calls_truncated": False, "_slots": {},
                   "error": None, "http_status": None, "usage": {}, "timings": {},
                   "wallclock_s": None, "first_token_s": None,
-                  "_clock": time.perf_counter()}
+                  "_clock": time.perf_counter(), "_cleared": False,
+                  "_bufs": {"output": _TextBuf(), "reasoning": _TextBuf(), "calls": []}}
         with self.lock:
             self.records.append(record)
         self.trace.record = record
@@ -124,12 +166,38 @@ class Monitor:
             self.records.extend(running)
             return len(running)
 
+    @staticmethod
+    def _bufs(record: dict) -> dict:
+        bufs = record.get("_bufs")
+        if bufs is None:
+            bufs = {
+                "output": _TextBuf(record["output"]),
+                "reasoning": _TextBuf(record["reasoning"]),
+                "calls": [_TextBuf(call["arguments"]) for call in record["tool_calls"]],
+            }
+            record["_bufs"] = bufs
+        return bufs
+
+    @staticmethod
+    def _flush(record: dict, final: bool = False) -> None:
+        """Materialize buffered stream chunks into `record`; lock held."""
+        bufs = record.get("_bufs")
+        if bufs is not None:
+            record["output"] = bufs["output"].text()
+            record["reasoning"] = bufs["reasoning"].text()
+            for call, buf in zip(record["tool_calls"], bufs["calls"]):
+                call["arguments"] = buf.text()
+            if final:
+                record["_bufs"] = None
+                record["_slots"].clear()
+
     def finish(self):
         """Close this request's record; safe to call more than once."""
         record = getattr(self.trace, "record", None)
         if record is None:
             return
         with self.lock:
+            self._flush(record, final=True)
             if record.get("_cleared") and record in self.records:
                 self.records.remove(record)
             if record["finished_at"] is None:
@@ -158,28 +226,40 @@ class Monitor:
                     self._eat(record, api, item)
                 yield item
         finally:
-            close = getattr(items, "close", None)
-            if close is not None:
-                close()
+            try:
+                close = getattr(items, "close", None)
+                if close is not None:
+                    close()
+            finally:
+                with self.lock:
+                    self._flush(record)
 
     def _call(self, record: dict, slot, call_id=None, name=None, arguments: str = "", whole: bool = False) -> None:
         """Fold one tool-call fragment into the record's call for `slot` (the API's index or item id); lock held."""
         calls = record["tool_calls"]
-        call = record["_slots"].get(slot)
-        if call is None:
+        entry = record["_slots"].get(slot)
+        if entry is None:
             if len(calls) >= TOOL_CALLS:
                 return
+            bufs = record.get("_bufs") or self._bufs(record)
             call = {"id": "", "name": "", "arguments": ""}
+            buf = _TextBuf()
             calls.append(call)
-            record["_slots"][slot] = call
+            bufs["calls"].append(buf)
+            record["_slots"][slot] = (call, buf)
+        else:
+            call, buf = entry
         if call_id:
             call["id"] = call_id
         if name:
             call["name"] = name
         if arguments:
-            joined = arguments if whole else call["arguments"] + arguments
-            call["arguments"], cut = _truncate(joined)
-            record["tool_calls_truncated"] = record["tool_calls_truncated"] or cut
+            if whole:
+                call["arguments"], cut = buf.reset(arguments)
+            else:
+                cut = buf.append(arguments)
+            if cut:
+                record["tool_calls_truncated"] = True
 
     def _eat(self, record: dict, api: str, item) -> None:
         content = reasoning = ""
@@ -232,17 +312,20 @@ class Monitor:
         if not (content or reasoning or usage or timings or calls):
             return
         with self.lock:
-            for slot, call_id, name, arguments, whole in calls:
-                self._call(record, slot, call_id, name, arguments, whole)
-            for field, value in (("output", content), ("reasoning", reasoning)):
-                if value:
-                    joined = record[field] + value
-                    record[field], record[field + "_truncated"] = _truncate(joined)
+            if calls:
+                for slot, call_id, name, arguments, whole in calls:
+                    self._call(record, slot, call_id, name, arguments, whole)
+            if content or reasoning:
+                bufs = record.get("_bufs") or self._bufs(record)
+                if content and bufs["output"].append(content):
+                    record["output_truncated"] = True
+                if reasoning and bufs["reasoning"].append(reasoning):
+                    record["reasoning_truncated"] = True
             if usage:
-                record["usage"] = usage
+                record["usage"] = dict(usage) if isinstance(usage, dict) else usage
             if timings:
-                record["timings"] = timings
-            if (content or reasoning or calls) and record["first_token_s"] is None:
+                record["timings"] = dict(timings) if isinstance(timings, dict) else timings
+            if record["first_token_s"] is None and (content or reasoning or calls):
                 record["first_token_s"] = round(time.perf_counter() - record["_clock"], 3)
                 record["state"] = "generating"
 
@@ -273,9 +356,9 @@ class Monitor:
                     for n, (call_id, name, arguments) in enumerate(self._replied_calls(obj)):
                         self._call(record, n, call_id, name or "tool", arguments, whole=True)
                 if isinstance(obj.get("usage"), dict):
-                    record["usage"] = obj["usage"]
+                    record["usage"] = dict(obj["usage"])
                 if isinstance(obj.get("timings"), dict):
-                    record["timings"] = obj["timings"]
+                    record["timings"] = dict(obj["timings"])
 
     @staticmethod
     def _replied_calls(obj: dict):
@@ -295,31 +378,63 @@ class Monitor:
             return
 
     # ------------------------------------------------------------------ read side
-    def summary(self, record: dict) -> dict:
-        return {key: value for key, value in record.items()
-                if key not in ("input", "output", "reasoning", "response", "tools", "tool_calls") and not key.startswith("_")}
+    @staticmethod
+    def _summary(record: dict) -> dict:
+        out = {key: value for key, value in record.items()
+               if key not in _SUMMARY_SKIP and not key.startswith("_")}
+        for key in ("usage", "timings", "error"):
+            if isinstance(out.get(key), dict):
+                out[key] = dict(out[key])
+        return out
 
-    def detail(self, record: dict) -> dict:
+    @staticmethod
+    def _detail(record: dict) -> dict:
         out = {key: value for key, value in record.items() if not key.startswith("_")}
+        bufs = record.get("_bufs")
+        if bufs is not None:
+            out["output"] = bufs["output"].text()
+            out["reasoning"] = bufs["reasoning"].text()
+            out["tool_calls"] = [
+                {"id": call["id"], "name": call["name"], "arguments": buf.text()}
+                for call, buf in zip(record["tool_calls"], bufs["calls"])
+            ]
+        else:
+            out["tool_calls"] = [
+                {"id": call["id"], "name": call["name"], "arguments": call["arguments"]}
+                for call in record["tool_calls"]
+            ]
+        if isinstance(out.get("usage"), dict):
+            out["usage"] = dict(out["usage"])
+        if isinstance(out.get("error"), dict):
+            out["error"] = dict(out["error"])
         timings = out.get("timings") or {}
-        if isinstance(timings, dict) and "predicted_per_second" not in timings:
-            generated, decode_ms = timings.get("generated"), timings.get("decode_ms")
-            if isinstance(generated, (int, float)) and isinstance(decode_ms, (int, float)) and decode_ms:
-                timings = dict(timings, predicted_per_second=round(generated / (decode_ms / 1000), 1))
+        if isinstance(timings, dict):
+            timings = dict(timings)
+            if "predicted_per_second" not in timings:
+                generated, decode_ms = timings.get("generated"), timings.get("decode_ms")
+                if isinstance(generated, (int, float)) and isinstance(decode_ms, (int, float)) and decode_ms:
+                    timings["predicted_per_second"] = round(generated / (decode_ms / 1000), 1)
         out["timings"] = timings
         return out
+
+    def summary(self, record: dict) -> dict:
+        with self.lock:
+            return self._summary(record)
+
+    def detail(self, record: dict) -> dict:
+        with self.lock:
+            return self._detail(record)
 
     def snapshot(self, request_id: str | None = None):
         """This model's records, newest first; with an id, that one record in full, or None."""
         with self.lock:
-            records = list(self.records)
+            if request_id:
+                for record in reversed(self.records):
+                    if record["id"] == request_id:
+                        return self._detail(record)
+                return None
             in_flight = len(getattr(self.svc, "live_reqs", {}) or {})
-        if request_id:
-            for record in reversed(records):
-                if record["id"] == request_id:
-                    return self.detail(record)
-            return None
-        return {"requests": [self.summary(r) for r in reversed(records)], "in_flight": in_flight}
+            return {"requests": [self._summary(r) for r in reversed(self.records)], "in_flight": in_flight}
 
 
 def clear(services) -> dict:

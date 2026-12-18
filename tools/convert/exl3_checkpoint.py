@@ -1,5 +1,6 @@
-"""The language model of a .basalt pack read from an EXL3 checkpoint (ExLlamaV3's safetensors, as in
-the Qwen3.8-Flash-Next-exl3 repository on Hugging Face), for tools/convert/convert.py --exl3.  The format is in exl3.py.
+"""The language model of a .basalt pack read from an EXL3 checkpoint (ExLlamaV3's safetensors, as in the
+Qwen3.8-Flash-Next-exl3 and Qwen4-35B-A3B-exl3 repositories on Hugging Face), for tools/convert/convert.py --exl3.
+The format is in exl3.py.
 
   experts          per expert [gate trellis | up trellis | down trellis | suh_g svh_g suh_u svh_u suh_d svh_d]:
                    the trellis words as stored, tiles reordered output-major (tile (kt, nt) of the checkpoint at
@@ -29,6 +30,7 @@ import numpy as np
 import checkpoint as C
 import exl3 as X
 import model_sections as S
+import tiktoken_tokenizer as TT
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from model_file import COPY_CHUNK, Stream  # noqa: E402
@@ -128,8 +130,11 @@ class NgramTable:
                 raise S.ConvertError(f"{k} in {self.path.name} holds {b - a} bytes, but {v['dtype']} {v['shape']} is "
                                      f"{size * int(np.prod(v['shape'], dtype=np.int64))}")
         md = head.get("__metadata__") or {}
-        if (md.get("format"), md.get("codebook"), md.get("row_dim")) != ("exl3_ngram_trellis", "mul1", str(X.NGRAM_DIM)):
-            raise S.ConvertError(f"{self.path}: not an exl3_ngram_trellis table of mul1 rows of {X.NGRAM_DIM} values")
+        if (md.get("format"), md.get("codebook")) != ("exl3_ngram_trellis", "mul1"):
+            raise S.ConvertError(f"{self.path}: not an exl3_ngram_trellis table of mul1 rows")
+        if md.get("row_dim") != str(X.NGRAM_DIM):
+            raise S.ConvertError(f"{self.path}: rows of {md.get('row_dim')} values, not {X.NGRAM_DIM}; "
+                                 "--ngram-from-base takes the base pack's table instead")
 
         def one(suffix, dtype, shape):
             found = [(k, v) for k, v in head.items() if k.endswith(suffix)]
@@ -248,8 +253,10 @@ def check_config(ck: Exl3Checkpoint, kv: dict) -> None:
 def check_vocabulary(d, kv: dict) -> None:
     """The checkpoint's tokenizer (vocab.json, merges.txt, the added tokens of tokenizer_config.json) must be the one in
     `kv`, the GGUF metadata of the base pack whose tokenizer, drafter and vision sections the pack takes: the same
-    token at every id of either (an id the checkpoint leaves unassigned is `[PADn]` in the base), the same merges when
-    either has any, the same bos / eos / padding ids."""
+    token at every id of either (an id the checkpoint leaves unassigned is `[PADn]` or `<|reserved_token_n|>` in the
+    base), the same merges when either has any (or, with tiktoken.model in `d`, the base's are every split of its entries,
+    as tiktoken_tokenizer.merges lists them for a pack built from it), the same eos and padding ids, and the same bos id
+    unless the base has none and no BOS is added."""
     d = pathlib.Path(d)
     tokens, merges = kv.get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.merges")
     try:
@@ -267,12 +274,13 @@ def check_vocabulary(d, kv: dict) -> None:
     if not tokens or any(i >= len(tokens) or tokens[i] != t for t, i in ids.items()):
         raise S.ConvertError("the base pack's vocabulary differs from the checkpoint's; it is not a pack of this model")
     have = set(ids.values())
-    lost = [i for i, t in enumerate(tokens) if i not in have and t != f"[PAD{i}]"]
+    lost = [i for i, t in enumerate(tokens) if i not in have and t not in (f"[PAD{i}]", TT.reserved_name(i))]
     if lost:
         raise S.ConvertError(f"the base pack assigns token {tokens[lost[0]]!r} to id {lost[0]} ({len(lost)} ids in all), "
                              "which the checkpoint's tokenizer does not have; it is not a pack of this model")
     mine = [m for m in lines if m and not m.startswith("#version")]
-    if (merges or []) != mine:
+    tk = d / "tiktoken.model"
+    if (merges or []) != mine and not (tk.is_file() and merges == TT.merges(TT.read_ranks(tk))):
         raise S.ConvertError(f"the base pack has {len(merges or [])} merges, the checkpoint {len(mine)}, or they differ; "
                              "it is not a pack of this model")
     text = config.get("text_config", config)
@@ -287,6 +295,8 @@ def check_vocabulary(d, kv: dict) -> None:
         bos = gen.get("bos_token_id", text.get("bos_token_id"))
     want = {"tokenizer.ggml.eos_token_id": token_id("eos_token"), "tokenizer.ggml.padding_token_id": token_id("pad_token"),
             "tokenizer.ggml.bos_token_id": bos, "tokenizer.ggml.add_bos_token": bool(tcfg.get("add_bos_token", False))}
+    if kv.get("tokenizer.ggml.bos_token_id") is None and not want["tokenizer.ggml.add_bos_token"]:
+        del want["tokenizer.ggml.bos_token_id"]   # a GGUF may carry no BOS id; with no BOS added it is never read
     for k, v in want.items():
         if kv.get(k) != v:
             raise S.ConvertError(f"{k} is {v!r} in the checkpoint's tokenizer and {kv.get(k)!r} in the base pack; "
@@ -567,10 +577,10 @@ class Exl3Dense(C.CheckpointDense):
             step = max(128, C.VALUES_PER_JOB // ne0 // 128 * 128)
             for r in range(0, ne1, step):
                 yield ("rows", parts, r, min(step, ne1 - r), None, t.type_name)
-        elif t.how in ("vrows", "zrows"):
-            yield ("all_rows", parts, 0, ne1, C._index(t.how, ne1, 2 * S.GDN_K_HEADS * S.GDN_HEAD), t.type_name)
+        elif t.how in ("vrows", "zrows"):   # the checkpoint's own GDN heads, as values() reorders a BF16 tensor
+            yield ("all_rows", parts, 0, ne1, C._index(t.how, ne1, self.gdn_first, self.gdn[1], self.gdn[0], self.gdn[2]), t.type_name)
         elif t.how == "vcols":
-            yield ("all_cols", parts, 0, ne1, C._index(t.how, ne0, 0), t.type_name)
+            yield ("all_cols", parts, 0, ne1, C._index(t.how, ne0, 0, self.gdn[1], self.gdn[0], self.gdn[2]), t.type_name)
         else:
             raise S.ConvertError(f"{name}: no {t.type_name} path for the transform {t.how}")
 

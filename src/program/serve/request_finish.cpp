@@ -4,17 +4,6 @@
 
 namespace basalt::program::serve {
 
-void FirstTokenTiming::log() const {
-    double total = 0;
-    for (const double phase_ms : ms) total += phase_ms;
-    basalt::log::info("basalt serve", "to the first token %.0f ms: wait %.1f, match %.1f, ram %.1f, disk %.1f, "
-                      "kv %.1f, park %.1f, restore %.1f, adapt %.1f, ple %.1f, windows %.1f (%lld), commit %.1f, "
-                      "mtp %.1f, checkpoint %.1f, batched %.1f, refill %.1f, other %.1f; decode setup %.1f, first window %.1f",
-                      total, ms[Wait], ms[Match], ms[Ram], ms[Disk], ms[Kv], ms[Park], ms[Restore], ms[Adapt], ms[Ple],
-                      ms[Windows], (long long) prompt_windows, ms[Commit], ms[Mtp], ms[Checkpoint], ms[Batched],
-                      ms[Refill], ms[Other], ms[Prep], ms[First]);
-}
-
 // the VRAM share of the experts looked up while decoding; experts a bus copy or another GPU served are in neither
 // count, so that share is said beside it
 void Runtime::log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded) {
@@ -98,24 +87,21 @@ Flow Request::complete() {
     //      [offloaded]   (the decode's routed experts the GPU read over PCIe or another GPU computed;
     //                    not in [lookups])
     //      [windows]   (the decode windows of this run; a window's tokens are the server's tokens per window)
-    ram_out = runtime_.ram_stop.load() || !kv_stop.empty();
+    //      [read ms]   (the net prompt read: from the RESUME to the read's end, without the restore's time)
+    std::string ram_msg;
+    {
+        std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
+        ram_msg = runtime_.ram_stop_reason;
+    }
+    ram_out = !ram_msg.empty() || !kv_stop.empty();
     if (!kv_stop.empty()) {
         basalt::log::warn("basalt serve", "request stopped after %lld tokens: %s", (long long) produced_n,
                           kv_stop.c_str());
         std::printf("ERR %s\n", kv_stop.c_str());
     } else if (ram_out) {
         // the client gets the reason as the request's error; the engine stays up for the next request
-        uint64_t avail = 0, floor = 0;
-        basalt::platform::MemoryStalls stalls;
-        (void) basalt::platform::ram_guard_level(&avail, &floor, &stalls);
-        // what the engine grew by since it was ready, and what the rest of the drop in free RAM went to
-        const uint64_t rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
-        const uint64_t own = rss > runtime_.ready_rss ? rss - runtime_.ready_rss : 0;
-        const uint64_t drop = runtime_.ready_avail > avail ? runtime_.ready_avail - avail : 0;
-        const std::string msg = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
-                                                                   stalls, drop > own ? drop - own : 0, own);
-        basalt::log::error("basalt", "%s", msg.c_str());
-        std::printf("ERR %s\n", msg.c_str());
+        basalt::log::error("basalt", "%s", ram_msg.c_str());
+        std::printf("ERR %s\n", ram_msg.c_str());
     }
     runtime_.stats_tick(true);   // the request's last counts, ahead of its end
     for (const std::string& l : runtime_.gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
@@ -123,12 +109,12 @@ Flow Request::complete() {
     if (yielded_at < 0 && runtime_.admit_slot < 0)
         if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld\n",
+    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %.1f\n",
                 (long long) produced_n,
                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                 (long long) resume, (long long) dc.hits, (long long) dc.lookups,
                 (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
-                (long long) dc.offloaded, (long long) windows);
+                (long long) dc.offloaded, (long long) windows, read_ms);
     std::fflush(stdout);
     // Drain the main adaptive pipeline once the reply is out. A peer refill can still own an unpublished slot.
     if (!tiers_settle()) {
@@ -140,9 +126,11 @@ Flow Request::complete() {
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
     else
         std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
-    char prompt_txt[192];
-    std::snprintf(prompt_txt, sizeof prompt_txt, "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s)", (long long) n,
-                  (long long) resume, read_txt, prompt_ms, prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0);
+    char prompt_txt[256];
+    std::snprintf(prompt_txt, sizeof prompt_txt,
+                  "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), net read in %.0f ms (%.1f tok/s)",
+                  (long long) n, (long long) resume, read_txt, prompt_ms, prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0,
+                  read_ms, read_ms > 0 ? 1000.0 * read_n / read_ms : 0.0);
     bool in_batch = false;
     if (runtime_.admit_slot >= 0) {   // the slots: BADM <slot> <1 = continues in the batch windows | 0 = done>
         bool cont = ram_out ? false : batch_first ? !cancelled && (int64_t) runtime_.live.size() == p
@@ -177,17 +165,20 @@ Flow Request::complete() {
             slot_init(sl);
             sl.x = x;
             sl.p = p;
-            if (defer_read >= 0) {   // the slot reads the rest of the prompt in its windows, then takes the turn checkpoint
+            if (defer_read >= 0) {   // the slot takes any turn checkpoint still ahead of the deferred read
                 sl.pend.assign(ids32.begin() + defer_read + 1, ids32.begin() + n);
-                sl.pend_check = part_checkpoint(n - 1);
+                if (turn_at > defer_read) sl.pend_check = turn_at;
+                sl.pend_anchor = sl.pend_check >= 0 && turn_anchor;
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
-            sl.first_token_timing = std::move(first_token_timing);
-            if (sl.first_token_timing && !sl.first_token_timing->emitted)
-                sl.first_token_timing->mark(FirstTokenTiming::Prep, sl.t0);
+            if (basalt::core::diagnostics().decode_timing) {
+                sl.decode_timing.emplace();
+                sl.decode_timing->adapt0 = runtime_.slot_session(runtime_.admit_slot).decode_adapt_stats();
+                sl.decode_timing->first_tokens = sl.produced;
+            }
             sl.sum_prompt = prompt_txt;
             sl.sum_ms = decode_ms;
             sl.sum_drafts_accepted = draft_accepted;
@@ -201,13 +192,17 @@ Flow Request::complete() {
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
+                            sl.grammar_resamples = grammar_resamples;
+                            sl.script_guard = script_guard;
+                            sl.bias = req_bias_present ? req_bias : std::vector<float>{};
             // the slot keeps its conversation's shortest checkpoint (the system prompt, which other requests may
             // share) and its longest ones (its next turn, and the turn before it for a turn after a side request)
             select_slot_checkpoints(runtime_.checks, runtime_.live,
                                     [](const int32_t* a, size_t n_ids, const int32_t* b) {
                                         return basalt::core::conversation_ids_equal(a, n_ids, b);
                                     },
-                                    sl.checks);
+                                    sl.checks, runtime_.req_imgs.size() > 1 ? runtime_.req_imgs.back().start : -1,
+                                    media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id));
             basalt::log::info("basalt batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
                          (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
         }
@@ -231,6 +226,7 @@ Flow Request::complete() {
             sb.imgs = runtime_.live_imgs;
             sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
             sb.idle_busy = runtime_.busy_now();
+            sb.idle_wall = Clock::now();
             if (sb.cached) sb.checks = std::move(runtime_.checks);
             if (sb.cached && !slot_draft_keep(slot_b)) {
                 runtime_.err.clear();
@@ -245,9 +241,10 @@ Flow Request::complete() {
         }
     } else {
         runtime_.solo_idle_busy = runtime_.busy_now();
+        runtime_.solo_idle_wall = Clock::now();
     }
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary
-        if (first_token_timing && first_token_timing->emitted) first_token_timing->log();
+        if (gguard != nullptr) Runtime::log_grammar_counts(*gguard, grammar_resamples);
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
                           prompt_txt, (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");

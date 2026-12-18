@@ -1,0 +1,39 @@
+{
+  "submitter": "majsta",
+  "date": "2026-12-18",
+  "commit": "b41b186fd9",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.8,
+      "sm_mhz": 3000,
+      "mem_mhz": 15301
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 5 7600X, 6 cores",
+  "ram_gbps": 62.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 9792.1,
+  "prefill_64k_tps": 10617.9,
+  "decode_tps": 387.1,
+  "decode_conv_tps": 236.6,
+  "decode_struct_tps": 483.7,
+  "decode_prose_tps": 195.8,
+  "accept_conv_pct": 60.3,
+  "accept_struct_pct": 93.0,
+  "accept_prose_pct": 54.2,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Power limit stock 180 W; core +250 MHz and memory +3000 MHz set with nvoc."
+}

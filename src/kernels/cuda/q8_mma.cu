@@ -295,23 +295,26 @@ using R128T80 = Schedule<128, 80, 64, 64, 16, 2, 2>;
 using R64x32T64K128A1 = Schedule<64, 64, 128, 32, 16, 1, 2>;
 
 
-// ---- a few tokens: ninfer's q8_a16_sliced_k_mma (q8_a16_sliced_k_mma.cuh, single stage, whole weight tiles). A CTA owns
-// 16 rows; its KW warps each take a 64-wide slice of the K group (KW * 64), the codes widen to BF16 in registers, and the
-// CTA sums the warps' FP32 partials once at the end.
+// ---- a few tokens: ninfer's q8_a16_sliced_k_mma (q8_a16_sliced_k_mma.cuh, whole weight tiles). A CTA owns 16 rows; its
+// KW warps each take a 64-wide slice of the K group (KW * 64), the codes widen to BF16 in registers, and the CTA sums the
+// warps' FP32 partials once at the end. Two stages where they fit a CTA's shared memory: the next K group's codes,
+// scales and activations load while this one's products run (the same arithmetic in the same order as one stage).
 template <int Cap, int KW, int MinBlocks, bool SharedScales>
 struct Sliced {
     static constexpr int kCap = Cap, kKWarps = KW, kThreads = KW * 32, kWarpK = 64, kBlockK = KW * 64, kRows = 16;
     static constexpr int kRowsPerLoaderWarp = KW > kRows ? 1 : kRows / KW;
     static constexpr int kScaleBytesPerRow = kBlockK / 16;
+    static constexpr int kStageBytes = kRows * kBlockK + KW * Cap * kWarpK * 2 + kRows * kScaleBytesPerRow;
+    static constexpr int kStages = 2 * kStageBytes <= 99 * 1024 ? 2 : 1;
 };
 
 template <class S>
 struct SlicedStorage {
     union alignas(16) {
         struct {
-            uint8_t codes[S::kRows][S::kBlockK];
-            __nv_bfloat16 activations[S::kKWarps][S::kCap * S::kWarpK];
-            uint8_t scales[S::kRows][S::kScaleBytesPerRow];
+            uint8_t codes[S::kStages][S::kRows][S::kBlockK];
+            __nv_bfloat16 activations[S::kStages][S::kKWarps][S::kCap * S::kWarpK];
+            uint8_t scales[S::kStages][S::kRows][S::kScaleBytesPerRow];
         } staging;
         float partial[S::kKWarps * (S::kCap / 8) * 32 * 4];
     };
@@ -345,7 +348,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
     auto& shared = *reinterpret_cast<SlicedStorage<S>*>(sliced_smem);
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, lid = lane & 3;
 
-    const auto stage_x = [&](int group_k0) {
+    const auto stage_x = [&](int slot, int group_k0) {
         auto& b_shared = shared.staging.activations;
         const int items = kTileCols * (kTileK / 8);
         for (int item = lane; item < items; item += 32) {
@@ -353,17 +356,17 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
             const int k8 = item - col * (kTileK / 8);
             const int kk = group_k0 + warp * kTileK + k8 * 8;
             const int src_col = col < live_columns ? col : 0;
-            cp_async_ca16(&b_shared[warp][col * kTileK + swizzle_xor_64(col, k8 * 8)],
+            cp_async_ca16(&b_shared[slot][warp][col * kTileK + swizzle_xor_64(col, k8 * 8)],
                           &x[(int64_t) (column_offset + src_col) * k + kk], col < live_columns ? 16 : 0);
         }
     };
-    const auto stage_codes = [&](int group_k0) {
+    const auto stage_codes = [&](int slot, int group_k0) {
         constexpr int loader_warps = kWarps > kRowsPerCta ? kWarps / kRowsPerCta : 1;
 #pragma unroll
         for (int row_item = 0; row_item < S::kRowsPerLoaderWarp; ++row_item) {
             const int row = (warp / loader_warps) * S::kRowsPerLoaderWarp + row_item;
             for (int chunk = lane + (warp % loader_warps) * 32; chunk < kGroupK / 16; chunk += loader_warps * 32)
-                cp_async_cg(&shared.staging.codes[row][(chunk ^ (row & 7)) * 16],
+                cp_async_cg(&shared.staging.codes[slot][row][(chunk ^ (row & 7)) * 16],
                             codes + (int64_t) (cta_row0 + row) * k + group_k0 + chunk * 16, 16);
         }
         if constexpr (SharedScales) {
@@ -373,7 +376,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
                 const int row = item / chunks, chunk = item % chunks;
                 const int group = group_k0 / 32 + chunk * (chunk_bytes / 2);
                 const uint8_t* src = scales + (int64_t) (cta_row0 + row) * (k / 16) + group * 2;
-                uint8_t* dst = &shared.staging.scales[row][chunk * chunk_bytes];
+                uint8_t* dst = &shared.staging.scales[slot][row][chunk * chunk_bytes];
                 if constexpr (chunk_bytes == 16)
                     cp_async_cg(dst, src, 16);
                 else
@@ -386,19 +389,27 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
     float acc[kNt][4];
 #pragma unroll
     for (int ni = 0; ni < kNt; ++ni) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0f;
-    stage_codes(0);
+    stage_codes(0, 0);
     pdl_wait();
-    stage_x(0);
+    stage_x(0, 0);
     cp_commit();
-    cp_wait_all();
-    __syncthreads();
 #pragma unroll 1
     for (int group_index = 0; group_index < kGroups; ++group_index) {
         const int group_k0 = group_index * kGroupK;
+        const int slot = S::kStages == 2 ? group_index & 1 : 0;
+        if (S::kStages == 2 && group_index + 1 < kGroups) {   // the next group into the other slot, then this one's wait
+            stage_codes(slot ^ 1, group_k0 + kGroupK);
+            stage_x(slot ^ 1, group_k0 + kGroupK);
+            cp_commit();
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            cp_wait_all();
+        }
+        __syncthreads();
         unsigned lane_scale_pair = 0;
         if (lid < 2) {
             if constexpr (SharedScales)
-                lane_scale_pair = *reinterpret_cast<const unsigned*>(&shared.staging.scales[gid + lid * 8][warp_koff / 16]);
+                lane_scale_pair = *reinterpret_cast<const unsigned*>(&shared.staging.scales[slot][gid + lid * 8][warp_koff / 16]);
             else
                 lane_scale_pair = __ldg(reinterpret_cast<const unsigned*>(scales + (int64_t) (cta_row0 + gid + lid * 8) * (k / 16) +
                                                                          (group_k0 + warp_koff) / 16));
@@ -417,7 +428,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
                 const auto load_code_pair = [&](int code_row, int col) {
                     const int chunk = (warp_koff + col) >> 4;
                     const int offset = (chunk ^ (code_row & 7)) * 16 + (col & 15);
-                    return (unsigned) *reinterpret_cast<const unsigned short*>(&shared.staging.codes[code_row][offset]);
+                    return (unsigned) *reinterpret_cast<const unsigned short*>(&shared.staging.codes[slot][code_row][offset]);
                 };
                 const unsigned af[4] = {i8x2_bf16x2(load_code_pair(gid, code_col)), i8x2_bf16x2(load_code_pair(gid + 8, code_col)),
                                         i8x2_bf16x2(load_code_pair(gid, code_col + 8)),
@@ -426,7 +437,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
                 for (int ni = 0; ni < kNt; ++ni) {
                     unsigned bf0, bf1;
                     const int br = ni * 8 + b_rin;
-                    ldmatrix_x2(bf0, bf1, smem_addr(&shared.staging.activations[warp][br * kTileK + swizzle_xor_64(br, ks * 16 + b_koff)]));
+                    ldmatrix_x2(bf0, bf1, smem_addr(&shared.staging.activations[slot][warp][br * kTileK + swizzle_xor_64(br, ks * 16 + b_koff)]));
                     mma_bf16(group_acc[ni], af, bf0, bf1);
                 }
             }
@@ -440,13 +451,11 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
                 acc[ni][3] = fmaf(group_acc[ni][3], bot_scale, acc[ni][3]);
             }
         }
-        if (group_index + 1 < kGroups) {
-            __syncthreads();
-            stage_codes(group_k0 + kGroupK);
-            stage_x(group_k0 + kGroupK);
+        __syncthreads();   // the slot is free for the group after next
+        if (S::kStages == 1 && group_index + 1 < kGroups) {
+            stage_codes(0, group_k0 + kGroupK);
+            stage_x(0, group_k0 + kGroupK);
             cp_commit();
-            cp_wait_all();
-            __syncthreads();
         }
     }
     __syncthreads();

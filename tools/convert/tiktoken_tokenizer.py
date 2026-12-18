@@ -39,19 +39,25 @@ def spell(raw: bytes) -> str:
     return "".join(BYTE_TO_CHAR[b] for b in raw)
 
 
+def reserved_name(i: int) -> str:
+    """The name of special id `i` that tokenizer_config.json does not name, as tokenization_qwen4.py gives it."""
+    return f"<|reserved_token_{i}|>"
+
+
 def read_ranks(path: pathlib.Path) -> dict[bytes, int]:
     """The entries of a tiktoken.model: token bytes -> rank. The ranks must be 0..n-1 (they are the token ids)."""
     ranks: dict[bytes, int] = {}
     for n, line in enumerate(pathlib.Path(path).read_bytes().splitlines(), 1):
         if not line.strip():
             continue
-        parts = line.split()
-        if len(parts) != 2:
-            raise S.ConvertError(f"{path}:{n}: not a `base64-token rank` line")
-        raw = base64.b64decode(parts[0], validate=True)
+        try:
+            b64, r = line.split()
+            raw, rank = base64.b64decode(b64, validate=True), int(r)
+        except ValueError:
+            raise S.ConvertError(f"{path}:{n}: not a `base64-token rank` line") from None
         if raw in ranks:
             raise S.ConvertError(f"{path}:{n}: a duplicate token")
-        ranks[raw] = int(parts[1])
+        ranks[raw] = rank
     if sorted(ranks.values()) != list(range(len(ranks))):
         raise S.ConvertError(f"{path}: the ranks are not 0..{len(ranks) - 1}")
     if any(bytes([b]) not in ranks for b in range(256)):
@@ -82,7 +88,7 @@ def tokenizer_json(d: pathlib.Path, vocab_size: int) -> dict:
         if not base <= i < vocab_size:
             raise S.ConvertError(f"tokenizer_config.json: added token {a.get('content')!r} at id {i}, outside the special range {base}..{vocab_size - 1}")
         names[i] = a["content"]
-    added = [{"id": i, "content": names.get(i, f"<|reserved_token_{i}|>"), "special": True} for i in range(base, vocab_size)]
+    added = [{"id": i, "content": names.get(i, reserved_name(i)), "special": True} for i in range(base, vocab_size)]
     if len({a["content"] for a in added}) != len(added):
         raise S.ConvertError("tokenizer_config.json: two special tokens share a name")
     split = cfg.get("pretokenize_regex")

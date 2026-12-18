@@ -206,6 +206,47 @@ class ScorerTest(unittest.TestCase):
         np.testing.assert_allclose(got["kld"], want, rtol=1e-5)
         self.assertEqual(list(d["ttop1"]), [10] * 5)
 
+    def named(self, d, convs):
+        """basalt_score.py's files for `convs` in d: conv_N.txt, the reference's own probabilities on every row."""
+        d.mkdir(exist_ok=True)
+        files = []
+        for c in convs:
+            f = d / f"conv_{c:04d}.txt"
+            f.write_text("".join(f"{r - int(CONV_OFF[c])} {int(TOKENS[r + 1])} 0.0 0.0 10:{np.log(0.6):.9f} 11:{np.log(0.3):.9f}\n"
+                                 for r in ROWS if CONV_OFF[c] <= r < CONV_OFF[c + 1]))
+            files.append(str(f))
+        return files
+
+    def test_named_files_select_their_conversations_in_any_order(self):
+        # basalt_score.py skipped conversation 0 (too long): conv_0001.txt alone scores conversation 1
+        one = self.named(Path(self.dir.name) / "a", [1])
+        self.assertEqual(score.load_basalt(str(self.ref), one)["rows"].tolist(), [4, 5])
+        both = self.named(Path(self.dir.name) / "b", [1, 0])
+        d = score.load_basalt(str(self.ref), both)
+        self.assertEqual(d["rows"].tolist(), ROWS)
+        self.assertAlmostEqual(self.stats(d)[1]["KLD"][0], 0.0, places=6)
+
+    def test_named_files_must_cover_the_selection(self):
+        one = self.named(Path(self.dir.name) / "a", [1])
+        with self.assertRaisesRegex(ValueError, r"missing \[0\], not selected \[1\]"):
+            score.load_basalt(str(self.ref), one, sel=[0])
+        twice = one + [str(Path(self.dir.name) / "conv_1.txt")]
+        Path(twice[1]).write_text(Path(one[0]).read_text())
+        with self.assertRaisesRegex(ValueError, "conversation 1 has more than one file"):
+            score.load_basalt(str(self.ref), twice)
+
+    def test_paired_runs_of_different_conversations_are_refused(self):
+        a, b = self.named(Path(self.dir.name) / "a", [0, 1]), self.named(Path(self.dir.name) / "b", [1])
+        r = subprocess.run([sys.executable, str(Path(score.__file__)), str(self.ref), "--basalt", *a, "--basalt2", *b, "--boot", "50"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("A and B cover different conversations (2 and 1)", r.stderr)
+        r = subprocess.run([sys.executable, str(Path(score.__file__)), str(self.ref), "--basalt", *b, "--basalt2", *b, "--boot", "50"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("rows=2 conversations=1", r.stdout)
+        self.assertIn("note: scoring the 1 of 2 conversations the files name", r.stderr)
+
     def test_smoke_paired_reads_test2_on_the_slice(self):
         # the smoke slice of the toy reference is conversation 0 (rows 0, 1, 2); both files cover only those rows
         a, b, out = Path(self.dir.name) / "a.bin", Path(self.dir.name) / "b.bin", Path(self.dir.name) / "out.json"

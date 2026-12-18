@@ -1,0 +1,35 @@
+{
+  "submitter": "HyacinthLo",
+  "date": "2026-12-09",
+  "commit": "c696074aa1",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 59.3
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 20 cores",
+  "ram_gbps": 106.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6965.7,
+  "prefill_64k_tps": 6961.0,
+  "decode_tps": 179.4,
+  "decode_conv_tps": 115.0,
+  "decode_struct_tps": 236.6,
+  "decode_prose_tps": 87.1,
+  "accept_conv_pct": 68.8,
+  "accept_struct_pct": 93.5,
+  "accept_prose_pct": 61.2,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

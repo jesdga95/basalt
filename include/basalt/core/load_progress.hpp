@@ -4,24 +4,26 @@
 //   basalt load: planning                      the start is deciding where everything goes (nothing placed yet)
 //   basalt load: total <bytes>                 the bytes the whole start places, once, before any is placed
 //   basalt load: weights <done> <total>        every byte placed so far, wherever it went (a card, a second card, RAM)
-//   basalt load: stages <target>...            where the pass will place, in order: each card (`cuda<N>`, the main
-//                                              card first, one card after the other), then `ram`; once, before the
-//                                              first `into`
+//   basalt load: stages <target>, ...          where the pass will place, in order, separated by ", ": each card
+//                                              (`cuda<N>`, the main card first, one card after the other), then host
+//                                              memory (`ram`) and the parts the plan names, as it queues them; once,
+//                                              before the first `into`
 //   basalt load: into <target>                 where the pass places now, one of the stages: a label of the one bar,
 //                                              not a phase of its own
-//   basalt load: share <target> <done> <total> one destination's part of the total (`cuda<N>` or `ram`), from the plan:
-//                                              once per destination with done 0 before the first byte (a destination
-//                                              the plan writes is listed even when it counts nothing, and the totals
-//                                              sum to the start's total); again for the stage it places into whenever
-//                                              the weights line prints, and once with done == total when its last
-//                                              byte lands, whichever stage the pass is in
-//   basalt load: ngram <done> <total>          the n-gram table locked in RAM: a phase of its own, outside the total
-//   basalt load: kv [slot|draft ]<target> <bytes> <tokens> <max_bytes>
-//                                              the session state (KV and recurrent state) allocated on a device
-//                                              (`cuda<N>`) for <tokens> of context; an allocation, not a load.
+//   basalt load: share <target> <done> <total> one part of the total, from the plan: a destination (`cuda<N>` or
+//                                              `ram`) or a part the plan names (`n-gram table`: a name is words, the
+//                                              two numbers end the line); once per part with done 0 before the first
+//                                              byte (a part the plan writes is listed even when it counts nothing, and
+//                                              the totals sum to the start's total); again for the stage it places
+//                                              into whenever the weights line prints, and once with done == total
+//                                              when its last byte lands, whichever stage the pass is in
+//   basalt load: kv [slot|draft ]<target> <bytes> <tokens>
+//                                              the session state (KV and recurrent state) backed on a device
+//                                              (`cuda<N>`) for a context of <tokens>; an allocation, not a load.
 //                                              No kind: the solo session; `slot`: one batch slot's session; `draft`:
-//                                              the draft layer's K/V.  <bytes> is what is backed now, <max_bytes> what
-//                                              the state takes at <tokens> (larger only when the K/V is elastic).
+//                                              the draft layer's K/V.  A state that grows with its conversations backs
+//                                              less than its context takes: how far it grows is the session's INFO
+//                                              word at READY (core::kv_room_word).
 //
 // A start plans everything first and places it in one pass (place_start in loader.hpp): the total is what that pass
 // places, announced once before its first byte, and never changes.  The loader counts every item it places; the one
@@ -42,25 +44,6 @@ namespace basalt::core {
 
 class LoadProgress {
 public:
-    /// A counted phase of its own, outside the weights (the n-gram table lock): `target` is its name in the lines.
-    LoadProgress(std::string target, uint64_t total) : target_(std::move(target)), total_(total) {
-        last_ = std::chrono::steady_clock::now();
-        emit(0);
-    }
-    void add(uint64_t bytes) {
-        std::lock_guard<std::mutex> lk(mu_);
-        done_ += bytes;
-        if (done_ > total_) done_ = total_;
-        if (!finished_ && due(done_, last_done_, total_, last_)) emit_locked(std::chrono::steady_clock::now());
-    }
-    void finish() {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (finished_) return;
-        finished_ = true;
-        done_ = total_;
-        emit_locked(std::chrono::steady_clock::now());
-    }
-
     /// Announces the bytes the whole start places (before the first is placed).  A start is one announcement: the
     /// counters are its own, so a second start in the same process (a test's two loads, an in-process reload) begins
     /// at 0 rather than climbing past the new total on the first byte.
@@ -79,8 +62,8 @@ public:
         basalt::log::info("basalt load", "total %llu", (unsigned long long) w.total);
         print_weights_locked();
     }
-    /// Each destination's part of the total, `(target, bytes)` in the order the pass places them: announced once per
-    /// start, before the first byte; placed() names a destination by its index here.
+    /// Each part of the total, `(target, bytes)` in the order the pass places them: announced once per start, before
+    /// the first byte; placed() names a part by its index here.
     static void shares(const std::vector<std::pair<std::string, uint64_t>>& parts) {
         std::lock_guard<std::mutex> lk(weights_mu());
         W& w = weights();
@@ -114,15 +97,16 @@ public:
                 if (s.target == w.into && !s.finished) print_share_locked(s);
         }
     }
-    /// Where the pass will place, in order (`cuda<N>`..., `ram`): announced once, before the first `into`.
+    /// Where the pass will place, in order (`cuda<N>`..., then `ram` and the named parts): announced once, before the
+    /// first `into`.
     static void stages(const std::vector<std::string>& targets) {
         std::lock_guard<std::mutex> lk(weights_mu());
         if (!weights().announced || targets.empty()) return;
         std::string line;
-        for (const std::string& t : targets) line += " " + t;
-        basalt::log::info("basalt load", "stages%s", line.c_str());
+        for (const std::string& t : targets) line += (line.empty() ? "" : ", ") + t;
+        basalt::log::info("basalt load", "stages %s", line.c_str());
     }
-    /// Where the pass places from now on (`cuda<N>` or `ram`), once per change; the bar keeps its one total.
+    /// Where the pass places from now on (one of the stages), once per change; the bar keeps its one total.
     static void into(const std::string& target) {
         std::lock_guard<std::mutex> lk(weights_mu());
         W& w = weights();
@@ -146,14 +130,12 @@ public:
             }
         print_weights_locked();
     }
-    /// Reports the session state allocated on a device (not part of the weights).
-    /// `kind` is "" (the solo session), "slot" or "draft".  `max_bytes` 0: the state is fully backed.
-    static void kv(const std::string& target, uint64_t bytes, int64_t tokens, const char* kind = "",
-                   uint64_t max_bytes = 0) {
+    /// Reports the session state backed on a device (not part of the weights) for a context of `tokens`.
+    /// `kind` is "" (the solo session), "slot" or "draft".
+    static void kv(const std::string& target, uint64_t bytes, int64_t tokens, const char* kind = "") {
         std::lock_guard<std::mutex> lk(weights_mu());
-        basalt::log::info("basalt load", "kv %s%s%s %llu %lld %llu", kind, kind[0] ? " " : "", target.c_str(),
-                     (unsigned long long) bytes, (long long) tokens,
-                     (unsigned long long) (max_bytes > bytes ? max_bytes : bytes));
+        basalt::log::info("basalt load", "kv %s%s%s %llu %lld", kind, kind[0] ? " " : "", target.c_str(),
+                     (unsigned long long) bytes, (long long) tokens);
     }
     /// The target of a device ordinal: "cuda<N>".
     static std::string cuda(int device) { return "cuda" + std::to_string(device); }
@@ -198,24 +180,6 @@ private:
         w.last_done = w.done;
         w.last = Clock::now();
     }
-    void emit(uint64_t done) {
-        std::lock_guard<std::mutex> lk(mu_);
-        done_ = done;
-        emit_locked(Clock::now());
-    }
-    void emit_locked(Clock::time_point now) {
-        basalt::log::info("basalt load", "%s %llu %llu", target_.c_str(), (unsigned long long) done_,
-                     (unsigned long long) total_);
-        last_done_ = done_;
-        last_ = now;
-    }
-
-    std::string target_;
-    uint64_t total_;
-    uint64_t done_ = 0, last_done_ = ~0ull;
-    bool finished_ = false;
-    std::mutex mu_;
-    Clock::time_point last_;
 };
 
 }  // namespace basalt::core

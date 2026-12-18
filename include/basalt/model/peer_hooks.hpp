@@ -26,14 +26,20 @@ enum class PeerDeal {
 /// What a model divides among its peers, stated once each peer's own buffers are open.
 struct PeerSpec {
     PeerDeal deal = PeerDeal::None;
-    /// Blocks: per layer, one expert's bytes on a card. Experts: each expert the main card does not hold, hottest first,
-    /// its bytes on a card (empty: the main card holds every expert).
+    /// Blocks: per layer, one expert's bytes on a card. Experts: each expert a peer may take, in the order it takes them
+    /// until its room is gone, its bytes on a card (empty: no expert to deal).
     std::vector<uint64_t> unit;
     int block_most = 0;             ///< Blocks: the most experts a layer gives its peer (its experts)
-    uint64_t reserve = 0;           ///< what each peer leaves free past what it is dealt
+    uint64_t reserve = 0;           ///< default reserve per peer in bytes
+    std::vector<uint64_t> reserves; ///< reserve bytes in peer order
+    uint64_t reserve_for(size_t peer) const { return peer < reserves.size() ? reserves[peer] : reserve; }
     bool main_holds_all = false;    ///< Blocks: the main card holds every expert, why a peer dealt nothing is refused
     /// A long prompt's chunk read in stages: a stage reads within layers [stage_lo, stage_layers); 0: no stages.
     int stage_layers = 0, stage_lo = 0;
+    /// Per card, the measured host-to-device link in GB/s (0: the main card, or unknown). Empty, or a peer at 0 or
+    /// below: the Experts shares stay as they are. With no gpu-share, a measured set replaces them, so a peer's
+    /// experts follow its link. A peer that would then hold nothing is still refused.
+    std::vector<double> link_gbps;
 };
 
 /// What the driver dealt, indexed by card as GpuCards::cards is (0 = the main card).
@@ -48,7 +54,8 @@ struct PeerPlacement {
 
 /// The deal of what `s` divides over the peers of `c`, within each peer's `room` (bytes, per card; the main card's unused)
 /// less the reserve: blocks by core::policy::split_by_bytes over the rooms, each capped at its gpu-share of them when one is
-/// given (else the rooms are the shares); experts by deal_experts over the Experts shares; stages by stage_cuts. `error`
+/// given (else the rooms are the shares); experts by deal_experts over the Experts shares, or over `link_gbps` when the
+/// model measured every peer and gpu-share is unset; stages by stage_cuts. `error`
 /// stays empty, or is the refusal of a peer that would hold nothing.
 PeerPlacement deal_peers(const GpuCards& c, const PeerSpec& s, const std::vector<uint64_t>& room, std::string& error);
 
@@ -90,6 +97,8 @@ public:
     /// The prompt stages dealt are not read after all (their buffers do not fit): the start line shows none.
     void peer_drop_stages() { placed_.stage_first.clear(); }
     void peer_set_stages(std::vector<int> first) { placed_.stage_first = std::move(first); }
+    /// Updates the uniform per-layer peer home count once per-expert compact sizing settles it.
+    void peer_set_homes(int homes) { placed_.homes = homes; }
 
 protected:
     // ---- the hooks a model writes (docs/architecture/multi-gpu.md, "Peer")

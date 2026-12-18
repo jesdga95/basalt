@@ -1,5 +1,6 @@
 """The GGUF -> pack path for the GGUFs llama.cpp's converter writes for Qwen4 (Qwen4-MoE and dense Qwen4 are both arch `qwen4exp`;
-a dense one has n_expert 0): the weights it merges are split back, a dense model has no experts section.
+a dense one has n_expert 0): the weights it merges are split back, a dense model has no experts section; and what
+--sections-from takes from a pack built from the checkpoint.
 
     python3 -m unittest discover -s tools/convert -p 'test_convert_qwen4exp_gguf.py'
     BASALT_QWEN4_GGUF_DIR=<dir with moe/moe.gguf, nople/nople.gguf, dense/dense.gguf> ...   # also converts the real tiny GGUFs
@@ -17,9 +18,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import arch as A  # noqa: E402
+import convert  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import TensorInfo  # noqa: E402
-from model_file import ModelFile  # noqa: E402
+from model_file import ModelFile, ModelWriter  # noqa: E402
 
 KV = {"qwen4exp.ssm.state_size": 8, "qwen4exp.ssm.group_count": 2, "qwen4exp.ssm.time_step_rank": 4,
       "qwen4exp.hyper_connection.low_rank": 6, "qwen4exp.hyper_connection.count": 4}
@@ -159,6 +161,52 @@ class TinyGgufTest(unittest.TestCase):
         self.assertLessEqual({"blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.3.ffn_down.weight"}, tensors)
         self.assertEqual(meta["gguf_kv"]["general.architecture"], "qwen4exp")
         self.assertEqual(meta["gguf_kv"]["qwen4exp.feed_forward_length"], 384)
+
+
+class SameTokensTest(unittest.TestCase):
+    """--sections-from: the base pack's token list against the GGUF's."""
+
+    def test_unused_ids_may_be_named_either_way(self):
+        pack = ["a", "b", "<|reserved_token_2|>", "<|reserved_token_3|>"]
+        gguf = ["a", "b", "[PAD2]", "[PAD3]"]
+        self.assertTrue(convert.same_tokens(pack, gguf))
+        self.assertTrue(convert.same_tokens(gguf, pack))
+        self.assertTrue(convert.same_tokens(pack, list(pack)))
+        self.assertFalse(convert.same_tokens(pack, ["a", "b", "[PAD3]", "[PAD2]"]))   # the id must match the name
+        self.assertFalse(convert.same_tokens(pack, ["a", "c", "[PAD2]", "[PAD3]"]))
+        self.assertFalse(convert.same_tokens(pack, gguf[:3]))
+        self.assertFalse(convert.same_tokens(["a", "[PAD1]"], ["a", "x"]))
+        self.assertFalse(convert.same_tokens(None, gguf))
+        self.assertTrue(convert.same_tokens(None, None))
+
+
+class MtpLostTest(unittest.TestCase):
+    """--sections-from a --one-copy pack: its MTP layer's hyper-connection matrices are only in hc_fp8, which is not copied."""
+
+    def pack(self, path, index_rows, hc_tensors):
+        w = ModelWriter(str(path))
+        w.add_bytes("mtp/dense", b"\0" * 64)
+        w.add_bytes("mtp/dense.index", "".join(f"{n} bf16 1 8 0 16\n" for n in index_rows).encode())
+        meta = {"format": 2, "name": "base"}
+        if hc_tensors is not None:
+            meta["hc_fp8"] = {"tensors": {n: {} for n in hc_tensors}}
+        w.add_bytes("meta", json.dumps(meta).encode())
+        w.close()
+        m = ModelFile(str(path))
+        return m, json.loads(m.read("meta"))
+
+    def test_matrices_only_hc_fp8_holds_are_lost(self):
+        mix = ["mtp.attn_hyper_connection.input_mix_weight_down.weight", "mtp.attn_hyper_connection.input_mix_weight_up.weight"]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            # --one-copy: the index has the norms only, hc_fp8 the matrices
+            m, meta = self.pack(d / "one_copy.basalt", ["attn_hyper_connection.hc_norm.weight"], mix + ["blk.0.hc_attn_down.weight"])
+            self.assertEqual(convert.mtp_lost_matrices(m, meta), mix)
+            # --hc-fp8 without --one-copy: the layer keeps its own copies, so the MTP drafter still runs
+            m, meta = self.pack(d / "hc_fp8.basalt", ["attn_hyper_connection.hc_norm.weight"] + [n[4:] for n in mix], mix)
+            self.assertEqual(convert.mtp_lost_matrices(m, meta), [])
+            m, meta = self.pack(d / "plain.basalt", ["attn_hyper_connection.hc_norm.weight"], None)   # no hc_fp8 at all
+            self.assertEqual(convert.mtp_lost_matrices(m, meta), [])
 
 
 if __name__ == "__main__":

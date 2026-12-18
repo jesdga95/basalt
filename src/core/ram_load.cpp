@@ -26,27 +26,11 @@ struct PrimaryCtxFns {
     bool ok = false;
 };
 
-template <class F> bool driver_entry(const char* name, F& f) {
-    void* p = nullptr;
-    cudaDriverEntryPointQueryResult q{};
-#if CUDART_VERSION >= 12050
-    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
-#else
-    const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
-#endif
-    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    f = reinterpret_cast<F>(p);
-    return true;
-}
-
 [[maybe_unused]] const PrimaryCtxFns& primary_ctx_fns() {
     static const PrimaryCtxFns f = [] {
         PrimaryCtxFns x;
-        x.ok = driver_entry("cuDeviceGet", x.device_get) &&
-               driver_entry("cuDevicePrimaryCtxGetState", x.primary_ctx_state);
+        x.ok = vmm::driver_entry("cuDeviceGet", x.device_get) &&
+               vmm::driver_entry("cuDevicePrimaryCtxGetState", x.primary_ctx_state);
         return x;
     }();
     return f;
@@ -126,6 +110,20 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only)
 
 bool host_pin_budget(uint64_t& limit, std::string& why) {
     return query_host_pin_budget(limit, why, /*current_only=*/false);
+}
+
+bool host_vmm_pin_budget(uint64_t& limit, std::string& why) {
+    const bool known = query_host_pin_budget(limit, why, /*current_only=*/true);
+    if constexpr (platform::kBoundHostRegistration) {
+        // WDDM caps shared system-memory commit at 50% of physical RAM even when DXGI Budget reports higher.
+        const uint64_t half_ram = platform::total_physical_memory() / 2;
+        if (half_ram > 0 && (!known || half_ram < limit)) {
+            limit = half_ram;
+            if (why.empty()) why = "WDDM 50% physical RAM shared-memory cap";
+        }
+        return known || half_ram > 0;
+    }
+    return known;
 }
 
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target) {
@@ -269,6 +267,46 @@ void unpin_ram(void* base, const RamPin& p) {
     }
 }
 
+bool hold_ram(void* base, uint64_t bytes, std::string& note) {
+    if constexpr (platform::kBoundHostRegistration) {
+        const platform::LockResult lr = platform::lock_resident(base, bytes);
+        note = lr.note;
+        return lr.ok && lr.locked_bytes >= bytes;
+    } else {
+        // mapped: a card that gathers the table's rows itself reads this one registration (held_ram_device)
+        const cudaError_t e = cudaHostRegister(base, (size_t) bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        if (e == cudaSuccess) {
+            note = "page-locked by the GPU driver";
+            return true;
+        }
+        note = std::string("the GPU driver did not page-lock it: ") + cudaGetErrorString(e);
+        // read here: an error left set would be reported by the next unrelated call that checks
+        (void) cudaGetLastError();
+        return false;
+    }
+}
+
+void release_ram(void* base, uint64_t bytes) {
+    if constexpr (platform::kBoundHostRegistration) {
+        platform::unlock_resident(base, bytes);
+    } else {
+        (void) bytes;
+        if (cudaHostUnregister(base) != cudaSuccess) (void) cudaGetLastError();
+    }
+}
+
+const uint8_t* held_ram_device(const void* base) {
+    if constexpr (platform::kBoundHostRegistration) {
+        (void) base;
+        return nullptr;
+    } else {
+        void* device = nullptr;
+        if (cudaHostGetDevicePointer(&device, const_cast<void*>(base), 0) == cudaSuccess) return (const uint8_t*) device;
+        (void) cudaGetLastError();   // not a registered range: huge pages the OS never pages out, held without the driver
+        return nullptr;
+    }
+}
+
 uint64_t ram_padded(uint64_t bytes) {
     constexpr uint64_t kHuge = 2ull << 20;
     return (bytes + kHuge - 1) / kHuge * kHuge;
@@ -300,6 +338,13 @@ bool pin_reaches_cma(uint64_t bytes) {
     return pin_reaches_cma(bytes, m);
 }
 
+namespace {
+std::mutex g_host_vmm_mu;
+uint64_t g_host_vmm_pinned = 0;
+uint64_t g_host_vmm_initial_budget = 0;
+bool g_host_vmm_budget_known = false;
+}  // namespace
+
 RamAllocation::~RamAllocation() { reset(); }
 
 RamAllocation::RamAllocation(RamAllocation&& other) noexcept { *this = std::move(other); }
@@ -320,14 +365,32 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
     if constexpr (platform::kPreferHostVmm) {
         if (pin) {
+            std::lock_guard<std::mutex> lk(g_host_vmm_mu);
             uint64_t budget = 0;
             std::string why;
-            // Skip host VMM upfront when the span exceeds the current adapter's non-local budget,
-            // falling straight through to ordinary memory and bounded registration.
-            if (!query_host_pin_budget(budget, why, /*current_only=*/true) || bytes <= budget)
+            const bool known = host_vmm_pin_budget(budget, why);
+            constexpr uint64_t kWddmSafety = 3072ull << 20;   // 3 GiB headroom for runtime/display/graphs
+            const uint64_t cur_safe = known ? (budget > kWddmSafety ? budget - kWddmSafety : 0) : ~uint64_t(0);
+            if (g_host_vmm_pinned == 0) {
+                g_host_vmm_budget_known = known;
+                g_host_vmm_initial_budget = cur_safe;
+            }
+            uint64_t remaining = cur_safe;
+            if (g_host_vmm_budget_known) {
+                const uint64_t tracked =
+                    g_host_vmm_initial_budget > g_host_vmm_pinned ? g_host_vmm_initial_budget - g_host_vmm_pinned : 0;
+                remaining = std::min(remaining, tracked);
+            }
+            // Track cumulative host-VMM allocations against the WDDM cap so multi-layer loops cannot
+            // overshoot shared-memory commit when DXGI CurrentUsage lags allocation.
+            if (!known || bytes <= remaining) {
                 data_ = vmm::alloc_host(bytes, capacity_);
+                if (data_ != nullptr) {
+                    allocation_pinned_ = true;
+                    g_host_vmm_pinned += capacity_;
+                }
+            }
         }
-        allocation_pinned_ = data_ != nullptr;
     }
     if (!data_) {
         data_ = alloc_ram(bytes, huge);
@@ -339,8 +402,17 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
 }
 
 void RamAllocation::reset() {
-    if (allocation_pinned_) vmm::free_host(data_, capacity_);
-    else platform::free_aligned(data_);
+    if (allocation_pinned_) {
+        vmm::free_host(data_, capacity_);
+        std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+        g_host_vmm_pinned = g_host_vmm_pinned > capacity_ ? g_host_vmm_pinned - capacity_ : 0;
+        if (g_host_vmm_pinned == 0) {
+            g_host_vmm_budget_known = false;
+            g_host_vmm_initial_budget = 0;
+        }
+    } else {
+        platform::free_aligned(data_);
+    }
     data_ = nullptr;
     bytes_ = capacity_ = 0;
     allocation_pinned_ = false;
@@ -383,6 +455,14 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
     std::vector<RamPin> pins(spans.size());
     uint64_t pinned = 0;
     if constexpr (platform::kBoundHostRegistration) {
+        {
+            std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+            if (g_host_vmm_budget_known) {
+                const uint64_t tracked =
+                    g_host_vmm_initial_budget > g_host_vmm_pinned ? g_host_vmm_initial_budget - g_host_vmm_pinned : 0;
+                if (known) budget = std::min(budget, tracked);
+            }
+        }
         for (size_t i = 0; i < n; ++i) {
             if (spans[i] == nullptr) continue;
             const uint64_t padded = ram_padded(bytes[i]);

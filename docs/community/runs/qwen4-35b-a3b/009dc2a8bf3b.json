@@ -1,0 +1,36 @@
+{
+  "submitter": "nightn",
+  "date": "2026-12-09",
+  "commit": "18cd504760",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 29.6
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 92.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 12014.4,
+  "prefill_64k_tps": 13323.4,
+  "decode_tps": 409.9,
+  "decode_conv_tps": 248.8,
+  "decode_struct_tps": 556.6,
+  "decode_prose_tps": 207.7,
+  "accept_conv_pct": 66.1,
+  "accept_struct_pct": 94.5,
+  "accept_prose_pct": 58.4,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

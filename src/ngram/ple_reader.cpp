@@ -1,11 +1,9 @@
 // src/ngram/ple_reader.cpp - see include/basalt/ngram/ple_reader.hpp.
 #include "basalt/ngram/ple_reader.hpp"
 
-#include "basalt/core/load_progress.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
-#include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
@@ -15,7 +13,9 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <unordered_map>
@@ -42,45 +42,61 @@ constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
 
-/// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
+/// Eight-way LRU. Each set keeps the most recent tag first. Slots never move.
 struct RowCache {
+    struct Entry { uint32_t row = EMPTY, slot = 0; };
+    static constexpr size_t block_rows = 4096;
+    std::vector<Entry> index;
+    std::vector<std::unique_ptr<uint8_t[]>> blocks;
+    size_t width = 0;
+
     uint64_t sets = 0;
-    uint32_t rb = ROW_BYTES;        // bytes per row
-    std::vector<uint32_t> keys;     // sets * WAYS
-    std::vector<uint8_t> data;      // sets * WAYS * rb
-    std::vector<uint8_t> next;      // per-set replacement pointer
     uint64_t used = 0;
 
-    void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
+    void init(uint64_t rows, uint32_t rb = ROW_BYTES) {
         sets = rows / WAYS;
-        rb = row_bytes;
-        keys.assign(sets * WAYS, EMPTY);
-        data.assign(sets * WAYS * rb, 0);
-        next.assign(sets, 0);
         used = 0;
+        const size_t capacity = sets * WAYS;
+        width = rb;
+        index = std::vector<Entry>(capacity);
+        blocks = decltype(blocks)((capacity + block_rows - 1) / block_rows);
     }
-    static uint64_t mix(uint32_t r) {
-        uint64_t x = r * 0x9E3779B97F4A7C15ull;
-        return x ^ (x >> 29);
+    uint8_t* address(uint32_t slot) {
+        return blocks[slot / block_rows].get() + (slot % block_rows) * width;
     }
-    const uint8_t* find(uint32_t row) const {
-        if (sets == 0) return nullptr;
-        const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
-        return nullptr;
+    // Only the index is eager. Allocate packed blocks as new slots fill, not one block per hash bucket.
+    // A miss already has the bytes in the caller's buffer, so a failed allocation can skip caching.
+    // All lookups and insertions hold the reader mutex.
+    uint8_t* touch(uint32_t row, const uint8_t* src) {
+        if (!sets) return nullptr;
+        const uint64_t x = row * 0x9E3779B97F4A7C15ull;
+        const size_t set = (x ^ (x >> 29)) % sets;
+        Entry* first = index.data() + set * WAYS;
+        size_t i = 0;
+        while (i < WAYS && first[i].row != row && first[i].row != EMPTY) ++i;
+        const bool hit = i < WAYS && first[i].row == row;
+        if (i == WAYS) --i;
+        uint32_t slot = first[i].slot;
+        if (!hit) {
+            if (!src) return nullptr;
+            if (first[i].row == EMPTY) {
+                slot = uint32_t(used);
+                const size_t b = slot / block_rows;
+                if (!blocks[b]) {
+                    const size_t count = std::min(block_rows, index.size() - b * block_rows);
+                    blocks[b].reset(new(std::nothrow) uint8_t[count * width]);
+                    if (!blocks[b]) return nullptr;
+                }
+                ++used;
+            }
+            std::memcpy(address(slot), src, width);
+        }
+        for (; i; --i) first[i] = first[i - 1];
+        first[0] = {row, slot};
+        return address(slot);
     }
-    void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0) return;
-        const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return;
-        const uint32_t w = next[s];
-        next[s] = (uint8_t) ((w + 1) % WAYS);
-        if (keys[s * WAYS + w] == EMPTY) ++used;
-        keys[s * WAYS + w] = row;
-        std::memcpy(&data[(s * WAYS + w) * rb], bytes, rb);
-    }
+    const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
+    void insert(uint32_t row, const uint8_t* bytes) { touch(row, bytes); }
 };
 
 struct Use {
@@ -113,19 +129,8 @@ struct TicketState {
 // A slot taken from `free_slots` belongs to the worker until it returns it there.
 struct PleReader::Impl {
     DirectFile file;
-    std::optional<platform::MappedFile> mapped;
-    const uint8_t* mapped_data = nullptr;
-    std::string ram_path;
-    void* ram_region = nullptr;
-    void* ram_mapping_base = nullptr;
-    uint64_t ram_mapping_bytes = 0;
-    platform::RegionBacking ram_backing = platform::RegionBacking::NormalPages;
-    std::string ram_note;
-    std::atomic<bool> ram_loaded{false};
-    std::mutex ram_mu;
+    const uint8_t* mapped_data = nullptr;   // RAM mode: the table, which the opener keeps in memory
     bool ram_mode = false;
-    bool locked = false;
-    std::thread collapse_thread;   // gives a table filled on base pages its huge pages, off the load's path
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
@@ -277,7 +282,8 @@ struct PleReader::Impl {
             return true;
         }
         if (!c.ok) {
-            error = "PleReader: a table read failed";
+            error = "PleReader: a table read failed at offset " + std::to_string(j.offset) + " (" +
+                    platform::os_error_text(c.os_error) + ")";
             cancel_queued();
             j.uses.clear();
             auto it = tickets.find(j.ticket);
@@ -410,225 +416,6 @@ struct PleReader::Impl {
         }
     }
 
-    // Streams `bytes` starting at `offset` from `path` into `dst` (allocated by `platform::alloc_region`) in 16 MiB
-    // chunks across up to 4 concurrent workers, using unbuffered I/O when offset and destination are block-aligned so
-    // the OS page cache does not double-buffer the table alongside anonymous RAM while keeping enough queue depth to
-    // saturate NVMe and cloud block storage. Falls back to buffered `pread_all` + `advise_dontneed` for unaligned
-    // offsets, tail bytes, or filesystems that refuse O_DIRECT.
-    static bool read_table_into_region(const std::string& path, uint64_t offset, uint8_t* dst, uint64_t bytes,
-                                       core::LoadProgress& prog, bool& used_direct, std::string& err) {
-        used_direct = false;
-        if (bytes == 0) return true;
-        constexpr uint64_t kAlign = DirectFile::alignment();
-        constexpr uint64_t kChunk = 16ull << 20;   // whole multiple of both 4 KiB direct blocks and 2 MiB huge pages
-        constexpr uint64_t kMaxWorkers = 4;        // 64 MiB in flight: keeps NVMe / cloud block queues fed
-        struct FdGuard {
-            int fd = -1;
-            ~FdGuard() {
-                if (fd >= 0) platform::close_fd(fd);
-            }
-        };
-        FdGuard ufd, bfd;
-        bfd.fd = platform::open_fd_utf8(path);
-        if (bfd.fd < 0) {
-            err = "PleReader: cannot open " + path + " for RAM staging";
-            return false;
-        }
-        const bool align_ok = (offset % kAlign) == 0 && (reinterpret_cast<uintptr_t>(dst) & (kAlign - 1)) == 0;
-        const uint64_t bulk_bytes = align_ok ? (bytes / kAlign * kAlign) : bytes;
-        const uint64_t tail_bytes = bytes - bulk_bytes;
-        if (align_ok && bulk_bytes >= kAlign) ufd.fd = platform::open_unbuffered(path);
-
-        const uint64_t n_chunks = (bulk_bytes + kChunk - 1) / kChunk;
-        std::atomic<uint64_t> next_chunk{0};
-        std::atomic<bool> direct_ok{ufd.fd >= 0};
-        std::atomic<bool> any_direct{false};
-        std::atomic<bool> failed{false};
-
-        auto run_worker = [&]() {
-            for (;;) {
-                if (failed.load(std::memory_order_relaxed)) break;
-                const uint64_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
-                if (c >= n_chunks) break;
-                const uint64_t pos = c * kChunk;
-                const uint64_t step = std::min(kChunk, bulk_bytes - pos);
-                bool ok = false;
-                if (direct_ok.load(std::memory_order_acquire)) {
-                    if (platform::pread_all(ufd.fd, dst + pos, step, offset + pos)) {
-                        any_direct.store(true, std::memory_order_relaxed);
-                        ok = true;
-                    } else {
-                        // Some filesystems accept O_DIRECT open but reject aligned pread (e.g. EINVAL); finish buffered.
-                        direct_ok.store(false, std::memory_order_release);
-                    }
-                }
-                if (!ok) {
-                    if (!platform::pread_all(bfd.fd, dst + pos, step, offset + pos)) {
-                        failed.store(true, std::memory_order_release);
-                        break;
-                    }
-                    platform::advise_dontneed(bfd.fd, offset + pos, step);
-                }
-                prog.add(step);
-            }
-        };
-
-        if (n_chunks > 0) {
-            const unsigned hw = std::thread::hardware_concurrency();
-            const uint64_t n_workers = std::min<uint64_t>({kMaxWorkers, n_chunks, hw > 0 ? (uint64_t) hw : 1ull});
-            std::vector<std::thread> workers;
-            workers.reserve(n_workers > 1 ? (size_t) (n_workers - 1) : 0);
-            for (uint64_t w = 1; w < n_workers; ++w) workers.emplace_back(run_worker);
-            run_worker();
-            for (std::thread& t : workers) t.join();
-        }
-        if (failed.load(std::memory_order_acquire)) {
-            err = "PleReader: reading table into RAM failed (" + path + ")";
-            return false;
-        }
-        if (tail_bytes > 0) {
-            if (!platform::pread_all(bfd.fd, dst + bulk_bytes, tail_bytes, offset + bulk_bytes)) {
-                err = "PleReader: reading table into RAM failed (" + path + ")";
-                return false;
-            }
-            platform::advise_dontneed(bfd.fd, offset + bulk_bytes, tail_bytes);
-            prog.add(tail_bytes);
-        }
-        used_direct = any_direct.load(std::memory_order_relaxed);
-        return true;
-    }
-
-    // Populates the RAM table on first use (into anonymous THP/large-page memory, falling back to a read-only file
-    // mapping if allocation fails) and, when `lock_pages` is true, locks its pages afterwards so Linux THP PMDs are
-    // already faulted in before mlock() sets VM_LOCKED.
-    void stage_or_lock_ram(bool lock_pages) {
-        std::lock_guard<std::mutex> rlk(ram_mu);
-        if (!ram_mode) return;
-        const uint64_t need = n_rows * (uint64_t) row_bytes;
-        if (need == 0) {
-            ram_loaded.store(true, std::memory_order_release);
-            return;
-        }
-
-        if (!ram_loaded.load(std::memory_order_acquire)) {
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                if (!error.empty()) return;
-            }
-            platform::RegionBacking backing = platform::RegionBacking::NormalPages;
-            std::string note;
-            void* map_base = nullptr;
-            uint64_t map_bytes = 0;
-            void* p = platform::alloc_region(need, backing, note, "", 0, map_base, map_bytes);
-            if (p != nullptr) {
-                core::LoadProgress prog("ngram", need);
-                bool used_direct = false;
-                std::string rerr;
-                const bool ok = read_table_into_region(ram_path, table_offset, static_cast<uint8_t*>(p), need, prog,
-                                                       used_direct, rerr);
-                prog.finish();
-                if (!ok) {
-                    platform::free_region(map_base, map_bytes);
-                    basalt::log::error("basalt", "%s", rerr.c_str());
-                    std::lock_guard<std::mutex> lk(mu);
-                    error = std::move(rerr);
-                    return;
-                }
-                ram_region = p;
-                ram_mapping_base = map_base;
-                ram_mapping_bytes = map_bytes;
-                ram_backing = backing;
-                ram_note = note;
-                mapped_data = static_cast<const uint8_t*>(p);
-                ram_loaded.store(true, std::memory_order_release);
-                basalt::log::info("basalt", "PLE table %.2f GiB staged in anonymous RAM (%s, %s)",
-                                  (double) need / (double) (1ull << 30), note.c_str(),
-                                  used_direct ? "unbuffered" : "buffered");
-            } else {
-                basalt::log::warn("basalt", "PLE table anonymous allocation failed (%s): falling back to file mapping",
-                                  note.c_str());
-                std::string merr;
-                std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(ram_path, &merr);
-                if (!mf) {
-                    basalt::log::error("basalt", "%s", merr.c_str());
-                    std::lock_guard<std::mutex> lk(mu);
-                    error = std::move(merr);
-                    return;
-                }
-                if (table_offset > mf->size() || need > mf->size() - table_offset) {
-                    const std::string oob = "PleReader: the table extends past the end of " + ram_path;
-                    basalt::log::error("basalt", "%s", oob.c_str());
-                    std::lock_guard<std::mutex> lk(mu);
-                    error = oob;
-                    return;
-                }
-                mapped = std::move(*mf);
-                mapped_data = mapped->data() + table_offset;
-                ram_note = "file mapping fallback (" + note + ")";
-                ram_loaded.store(true, std::memory_order_release);
-            }
-        }
-
-        if (!lock_pages || locked) return;
-
-        if (ram_region != nullptr) {
-            if (ram_backing == platform::RegionBacking::LargePages) {
-                // MAP_HUGETLB / MEM_LARGE_PAGES allocations are already non-pageable and pinned in RAM.
-                locked = true;
-                return;
-            }
-            const uint64_t span = ram_mapping_bytes ? ram_mapping_bytes : need;
-            const platform::LockResult lr = platform::lock_resident(ram_region, span);
-            locked = lr.ok && lr.locked_bytes >= span;
-            if (!locked) {
-                basalt::log::warn("basalt", "PLE table lock incomplete (%s): anonymous pages remain resident but unlocked",
-                                  lr.note.c_str());
-            }
-            // The fill ran on base pages when the kernel's defrag policy would have stalled it on compaction; every
-            // token's row gathers read this table, so the pages are collapsed once it is in, while the engine starts.
-            if (platform::hugepage_hint_withheld()) {
-                void* region = ram_region;
-                collapse_thread = std::thread([region, span] {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    const platform::Collapse c = platform::collapse_hugepages(region, span);
-                    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    basalt::log::info("basalt", "PLE table %s (%.1f s)",
-                                      c == platform::Collapse::Done       ? "collapsed into transparent huge pages"
-                                      : c == platform::Collapse::Deferred ? "left to khugepaged for huge pages"
-                                                                          : "stays on base pages (the kernel refused)",
-                                      s);
-                });
-            }
-            return;
-        }
-
-        if (mapped.has_value() && mapped_data != nullptr) {
-            const uint64_t page = platform::system_page_size() ? platform::system_page_size() : (uint64_t) PAGE;
-            const uintptr_t a0 = (uintptr_t) mapped_data & ~(uintptr_t) (page - 1);
-            const uintptr_t a1 = (uintptr_t) mapped_data + (uintptr_t) need;
-            const uint64_t span = (uint64_t) (a1 - a0);
-            // Lock the mapped table's pages in RAM; where the OS refuses (low ulimit -l or working-set quota), touch
-            // every page so the table lands in the OS page cache ahead of the first request.
-            core::LoadProgress prog("ngram", span);
-            uint64_t reported = 0;
-            const platform::LockResult lr = platform::lock_view(
-                (void*) a0, span, [&](uint64_t done) { prog.add(done - reported); reported = done; });
-            locked = lr.ok && lr.locked_bytes >= span;
-            if (!locked) {
-                basalt::log::warn("basalt", "PLE table lock incomplete (%s): touching its pages instead", lr.note.c_str());
-                volatile uint32_t sink = 0;
-                for (uintptr_t p = a0 + (uintptr_t) reported; p < a1; p += page) {
-                    sink = sink + *(const volatile uint8_t*) p;
-                    if (((p - a0) & ((256u << 20) - 1)) == 0) {
-                        const uint64_t pos = (uint64_t) (p - a0);
-                        if (pos > reported) { prog.add(pos - reported); reported = pos; }
-                    }
-                }
-                (void) sink;
-            }
-            prog.finish();
-        }
-    }
 };
 
 PleReader::PleReader() : impl_(new Impl) {}
@@ -642,6 +429,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
+    if (cache_rows > UINT32_MAX) { err = "PleReader: too many cache slots"; return false; }
     // the table is a section of the model file, which the expert source maps and the loaders read
     if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
     impl_->row_bytes = row_bytes;
@@ -659,7 +447,13 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
-    impl_->cache.init(cache_rows, row_bytes);
+    try {
+        impl_->cache.init(cache_rows, row_bytes);
+    } catch (const std::bad_alloc&) {
+        err = "PleReader: cannot allocate row cache index";
+        close();
+        return false;
+    }
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -683,65 +477,23 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     return true;
 }
 
-bool PleReader::open_ram(const std::string& path, uint64_t table_offset, uint64_t n_rows, std::string& err,
-                         uint32_t row_bytes, bool lock) {
+bool PleReader::open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err, uint32_t row_bytes) {
     close();
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
-    if (n_rows > UINT64_MAX / (uint64_t) row_bytes) {
-        err = "PleReader: the table extends past the end of " + path;
-        return false;
-    }
-    const uint64_t need = n_rows * (uint64_t) row_bytes;
-    uint64_t fsize = 0;
-    if (!platform::file_size(path, fsize)) {
-        err = "PleReader: cannot stat " + path;
-        return false;
-    }
-    if (table_offset > fsize || need > fsize - table_offset) {
-        err = "PleReader: the table extends past the end of " + path;
-        return false;
-    }
-    const int probe_fd = platform::open_fd_utf8(path);
-    if (probe_fd < 0) {
-        err = "PleReader: cannot open " + path;
-        return false;
-    }
-    platform::close_fd(probe_fd);
-
+    if (n_rows > UINT64_MAX / (uint64_t) row_bytes) { err = "PleReader: the table's size does not fit 64 bits"; return false; }
+    if (rows == nullptr && n_rows > 0) { err = "PleReader: no table in memory"; return false; }
     Impl& m = *impl_;
-    m.ram_path = path;
-    m.mapped_data = nullptr;
-    m.table_offset = table_offset;
+    m.mapped_data = rows;
     m.n_rows = n_rows;
     m.row_bytes = row_bytes;
     m.ram_mode = true;
-    m.locked = false;
-    m.ram_loaded.store(need == 0, std::memory_order_release);
     m.error.clear();
     reset_stats();
-    if (lock) {
-        lock_ram();
-        std::string lerr;
-        {
-            std::lock_guard<std::mutex> lk(m.mu);
-            lerr = m.error;
-        }
-        if (!lerr.empty()) {
-            err = std::move(lerr);
-            close();
-            return false;
-        }
-    }
     return true;
-}
-
-void PleReader::lock_ram() {
-    impl_->stage_or_lock_ram(/*lock_pages=*/true);
 }
 
 void PleReader::close() {
     Impl& m = *impl_;
-    if (m.collapse_thread.joinable()) m.collapse_thread.join();   // before the table is released
     if (m.worker.joinable()) {
         {
             std::lock_guard<std::mutex> lk(m.mu);
@@ -764,21 +516,8 @@ void PleReader::close() {
         }
     }
     m.file.close();
-    {
-        std::lock_guard<std::mutex> rlk(m.ram_mu);
-        m.ram_loaded.store(false, std::memory_order_release);
-        if (m.ram_mapping_base != nullptr) platform::free_region(m.ram_mapping_base, m.ram_mapping_bytes);
-        m.ram_region = nullptr;
-        m.ram_mapping_base = nullptr;
-        m.ram_mapping_bytes = 0;
-        m.ram_backing = platform::RegionBacking::NormalPages;
-        m.ram_path.clear();
-        m.ram_note.clear();
-        m.mapped.reset();
-        m.mapped_data = nullptr;
-        m.ram_mode = false;
-        m.locked = false;
-    }
+    m.mapped_data = nullptr;
+    m.ram_mode = false;
     m.n_rows = 0;
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
@@ -796,13 +535,6 @@ void PleReader::close() {
 
 bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(); }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
-bool PleReader::locked() const { return impl_->locked; }
-bool PleReader::ram_staged() const {
-    return impl_->ram_mode && impl_->ram_loaded.load(std::memory_order_acquire) && impl_->ram_region != nullptr;
-}
-const uint8_t* PleReader::ram_data() const {
-    return impl_->ram_mode && impl_->ram_loaded.load(std::memory_order_acquire) ? impl_->mapped_data : nullptr;
-}
 uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->n_rows * (uint64_t) impl_->row_bytes : 0; }
 
 void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count) {
@@ -826,24 +558,11 @@ void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_byt
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
     if (m.ram_mode) {
-        if (!m.ram_loaded.load(std::memory_order_acquire)) m.stage_or_lock_ram(/*lock_pages=*/false);
         const uint32_t rb = m.row_bytes;
-        const uint64_t nr = m.n_rows;
-        const uint8_t* base = m.mapped_data;
-        const bool ok_data = nr == 0 || base != nullptr;
-        if (ok_data) {
-            const bool need_prefetch = m.mapped.has_value() && !m.locked;
-            constexpr size_t kStep = 256;
-            for (size_t i0 = 0; i0 < n; i0 += kStep) {
-                const size_t k = std::min(kStep, n - i0);
-                if (need_prefetch) prefetch_mapped_rows(base, nr, rb, rows + i0, k);
-                for (size_t j = 0; j < k; ++j) {
-                    const size_t i = i0 + j;
-                    uint8_t* dst = out_raw + i * rb;
-                    if (rows[i] >= nr) std::memset(dst, 0, rb);
-                    else std::memcpy(dst, base + (uint64_t) rows[i] * rb, rb);
-                }
-            }
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t* dst = out_raw + i * rb;
+            if (rows[i] >= m.n_rows) std::memset(dst, 0, rb);
+            else std::memcpy(dst, m.mapped_data + (uint64_t) rows[i] * rb, rb);
         }
         std::lock_guard<std::mutex> lk(m.mu);
         const uint32_t id = m.next_ticket++;
@@ -1056,6 +775,9 @@ void PleReader::reset_stats() {
     m.ring_pos = 0;
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
-uint64_t PleReader::cache_size() const { return impl_->cache.used; }
+uint64_t PleReader::cache_size() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->cache.used;
+}
 
 }  // namespace basalt::ngram

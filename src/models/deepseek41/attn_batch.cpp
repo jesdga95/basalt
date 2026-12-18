@@ -13,6 +13,7 @@
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/attn_dense.hpp"
+#include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 
 #include <cuda_runtime.h>
@@ -28,12 +29,6 @@ int kv_source(int il) {
     if (il < 14) return 8;
     if (il < 20) return 14;
     return 20;
-}
-int index_source(int il) {
-    int s = -1;
-    for (int c : {2, 8, 14, 20, 24, 28, 32, 36})
-        if (c <= il) s = c;
-    return s;
 }
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 

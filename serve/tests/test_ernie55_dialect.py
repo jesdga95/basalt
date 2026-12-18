@@ -145,6 +145,25 @@ class RenderTests(unittest.TestCase):
         out = self.t.render([{"role": "user", "content": "hi"}], add_generation_prompt=False)
         self.assertTrue(out.endswith(f"{START}user\nhi{END}"))
 
+    def test_empty_and_whitespace_string_tool_arguments(self):
+        base_msg = lambda args: [
+            {"role": "user", "content": "ping"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "ping", **({} if args is ... else {"arguments": args})}}],
+            },
+        ]
+        expected = self.t.render(base_msg({}), enable_thinking=False)
+        self.assertIn(f'{CALL}\n<invoke name="ping"></invoke>\n{CALL_END}', expected)
+        for empty_args in ("", "   ", "\t\n ", None, ...):
+            with self.subTest(arguments=empty_args):
+                self.assertEqual(self.t.render(base_msg(empty_args), enable_thinking=False), expected)
+        with self.assertRaises(json.JSONDecodeError):
+            self.t.render(base_msg("{invalid"), enable_thinking=False)
+        with self.assertRaises(TypeError):
+            self.t.render(base_msg("[1, 2]"), enable_thinking=False)
+
 
 class ParserTests(unittest.TestCase):
     TOOLS = [{
@@ -254,6 +273,147 @@ class ParserTests(unittest.TestCase):
         r_two, c_two, _, _ = parse(malformed, thinking=False, cuts=[split_at], tools=self.TOOLS)
         self.assertEqual((r_one, c_one), ("hidden", f"{CALL}not-a-callafter"))
         self.assertEqual((r_one, c_one), (r_two, c_two))
+
+    def test_missing_invoke_end_before_call_end_emits_call_and_trailing_content(self):
+        cases = [
+            (
+                f'{THINK_END}{CALL}\n<invoke name="calc"><parameter name="expr">2+2</parameter>\n{CALL_END}Hello',
+                [("calc", {"expr": "2+2"})],
+                "Hello",
+            ),
+            (
+                f'{THINK_END}{CALL}\n<invoke name="ping">\n{CALL_END}Hello',
+                [("ping", {})],
+                "Hello",
+            ),
+            (
+                f'{THINK_END}{CALL}\n'
+                f'<invoke name="calc"><parameter name="expr">1</parameter></invoke>\n'
+                f'<invoke name="calc"><parameter name="expr">2</parameter>{CALL_END}Hello',
+                [("calc", {"expr": "1"}), ("calc", {"expr": "2"})],
+                "Hello",
+            ),
+        ]
+        for text, want_calls, want_content in cases:
+            for cuts in ([], list(range(1, len(text))), list(range(3, len(text), 3))):
+                with self.subTest(want_calls=want_calls, n_cuts=len(cuts)):
+                    _, c, calls, streamed = parse(text, thinking=True, cuts=cuts, tools=self.TOOLS)
+                    self.assertEqual([(x.name, x.arguments) for x in calls], want_calls)
+                    self.assertEqual([json.loads(s) for s in streamed], [a for _, a in want_calls])
+                    self.assertEqual(c, want_content)
+                    self.assertNotIn(CALL, c)
+                    self.assertNotIn(CALL_END, c)
+            _, c_ns, calls_ns, streamed_ns = parse(text, thinking=True, tools=self.TOOLS, stream_tools=False)
+            self.assertEqual([(x.name, x.arguments) for x in calls_ns], want_calls)
+            self.assertEqual(streamed_ns, [])
+            self.assertEqual(c_ns, want_content)
+
+    def test_stray_or_malformed_text_inside_invoke_recovers_without_stall(self):
+        stray_cases = [
+            (
+                f'{CALL}\n<invoke name="calc"><parameter name="expr">1+1</parameter>oops stray text',
+                {"expr": "1+1"},
+                "oops stray text",
+            ),
+            (
+                f'{CALL}\n<invoke name="calc"><parameter bad="1">1</parameter>Hello after.',
+                {},
+                '<parameter bad="1">1</parameter>Hello after.',
+            ),
+            (
+                f'{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter></extra>Hello',
+                {"expr": "1"},
+                "</extra>Hello",
+            ),
+            (
+                f'{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter></invalid>Hello',
+                {"expr": "1"},
+                "</invalid>Hello",
+            ),
+            (
+                f'{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter><impossible>Hello',
+                {"expr": "1"},
+                "<impossible>Hello",
+            ),
+        ]
+        for text, want_streamed, want_content in stray_cases:
+            for cuts in ([], list(range(1, len(text))), list(range(4, len(text), 4))):
+                with self.subTest(want_content=want_content, n_cuts=len(cuts)):
+                    _, c, calls, streamed = parse(text, thinking=False, cuts=cuts, tools=self.TOOLS)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(len(streamed), 1)
+                    self.assertEqual(json.loads(streamed[0]), want_streamed)
+                    self.assertEqual(c, want_content)
+                    self.assertNotIn(CALL, c)
+            _, c_ns, calls_ns, streamed_ns = parse(text, thinking=False, tools=self.TOOLS, stream_tools=False)
+            self.assertEqual((calls_ns, streamed_ns, c_ns), ([], [], want_content))
+
+        # Unclosed invoke followed immediately by a valid second invoke still parses the second invoke
+        second = (
+            f'{CALL}\n<invoke name="broken">\n'
+            f'<invoke name="calc"><parameter name="expr">2</parameter></invoke>\n{CALL_END}'
+        )
+        for cuts in ([], [10, 35], list(range(1, len(second)))):
+            with self.subTest(case="second_invoke", n_cuts=len(cuts)):
+                _, c, calls, streamed = parse(second, thinking=False, cuts=cuts, tools=self.TOOLS)
+                self.assertEqual([(x.name, x.arguments) for x in calls], [("calc", {"expr": "2"})])
+                self.assertEqual([json.loads(s) for s in streamed], [{}, {"expr": "2"}])
+                self.assertEqual(c, "")
+
+    def test_missing_call_end_after_invoke_does_not_leak_opener(self):
+        cases = [
+            (
+                f'{THINK_END}{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter></invoke>\nAnswer text',
+                "",
+                "Answer text",
+            ),
+            (
+                f'{THINK_END}{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter></invoke>Answer text',
+                "",
+                "Answer text",
+            ),
+            (
+                f'{THINK_END}{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter></invoke>\n',
+                "",
+                "",
+            ),
+            (
+                f'{THINK_END}{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter></invoke>\n'
+                f'{THINK}more thought{THINK_END}Answer text',
+                "more thought",
+                "Answer text",
+            ),
+        ]
+        for text, want_r, want_c in cases:
+            for cuts in ([], list(range(1, len(text))), list(range(5, len(text), 5))):
+                with self.subTest(want_c=want_c, want_r=want_r, n_cuts=len(cuts)):
+                    r, c, calls, streamed = parse(text, thinking=True, cuts=cuts, tools=self.TOOLS)
+                    self.assertEqual(r, want_r)
+                    self.assertEqual(c, want_c)
+                    self.assertNotIn(CALL, c)
+                    self.assertEqual([(x.name, x.arguments) for x in calls], [("calc", {"expr": "1"})])
+                    self.assertEqual([json.loads(s) for s in streamed], [{"expr": "1"}])
+
+    def test_uncalled_block_preserves_literal_text_and_resets_per_block(self):
+        # Uncalled block preserves literal text across all splits
+        uncalled = f"{THINK_END}{CALL}not a call"
+        for cuts in ([], list(range(1, len(uncalled)))):
+            _, c, calls, _ = parse(uncalled, thinking=True, cuts=cuts)
+            self.assertEqual((c, calls), (f"{CALL}not a call", []))
+
+        # Prose opener before a real call block preserves the prose and parses the real call
+        mixed = f'Use {CALL} to call tools.\n{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter></invoke>\n{CALL_END}'
+        for cuts in ([], list(range(1, len(mixed)))):
+            _, c, calls, _ = parse(mixed, thinking=False, cuts=cuts, tools=self.TOOLS)
+            self.assertEqual(c, f"Use {CALL} to call tools.\n")
+            self.assertEqual([(x.name, x.arguments) for x in calls], [("calc", {"expr": "1"})])
+
+        # Trailing non-call opener after a completed call block is preserved even at EOF
+        trailing = f'{CALL}\n<invoke name="calc"><parameter name="expr">1</parameter></invoke>\n{CALL_END} see {CALL}<inv'
+        for cuts in ([], list(range(1, len(trailing)))):
+            _, c, calls, _ = parse(trailing, thinking=False, cuts=cuts, tools=self.TOOLS)
+            self.assertEqual(c, f" see {CALL}<inv")
+            self.assertEqual([(x.name, x.arguments) for x in calls], [("calc", {"expr": "1"})])
 
 
 class DialectAndServiceTests(unittest.TestCase):

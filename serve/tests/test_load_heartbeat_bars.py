@@ -14,13 +14,9 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine.progress import narrate_start
+from serve.tests.support import Tty
 
 TOTAL = 12 * 1024**3
-
-
-class Tty(io.StringIO):
-    def isatty(self) -> bool:
-        return True
 
 
 def narrate(log: Path, out, **kw):
@@ -72,7 +68,7 @@ class BusyHeartbeat(unittest.TestCase):
             with open(log, "a") as f:
                 f.write(f"basalt load: total {total}\nbasalt load: weights 0 {total}\n"
                         f"basalt load: share cuda0 0 {card}\nbasalt load: share ram 0 {ram}\n"
-                        "basalt load: stages cuda0 ram\nbasalt load: into cuda0\n")
+                        "basalt load: stages cuda0, ram\nbasalt load: into cuda0\n")
                 for i in range(1, 13):                   # 3 s in 12 steps; RAM reads land during the card's too
                     c, r = min(card, card * i // 4), ram * i // 12
                     stage = "cuda0" if c < card or i == 4 else "ram"

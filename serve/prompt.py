@@ -6,11 +6,12 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
-from serve.engine.errors import split_err
+from serve.engine.errors import KvRoomRefused, split_err
 
 
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
 REPLY_KEY = "_reply"        # sampling key: the prompt's token count where the reply this request continues begins
+CLIP_KEY = "_clip"          # an id continuation keeps the text prompt's permission to clip to the remaining room
 
 
 def room_error(n: int, ctx: int) -> ValueError:
@@ -27,6 +28,11 @@ def overflow_error(n: int, max_new: int, ctx: int) -> ValueError:
                       f"max_tokens (at most {max(0, room)} here), or start the server with "
                       "--fit-max-tokens (or set \"fit-max-tokens\": true in the \"engine\" section or a "
                       "model entry of the --config file) to shorten it to the room left")
+
+
+def kv_room_error(message: str) -> KvRoomRefused:
+    """`message` is the engine's: the prompt's tokens and the KV pool's reason."""
+    return KvRoomRefused(f"request exceeds the context window: {message}; requests are never truncated")
 
 
 class PromptText:
@@ -125,6 +131,9 @@ class PromptText:
         if code == "context_no_room" and {"prompt", "context"} <= f.keys():
             self.n = f["prompt"]
             return str(room_error(f["prompt"], f["context"]))
+        if code == "context_kv_room" and "prompt" in f:
+            self.n = f["prompt"]
+            return str(kv_room_error(message))
         return message
 
 

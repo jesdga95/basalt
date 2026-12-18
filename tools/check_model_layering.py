@@ -27,7 +27,7 @@ def statements(text, verb):
             yield words[0], words[1:]
 
 
-files = [ROOT / "CMakeLists.txt"] + sorted(ROOT.glob("src/models/*/**/*.cmake")) + sorted(ROOT.glob("src/models/*/*.cmake"))
+files = [ROOT / "CMakeLists.txt"] + sorted(ROOT.glob("cmake/*.cmake")) + sorted(ROOT.glob("src/models/*/**/*.cmake")) + sorted(ROOT.glob("src/models/*/*.cmake"))
 text = "\n".join(f.read_text(encoding="utf-8") for f in dict.fromkeys(files))
 
 
@@ -78,12 +78,14 @@ fail("shared code names a model or its token ids", hits)
 # A model's widths in shared code: what a name check cannot see. Each allowed file says why.
 WIDTHS = re.compile(r"\b(2560|10240|1382400|1,382,400)\b|\bFF = 640\b|\b48 ?[x*] ?512\b")
 WIDTH_OK = {
-    "include/basalt/program/options.hpp": "2560 MiB, a RAM floor",
-    "src/program/cli/help.cpp": "2560 MiB, a RAM floor",
+    "include/basalt/model/flag_defaults.hpp": "2560 MiB, a RAM floor",
+    "src/program/cli/flag_help.inc": "2560 MiB, a RAM floor",
     "src/kernels/cuda/gu2.cuh": "a shared kernel's instance for this width; other widths take the other path",
     "include/basalt/kernels/q80p.cuh": "the Q8_0 head screen's instance for this row width; other widths are refused",
     "src/kernels/cuda/gdn_window.cu": "the block widths the GDN window kernel is instantiated for; others are refused",
     "src/prefill/moe_fp4.cu": "the row widths the FP4 quantizer is instantiated for; others are refused",
+    "src/prefill/moe_fp4_common.cuh": "the row widths the FP4 quantizer is instantiated for; others are refused",
+    "src/prefill/moe_fp4_quant.cuh": "the row widths the FP4 quantizer is instantiated for; others are refused",
     "src/prefill/moe_mmq.cu": "the Q2_0 blob layout of that format's instance",
     "include/basalt/prefill/moe_mmq.hpp": "the Q2_0 blob layout of that format's instance",
     "include/basalt/kernels/cpu/expert.hpp": "the capacity of the Q8_1 activation block, not a model width",

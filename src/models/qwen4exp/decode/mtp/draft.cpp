@@ -9,6 +9,7 @@ using namespace mtp_detail;
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (relay_src_ != nullptr && T >= 1 && T <= max_t_) {
         const OnDevice on_device(device_);
         if (cudaMemcpyAsync(own_R_, relay_src_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
@@ -22,6 +23,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
 bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                             float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     const OnDevice on_device(device_);
     if (T < 1 || T > std::min(max_t_, basalt::kernels::kVerifySegMaxT) || a < 0 || a >= T) {
         err = "mtp: draft arguments out of range";
@@ -76,6 +78,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     const float cum_th = cum_th_ >= 0.0f ? cum_th_ : draft_cum_base();
     std::memcpy(&h_row_[3], &cum_th, sizeof(float));   // the window's threshold, read by the conditional graph
     std::memcpy(&h_row_[4], &rule_, sizeof(DraftRule));   // and the rule that replaces it when on
+    h_row_[4 + kDraftRuleWords] = draft_cap_ > 0 ? draft_cap_ : 0;   // then the chain's draft cap (0: none)
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
@@ -104,73 +107,89 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         decode_gaps().mark(7);
         run_launch_hook();
         prefetch_ple(tokens[a]);
-        auto wait_step = [&](int j) {
-            uint32_t spins = 0;
-            SpinWait spin;
-            while (((volatile int32_t*) h_out_)[j] < 0) {
-                spin();
-                // the stream is the fallback when the graph ends without writing the step: query it more often
-                // once the wait yields, since each check then takes a scheduler round trip
-                if ((++spins & (spin.yielding() ? 63u : 1023u)) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+        if (async_) {   // fire-and-forget: the caller's stream waits on done_event(), the host reads nothing here
+            chain_steps_ = 1;   // the first mapped id is available after done_event() for DMTP PLE prefetch
+            cs_busy_ = true;   // the next round's staging syncs the stream first
+        } else {
+            auto wait_step = [&](int j) {
+                uint32_t spins = 0;
+                SpinWait spin;
+                while (((volatile int32_t*) h_out_)[j] < 0) {
+                    spin();
+                    // the stream is the fallback when the graph ends without writing the step: query it more often
+                    // once the wait yields, since each check then takes a scheduler round trip
+                    if ((++spins & (spin.yielding() ? 63u : 1023u)) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                }
+                basalt::platform::load_fence();   // the token was seen: its probability is read after it
+            };
+            wait_step(0);
+            // every draft arrived: the graph's kernels are done, only its skipped steps' conditional nodes remain
+            bool arrived = cond && ((volatile int32_t*) h_out_)[0] >= 0;
+            drafts[0] = ((volatile int32_t*) h_out_)[0];
+            float pr[kMtpChainMax];
+            float pj = ((volatile float*) h_prob_)[0];
+            pr[0] = pj;
+            if (probs) probs[0] = pj;
+            n = 1;
+            const float host_th = host_th_ >= 0.0f ? host_th_ : cum_th;
+            const auto keep = [&](const float* q, int j) {
+                return rule_.on > 0.5f ? draft_rule_keep(q, j, rule_) : draft_keep(DraftCumTable::Mtp, q, j, host_th);
+            };
+            const int lim = draft_cap_ > 0 ? std::min(max_steps, draft_cap_) : max_steps;   // the device stops there too
+            chain_steps_ = lim;
+            for (int j = 1; j < lim && keep(pr, j - 1); ++j) {
+                if (!cond) {   // the conditional graph runs step j on the device by the same comparison
+#ifdef BASALT_MTP_SLOT_CHECKS
+                    // The preceding graph prepared the first step's hidden input. Capture it before the next graph
+                    // can overwrite it so the planted cross-slot residual fault has an independent reference.
+                    if (j == 1 && cur_ == probe_id_) {
+                        probe_ok_ = cudaStreamSynchronize(cs_) == cudaSuccess &&
+                                    cudaMemcpy(probe_ref_.data(), h2_, probe_ref_.size() * sizeof(float),
+                                               cudaMemcpyDeviceToHost) == cudaSuccess;
+                        if (!probe_ok_) { err = "mtp: reading the reference step input failed"; return false; }
+                    }
+#endif
+                    if (cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess) {
+                        cs_busy_ = true;
+                        err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    (void) cudaStreamQuery(cs_);
+                }
+                prefetch_ple(drafts[j - 1]);
+                wait_step(j);
+                if (cond && ((volatile int32_t*) h_out_)[j] < 0) {   // the graph ended without it: the sync says why
+                    arrived = false;
+                    break;
+                }
+                drafts[j] = ((volatile int32_t*) h_out_)[j];
+                pj = ((volatile float*) h_prob_)[j];
+                pr[j] = pj;
+                if (probs) probs[j] = pj;
+                ++n;
             }
-            basalt::platform::load_fence();   // the token was seen: its probability is read after it
-        };
-        wait_step(0);
-        // every draft arrived: the graph's kernels are done, only its skipped steps' conditional nodes remain
-        bool arrived = cond && ((volatile int32_t*) h_out_)[0] >= 0;
-        drafts[0] = ((volatile int32_t*) h_out_)[0];
-        float pr[kMtpChainMax];
-        float pj = ((volatile float*) h_prob_)[0];
-        pr[0] = pj;
-        if (probs) probs[0] = pj;
-        n = 1;
-        const float host_th = host_th_ >= 0.0f ? host_th_ : cum_th;
-        const auto keep = [&](const float* q, int j) {
-            return rule_.on > 0.5f ? draft_rule_keep(q, j, rule_) : draft_keep(DraftCumTable::Mtp, q, j, host_th);
-        };
-        chain_steps_ = max_steps;
-        for (int j = 1; j < max_steps && keep(pr, j - 1); ++j) {
-            if (!cond) {   // the conditional graph runs step j on the device by the same comparison
-                if (cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess) {
-                    cs_busy_ = true;
-                    err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+            // the last draft is a window row only when it passed the cutoff; a row nobody needs would make the window's
+            // PLE collect wait for its SSD read
+            if (keep(pr, n - 1)) prefetch_ple(drafts[n - 1]);
+            // the skipped steps' nodes finish beside the next window; the profile stamps and the logits copy need the end
+            const bool sync = !arrived || gstamp_ != nullptr || diag_ != nullptr;
+            if (sync) {
+                if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                    err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                (void) cudaStreamQuery(cs_);
+                cs_busy_ = false;
+            } else {
+                cs_busy_ = true;
             }
-            prefetch_ple(drafts[j - 1]);
-            wait_step(j);
-            if (cond && ((volatile int32_t*) h_out_)[j] < 0) {   // the graph ended without it: the sync says why
-                arrived = false;
-                break;
-            }
-            drafts[j] = ((volatile int32_t*) h_out_)[j];
-            pj = ((volatile float*) h_prob_)[j];
-            pr[j] = pj;
-            if (probs) probs[j] = pj;
-            ++n;
         }
-        // the last draft is a window row only when it passed the cutoff; a row nobody needs would make the window's
-        // PLE collect wait for its SSD read
-        if (keep(pr, n - 1)) prefetch_ple(drafts[n - 1]);
         decode_gaps().mark(8);
-        // the skipped steps' nodes finish beside the next window; the profile stamps and the logits copy need the end
-        const bool sync = !arrived || gstamp_ != nullptr || diag_ != nullptr;
-        if (sync) {
-            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-            cs_busy_ = false;
-        } else {
-            cs_busy_ = true;
-        }
     }
     run_launch_hook();   // no graph ran: the hook still runs, once
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
     decode_gaps().mark(9);
-    if (gstamp_ != nullptr) {   // --profile: the GPU's idle time before the round and the draft's span
+    if (gstamp_ != nullptr && !async_) {   // --profile: the GPU's idle time before the round and the draft's span
         unsigned long long st[2] = {0, 0};
         basalt::core::device_copy(st, gstamp_, 16, cudaMemcpyDeviceToHost);
         DecodeGaps& dg = decode_gaps();
@@ -191,6 +210,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
 // does other work.  Those that have arrived are taken; the host never waits here, because a window on this card may be
 // holding its SMs until the host serves its rings, and the chain's kernels would wait behind it.
 cudaEvent_t MtpDrafter::done_event() {
+    if (dead_) return nullptr;
     const OnDevice on_device(device_);
     if (ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) return nullptr;
     cudaEventRecord(ev_done_, cs_);
@@ -198,6 +218,7 @@ cudaEvent_t MtpDrafter::done_event() {
 }
 
 int MtpDrafter::draft_more(int have, int32_t* drafts, float* probs) {
+    if (dead_) return have;
     int n = have;
     for (; n < chain_steps_ && n < kMtpChainMax; ++n) {
         if (((volatile int32_t*) h_out_)[n] < 0) break;
@@ -209,6 +230,7 @@ int MtpDrafter::draft_more(int have, int32_t* drafts, float* probs) {
 }
 
 bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     *staged = R_rows;
     if (relay_ == nullptr) return true;
     if (n < 1 || n > kRelayRows) { err = "mtp: staging rows out of range"; return false; }
@@ -225,6 +247,7 @@ bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, st
 
 bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                             std::string& err, float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (R_rows != window_R_) {
         const OnDevice on_device(device_);
         if (cudaMemcpyAsync((void*) window_R_, R_rows, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
@@ -235,21 +258,5 @@ bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, i
     }
     return draft_rows(T, tokens, p, a, drafts, err, probs, n_drafts);
 }
-
-bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
-                             float* probs, int* n_drafts) {
-    const OnDevice on_device(device_);
-    // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
-    const int64_t HCN = g_->hc * g_->n_embd;
-    for (int t = 0; t < T; ++t)
-        if (basalt::core::device_copy((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
-                       cudaMemcpyDeviceToDevice) != cudaSuccess) {
-            err = "mtp: staging the first residual failed";
-            return false;
-        }
-    std::vector<int32_t> toks((size_t) T, token);
-    return draft_rows(T, toks.data(), cell, 0, drafts, err, probs, n_drafts);
-}
-
 
 }  // namespace basalt::core

@@ -14,19 +14,6 @@ namespace {
 
 using Type = JsonValue::Type;
 
-std::vector<std::string> split(const std::string& str, const std::string& delimiter) {
-    std::vector<std::string> parts;
-    size_t start = 0;
-    size_t end = str.find(delimiter);
-    while (end != std::string::npos) {
-        parts.push_back(str.substr(start, end - start));
-        start = end + delimiter.length();
-        end = str.find(delimiter, start);
-    }
-    parts.push_back(str.substr(start));
-    return parts;
-}
-
 class Builder {
     const JsonValue& root_;
     SchemaDocument& doc_;

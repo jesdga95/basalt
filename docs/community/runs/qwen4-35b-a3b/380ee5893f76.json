@@ -1,0 +1,34 @@
+{
+  "submitter": "shanoor",
+  "date": "2026-12-08",
+  "commit": "7f065b409b",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090 Laptop GPU",
+      "vram_gib": 24,
+      "power_w": 200,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 9 9955HX3D, 16 cores",
+  "ram_gbps": 58.4,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6197.0,
+  "prefill_64k_tps": 7557.2,
+  "decode_tps": 495.1,
+  "decode_conv_tps": 289.1,
+  "decode_struct_tps": 687.0,
+  "decode_prose_tps": 250.6,
+  "accept_conv_pct": 63.9,
+  "accept_struct_pct": 93.6,
+  "accept_prose_pct": 61.4,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

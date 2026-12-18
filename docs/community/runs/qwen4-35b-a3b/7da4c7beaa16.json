@@ -1,0 +1,37 @@
+{
+  "submitter": "Adam90a",
+  "date": "2026-12-08",
+  "commit": "222347ac47",
+  "engine_version": "0.7.1",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 4000 Blackwell",
+      "vram_gib": 24,
+      "power_w": 145,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.8
+    }
+  ],
+  "ram_gib": 125,
+  "cpu": "AMD Ryzen Threadripper 7970X, 32 cores",
+  "ram_gbps": 137.4,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 11694.2,
+  "prefill_64k_tps": 12107.8,
+  "decode_tps": 461.6,
+  "decode_conv_tps": 291.6,
+  "decode_struct_tps": 600.6,
+  "decode_prose_tps": 242.7,
+  "accept_conv_pct": 67.0,
+  "accept_struct_pct": 93.8,
+  "accept_prose_pct": 60.6,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Median-decode of 5 back-to-back runs (decode 453.6-473.1, CV 1.5%; prefill CV under 1%). All 10240 experts in VRAM, pack on a PCIe 4 NVMe, stock 145 W."
+}

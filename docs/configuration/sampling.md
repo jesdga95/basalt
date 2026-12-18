@@ -7,8 +7,9 @@ reports what is in effect. An out-of-range value is a 400 that names the field.
 | Field | Type, values | What it does |
 | --- | --- | --- |
 | `temperature` | number >= 0 | `0` is greedy. Greedy requests stay exact under every other setting. |
+| `logit_bias` | token IDs mapped to numbers from -100 to 100 | Add a bias before penalties and sampling. `{"123": -100}` bans token 123. On Qwen4 and Flash-Next each request keeps its own map, including when several requests decode together. |
 | `top_p` | (0, 1] | Keep the smallest set reaching this probability. `1` is off. |
-| `top_k` | integer >= 0 | Keep the K likeliest tokens. `0` or `-1` is off. |
+| `top_k` | integer >= -1 | Keep the K likeliest tokens. `0` or `-1` is off. |
 | `min_p` | [0, 1] | Drop tokens below `min_p` times the top token's probability. |
 | `repetition_penalty` | > 0 | Multiplicative penalty on tokens in the window. `1` is off. |
 | `presence_penalty`, `frequency_penalty` | number | Flat, and count-based, penalties. `0` is off. |
@@ -21,10 +22,11 @@ reports what is in effect. An out-of-range value is a 400 that names the field.
 | `xtc_probability`, `xtc_threshold` | [0, 1], [0, 0.5] | XTC (llama.cpp's): with chance `xtc_probability`, drop the top tokens at or above `xtc_threshold` and keep the tail - an anti-repetition cut drawn from its own random stream, so toggling it does not shift the picks. Needs `top_k` 1..64. |
 | `dynatemp_min`, `dynatemp_max`, `dynatemp_exponent` | numbers >= 0 | Koboldcpp's dynamic temperature: the temperature becomes `min + (max - min) * (the surviving list's normalized entropy)^exponent`. Off while min = max (the default). Needs `top_k` 1..64. |
 | `smoothing_factor`, `smoothing_curve` | >= 0, number | Koboldcpp's smoothing: the divided logits reshape to `-(k*sf*(l-h)²) + (s*sf*(l-h)³) + h`, h their maximum, k = (3-curve)/2, s = (curve-1)/2. `smoothing_factor` 0 is off (the default); curve 1 is the linear-cubic default shape. Needs `top_k` 1..64. |
+| `thinking_temperature` | number >= 0 | The temperature of the reply's thinking block; `temperature` applies from the `</think>` tag on, and a request that sets this without `temperature` answers greedily. `0` is greedy thinking. The tag is read as one added token or as the ordinary tokens that spell it. |
 | `mirostat` | 0 | Not supported: mirostat's state spans the reply, which the speculative decode windows cannot follow. A request with `mirostat` > 0 is a 400. |
 | `samplers_order` | list | Only the default `rep_pen, top_k, top_a, tfs, typical, top_p, temp` is accepted (the engine's chain is fixed); anything else is a 400. |
 
-Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `logit_bias`, `reasoning_effort`,
+Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `reasoning_effort`,
 `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.
 
 llama.cpp clients also work: `POST /tokenize` (`content`, `parse_special`) and `/detokenize` (`tokens`) use the model's tokenizer, `/props` reports `chat_template_caps` for the model (tool calls, parallel calls, reasoning effort,
@@ -34,6 +36,10 @@ budget at the level it names (up to 2048 low, up to 8192 medium, else high; Deep
 `chat_template_kwargs.reasoning_effort`, then `reasoning_effort`, then the level a `reasoning_budget` implies, and last the entry's
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
+
+A conversation whose last message is the assistant's own text (no tool calls), with thinking off, is a prefill: the reply goes on
+from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, or on a template whose thinking
+off still opens a short thinking block, such a message stays a finished turn and the reply starts after it.
 
 ## Prompt progress
 
@@ -126,14 +132,22 @@ GBNF (llama.cpp's syntax), `grammar_schema` a JSON schema. It takes the place of
 asks for, and a request cannot hold both tools and a grammar. Without the flag such a request gets a 400. The grammar
 of tool calls and of `response_format` on the chat APIs is `--grammar`'s.
 
+For tag-delimited tool parameters with one shared value opener, a union of plain text and structured objects accepts
+unquoted text or a schema-checked JSON object. A leading `{` selects the object grammar, even after whitespace;
+a string that starts with a brace can use a quoted JSON string. Other constrained value unions keep their existing
+grammar.
+
 `POST /v1/completions` and the KoboldCpp API (`POST /api/v1/generate`, `POST /api/extra/generate/stream`) continue the
 prompt as plain text: no chat template, no thinking, no tool parsing, so a grammar there is held from the first
 generated token.
 
 ## Thinking loops
 
-- **Loops:** when one token repeats 256 times inside the thinking, the server closes the thinking and the model answers
-  (`thinking-loop-tokens`). Only the thinking is watched. `finish_reason` stays honest.
+- **Single-token loops:** when one token repeats 256 times inside the thinking, the server closes the thinking and the model answers
+  (`thinking-loop-tokens`, `0` turns it off). Only the thinking is watched. `finish_reason` stays honest.
+- **Repeated code-block drafts:** `thinking-max-codeblocks` (default `0`, off; e.g. `6` to `8`) closes the thinking once it completes
+  that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
+  the thinking state.
 
 ## The model file's defaults
 

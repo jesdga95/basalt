@@ -3,6 +3,8 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/device.hpp"
+#include "basalt/models/qwen4exp/decode/head_split.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -18,20 +20,11 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-// The head's rows are split by the time each card takes for its share: CUDA0 streams its rows, the peer streams
-// its rows and its logits cross PCIe twice (to the host, to CUDA0).  A split that leaves CUDA0 most of the rows
-// does not pay for its two hand-offs, so it is taken only when the peer's share is large.
-// CUDA0's rows of the head split by vocabulary (0: no split), from the cards' bandwidths.
 static int hs_plan(size_t rb, int type, int V, int N, int T, int dev0, int dev1) {
     if (type == 13 ? !basalt::kernels::q5k_head_supported(N, T) : type == 14) return 0;
     const double bw0 = card_bandwidth(dev0), bw1 = card_bandwidth(dev1);
     if (bw0 <= 0.0 || bw1 <= 0.0 || rb == 0) return 0;
-    const double pcie = 25e9, cols = 3.0;   // the hand-off rate and a typical window
-    const double c0 = (double) rb / bw0, c1 = (double) rb / bw1 + 2.0 * cols * 4.0 / pcie;
-    const double share0 = c1 / (c0 + c1);
-    if (share0 > 0.75) return 0;
-    const int rows = (int) (share0 * V) / 256 * 256;
-    return rows <= 0 || rows >= V ? 0 : rows;
+    return basalt::models::qwen4exp::head_split_rows((double) rb, bw0, bw1, basalt::core::device_h2d_gbps(dev1) * 1e9, T, V);
 }
 
 // The two-stage head's split on a slower peer: each card screens its rows' top six bits at its own bandwidth, and the
@@ -95,10 +88,7 @@ void Verifier::hs_init() {
         {
             const OnDevice on(device_);
             void* d = nullptr;
-            ok = ok && cudaEventCreateWithFlags(&hs_fork_, cudaEventDisableTiming) == cudaSuccess &&
-                 cudaEventCreateWithFlags(&hs_post_, cudaEventDisableTiming) == cudaSuccess &&
-                 cudaStreamCreateWithFlags(&hs_cs_, cudaStreamNonBlocking) == cudaSuccess &&
-                 mapped(basalt::kernels::q80p_vhead_link_bytes(), &hs_link_, &d) &&
+            ok = ok && mapped(basalt::kernels::q80p_vhead_link_bytes(), &hs_link_, &d) &&
                  mapped(basalt::kernels::q80p_vhead_input_bytes(N, T), &hs_input_, &d) && mapped(lb, &hs_list_, &d);
         }
         if (!ok) {
@@ -172,11 +162,8 @@ void Verifier::hs_free() {
     }
     {
         const OnDevice on(device_);
-        if (hs_cs_) { cudaStreamSynchronize(hs_cs_); cudaStreamDestroy(hs_cs_); }
         if (hs_y0_) cudaFree(hs_y0_);
         if (hs_in_) cudaEventDestroy(hs_in_);
-        if (hs_fork_) cudaEventDestroy(hs_fork_);
-        if (hs_post_) cudaEventDestroy(hs_post_);
         for (void* p : {hs_hxq_, (void*) hs_hy_, hs_link_, hs_input_, hs_list_}) if (p) cudaFreeHost(p);
     }
     hs_rows_ = 0; hs_dev_ = -1;
@@ -184,8 +171,8 @@ void Verifier::hs_free() {
     hs_w_ = hs_xq_ = hs_hxq_ = hs_scr_ = hs_link_ = hs_input_ = hs_list_ = nullptr;
     hs_y_ = hs_y0_ = hs_hy_ = nullptr;
     hs_k_ = nullptr;
-    hs_s_ = hs_cs_ = nullptr;
-    hs_in_ = hs_out_ = hs_fork_ = hs_post_ = nullptr;
+    hs_s_ = nullptr;
+    hs_in_ = hs_out_ = nullptr;
 }
 
 bool Verifier::hs_launch(int T, std::string& err) {

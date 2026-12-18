@@ -73,6 +73,16 @@ int main() {
               conversation_refusal(shortage) == "host free 8000 MiB < required 10588 MiB (need 6492 MiB + floor 4096 MiB)",
               "short of need plus floor names the free RAM and the required");
         check((bool) conversation_admission(true, 4096 * MiB, 10588 * MiB, 6492 * MiB, 4096 * MiB), "exactly enough admits");
+        check(!none.may_admit_after_reclaim(UINT64_MAX), "unknown telemetry cannot justify shedding");
+        check(!guard.may_admit_after_reclaim(1196 * MiB - 1) && guard.may_admit_after_reclaim(1196 * MiB),
+              "shedding must cover capture and its floor even when the guard also refused");
+        const Admission higher_guard = conversation_admission(false, 4096 * MiB, 3000 * MiB, 100 * MiB, 1024 * MiB);
+        check(!higher_guard.may_admit_after_reclaim(1096 * MiB - 1) && higher_guard.may_admit_after_reclaim(1096 * MiB),
+              "shedding must also close a larger guard-floor deficit");
+        check(!shortage.may_admit_after_reclaim(2588 * MiB - 1) && shortage.may_admit_after_reclaim(2588 * MiB),
+              "an optional capture cannot justify evictions when all eligible bytes together are still short");
+        const Admission overflow = conversation_admission(true, 0, UINT64_MAX - 1, UINT64_MAX, 1);
+        check(!overflow.may_admit_after_reclaim(UINT64_MAX), "a shedding estimate cannot overflow the memory bound");
     }
     {   // one episode per closed stretch of admission; the total survives it
         RefusalEpisodes e;
@@ -80,6 +90,17 @@ int main() {
         check(e.refused() && !e.refused() && !e.refused(), "only the first refusal opens the episode");
         check(e.admitted() == 3 && e.admitted() == 0, "the episode ends with its refusal count, once");
         check(e.refused() && e.total() == 4, "a new episode opens; the total counts all");
+    }
+    {   // a synthetic verdict counts against the check that decided it; an admitted verdict counts nothing
+        ParkFigures pf;
+        Admission a;
+        a.check = AdmitCheck::NoTelemetry; pf.note(a);
+        a.check = AdmitCheck::BelowGuard; pf.note(a);
+        a.check = AdmitCheck::Short; pf.note(a); pf.note(a);
+        pf.note(Admission{});
+        check(pf.refused_no_telemetry == 1 && pf.refused_guard == 1 && pf.refused_short == 2,
+              "each verdict counts once against its own check");
+        check(pf.not_stored == 0 && pf.yield_short == 0, "the paths that never asked admission stay at zero");
     }
     std::printf("conversation_memory_test: %d checks passed\n", checks);
 }

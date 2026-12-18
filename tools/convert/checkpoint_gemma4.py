@@ -36,6 +36,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -55,6 +56,9 @@ NVFP4 = 40
 MXFP8 = 46
 BYTE = 6                      # llama.cpp's token type of a byte-fallback token
 ROWS_PER_JOB = 4096
+F8ROWS_SUB_ROWS = 256         # upper bound on rows processed at once by an f8rows job
+_F8ROWS_SUB_ELEMS = 1 << 16   # element budget per f8rows sub-chunk for cache-resident buffers
+_AMAX_CHUNK_ELEMS = 1 << 17   # element budget per _row_amax uint16 pass
 FP4_ROWS_PER_JOB = 512        # an NVFP4 job's rows (its scale search holds several float32 copies of them)
 FP4_K = 256                   # the prompt's FP4 products take K in multiples of 256
 EXPERTS_PER_JOB = 8
@@ -296,8 +300,38 @@ class Plan:
             yield b
 
 
+_BF16_U16 = np.arange(65536, dtype=np.uint16)
+_BF16_NONFINITE = (_BF16_U16 & np.uint16(0x7F80)) == np.uint16(0x7F80)
+_BF16_F64 = S._bf16_to_f32(np.where(_BF16_NONFINITE, np.uint16(0), _BF16_U16)).astype(np.float64)
+_E4M3_NAN = np.uint8(0x7F)
+_F8_LUT_LOCAL = threading.local()
+
+_F64_ABS_MASK = np.uint64(0x7FFF_FFFF_FFFF_FFFF)
+_F64_448 = np.uint64(0x407C_0000_0000_0000)
+_F64_MIN_NORM = np.uint64(0x3F90_0000_0000_0000)      # smallest normal E4M3 magnitude (2^-6)
+_F64_ROUND_HALF = np.uint64(0x0000_FFFF_FFFF_FFFF)    # ties-to-even rounding bias below bit 49
+_F64_EXP_BIAS = np.uint64(8128)                       # (1023 - 7) << 3
+_F64_SUB_MAGIC = np.float64(1 << 43)                  # ULP 2^-9; rounds subnormal magnitudes to nearest even code
+_U64_49, _U64_1, _U64_15 = np.uint64(49), np.uint64(1), np.uint64(0xF)
+_U8_0, _U8_7 = np.uint8(0), np.uint8(7)
+
+
 def _f8_scale(amax: float) -> float:
     return float(np.float32(amax) / np.float32(448)) if amax > 0 else 1.0
+
+
+def _f8_lut(sc: float) -> np.ndarray:
+    """BF16->E4M3 rounding table for one tensor scale; non-finite BF16 bit patterns carry the 0x7F sentinel."""
+    sc64 = float(sc)
+    key = (sc64, math.copysign(1.0, sc64))
+    cached = getattr(_F8_LUT_LOCAL, "entry", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lut = Q.e4m3_round(_BF16_F64 / np.float64(sc64))
+    lut[_BF16_NONFINITE] = _E4M3_NAN
+    _F8_LUT_LOCAL.entry = (key, lut)
+    return lut
 
 
 _AMAX: dict = {}
@@ -317,10 +351,20 @@ def _row_amax(ck, src) -> np.ndarray:
     key = (str(ck.dir), src)
     if key not in _ROW_AMAX:
         p, off, _, (rows, cols), _ = ck.t[src]
-        mm = np.memmap(p, dtype="<u2", mode="r", offset=off, shape=(rows, cols))
-        step = max(1, (1 << 24) // cols)
-        _ROW_AMAX[key] = np.concatenate([np.abs(S._bf16_to_f32(np.ascontiguousarray(mm[r:r + step]))).max(-1)
-                                         for r in range(0, rows, step)])
+        if rows == 0:
+            _ROW_AMAX[key] = np.empty(0, dtype=np.float32)
+        else:
+            mm = np.memmap(p, dtype="<u2", mode="r", offset=off, shape=(rows, cols))
+            step = max(1, min(rows, _AMAX_CHUNK_ELEMS // max(1, cols)))
+            buf = np.empty((step, cols), dtype=np.uint16)
+            out = np.empty(rows, dtype=np.uint16)
+            mask = np.uint16(0x7FFF)
+            for r in range(0, rows, step):
+                n = min(step, rows - r)
+                b = buf[:n]
+                np.bitwise_and(mm[r:r + n], mask, out=b)
+                b.max(axis=-1, out=out[r:r + n])
+            _ROW_AMAX[key] = (out.astype(np.uint32) << np.uint32(16)).view(np.float32)
     return _ROW_AMAX[key]
 
 
@@ -377,24 +421,10 @@ class Experts:
             yield b
 
 
-def _nvfp4_matrix(x: np.ndarray):
+def _nvfp4_matrix(u: np.ndarray, x: np.ndarray):
     gs = Q.fp4q_global(float(np.abs(x).max()))
-    codes, sc = Q.fp4q_rows(x, gs)
+    codes, sc = Q.fp4q_bf16(u, x, gs)
     return C.nvfp4_rows(codes, sc).tobytes(), gs
-
-
-def _mxfp8_matrix(x: np.ndarray) -> bytes:
-    """[rows][K] values (K a multiple of 128) as MXFP8: per 32 values the UE8M0 scale, the smallest power of two that
-    brings the largest magnitude within E4M3's 448, then the codes to nearest."""
-    rows, K = x.shape
-    b = x.reshape(rows, K // 32, 32).astype(np.float64)
-    amax = np.abs(b).max(axis=2)
-    e = np.frexp(amax / 448.0)[1].astype(np.int64)   # within one of the answer: settled by exact comparisons
-    e = np.where(amax <= np.ldexp(448.0, e - 1), e - 1, e)
-    e = np.where(amax > np.ldexp(448.0, e), e + 1, e)
-    e = np.clip(np.where(amax > 0, e, -127), -127, 127)
-    codes = Q.e4m3_round(np.ldexp(b, -e[:, :, None])).reshape(rows, K)
-    return C.mxfp8_rows(codes, (e + 127).astype(np.uint8)).tobytes()
 
 
 def _expert_blobs_mxfp8(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> bytes:
@@ -409,7 +439,7 @@ def _expert_blobs_mxfp8(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> 
             return f"expert {e}: a per-expert scale that is not finite and positive"
         dk = np.zeros((h, pad_to(ff)), np.float64)
         dk[:, :ff] = dn * np.float64(pes[i])   # no tail in an MXFP8 blob: the per-expert scale rides in the down weights (exact)
-        out += [_mxfp8_matrix(gu[:ff]), _mxfp8_matrix(gu[ff:]), _mxfp8_matrix(dk)]
+        out += [C.mxfp8_matrix(gu[:ff]), C.mxfp8_matrix(gu[ff:]), C.mxfp8_matrix(dk)]
     return b"".join(out)
 
 
@@ -417,13 +447,15 @@ def _expert_blobs(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> bytes:
     out = []
     for i in range(n):
         e = e0 + i
-        gu = S._bf16_to_f32(np.fromfile(gu_path, "<u2", count=2 * ff * h, offset=gu_off + e * 2 * ff * h * 2)).reshape(2 * ff, h)
-        dn = S._bf16_to_f32(np.fromfile(dn_path, "<u2", count=h * ff, offset=dn_off + e * h * ff * 2)).reshape(h, ff)
+        gu_u = np.fromfile(gu_path, "<u2", count=2 * ff * h, offset=gu_off + e * 2 * ff * h * 2)
+        dn_u = np.fromfile(dn_path, "<u2", count=h * ff, offset=dn_off + e * h * ff * 2)
+        gu = S._bf16_to_f32(gu_u).reshape(2 * ff, h)
+        dn = S._bf16_to_f32(dn_u).reshape(h, ff)
         if not (np.isfinite(gu).all() and np.isfinite(dn).all()):
             return f"expert {e}: a non-finite value"
-        bg, sg = _nvfp4_matrix(gu[:ff])
-        bu, su = _nvfp4_matrix(gu[ff:])
-        bd, sd = _nvfp4_matrix(dn)
+        bg, sg = _nvfp4_matrix(gu_u[:ff * h], gu[:ff])
+        bu, su = _nvfp4_matrix(gu_u[ff * h:], gu[ff:])
+        bd, sd = _nvfp4_matrix(dn_u, dn)
         tail = np.array([sg, su, np.float32(sd) * np.float32(pes[i]), 0.0], dtype="<f4")
         if not (np.isfinite(tail).all() and (tail[:3] > 0).all()):
             return f"expert {e}: a scale that is not finite and positive"
@@ -431,24 +463,106 @@ def _expert_blobs(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> bytes:
     return b"".join(out)
 
 
+def _e4m3_round_f64_inplace(x: np.ndarray, u: np.ndarray, t: np.ndarray, neg: np.ndarray,
+                            sub: np.ndarray, sgn: np.ndarray, out: np.ndarray) -> None:
+    """Round non-NaN float64 `x` (aliased by uint64 `u`) to E4M3 codes, ties to even, clamped at 448 (no -0)."""
+    np.less(x, 0.0, out=neg)
+    np.bitwise_and(u, _F64_ABS_MASK, out=u)
+    np.minimum(u, _F64_448, out=u)
+    np.less(u, _F64_MIN_NORM, out=sub)
+    has_sub = bool(sub.any())
+    if has_sub:
+        sub_vals = u[sub]
+    np.right_shift(u, _U64_49, out=t)
+    np.bitwise_and(t, _U64_1, out=t)
+    np.add(u, t, out=u)
+    np.add(u, _F64_ROUND_HALF, out=u)
+    np.right_shift(u, _U64_49, out=u)
+    np.subtract(u, _F64_EXP_BIAS, out=u)
+    np.copyto(out, u, casting="unsafe")
+    if has_sub:
+        out[sub] = ((sub_vals.view(np.float64) + _F64_SUB_MAGIC).view(np.uint64) & _U64_15).astype(np.uint8)
+    np.greater(out, _U8_0, out=sub)
+    np.bitwise_and(neg, sub, out=neg)
+    np.left_shift(neg.view(np.uint8), _U8_7, out=sgn)
+    np.bitwise_or(out, sgn, out=out)
+
+
+def _job_f8(path, off, src_cols, K, row0, rows, src_rows, sc):
+    # rows [row0, row0 + rows) of the padded [.][K] matrix; source rows past src_rows and columns past src_cols are 0
+    lut = _f8_lut(sc)
+    fill = int(lut[0])
+    have = max(0, min(rows, src_rows - row0))
+    if not have or src_cols == 0:
+        return bytes(rows * K) if fill == 0 else bytes([fill]) * (rows * K)
+    mm = np.memmap(path, dtype="<u2", mode="r", offset=off + row0 * src_cols * 2, shape=(have, src_cols))
+    codes = lut[mm]
+    if have == rows and src_cols == K:
+        raw = codes.tobytes()
+        return "a non-finite value" if b"\x7f" in raw else raw
+    out = np.zeros((rows, K), dtype=np.uint8) if fill == 0 else np.full((rows, K), lut[0], dtype=np.uint8)
+    out[:have, :src_cols] = codes
+    raw = out.tobytes()
+    return "a non-finite value" if b"\x7f" in raw else raw
+
+
+def _job_f8rows(path, off, src_cols, K, row0, rows, src_rows, sc):
+    if rows == 0 or K == 0:
+        return b""
+    sc64 = np.asarray(sc, np.float64)
+    fast_scales = bool(np.isfinite(sc64).all() and (sc64 != 0).all())
+    have = max(0, min(rows, src_rows - row0))
+    if not have or src_cols == 0:
+        if fast_scales:
+            return bytes(rows * K)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = Q.e4m3_round(np.zeros(rows, np.float64) / sc64)
+        return np.broadcast_to(z[:, None], (rows, K)).tobytes()
+    out = np.zeros((rows, K), dtype=np.uint8)
+    if not fast_scales and (have < rows or src_cols < K):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = Q.e4m3_round(np.zeros(rows, np.float64) / sc64)
+        if src_cols < K:
+            out[:have, src_cols:] = z[:have, None]
+        if have < rows:
+            out[have:, :] = z[have:, None]
+    mm = np.memmap(path, dtype="<u2", mode="r", offset=off + row0 * src_cols * 2, shape=(have, src_cols))
+    step = max(1, min(have, F8ROWS_SUB_ROWS, _F8ROWS_SUB_ELEMS // src_cols))
+    u32_buf = np.empty((step, src_cols), dtype=np.uint32)
+    f32_buf = u32_buf.view(np.float32)
+    x_buf = np.empty((step, src_cols), dtype=np.float64)
+    if fast_scales:
+        u_buf = x_buf.view(np.uint64)
+        t_buf = np.empty((step, src_cols), dtype=np.uint64)
+        neg_buf = np.empty((step, src_cols), dtype=np.bool_)
+        sub_buf = np.empty((step, src_cols), dtype=np.bool_)
+        sgn_buf = np.empty((step, src_cols), dtype=np.uint8)
+    for r in range(0, have, step):
+        n = min(step, have - r)
+        u32 = u32_buf[:n]
+        np.copyto(u32, mm[r:r + n])
+        np.left_shift(u32, np.uint32(16), out=u32)
+        v = f32_buf[:n]
+        if not np.isfinite(v).all():
+            return "a non-finite value"
+        x = x_buf[:n]
+        if fast_scales:
+            np.divide(v, sc64[r:r + n, None], out=x)
+            _e4m3_round_f64_inplace(x, u_buf[:n], t_buf[:n], neg_buf[:n], sub_buf[:n], sgn_buf[:n],
+                                    out[r:r + n, :src_cols])
+        else:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                np.divide(v, sc64[r:r + n, None], out=x)
+                out[r:r + n, :src_cols] = Q.e4m3_round(x)
+    return out.tobytes()
+
+
 def _job(args):
     if args[0] == "experts":
         return (_expert_blobs_mxfp8 if args[1] == MXFP8 else _expert_blobs)(*args[2:])
-    op, path, off, src_cols, K, row0, rows, src_rows, sc = args
-    # rows [row0, row0 + rows) of the padded [.][K] matrix; source rows past src_rows and columns past src_cols are 0
-    x = np.zeros((rows, K), np.float64)
-    have = max(0, min(rows, src_rows - row0))
-    if have:
-        mm = np.memmap(path, dtype="<u2", mode="r", offset=off + row0 * src_cols * 2, shape=(have, src_cols))
-        v = S._bf16_to_f32(np.ascontiguousarray(mm))
-        if not np.isfinite(v).all():
-            return "a non-finite value"
-        x[:have, :src_cols] = v
-    if op == "f8rows":
-        x /= np.asarray(sc, np.float64)[:, None]
-    else:
-        x /= np.float64(sc)
-    return Q.e4m3_round(x).tobytes()
+    if args[0] == "f8rows":
+        return _job_f8rows(*args[1:])
+    return _job_f8(*args[1:])
 
 
 # ------------------------------------------------------------------ tokenizer

@@ -2,50 +2,65 @@
 
 Linux x64 and Windows x64 with NVIDIA Blackwell (sm_120), and Arm64 with an integrated Blackwell GPU (sm_121): Linux on the DGX
 Spark and Windows on Arm on the RTX Spark laptops, described in [arm64](arm64.md). Linux x64 is where the engine is tested and
-benchmarked. CI builds all but Windows on Arm and runs the CPU tests on each. The GPU tests and the quality suite need a card.
+benchmarked. CI builds all four and runs the CPU tests on each. The GPU tests and the quality suite need a card.
 
-The main card is always sm_120, with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON`, a second card of sm_89 (Ada) can be a Flash-Next, GLM-5.3-Flash, DeepSeek or Hy4-flash peer that holds and
+The main card is this build's Blackwell (sm_120 on x86-64, sm_121 on Arm64), with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON` or `-DPEER_AMPERE=ON`, a second card of sm_89 (Ada) or sm_86 / sm_80 (Ampere) can be a Flash-Next, GLM-5.3-Flash, DeepSeek or Hy4-flash peer that holds and
 computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card)); every other path and every other
 architecture is Blackwell-only.
 
-| | Linux | Windows | Linux Arm64 |
-| --- | --- | --- | --- |
-| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU |
-| Compiler, build | GCC 13+, CMake 3.24+, Ninja | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+, Ninja |
-| CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ |
+| | Linux | Windows | Linux Arm64 | Windows Arm64 |
+| --- | --- | --- | --- | --- |
+| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU | Windows 11 Arm64, the same integrated sm_121 GPU |
+| Compiler, build | GCC 13+, CMake 3.30+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.30+ | GCC 13+, CMake 3.30+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.30+ |
+| CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ | 13.4+, 3.12+ |
+
+CMake 3.30 is what `CMakePresets.json` needs; a configure by hand takes 3.24. The configure checks the CUDA version, the
+compiler and the generator before anything compiles ([building](building.md#what-a-build-needs)). uv makes the Python
+environment and installs a Python 3.12+ where there is none.
 
 ## Release archives
 
-Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (the DGX Spark's, built for 12.1) and
-`basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`,
-`basalt-probe`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
+Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (the DGX Spark's, built for 12.1),
+`basalt-vX.Y.Z-windows-x64.zip` and `basalt-vX.Y.Z-windows-arm64.zip` (the RTX Spark's, likewise built for 12.1):
+`bin/` (`basalt`, `basalt-bench`, `basalt-device`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`,
+`docs/`, `pyproject.toml` and `uv.lock`, and the licences.
 They hold no CUDA libraries and no Python environment. Needs:
 
-- An NVIDIA driver of the R580 branch or newer. The archives are built with CUDA 13.0.2, whose Linux minimum is 580.95.05; NVIDIA
-  publishes no Windows minimum since 13.0, so use a current driver there.
+- An NVIDIA driver of the R580 branch or newer. The x64 and Linux Arm64 archives are built with CUDA 13.0.2, whose Linux minimum is
+  580.95.05; NVIDIA publishes no Windows minimum since 13.0, so use a current driver there. The `windows-arm64` archive is built
+  with CUDA 13.5.0 and needs a Windows-on-Arm driver of the R616 branch or newer (616.41 is what CUDA 13.4 names), the first with
+  CUDA support for RTX Spark devices.
   On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
   update the driver before anything else.
-- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
+- cuBLAS 13 (`libcublas.so.13` and `libcublasLt.so.13`; `cublas64_13.dll` and `cublasLt64_13.dll` on Windows), from the
+  CUDA 13 toolkit or its cuBLAS package, where the system finds it: the loader's path on Linux (`ldconfig` or
+  `LD_LIBRARY_PATH`; a source build also looks in the folder of the toolkit it was built with), a `PATH` directory on Windows (a Windows-on-Arm toolkit keeps it in its `bin\arm64`, a CUDA 13.5 x64
+  toolkit in its `bin\x64`). The CUDA runtime is linked into the programs. Without cuBLAS the programs still start;
+  `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
+  On a Windows-on-Arm machine the x64 archive cannot load the Arm64 cuBLAS (an x64 process cannot load Arm64 DLLs)
+  and refuses the sm_121 GPU: use `windows-arm64` there.
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
   container image; there is no older-baseline archive. A source build on Ubuntu 22.04 needs GCC 13+ and CMake 3.24+,
   which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
-- Python 3.12+ with the requirements in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is there:
+- The server's Python environment in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is
+  there. [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and
+  installs a Python 3.12+ when the machine has none:
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
-python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
+uv sync
+bin/basalt doctor                            # the driver, the GPU, cuBLAS and the Python packages, one line per problem
 ```
 
-On Windows: `py -3.12 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. Then follow the README's quick start from the
-model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
+Then follow the README's quick start from the model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
 reads the archive's `data/bench`.
 
 ## Container image
 
 `Dockerfile` builds the engine, the server and the server's venv into one image on a CUDA 13 base: the release archive's tree,
-with the venv already installed. Building it needs no GPU.
+with the venv and FFmpeg runtime libraries already installed. Building it needs no GPU.
 
 ```sh
 docker build -t basalt .
@@ -60,6 +75,26 @@ tier. A pack is read where it lies, so the packs go on `/models` and the config 
 `basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
 The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
 
+The server runs as `basalt` (uid and gid 1000), which owns `/data` and nothing else, and writes only to `/data` and `/tmp`, so the
+image runs with a read-only root. `/data` has to be writable by uid 1000 in the container, a folder Docker created or an older
+image wrote included: `sudo chown -R 1000:1000 appdata/basalt` once. A daemon with `userns-remap` runs uid 1000 as the remap
+range's start plus 1000 on the host (`grep dockremap /etc/subuid`), so chown to that uid instead. With rootless Docker or Podman,
+run the chown in the container:
+`docker run --rm --user 0 --entrypoint chown -v "$PWD/appdata/basalt:/data" basalt -R 1000:1000 /data`. With Podman,
+`--userns=keep-id:uid=1000,gid=1000` instead keeps a folder its user owns writable.
+A hardened run adds a read-only root, no capabilities, a process limit, one card, read-only models and the key from a file:
+
+```sh
+docker run -d --name basalt --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=0 \
+    --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048 \
+    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" -v "$PWD/secrets:/run/secrets:ro" \
+    -p 127.0.0.1:8080:8080 basalt --api-key-file /run/secrets/api_key
+```
+
+The key is in `secrets/api_key`, readable by uid 1000. The folder is mounted rather than the file, since a runtime may not
+create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool runs one per physical
+core: raise it on a machine with very many cores.
+
 Benchmark and quality numbers describe native runs, not the container.
 
 ## Platform code
@@ -68,12 +103,30 @@ OS code lives only behind the platform layer: [platform code](architecture/platf
 
 ## FFmpeg for video
 
-Video input loads FFmpeg's shared libraries at run time (libavformat, libavcodec, libavutil and libswscale of release 6, 7, 8 or 9; nothing
-is linked or shipped). Linux: the distribution's runtime packages (`libavformat62` and its siblings on Ubuntu 26.04, `libavformat60`
+Video input loads FFmpeg's shared libraries at run time (libavformat, libavcodec, libavutil and libswscale of release 6, 7, 8 or 9;
+the release archives do not include them). Linux: the distribution's runtime packages (`libavformat62` and its siblings on Ubuntu 26.04, `libavformat60`
 on 24.04), found by the system loader. Windows: a shared FFmpeg build (`avformat-62.dll` for 8, `avformat-63.dll` for 9, and the rest, from gyan.dev or BtbN) beside
 `basalt.exe` or in a `PATH` directory; the current directory is never searched. Without them video is off and the server says why.
 GPU decoding needs an FFmpeg build with NVDEC (the distribution packages and the gyan.dev and BtbN builds have it); without it
 frames decode on the CPU.
+
+## WSL2
+
+The Linux archive runs under WSL2 on the Windows driver's CUDA libraries (`/usr/lib/wsl/lib`, which forwards to the driver store
+under `/usr/lib/wsl/drivers/`).
+
+- A Linux NVIDIA driver package inside the distribution (Ubuntu's `libnvidia-compute-*`, which a CUDA meta-package or unattended
+  upgrades can pull in) puts its own `libnvidia-ptxjitcompiler.so.1` in `/usr/lib/x86_64-linux-gnu`. `/usr/lib/wsl/lib` has none,
+  so the Windows driver's `libcuda` loads that copy, whose version does not match it, and the engine dies at start with `SIGSEGV`
+  inside `cudaGetDeviceCount` (`__cuda_CallJitEntryPoint` in the stack). Remove the package (NVIDIA's WSL guide says not to install
+  a Linux driver inside WSL), or put the driver store folder, which holds the matching library, first on the library path:
+
+```sh
+export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_*/libnvidia-ptxjitcompiler.so.1 | head -1)"):$LD_LIBRARY_PATH"
+```
+
+- WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
+  table is on a rotational disk appears there whatever the drive is.
 
 ## Windows limitations
 
@@ -81,6 +134,13 @@ frames decode on the CPU.
   Whole-expert slices retain their own device aliases; the unregistered tail is locked in the working set.
   Qwen and DeepSeek's resident RAM tiers share CUDA host VMM when supported, with ordinary registration as the fallback.
   Allocation-backed pins stay in RAM across SLEEP/WAKE; the expert caches can still return their VRAM.
+- The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
+  with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was
+  free; when that is near zero, a larger page file lets it load.
+- A layer split's stage or a tier with peer cards whose RAM tier is sized automatically refills file experts around the
+  file cache, so the cache does not grow into the RAM reserve between requests (NTFS runs those reads one at a time,
+  since the pack is also mapped). A failed direct read falls back to the file cache. With `--resident-budget-gib` the
+  refills stay cached and concurrent: leave room for the file cache when choosing the budget.
 - Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
 - No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
 - `basalt serve` runs the Python server as a child.
@@ -88,27 +148,74 @@ frames decode on the CPU.
 - A card that drives the desktop has VRAM that moves between starts, so greedy output can differ run to run. Pin `expert-cache` and raise
   `vram-reserve-mib` for reproducible output.
 - Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
+- CI has no card, so it never runs a `gpu`-labelled test and sees none of the ones that fail everywhere. On the Windows-on-Arm machine
+  the archive is built for, the CPU suite passes in full, and the GPU suite's failures are these: three tests weigh output against
+  hashes recorded on another machine from inputs drawn with `std::normal_distribution`, whose numbers belong to the standard
+  library, and `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is
+  re-recorded or retuned from one machine. `gqa_attn_parity`'s frozen hashes have a set for each library's draws and take the MSVC
+  one on this machine, so its difference is not the draws: the runs that read the int8 cache answer the recorded bits and the ones
+  that read the fp16 cache do not. What looked like an engine failure here was the check's own: `dense_tc_parity`'s
+  swiglu-down uploaded its weights and its gate and up with `cudaMemcpy`, which is the legacy stream, and launched them on
+  the non-blocking stream the file uses everywhere else, so a pageable copy still in flight raced the launch; the file's
+  other two launch sites put a device synchronize first for that reason. #2085 queued the three copies on the launch's own
+  stream and the check passes; no engine path was involved.
 
 ## Building on Windows
 
-From a Developer command prompt (or after `vcvarsall.bat x64`):
+From any shell, with Visual Studio 2022 or newer (its "Desktop development with C++" workload) and the CUDA toolkit
+installed after it:
 
 ```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=all
+cmake --workflow --preset release
+```
+
+The preset uses the newest Visual Studio installed and the CUDA toolkit `CUDA_PATH` names (the toolset's `cuda=`), so it
+needs no Developer prompt; the configure stops with one line when the toolkit lacks its Visual Studio integration. A Ninja
+build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
+`vcvarsall.bat arm64` on an Arm64 machine):
+
+```bat
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
 
+Run configure and build with the same console code page and compiler language. If a previous build printed
+`/showIncludes` lines and `ninja -C build -t deps` shows zero dependencies for C++ objects, reconfigure and run
+`cmake --build build --clean-first` once to replace those objects and their missing header records.
+
+On Arm64 the CUDA architecture defaults to 121 and CUDA 13.4 or newer is needed, the first with Windows-on-Arm support
+([arm64](arm64.md)). An x64 prompt on an Arm64 machine builds an x86-64 binary, which then refuses that GPU at start.
+
 The executables land in `bin/` whatever the generator is (a Visual Studio generator would otherwise put them in `bin/Release`, away from `data/`).
 
-`-DBASALT_MODELS` is required here as everywhere: `all`, or the ids of the models you want ([building](building.md#building-only-some-models)).
+`-DBASALT_MODELS` builds some models only, as everywhere ([building](building.md#building-only-some-models)).
 
 If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree. CUDA 13.2+ headers need `/Zc:preprocessor`; the CMakeLists
 passes it to nvcc's host compiler.
 
+### Checking incremental builds with Ninja
+
+If MSVC's `/showIncludes` prefix differs from the one CMake recorded for Ninja, a header edit can leave objects built
+against different layouts. With `-DBUILD_TESTING=ON`, check that Ninja recorded a known C++ header before a full build:
+
+```bat
+cmake --build build --target platform_compiler_test
+ctest --test-dir build -R "^ninja_header_deps$" --no-tests=error --output-on-failure
+```
+
+For Ninja Multi-Config, add `--config Release` to the build and `-C Release` to CTest. A `STALE` entry means the dependency
+log no longer matches the object. Rebuild the test target first.
+
+If Ninja reports `#deps 0` or omits `basalt/platform/compiler.hpp`, configure in a fresh build folder and build from the
+same Developer command prompt, keeping the compiler language and code page unchanged. With the English MSVC language
+pack installed, you can run `set VSLANG=1033` before both steps. If using a compiler cache, retry without it. Repeat
+the check in the new folder, then rebuild all targets there. Until the check passes, use `cmake --build build --clean-first`
+after each header change.
+
 ## Numerics across the two builds
 
-The CPU expert kernel is compiled by MSVC on Windows and GCC on Linux. On one commit, `expert_parity` and `pool_test` give 0 failures
-on both, and the pool output matches the serial run bit for bit.
+The CPU expert kernels are compiled by MSVC on Windows and GCC on Linux, AVX2 and AVX-512 on x86-64 and NEON on Arm64. On one
+commit, `expert_parity` and `pool_test` give 0 failures on both, and the pool output matches the serial run bit for bit.
 
 Greedy tokens can differ across the builds. One build matches itself run to run, so the difference is the host compiler's CPU expert code. Quality of the Windows build has not been run ([quality](precision/quality-suite.md)).

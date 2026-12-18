@@ -89,6 +89,41 @@ class StreamedCall(unittest.TestCase):
         self.check("count", "null", None)
 
 
+BARE = {"name": "log_visit", "parameters": {"type": "object", "properties": {
+    "day": {"anyOf": [{"type": "number"}, {"type": "string"}]},
+    "listed": {"type": ["number", "string"]},
+    "nullable": {"anyOf": [{"type": "number"}, {"type": ["string", "null"]}]},
+    "constrained": {"anyOf": [{"type": "number"}, {"type": "string", "maxLength": 4}]},
+}}}
+
+
+class BareTypeUnion(unittest.TestCase):
+    """A union of bare types decodes identically to the type list it spells: text stays text where string is allowed."""
+    def check(self, name, value, want):
+        body = f"<function=log_visit>\n<parameter={name}>\n{value}\n</parameter>\n</function>"
+        self.assertEqual(parse_tool_call(body, BARE).arguments, {name: want}, (name, value))
+        text = "<tool_call>\n" + body + "\n</tool_call>"
+        for step in (1, 7, len(text)):
+            p = OutputParser(thinking=False, tools=[BARE], stream_tools=True)
+            events = []
+            for i in range(0, len(text), step):
+                events += p.feed(text[i:i + step])
+            events += p.finish()
+            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), {name: want}, (name, value, step))
+
+    def test_bare_union_matches_type_list(self):
+        for v in ("2026-12-10", "2026", "1.5", "null"):
+            self.check("day", v, v)
+            self.check("listed", v, v)
+        self.check("nullable", "2026", "2026")
+        self.check("nullable", "null", None)
+
+    def test_constrained_branch_stays_json(self):
+        self.check("constrained", "2026", 2026)
+        self.check("constrained", '"2026-12-10"', "2026-12-10")
+
+
 UNION = {"name": "automation", "parameters": {"type": "object", "properties": {},
     "oneOf": [{"$ref": "#/$defs/view"}, {"$ref": "#/$defs/write"}],
     "$defs": {
@@ -123,6 +158,41 @@ class UnionParameters(unittest.TestCase):
             events += p.finish()
             streamed = "".join(e.text for e in events if e.kind == "tool_args")
             self.assertEqual(json.loads(streamed), {"name": "123", "every": 8}, step)
+
+
+class StringOrObjectUnion(unittest.TestCase):
+    SCHEMA = {"name": "Send", "parameters": {"type": "object", "properties": {"message": {"anyOf": [
+        {"type": "string"}, {"oneOf": [
+            {"type": "object", "properties": {"type": {"const": "stop"}}},
+            {"$ref": "#/$defs/approve"}]}]}},
+        "$defs": {"approve": {"type": "object", "properties": {"type": {"const": "approve"}}}}}}
+
+    def check(self, values, expected):
+        params = "".join(f"<parameter=message>\n{v}\n</parameter>\n" for v in values)
+        body = f"<function=Send>\n{params}</function>"
+        wanted = {"message": expected}
+        self.assertEqual(parse_tool_call(body, self.SCHEMA).arguments, wanted)
+        wire = "<tool_call>\n" + body + "\n</tool_call>"
+        for step in (1, 7, len(wire)):
+            parser = OutputParser(thinking=False, tools=[self.SCHEMA], stream_tools=True)
+            events = []
+            for i in range(0, len(wire), step):
+                events += parser.feed(wire[i:i + step])
+            events += parser.finish()
+            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), wanted, step)
+            self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [wanted], step)
+
+    def test_raw_text_keeps_type(self):
+        for value in ("a\n\n## b", "true", "42", "null", "[1]", "text with {braces}", ""):
+            self.check([value], value)
+        self.check(['"{text}"'], "{text}")
+
+    def test_object_keeps_type(self):
+        self.check(['{"type": "stop"}'], {"type": "stop"})
+        self.check(['{"type": "approve"}'], {"type": "approve"})
+        # Repeated objects close separately, preserving the final object's type.
+        self.check(['{"type": "stop"}', '{"type": "approve"}'], {"type": "approve"})
 
 
 class RepeatedNonStringParameters(unittest.TestCase):

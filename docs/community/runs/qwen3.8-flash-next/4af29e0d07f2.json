@@ -1,0 +1,37 @@
+{
+  "submitter": "gihaume",
+  "date": "2026-12-16",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 500,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 23.8
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "13th Gen Intel Core i7-13700, 16 cores",
+  "ram_gbps": 46.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6694.5,
+  "prefill_64k_tps": 10633.2,
+  "decode_tps": 298.4,
+  "decode_conv_tps": 183.0,
+  "decode_struct_tps": 367.2,
+  "decode_prose_tps": 193.8,
+  "accept_conv_pct": 71.1,
+  "accept_struct_pct": 98.2,
+  "accept_prose_pct": 68.7,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Linux Mint 22.3, system power mode: performance; display driven by the CPU iGPU, dGPU for compute only; RAM: dual-channel DDR4-3600, 4x32 GiB."
+}

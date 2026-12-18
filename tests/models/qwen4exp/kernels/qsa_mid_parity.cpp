@@ -37,7 +37,7 @@ struct Case {
 };
 const Case CASES[] = {
     {"Q6_K", 14, 210, {208, -1}}, {"Q8_0", 8, 34, {0, -1}},   {"Q4_K", 12, 144, {0, 2}}, {"Q5_K", 13, 176, {0, 2}},
-    {"IQ4_XS", 23, 136, {0, -1}}, {"Q3_K", 11, 110, {108, -1}}, {"Q2_0", 42, 18, {0, -1}},
+    {"IQ4_XS", 23, 136, {0, -1}}, {"IQ3_S", 21, 110, {0, -1}}, {"Q3_K", 11, 110, {108, -1}}, {"Q2_0", 42, 18, {0, -1}},
 };
 constexpr int NIN = 2560, NOUT = 24 * 512, TM = 8;
 
@@ -219,7 +219,7 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     int fails = 0;
-    for (const Case& c : CASES) fails += run_case(c, s, bench && (c.type == 14 || c.type == 8));
+    for (const Case& c : CASES) fails += run_case(c, s, bench && (c.type == 14 || c.type == 8 || c.type == 21));
     std::printf("qsa_mid_parity: %s\n", fails ? "FAIL" : "OK (bitwise)");
     return fails ? 1 : 0;
 }

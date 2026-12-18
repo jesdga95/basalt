@@ -16,11 +16,13 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
@@ -49,7 +51,7 @@ bool fused_ring() {
     // buffers; its covered layers still take the fused kernels.
     static const bool all = [&lay] {
         for (const auto& f : lay.fmt)
-            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type)) return false;
+            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type, (int) f.n_embd, (int) f.n_ff)) return false;
         return !lay.fmt.empty();
     }();
     return all;
@@ -92,6 +94,12 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
 // the tokens one native product runs at once, and the widest row count it has: its FP32 products' buffer
 constexpr int64_t kNativeTokens = 1024;
+// the int8 products' activation plane; a pack with native Q8_0 dense rounds them per 32 values instead
+// (prefill/q8_gemm.hpp), whose fp32 block scales take more room than the per-token ones
+size_t act_plane_bytes(size_t T, bool native_dense) {
+    const size_t i8b = i8::plane_bytes((int64_t) T, D);
+    return native_dense ? std::max(i8b, q8::act_bytes((int64_t) T, D)) : i8b;
+}
 size_t native_floats() { return (size_t) (kNativeTokens * std::max({C, 2 * ZV, N, SFF})); }
 uint64_t gdn_set_bytes(size_t T, bool native_dense) {
     Alloc a; a.count_only = true; bool ok = true;
@@ -115,30 +123,44 @@ uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes) {
     return std::max({a.used, e.used, hc_bf16 ? moe_bytes + x.used : 0});
 }
 // The QSA layer's rows in BF16 and the attention without an FP32 output: the default int8 / FP16 KV (no rotation, no
-// hybrid, no Q4 or K8V5 pools) on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
+// hybrid, no Q4 or K8V5 pools) or NVFP4 on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
 // kernels' fallbacks.
 bool qsa_bf16_layout(const core::SessionState& ss, const basalt::kernels::QsaShapes& s, int64_t cap) {
     const core::QsaState& q = ss.qsa_states[ss.qsa_primary()];
-    return !q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5 && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
-           s.n_head_kv <= 8 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
+    const bool fp4_ok = q.kv_fp4 && !q.kv_hybrid && !q.kv_k8v5 &&
+                        basalt::kernels::qsa_prompt_union_nvfp4_ready() &&
+                        (q.kv_mode == 1 ||
+                         (q.k_q4 && q.v_q4 && (((uintptr_t) q.k_q4 | (uintptr_t) q.v_q4) & 15) == 0));
+    const bool kv_ok = (!q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5) || fp4_ok;
+    return kv_ok && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
+           s.n_head_kv == 2 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
 }
-// the bytes of `attn` on the BF16 path: the union tiles and the partitioned select's candidates
-uint64_t qsa_attn_bytes(size_t T) {
-    return std::max<uint64_t>((uint64_t) T * ZV * sizeof(uint16_t), basalt::kernels::qsa_prompt_union_scratch_bytes((int64_t) T) + 512);
+// The bytes of `attn`: the attention's FP32 rows, or on the BF16 path (`bf`) the union tiles; in both the partitioned
+// select's candidates, of at least kSelectSlice queries at the capacity's depth.  A short chunk at a long context
+// then selects in full launches (that many queries of more than 16 partitions fill a card) instead of a few queries
+// at a time.
+constexpr int64_t kSelectSlice = 64;
+uint64_t qsa_attn_bytes(size_t T, int64_t max_blocks, bool bf) {
+    const uint64_t rows = bf ? std::max<uint64_t>((uint64_t) T * ZV * sizeof(uint16_t),
+                                                   basalt::kernels::qsa_prompt_union_scratch_bytes((int64_t) T) + 512)
+                             : (uint64_t) T * ZV * sizeof(float);
+    return std::max(rows, basalt::kernels::qsa_block_topk_part_scratch_bytes(std::min<int64_t>((int64_t) T, kSelectSlice),
+                                                                              max_blocks));
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s, bool bf) {
     Alloc a; a.count_only = true; bool ok = true;
     if (bf) {
         a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 2 * ZV, ok); a.take<uint16_t>(T * ZV, ok);
-        a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<uint8_t>(qsa_attn_bytes(T), ok);
+        a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<uint8_t>(qsa_attn_bytes(T, max_blocks, true), ok);
         a.take<uint16_t>(T * ZV, ok);
         a.take<int32_t>(T * (size_t) cap, ok);
         a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
         return a.used;
     }
     a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 2 * ZV, ok); a.take<float>(T * ZV, ok);
-    a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
+    a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<uint8_t>(qsa_attn_bytes(T, max_blocks, false), ok);
+    a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
@@ -148,16 +170,31 @@ const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
         MmqPlan p;
         const auto& lay = basalt::kernels::cpu::expert_layout();
+        // Prefill::peer_memory calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
+        const auto& sh = basalt::models::qwen4exp::active_shape();
+        const int64_t plan_n = sh.embd;
+        const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : sh.ff;
         const bool on = mmq::built();
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
-        p.fallback = !on || layers <= 0;
-        for (int64_t l = 0; on && l < layers; ++l) {
+        p.fallback = layers <= 0;
+        for (int64_t l = 0; l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
             // rows), else the FP16 path
-            if (!mmq::fits(gt, ut == gt ? 2 * FF : FF) || !mmq::fits(ut, FF) || !mmq::fits(dt, N)) {
+            if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == plan_n &&
+                lay.fmt[(size_t) l].n_ff == plan_ff) {
+                if (p.mx8.empty()) p.mx8.assign(p.layer.size(), 0);
+                p.mx8[(size_t) l] = 1;
+                p.mx8_any = true;
+                continue;
+            }
+            if (!on) {   // no MMQ build: the FP16 path
+                p.fallback = true;
+                continue;
+            }
+            if (!mmq::fits(gt, ut == gt ? 2 * plan_ff : plan_ff) || !mmq::fits(ut, plan_ff) || !mmq::fits(dt, plan_n)) {
                 // Q6_K experts never take the FP16 path: a build without their MMQ instance refuses the pack
                 if (gt == 14 || dt == 14) {
                     basalt::log::error("basalt", "prefill: layer %lld has Q6_K experts and no MMQ kernel takes them", (long long) l);
@@ -168,8 +205,8 @@ const MmqPlan& mmq_plan() {
             }
             p.layer[(size_t) l] = 1;
             p.any = true;
-            p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(gt, ut, FF, N));
-            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, FF));
+            p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(gt, ut, plan_ff, plan_n));
+            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, plan_n, plan_ff));
         }
         return p;
     }();
@@ -242,7 +279,7 @@ size_t dm_floats(size_t T, bool fp4_fused) {
     const size_t bf16_rows = al256(T * K * N * sizeof(uint16_t)) + al256(T * K * sizeof(int32_t));
     return std::max<size_t>(ts * K * N, (bf16_rows + 3) / 4);
 }
-MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
+MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     if (fp4_fused) {
         // MMQ runs only on chunks below FP4_MIN_TOKENS (fp4_fused_layout guarantees fp4_every_layer());
         // chunks in [FP4_MIN_TOKENS, stream_all_min()) run Group::compute_fp4 using fp4_x_bytes/fp4_h_bytes/gr.
@@ -271,6 +308,32 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
             std::max(ts * K * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), FF)};
+}
+// The MXFP8 path's share of the buffers (Mx8Ptrs): bytes of Xq and Hq, floats of GU and H.
+MoeBufs mx8_bufs(size_t T, int64_t n_expert) {
+    const size_t hq = al256(mxfp8::act_bytes((int64_t) (T * K), FF)) + al256(mxfp8::kTableMax * sizeof(unsigned long long)) +
+                      al256((mxfp8::kTableMax + 1) * sizeof(int32_t));
+    return {(fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4, T * K * FF,
+            al256(mxfp8::act_bytes((int64_t) T, N)), hq};
+}
+Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T) {
+    Mx8Ptrs p;
+    p.xa = xq;
+    p.hf = h;
+    p.ha = hq;
+    uint8_t* t = (uint8_t*) hq + al256(mxfp8::act_bytes(T * K, FF));
+    p.blobs = (unsigned long long*) t;
+    p.blk_off = (int32_t*) (t + al256(mxfp8::kTableMax * sizeof(unsigned long long)));
+    p.grp = gu;
+    return p;
+}
+MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
+    MoeBufs b = moe_bufs_mmq(T, n_expert, fused, fp4_fused);
+    if (mmq_plan().mx8_any) {
+        const MoeBufs x = mx8_bufs(T, n_expert);
+        b = {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, x.xq), std::max(b.hq, x.hq)};
+    }
+    return b;
 }
 Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t /*n_expert*/) {
     Fp4Ptrs p;
@@ -311,7 +374,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
     a.take<float>(dm_floats(T, fp4_fused), ok); a.take<uint16_t>(T * SFF, ok);
     a.take<uint16_t>(T * SFF, ok); a.take<uint16_t>(T * N, ok); a.take<float>(T, ok);
-    if (mp.any) {
+    if (mp.any || mp.mx8_any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
         a.take<uint8_t>(mb.hq, ok);
@@ -335,8 +398,8 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
-    m.act_i8 = o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
-    m.gemm.bind_i8(m.act_i8, i8::plane_bytes((int64_t) T, D));
+    m.act_i8 = o.take<uint8_t>(act_plane_bytes(T, m.g->native_dense), ok);
+    m.gemm.bind_i8(m.act_i8, act_plane_bytes(T, m.g->native_dense));
     if (m.g->native_dense) {   // native GGUF blocks' FP32 products, rounded to BF16 rows
         m.nat = o.take<float>(native_floats(), ok);
         m.gemm.bind_native(m.nat, (int64_t) native_floats());
@@ -394,15 +457,15 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.Kb = b.take<uint16_t>(T * 512, ok); m.Vb = b.take<uint16_t>(T * 512, ok);
             m.Qfb = b.take<uint16_t>(T * 2 * ZV, ok); m.qb = b.take<uint16_t>(T * ZV, ok);
             m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
-            m.attn_bytes = qsa_attn_bytes(T);
+            m.attn_bytes = qsa_attn_bytes(T, m.max_blocks, true);
             m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
             m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
         } else {
             m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 2 * ZV, ok);
             m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
-            m.attn_bytes = (uint64_t) T * ZV * sizeof(float);
-            m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
+            m.attn_bytes = qsa_attn_bytes(T, m.max_blocks, false);
+            m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
             m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
             m.attn_scratch = b.take<float>((size_t) m.attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
@@ -418,7 +481,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.Dm = c.take<float>(dm_floats(T, fp4_fz), ok);
         m.sgate = c.take<uint16_t>(T * SFF, ok); m.sup = c.take<uint16_t>(T * SFF, ok);
         m.shared = c.take<uint16_t>(T * N, ok); m.sg = c.take<float>(T, ok);
-        if (mp.any) {
+        if (mp.any || mp.mx8_any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
             m.Hq = c.take<uint8_t>(mb.hq, ok);
@@ -426,7 +489,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (base == nullptr) ok = false;
     }
     for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
-    if (mmq_plan().any) {
+    if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
         m.bounds_dev = o.take<int32_t>((size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2)), ok);
@@ -509,7 +572,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(T * D);
     f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
-    o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
+    o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
     if (g.native_dense) f(native_floats());
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
@@ -521,7 +584,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
-    if (mmq_plan().any) {
+    if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);
         o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);

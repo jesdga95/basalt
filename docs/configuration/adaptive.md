@@ -1,6 +1,7 @@
 # Adaptive expert tier
 
-Flash-Next only. The GPUs hold part of the experts. The adaptive tier counts what the conversation routes to and, in rounds beside decode, moves the most
+The adaptive tier applies to Qwen3.8-Flash-Next and Qwen4-35B-A3B when the GPUs hold only part of the experts. It counts
+what the conversation routes to and, in rounds beside decode, moves the most
 used experts into VRAM. The defaults are the fastest the project measured.
 
 ## How a round works
@@ -26,4 +27,4 @@ slots still depend on when each arrives.
 
 ## Cadence
 
-A long cadence is what hurts: the first round of a fresh engine and every topic change wait for it. Small rounds can win where the card is small, since each round moves fewer experts over the link. [basalt-probe](../probe.md) tries these values on your machine, small rounds included.
+A long cadence is what hurts: the first round of a fresh engine and every topic change wait for it. Small rounds can win where the card is small, since each round moves fewer experts over the link.

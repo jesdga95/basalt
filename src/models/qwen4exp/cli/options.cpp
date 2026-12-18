@@ -80,16 +80,10 @@ std::optional<int> prepare_input_options(Options& o) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
     }
-    if (o.kv.empty()) o.kv = "fp16";
-    if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
-        return 2;
-    }
     return std::nullopt;
 }
 
-std::optional<int> validate_generation_options(const Options& o, bool multi_gpu, int min_vram_reserve_mib) {
+std::optional<int> validate_generation_options(const Options& o, bool multi_gpu) {
     // positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
         basalt::log::error("basalt generate", "--max-context must be below 2^31");
@@ -109,11 +103,6 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
     }
     if (!(o.prefill_cpu_share >= 0.0 && o.prefill_cpu_share <= 1.0)) {
         basalt::log::error("basalt generate", "--prefill-cpu-share must be a number from 0 to 1");
-        return 2;
-    }
-    if (o.vram_reserve_given && o.vram_reserve_mib < min_vram_reserve_mib) {
-        basalt::log::error("basalt", "--vram-reserve-mib %d leaves less VRAM free than the engine needs once "
-                             "everything is loaded; the smallest safe value is %d", o.vram_reserve_mib, min_vram_reserve_mib);
         return 2;
     }
     if (o.peer_exclusive && (o.peer_device < 1 || !o.resident_cpu_experts || !o.serve)) {
@@ -137,16 +126,23 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
     return std::nullopt;
 }
 
+const char* kv_streaming_error(const std::string& kv, int64_t resident) {
+    if (resident < 0) return "--kv-resident must be >= 0";
+    if (kv == "k8v4" && resident > 0) return "--kv k8v4 does not support --kv-resident streaming (yet)";
+    return nullptr;
+}
+
 std::optional<int> validate_kv_streaming(const Options& o) {
-    if (o.kv_resident < 0) {
-        basalt::log::error("basalt generate", "--kv-resident must be >= 0");
-        return 2;
-    }
-    if (o.kv == "k8v4" && o.kv_resident > 0) {
-        basalt::log::error("basalt generate", "--kv %s does not support --kv-resident streaming (yet)", o.kv.c_str());
+    if (const char* reason = kv_streaming_error(o.kv, o.kv_resident)) {
+        basalt::log::error("basalt generate", "%s", reason);
         return 2;
     }
     return std::nullopt;
+}
+
+std::optional<int> lookup_window(const CommonOptions& o) {
+    if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
+    return std::min(o.spec, basalt::kernels::kVerifySegMaxT - 2) + 2;
 }
 
 bool normalize_speculation_options(Options& o) {
@@ -162,9 +158,9 @@ bool normalize_speculation_options(Options& o) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+    if (const auto width = lookup_window(o)) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT
+        o.spec = *width;
     }
     return no_spec;
 }

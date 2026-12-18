@@ -7,9 +7,12 @@
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/ram_table.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/pack.hpp"
@@ -28,18 +31,29 @@ struct DevTensor {
     int type = 0;
     uint64_t bytes = 0;
     int device = 0;
+    bool q8_planes = false;   ///< Q8_0 repacked to wgemm::q8_planes (int8 codes [n_out][n_in], fp16 scales [n_out][n_in/32])
+    void* q8_planes_base = nullptr;            ///< shared packed allocation when paired (owned by the q8_planes_row0 == 0 slice)
+    const uint16_t* q8_planes_scales = nullptr;///< slice's fp16 scale plane inside q8_planes_base (null when standalone)
+    int q8_planes_row0 = 0;                    ///< row offset inside q8_planes_base
+    int q8_planes_total = 0;                   ///< total rows in q8_planes_base (0 when standalone)
     std::vector<uint64_t> shape;
 };
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 3;
 constexpr int kMaxWindow = 8;   // rows of a session's own decode window, and of a product's tile
+/// What a card's KV pool leaves beside the reserve: the kernel modules and graphs still to load (512 MiB) and a prompt
+/// chunk's buffers (1 GiB).
+constexpr uint64_t kPoolKeep = (512ull << 20) + (1ull << 30);
 constexpr int kBatchRows = 64;  // the widest batch window: the slots' windows side by side, one slot's at least a row
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
 constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kMaxWindow, kBatchRows); }
 constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residual streams and the experts' pairs)
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
+
+/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
 
 class Hy4Model final : public model::LoadedModel, private model::SplitHooks {
 public:
@@ -66,6 +80,25 @@ public:
     /// The tier's descriptor: the MoE layers only (the tier's layer 0 is the first of them), over the 1536-wide latent.
     /// With a layer split, card `card`'s own part of them: its MoE layers, whose first global layer tier_lo() names.
     core::ExpertTierSpec tier_spec(int card = 0) const;
+    /// The dry run of a start (memory_plan.hpp).
+    static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+    /// A session's sizes from the pack and the flags: a sparse layer's latent row (--kv fp8, f32 or fp16) and pooled key a
+    /// position, a window layer's ring, the indexer's rows of the last positions.
+    uint64_t cache_row_bytes() const;
+    uint64_t pool_key_bytes() const { return (uint64_t) pack_.geo.idx_dim * 2 / (uint64_t) pack_.geo.idx_pool; }
+    uint64_t ring_bytes() const;
+    uint64_t raw_bytes() const;
+    /// The device bytes of a session's slot state on card `card`, a fixed region of its KV pool: the card's window layers'
+    /// rings, its sparse layers' indexer rows and, on the head card, the logits and their logprobs' scratch.
+    uint64_t slot_fixed_bytes(int card) const;
+    /// The device memory a session past the first allocates on card `card` beside its pool pages (Session::init_card's own
+    /// buffers; the forward scratch is the first session's), which the start takes out of the card's pool budget for each
+    /// such slot and --gpu-plan counts the same way.
+    uint64_t slot_buffer_bytes(int card) const;
+    /// The KV floor (--kv-pool full|N) on card `card` (core::KvFloorShape) from the pack and the flags alone, the one the
+    /// start holds and --gpu-plan lays out: a conversation maps a session's slot state and its sparse layers' latent rows
+    /// and pooled keys; the expert tier, opened after it, keeps its least placement.
+    core::KvFloorShape kv_floor_shape(int card) const;
     /// The global layer index card `card`'s tier layer 0 covers (g_.n_dense with one card).
     int tier_lo(int card = 0) const { return tier_lo_[(size_t) card]; }
     /// The MoE layer count of card `card`'s tier (every MoE layer with one card).
@@ -84,13 +117,15 @@ public:
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
     /// What every session's batch windows share (model/batch_driver.hpp).
     model::BatchShared& batch_shared() const { return batch_; }
-    /// The forward scratch every session shares (session.cpp's Scratch, allocated by the first session): row buffers, expert
+    /// The forward scratch every session shares (session_bufs.hpp's Scratch, allocated by the first session): row buffers, expert
     /// staging and workspaces. Sessions hold only their conversation's state. One per card of a layer split.
     std::shared_ptr<void>& forward_scratch(int card = 0) const { return scratch_[(size_t) card]; }
     const model::LoadRequest& flags() const { return flags_; }
     const std::string& path() const { return path_; }
     /// The pack, opened read-only through the file cache.
     int fd() const { return fd_; }
+    /// What --vram-reserve-mib comes to here (the default spare follows the card count; a split's cut is known only later).
+    program::VramReserve vram_reserve() const;
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kBatchRows.
     int batch_rows() const { return window_rows(sessions()); }
@@ -149,6 +184,7 @@ private:
     std::vector<uint8_t> embd_;
     uint32_t embd_type_ = 0;
     std::string diag_dump_;
+    core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
     int device_ = 0, fd_ = -1;
     int cut_ = 0, second_ = -1;               ///< the split: card 1's first layer and its CUDA device (-1: no split)

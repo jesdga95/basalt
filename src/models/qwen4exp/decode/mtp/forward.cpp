@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 
@@ -6,19 +7,20 @@ namespace basalt::core {
 
 using namespace mtp_detail;
 
+// Every hyper-connection read of the round and chain graphs (and the MLP read's router) as the one-kernel read, whose
+// bits are fused_gr_read_multi's.
+bool mtp_detail::dec_draft_hcf() {
+    // the fused read is built for Flash-Next's widths
+    static const bool on = basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
+    return on;
+}
+
 namespace {
 
 // The round and chain graphs run independent branches on a second stream (the embedding beside the hidden input,
 // K/V beside Q, the shared expert beside the routed ones, the next step's hidden input beside the head); the same
 // kernels on the same inputs, so the same bits.
 constexpr bool dec_draft_par() { return true; }
-// Every hyper-connection read of those graphs (and the MLP read's router) as the one-kernel read, whose bits are
-// fused_gr_read_multi's.
-bool dec_draft_hcf() {
-    // the fused read is built for Flash-Next's widths
-    static const bool on = basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
-    return on;
-}
 
 // The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
 basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, int T, float* xn, int n_embd) {
@@ -190,16 +192,17 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             QsaDecQPost qp;   // the query split, norm and RoPE in one launch
             qp.q_full = qfull_; qp.qcur = qcur_; qp.pos_q = pos; qp.q_norm = f32("self_attn.q_norm.weight"); qp.eps = EPS;
             qsa_dec_q_post(qp, T, s, rope_scaling(), cs);
-        } else
-        for (int t = 0; t < T; ++t) {
-            float* qc = qcur_ + t * NH * HD;
-            if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4,
-                                  (size_t) NH, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
-                err = "mtp: q split failed";
-                return false;
+        } else {
+            for (int t = 0; t < T; ++t) {
+                float* qc = qcur_ + t * NH * HD;
+                if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4,
+                                      (size_t) NH, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    err = "mtp: q split failed";
+                    return false;
+                }
+                norm_rope(qc, f32("self_attn.q_norm.weight"), (int) NH, (int) HD, pos + t * NH);
             }
-            norm_rope(qc, f32("self_attn.q_norm.weight"), (int) NH, (int) HD, pos + t * NH);
-            if (st_.kv_rot) fwht256_inplace_cuda(qc, NH, cs);
+            if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);   // one launch for every row
         }
         const QsaAttnPools pools = qsa_attn_pools(st_);
         if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
@@ -207,9 +210,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         kv_open_ = false;
         pscope(true);   // the attention follows the join
         bool aq_done = false;
-        if (!st_.kv_rot && qsa_dec_attn_supported(pools, s)) {   // the gate in the merge writes the q8_1 rows
+        if (qsa_dec_attn_supported(pools, s)) {   // the merge un-rotates rotated pools, then gates and writes q8_1
             aq_done = true;
-            qsa_dec_attn(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs, qfull_, attn32_, (void*) xq_);
+            qsa_dec_attn(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs, qfull_, attn32_, (void*) xq_,
+                         nullptr, st_.kv_rot);
         } else {
             qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
             if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
@@ -326,6 +330,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             psc.reset();
             psc.reset(new PdlScope(true, false));
         }
+        if (capture_h_ && draft_h_ != nullptr)   // the draft row's pre-head hidden: the block drafter's T1 conditioner input
+            cudaMemcpyAsync(draft_h_, sample_, (size_t) g_->n_embd * 4, cudaMemcpyDeviceToDevice, cs);
         if (!mixer_q8) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dvocab_ != nullptr;
         // the argmax drafts over the base rows only on tier 0
@@ -352,12 +358,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
                           out_ids_, probs_, top_scratch_, cs))
             return true;
-        if (head_->i8() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
+        if (head_->i8p() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
             w8a8_quantize(sample_, xq_, (int) N, T, cs);
             if (sub)
-                w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, T, head_logits_, cs);
+                i8p_head_rows(head_->i8p(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, T, head_logits_, cs);
             else
-                w8a8_head(head_->i8(), (int) N, (int) n_vocab_, xq_, T, head_logits_, cs);
+                i8p_head(head_->i8p(), (int) N, (int) n_vocab_, xq_, T, head_logits_, cs);
         } else if (q4_ != nullptr) {   // the Q4 proposal head (the subset's rows, or the whole vocabulary)
             native_mmvq(2, q4_, xq_, head_logits_, (int) N, (int) nv, T, cs);
         } else if (rows_mapped_ && head_->type() == GGML_Q8_0)   // the subset's rows of the main head: the bits of a copy's rows

@@ -45,7 +45,7 @@ convolution a search.
 
 Positions and tokens are staged on the card per row, so a captured graph replays at any positions. The segment table
 (which rows belong to which session, and each session's cache addresses) is fixed per composition: the sessions and their
-row counts. A model captures one graph per composition and keeps the most recently used ones.
+row counts. A model captures one graph per composition and keeps the most recently used ones: 16 a slot of the start, up to 128 (`BatchShared::graph_cap`), which is what a start that charges for the graphs sets aside.
 
 ### Scheduling slots x draft rows
 
@@ -65,9 +65,13 @@ one for batch windows, whose rounds cost differently. A runtime may hold a slot 
 elastic KV beside a prompt read); it keeps its place.
 
 A short text part before a prompt's last token (`Request::kWindowReadMax`, a model with `prompt_fold_window` above 1) is
-read as decode windows of forced rows: a batch admission leaves it to its slot (`BSlot::pend`), whose windows run in the
-rounds beside the other slots' (many prompts share one pass over the weights) and take the turn checkpoint after the last
-one; a solo request reads the same windows itself (`read_windows`), so its cells and reply are the same.
+read as decode windows of forced rows. A batch admission leaves it to its slot (`BSlot::pend`), so many prompts share
+one pass over the weights. A solo request reads the same windows itself (`read_windows`). When another slot is running
+or another admission is waiting for a separate slot, a fresh short text prompt can share both parts of its read.
+Its first stop must be the turn checkpoint within `prompt_fold_turn_limit`. A window ends exactly at that checkpoint
+and the slot saves it before reading the reply header. Groups containing these prefix windows split at the model's
+preferred width for one slot (`round_rows(1)`) so the forced rows keep the same expert plan. With all experts
+resident the full batch still fits.
 
 ## Shared code and what a model provides
 
@@ -82,7 +86,7 @@ Shared code never names a model (`tools/check_model_layering.sh`).
 | A batch window's segments (rows, per-row positions and tokens) and the graph cache keyed by composition | `model/batch_window.hpp` |
 | The device form of the segment table and a row's segment lookup, for any model's kernels | `kernels/window_segs.hpp` |
 | Segment-aware shared kernels: attention (`gqa_decode_attn_segs`), GDN recurrence (`dec_gdn_rec_seg`) | `kernels/gqa_attn.hpp`, `kernels/gdn_window.hpp` |
-| The conformance check: solo windows against the same windows batched, bitwise | `model/batch_check.hpp`, `--diag-batch-check` |
+| The conformance check: each session's windows alone from a fresh start against the same windows in company, bitwise | `model/batch_check.hpp`, `--diag-batch-check` |
 | Serve identity and throughput across slot counts against one slot | `tools/batch_identity.py` |
 
 ### Per-slot state and shared scratch
@@ -109,17 +113,43 @@ The session runtime (`session_engine.cpp`) backs a request's prompt and first wi
 active slot's next window before each round (`next_batch_window`). A short pool parks idle conversations first, the longest
 idle first, into the RAM tier (`ConversationCache::put_slot`) or only on disk, else they are dropped; then a batch admission
 answers `BWAIT <slot>` and the server asks again after the next `BDONE`, no admission runs while a slot waits, and a slot
-that cannot grow sits out (`slot_ready`). When every running slot waits, the newest ends with finish `room` and keeps its
+that cannot grow sits out (`slot_ready`). A request the pool cannot back with nothing running that could give room back
+ends with `ERR context_kv_room` and the pool's own reason (`protocol.hpp`), which the server answers as it answers a prompt
+over the context: a 400. When every running slot waits, the newest ends with finish `room` and keeps its
 conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while
 `kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
 would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
 start also gives the pool the cells past its prompt and first window. Nothing parks between backs: an idle conversation
 stays in VRAM until a back asks for its room, as vLLM's cached blocks go only when a new block needs them.
 
-With `--kv-pool off` (the server's `--no-kv-pool`) the model sizes the pool as every session at the whole context and each
-session backs all of it when it starts and never trims it: dedicated, fixed per-slot KV, the same cells and bits as a model
-without a pool, and `kv_back` never refuses. It takes `--max-running` 2 or more (the engine refuses it with one slot,
-whose pool already grows with its conversation and lends the rest of the card to expert copies).
+With `--kv-pool full|N` (the server's `kv-pool` entry key) a floor of the
+pool is held from start. One `core::KvReservoir` per card sits under `SharedKvPool`: `PooledKv::back` and `trim` pass it to
+`ElasticArray`, which takes a granule-sized physical page from the reservoir's free pages first and creates a new one only above the
+floor, and gives pages back to the floor until it is whole and to the driver above it. The model sizes the floor from its sessions'
+`kv_floor_bytes` (full: every slot at the whole context; N tokens: whole conversations of the context and the rest in one), holds it
+(`core::hold_kv_floor`) before the expert tier takes what the card has left, and refuses a floor that does not fit with the largest
+N that does. That N leaves the card what the start still places once the floor is held (`ModelSession::kv_floor_after`: the expert
+tier's least placement, `ExpertTier::least_free`, and the staging made before it) and the slots' own buffers; on a split it is the N
+both cards hold, and a floor is never cut to fewer slots than `--max-running`. The tier counts a held floor free up to one conversation of the
+whole context and the room it leaves beside its slots for prompt workspaces and caches (`ExpertTierSpec::kv_floor_bytes`,
+`kv_floor_one_conv`), where a conversation's pages map without a floor, so a floor that fits there leaves homes, copies and extension
+slots as without one; a larger one sizes the tier from the rest less and keeps the prompt workspaces' room, and the start log says
+which. Without a floor the reservoir holds nothing and every page is mapped and released as before. The cells and bits are
+those of the elastic pool, whatever the floor.
+
+qwen4exp's elastic KV has no pool budget: a grow takes the card's free memory above the reserve and the window graphs'
+headroom, then the expert cache's tail down to the slots a prompt chunk needs (`Engine::kv_fit_side`). Its `core::KvArena` is
+the layout of a layer's pool arrays over `ElasticArray` ranges, and with a floor the arenas of a card take their pages from that
+card's `KvReservoir` (`KvArena::set_card_reservoir`, opened before the first session backs a cell). The floor is held at the end
+of the start (`Engine::hold_pool_floor`, from `Session::prepare`), when its room is exactly what the card can still give
+(`pool_floor_room.hpp`: the pages its sessions hold, the free memory, and the cache's tail in the whole segments a shrink gives
+back), so the count a refusal names starts. The cache is sized as without a floor: a floor that fits the free memory leaves the
+placement as it is, a larger one takes the cache's tail (`graph_room_side`), as a conversation of that size would. While serving, a grow counts the floor's free
+pages before any device memory (`kv_fresh_bytes`), and so do the ceiling and the reproducible budget. An idle conversation
+does not leave VRAM for a read's buffers while every page out is inside the floor (`park_frees_vram`): its cells would go back
+to the floor, not to the card. A start whose sessions
+hold their whole K/V anyway (KV streaming, `--vram-elastic`, a dense pack, a context the base cells cover) says the floor is
+held already.
 
 ### Adding batching to a model
 
@@ -138,7 +168,7 @@ whose pool already grows with its conversation and lends the rest of the card to
    `batch_ready`, and the batch's windows run in turn. `batch_end` (optional) runs once on every exit after `batch_stage`,
    with the status of the stream's sync after every draw (none on an earlier exit); false withholds the window's results.
 4. Run the checks: `basalt --model FILE --max-running 4 --tokens-file PROMPT --diag-batch-check` (every row of every composition
-   bitwise its solo window), then `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8` (every slot's tokens, alone
+   bitwise its alone run from a fresh start, and a control pass that repeats the company pass), then `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8` (every slot's tokens, alone
    and together, equal to a one-slot engine's).
 
 ## Models on the driver
@@ -235,7 +265,7 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   slot.
 - **Kernels:** the verifier's batch window (`Verifier::run_slot_segs`) runs segments of several slots over their own
   states, one graph per row count; a segment's rows are its slot's window.
-- **On the driver:** a slot is a `QfnSlotSession` (`serve/slot_session.cpp`), `batch_captured` false (the host serves each
+- **On the driver:** a slot is a `Session` (`serve/session.cpp`), `batch_captured` false (the host serves each
   layer's CPU experts). `batch_forward` runs the window on the verifier, which draws every row with its slot's sampling, and
   `batch_draw` hands back the picks. A window's kept rows are committed at `decode_kept`, beside the drafts when drafts
   follow. `draft_batch` runs the draft chain of each slot that goes on, stopped by its own length rule (`own_window`, so the
@@ -274,6 +304,12 @@ rows.
   call, where it sits among them, or which conversations the others belong to. Products take a fixed reduction order per row
   whatever the column count; experts compute per (row, expert) entry; attention splits a row's keys by its own key count,
   never by the launch's bound; convolutions read only their own segment.
+- **Scope:** batch identity holds when every routed expert of a token is computed on one side: all on the GPU (Qwen4-35B-A3B
+  resident, any fully resident pack) or all on the CPU. A routed expert's bits depend on the kernel that computes it, and the
+  GPU's and the CPU's differ in activation rounding and summation order. With experts split between VRAM and RAM (an expert
+  cache, the CPU pool, the PCIe share of a wide window) a token's bits can depend on where its experts ran, which follows the
+  cache's contents and history: outputs can then differ in the last bits between two runs and between a request alone and
+  the same request batched. The kernels' row invariance above still holds on each side.
 - **A request alone in its slot** runs the solo path: one busy slot is a group of one, which runs `decode_window`, the same
   code as one slot. Its tokens are bitwise those of one slot.
 - **Concurrent requests** each give the tokens they give alone, greedy: their rows' logits are bitwise the same, and verify
@@ -287,8 +323,12 @@ rows.
 - **Kernel parity:** each segment-aware kernel against the same segments run one call each, bitwise
   (`<model>_kernels_parity`).
 - **Batch check** (`--diag-batch-check`, `model/batch_check.hpp`): through the session interface only, windows of 1 to 3
-  rows of several sessions alone, then batched in order, in reverse order and in pairs; every row's pick and each window's
-  last logits bitwise the solo window's.
+  rows of each session alone from a fresh start (the prompt read again from position 0, twice: a session that does not repeat
+  itself alone is reported, since its bits depend on its history), then the same windows with every session started fresh and
+  batched in order, in reverse order and in pairs; every row's pick and each window's logits bitwise the alone run's. A
+  window is compared only with one that followed the same windows: a session's state moves with each window it runs, so a
+  solo window and a batch window run one after the other on the same state are not comparable.
+  The control pass reruns the company pass from a fresh start and must match it bitwise: it shows a late commit.
 - **CLI identity:** greedy tokens of the branch against main, plain and drafted (`--spec 1` and default), short and 16K
   prompts: one slot is unchanged.
 - **Serve identity** (`tools/batch_identity.py`): each prompt first in a one-slot engine, then in an engine

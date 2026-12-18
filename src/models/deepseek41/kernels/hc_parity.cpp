@@ -205,6 +205,19 @@ int main(int argc, char** argv) {
                     same ? "bitwise identical" : "DIFFERS", kPartStride, same_ws ? "bitwise identical" : "DIFFER");
         v.expect(same, "the token-blocked partials differ from hc_partial_kernel");
         v.expect(same_ws, "the tok kernel's partial sums differ from hc_partial_kernel's");
+
+        bool dec_same = true, dec_same_ws = true;
+        for (int Td : {2, 6, 12, 13, 20, 40, 63}) {
+            std::vector<float> xd(x_h.begin(), x_h.begin() + (size_t) Td * FLAT);
+            const auto cd = run_coef(dw, xd, Td, a);
+            const auto wd = run_ws(dw, xd, Td, a);
+            dec_same = dec_same && !std::memcmp(cd.data(), coef.data(), (size_t) Td * 24 * 4);
+            dec_same_ws = dec_same_ws && !std::memcmp(wd.data(), ws_all.data(), (size_t) Td * kPartStride * 4);
+        }
+        std::printf("hc_mixes decode widths (T=2,6,12,13,20,40,63) vs T=1: coef %s, partials %s\n",
+                    dec_same ? "bitwise identical" : "DIFFERS", dec_same_ws ? "bitwise identical" : "DIFFER");
+        v.expect(dec_same, "decode hc_mixes coef differs from T=1");
+        v.expect(dec_same_ws, "decode hc_mixes partials differ from T=1");
     }
 
     // ---- the shared RMS norm at this model's epsilon (a tiny eps must not change the result)
@@ -226,8 +239,37 @@ int main(int argc, char** argv) {
         v.expect(e.rms_rel < 1e-6, "rms norm at tiny eps");
     }
 
+    // ---- hc_mixes_prompt: accuracy vs double reference and bitwise width/position independence across BT=16 (<512) & BT=32 (>=512)
+    {
+        const int Tbig = 520;
+        const auto xb = randn((size_t) Tbig * FLAT, 29, 1.5f);
+        auto run_prompt = [&](const std::vector<float>& xv, int T) {
+            Dev<float> dx(xv), ws(hc_mixes_workspace_floats(T)), dc((size_t) T * kHcCoef);
+            hc_mixes_prompt(dx.p, dw.fn.p, dw.scale.p, dw.base.p, T, a, ws.p, dc.p, nullptr);
+            return dc.down();
+        };
+        const auto cbig = run_prompt(xb, Tbig);
+        double pce = 0;
+        for (int t : {0, 15, 16, 31, 32, 63, 64, 255, 256, 511, 512, Tbig - 1}) {
+            auto rc = ref_coef(&xb[(size_t) t * FLAT], w.fn, w.scale, w.base, a);
+            for (int i = 0; i < 24; ++i) pce = std::max(pce, std::fabs(cbig[(size_t) t * 24 + i] - rc[i]));
+        }
+        bool pbit = true;
+        for (int T : {128, 129, 256, 512, 513})
+            for (int start : {0, 3}) {
+                if (start + T > Tbig) continue;
+                std::vector<float> xs(xb.begin() + (size_t) start * FLAT, xb.begin() + (size_t) (start + T) * FLAT);
+                auto c = run_prompt(xs, T);
+                pbit = pbit && !std::memcmp(c.data(), &cbig[(size_t) start * 24], (size_t) T * 24 * 4);
+            }
+        std::printf("hc_mixes_prompt T=%d: coef max abs %.3g; width/pos independence across BT=16/32: %s\n",
+                    Tbig, pce, pbit ? "bitwise identical" : "DIFFERS");
+        v.expect(pce < 2e-5, "hc_mixes_prompt coef error");
+        v.expect(pbit, "hc_mixes_prompt width/position independence");
+    }
+
     // ---- microbench (68 crosses the width where the token-blocked partials start, 64)
-    for (int T : {1, 4, 68, 71}) {
+    for (int T : {1, 4, 6, 20, 40, 48, 68, 71}) {
         std::vector<float> xs(x_h.begin(), x_h.begin() + (size_t) T * FLAT), fs(f_h.begin(), f_h.begin() + (size_t) T * D);
         Dev<float> dx(xs), df(fs), ws(hc_mixes_workspace_floats(T)), dc((size_t) T * 24), o1((size_t) T * D), o2((size_t) T * FLAT);
         char name[64];
@@ -238,6 +280,17 @@ int main(int argc, char** argv) {
         bench_line(name, bench_stream_us([&](void* st) { hc_pre(dx.p, dc.p, kHcCoef, T, D, o1.p, st); }), (double) T * (FLAT + D) * 4);
         std::snprintf(name, sizeof name, "hc_post T=%d", T);
         bench_line(name, bench_stream_us([&](void* st) { hc_post(df.p, dx.p, dc.p, kHcCoef, T, D, o2.p, st); }), (double) T * (D + 2 * FLAT) * 4);
+    }
+    for (int T : {68, 256, 1024, 4096}) {
+        const auto xt = randn((size_t) T * FLAT, 31 + T, 1.5f);
+        Dev<float> dx(xt), ws(hc_mixes_workspace_floats(T)), dc((size_t) T * 24);
+        char name[64];
+        std::snprintf(name, sizeof name, "hc_mixes T=%d", T);
+        bench_line(name, bench_stream_us([&](void* st) { hc_mixes(dx.p, dw.fn.p, dw.scale.p, dw.base.p, T, a, ws.p, dc.p, st); }),
+                   24.0 * FLAT * 4 + (double) T * FLAT * 4);
+        std::snprintf(name, sizeof name, "hc_mixes_prompt T=%d", T);
+        bench_line(name, bench_stream_us([&](void* st) { hc_mixes_prompt(dx.p, dw.fn.p, dw.scale.p, dw.base.p, T, a, ws.p, dc.p, st); }),
+                   24.0 * FLAT * 4 + (double) T * FLAT * 4);
     }
 
     // ---- fixtures: layer L chained through the single-pass shift (attention collapses with the previous

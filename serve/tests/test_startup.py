@@ -3,8 +3,10 @@ tokenizers and the parallel engine probes."""
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -168,17 +170,75 @@ class RegistryRules(unittest.TestCase):
         r = Registry([("A", "a", 524288), ("B", "b")])
         self.assertEqual(r.placeholder(r.slots[0], 0)["meta"]["n_ctx"], 524288)
         self.assertEqual(r.placeholder(r.slots[1], 0)["meta"]["n_ctx"], 0)
+        # the context also as the top-level field OpenAI-shaped clients read; a model not checked yet says only
+        # what the config knows
+        self.assertEqual(r.placeholder(r.slots[0], 0)["context_length"], 524288)
+        self.assertNotIn("context_length", r.placeholder(r.slots[1], 0))
         svc = service("A")
         svc.loading = True
         svc.engine.max_context = 0
         svc.engine.configured_ctx = 524288
         self.assertEqual(svc.model_entry()["status"]["value"], "loading")
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 524288)
+        self.assertEqual(svc.model_entry()["context_length"], 524288)
         svc.engine.known_ctx = 262144
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 262144)
+        self.assertEqual(svc.model_entry()["context_length"], 262144)
+
+    def test_model_entry_names_the_effort_tiers_the_template_takes(self):
+        svc = service("A")
+        reasoning = svc.model_entry()["reasoning"]      # dialect_for(None) is the Qwen one
+        self.assertEqual(reasoning, {"supported_efforts": ["max", "medium", "low", "none"], "default_effort": "max"})
+        svc.reasoning_effort = "low"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "low")
+        svc.reasoning_effort = "none"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "none")
+
+    def test_model_entry_names_the_kv_formats_the_engine_declared(self):
+        svc = service("A")
+        self.assertNotIn("kv", svc.model_entry())                  # a model that takes no --kv, or one without a plan, has none
+        svc.kv_formats = {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}
+        self.assertEqual(svc.model_entry()["kv"],
+                         {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]})
+        svc.kv_formats = {"supported": ["fp8", "fp16"], "default": "fp8", "experimental": []}
+        self.assertEqual(svc.model_entry()["kv"]["experimental"], [])
+
+    def test_a_model_not_checked_yet_lists_no_kv(self):
+        r = Registry([("A", "a", 524288), ("B", "b")])
+        self.assertNotIn("kv", r.placeholder(r.slots[0], 0))
+
+    def test_model_entry_omits_an_unknown_context(self):
+        svc = service("A")
+        svc.engine.max_context = 0          # the mock engine knows no configured context either
+        row = svc.model_entry()
+        self.assertEqual(row["meta"]["n_ctx"], 0)
+        self.assertNotIn("context_length", row)
 
 
 class BackgroundChecks(unittest.TestCase):
+    def test_missing_template_is_reported_only_when_the_fallback_is_used(self):
+        from serve.models.qwen4 import QWEN4_PROTOCOL
+        a = self.a(mock_engine=True, script=["hello"], max_running=0, sampling_launch={}, more_samplers="off",
+                   gbnf_grammar="off", fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0)
+        for arch, files, protocol, reported in (("qwen4exp", {}, None, True),
+                                                ("qwen4exp", {"chat_template.jinja": b"custom"}, None, False),
+                                                ("qwen4exp", {}, QWEN4_PROTOCOL, False),
+                                                ("glm5next", {}, None, True),
+                                                ("deepseek41", {}, None, False),
+                                                ("ernie55", {}, None, False)):
+            cfg = {"tokenizer": files, "arch": arch, "chat_protocol": protocol, "model_name": "My model"}
+            with self.subTest(arch=arch, files=files, protocol=protocol), mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()), mock.patch("builtins.print") as out:
+                svc = server.build_model(a, cfg, None, False, set())
+                self.assertEqual(out.called, reported)
+                if reported:
+                    self.assertIn("My model", str(out.call_args))
+                    self.assertIn("bundled", str(out.call_args))
+                    self.assertTrue(svc.dialect.uses_template_source)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()), mock.patch("builtins.print") as out:
+            a.tokenizer = d
+            server.build_model(a, {"arch": "qwen4exp"}, None, False, set())
+            out.assert_not_called()
+
     def a(self, **kw):
         base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
                     config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False)
@@ -199,6 +259,12 @@ class BackgroundChecks(unittest.TestCase):
     def test_a_pack_without_its_tokenizer_fails_at_the_start(self):
         cfg = {"tokenizer": {"vocab.json": b"{}"}, "items": [], "start_lines": []}
         with self.assertRaisesRegex(server.ModelError, "tokenizer missing: merges.txt, token_type.json"):
+            server.build_model(self.a(), cfg, None, False, set())
+
+    def test_a_python_without_regex_fails_at_the_start(self):
+        cfg = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "items": [], "start_lines": []}
+        with mock.patch.dict(sys.modules, {"regex": None}), self.assertRaisesRegex(server.ModelError, "package regex"):
+            sys.modules.pop("tokenizer", None)
             server.build_model(self.a(), cfg, None, False, set())
 
     def test_no_model_plan_without_an_engine_to_ask(self):
@@ -267,6 +333,63 @@ class Probes(unittest.TestCase):
         self.assertEqual([m[0].skipped for m in out], [[], [], ["--spec"]])
         self.assertEqual(out[2][2], ["--kv", "int8"])
         self.assertEqual(out[0][2], ["--kv", "int8", "--spec", "3"])
+
+
+class GpuPlanStartup(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.pack = root / "model.basalt"
+        self.pack.touch()
+        self.out = self.enterContext(mock.patch.object(sys, "stdout", new_callable=io.StringIO))
+        self.err = self.enterContext(mock.patch.object(sys, "stderr", new_callable=io.StringIO))
+        self.enterContext(mock.patch.object(server, "serve", side_effect=AssertionError("opened the API")))
+        self.argv = ["server", "--engine-bin", "engine", "--host", "127.0.0.1", "--port", "0"]
+
+    def test_explicit_plan_prints_native_json_with_serving_options(self):
+        plan = {"error": "", "memory": {"verdict": "fits"}}
+        args = [*self.argv, "--model", str(self.pack), "--vision", "dynamic", "--kv", "int8", "--max-context", "196608",
+                "--ple-io", "ram", "--gpu", "1,0", "--gpu-mode", "peer", "--gpu-share", "3,1", "--gpu-plan"]
+        done = subprocess.CompletedProcess([], 0, json.dumps(plan) + "\n", "")
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run", return_value=done) as run:
+            self.assertEqual(server.main(), 0)
+        self.assertEqual(self.out.getvalue().splitlines(), [json.dumps(plan)])
+        self.assertEqual(self.err.getvalue(), "")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0],
+                         ["engine", "--model", str(self.pack), "--serve", "--kv", "int8", "--max-context", "196608",
+                          "--ple-io", "ram", "--vision", "--gpu-plan", "--gpu", "1,0", "--gpu-mode", "peer",
+                          "--gpu-share", "3,1"])
+
+    def test_planner_error_has_no_startup_or_model_load_message(self):
+        done = subprocess.CompletedProcess([], 2, '{"error":"gpu: no GPU is visible"}\n', "")
+        args = [*self.argv, "--model", str(self.pack), "--gpu-plan"]
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run", return_value=done):
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertEqual(self.err.getvalue(), "[server] error: gpu: no GPU is visible\n")
+
+    def test_dry_runs_are_not_forwarded_from_model_settings(self):
+        config_path = self.pack.with_name("settings.json")
+        config_path.write_text(json.dumps({"version": 2, "models": [{"model": self.pack.name, "gpu-plan": True}]}),
+                               encoding="utf-8")
+        with mock.patch.object(sys, "argv", [*self.argv, "--config", str(config_path)]), \
+             mock.patch("serve.engine.vision.subprocess.run") as run:
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--gpu-plan is a command-line dry run for one explicit model", self.err.getvalue())
+        run.assert_not_called()
+
+    def test_dry_run_refuses_pool_placement_without_running_the_engine(self):
+        args = [*self.argv, "--model", str(self.pack), "--gpu", "1,0", "--gpu-mode", "pool", "--gpu-plan"]
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run") as run:
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("without --config, --mock-engine or --gpu-mode pool", self.err.getvalue())
+        run.assert_not_called()
 
 
 class ListFlags(unittest.TestCase):

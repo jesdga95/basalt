@@ -19,7 +19,11 @@ struct Completion {
     uint64_t tag = 0;      ///< the caller's tag from `submit`
     uint32_t bytes = 0;    ///< bytes transferred (short only at end of file)
     bool ok = false;
+    uint32_t os_error = 0; ///< why a read failed: a Windows system error code or a POSIX errno; 0 when `ok`
 };
+
+/// "error N: the system's text for it", for a `Completion::os_error` (or any code of the same kind).
+std::string os_error_text(uint32_t code);
 
 class DirectFile {
 public:

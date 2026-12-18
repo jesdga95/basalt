@@ -5,7 +5,6 @@ Flash-Next's. The checkpoint stores BF16 dense tensors and NVFP4 experts, the la
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_qwen4moe.py'"""
 import json
 import multiprocessing
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,7 +18,7 @@ import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
 from model_file import ModelFile  # noqa: E402
-from test_checkpoint import bf16, write_safetensors  # noqa: E402
+from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_tiny.json").read_text())
 PREFIX = "model.language_model."
@@ -444,6 +443,7 @@ class CudaExpertsTest(unittest.TestCase):
         self.assertGreater(self.same("gptq"), 0.99)
 
 
+@needs_regex
 class StandalonePackTest(unittest.TestCase):
     """`convert.py --checkpoint DIR --out PACK` for a Qwen4-MoE checkpoint: no BASE pack, no drafter or vision sections,
     every width from the config."""
@@ -470,195 +470,165 @@ class StandalonePackTest(unittest.TestCase):
             self.assertEqual(ple["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
 
+    def test_pack_with_sections_from_uses_config_ple_head_dim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, base, out = Path(tmp) / "ck", Path(tmp) / "base.basalt", Path(tmp) / "out.basalt"
+            d.mkdir()
+            spec, _ = build(d)
+            self.assertNotEqual(spec.ple_head_dim, S.PLE_DIM)
+            tokenizer_files(d, spec.vocab)
+            conv = str(Path(__file__).resolve().parent / "convert.py")
+            r1 = subprocess.run([sys.executable, conv, "--checkpoint", str(d), "--out", str(base), "--workers", "2"],
+                                capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+            r2 = subprocess.run([sys.executable, conv, "--sections-from", str(base), "--checkpoint", str(d),
+                                 "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertEqual(meta["tensors"]["per_layer_token_embd.weight"]["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
+            self.assertEqual(meta["checkpoint"]["sections_from"]["path"], base.name)
 
-class DenseInt8Test(unittest.TestCase):
-    """--dense-i8: the dense projections as int8 with an FP16 scale per row per 128 inputs, in the GGUF row order of
-    the tensors they stand for; beside them (both, also added to a pack with --into) or in their place (only)."""
+
+def mxfp8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:
+    """Type-46 rows (per 128 values 4 UE8M0 scales, then 128 E4M3 codes) as float64."""
+    b = np.frombuffer(blob, np.uint8).reshape(rows, cols // 128, 132)
+    sc = np.ldexp(1.0, b[:, :, :4].astype(np.int64) - 127)
+    return (C.E4M3[b[:, :, 4:]].astype(np.float64).reshape(rows, cols // 128, 4, 32) * sc[:, :, :, None]).reshape(rows, cols)
+
+
+class ExpertsMxfp8Test(unittest.TestCase):
+    """--splice PACK --experts-mxfp8 LAYERS --checkpoint DIR: the layers' routed experts rounded once from DIR's BF16
+    weights to MXFP8, every other layer's experts and every other section PACK's bytes."""
 
     def setUp(self):
         import copy
         cfg = copy.deepcopy(FIXTURE["base"])
-        cfg["config"].get("text_config", cfg["config"])["shared_expert_intermediate_size"] = 128   # whole int8 blocks
-        FIXTURE["i8"] = cfg
-        self.addCleanup(FIXTURE.pop, "i8")
+        cfg["config"].get("text_config", cfg["config"])["moe_intermediate_size"] = 128   # whole 128-value blocks
+        FIXTURE["mx8"] = cfg
+        self.addCleanup(FIXTURE.pop, "mx8")
 
-    def check(self, pack: Path, ck: Path):
-        import ggufq
-        mf = ModelFile(str(pack))
-        meta = json.loads(mf.read("meta"))
-        rec = meta["dense_i8"]
-        self.assertEqual((rec["section"], rec["only_copy"]), ("dense_i8", False))
-        self.assertEqual(rec["block"], "row")
-        sdt = {"fp32": "<f4", "fp16": "<f2"}[rec["scale"]]
-        self.assertEqual(mf.section("dense_i8")[1], rec["bytes"])
-        sec = np.frombuffer(mf.read("dense_i8"), np.uint8)
-        names = set(rec["tensors"])
-        for n in ("blk.0.attn_qkv.weight", "blk.0.ssm_out.weight", "blk.3.attn_q.weight", "blk.3.indexer.k_proj.weight",
-                  "blk.1.ffn_down_shexp.weight", "blk.2.hc_attn_down.weight", "blk.2.hc_ffn_up.weight"):
-            self.assertIn(n, names)            # rows / columns in the GGUF value-head order for the first two
-        self.assertFalse([n for n in names if not n.startswith("blk.")])
-        g_off, _ = mf.section("gguf")
-        for name, r in rec["tensors"].items():
-            k, n = r["in"], r["out"]
-            self.assertEqual(r["offset"] % 256, 0)
-            codes = sec[r["offset"]:r["offset"] + k * n].view(np.int8).reshape(n, k)
-            sc = sec[r["scales_offset"]:r["scales_offset"] + np.dtype(sdt).itemsize * n].view(sdt)
-            got = codes.astype(np.float32) * sc.astype(np.float32)[:, None]
-            t = meta["tensors"][name]
-            raw = np.fromfile(str(pack), np.uint8, count=t["bytes"], offset=g_off + t["offset"])
-            if t["type"] == "BF16":
-                want = (raw.view("<u2").astype(np.uint32) << 16).view(np.float32).reshape(n, k)
-                q, sq = C.i8_quantize(want, rec["scale"])
-                self.assertTrue(np.array_equal(codes, q), name)
-                self.assertTrue(np.array_equal(sc, sq), name)
-            else:
-                want = ggufq.dequantize(raw, getattr(ggufq.GGMLQuantizationType, t["type"])).reshape(n, k)
-            err = np.linalg.norm(got - want) / np.linalg.norm(want)
-            self.assertLess(err, 0.05, name)     # Q6_K's rounding; a misplaced row or column would be about 1.4
-            self.assertEqual(r["scales_zero"] + r.get("scales_subnormal", 0), 0, name)
-        x = C.CheckpointDense(C.Checkpoint(ck)).values("blk.3.attn_q.weight")
-        q, _ = C.i8_quantize(x, rec["scale"])
-        r = rec["tensors"]["blk.3.attn_q.weight"]
-        self.assertTrue(np.array_equal(sec[r["offset"]:r["offset"] + q.size].view(np.int8).reshape(q.shape), q))
-
-    def convert(self, tmp, *args):
+    def convert(self, *args, ok=True):
         run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), *map(str, args),
                               "--workers", "2"], capture_output=True, text=True)
-        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        self.assertEqual(run.returncode == 0, ok, run.stderr + run.stdout)
+        return run.stderr
 
-    def test_beside_built_with_the_pack_and_added_to_one(self):
+    def test_rounding_rule(self):
+        rng = np.random.default_rng(3)
+        x = (rng.standard_t(4, size=(4, 256)) * 0.01).astype(np.float32)
+        x[1, :32] = 0.0                                    # an all-zero block
+        x[2, 32:64] *= 1e-6                                # a block far below the others
+        x[3, 64] = 448.0 * 4                               # a block whose largest magnitude is a power of two times 448
+        got = mxfp8_values(C.mxfp8_matrix(x), 4, 256)
+        b = np.frombuffer(C.mxfp8_matrix(x), np.uint8).reshape(4, 2, 132)
+        e = b[:, :, :4].astype(np.int64).reshape(4, 8) - 127
+        amax = np.abs(x.astype(np.float64)).reshape(4, 8, 32).max(axis=2)
+        live = amax > 0
+        self.assertTrue((np.ldexp(448.0, e)[live] >= amax[live]).all())          # within 448 after the scale
+        self.assertTrue((np.ldexp(448.0, e - 1)[live] < amax[live]).all())       # and the smallest such power of two
+        self.assertEqual(e[1, 0], -127)
+        self.assertEqual(e[3, 2], 2)
+        self.assertTrue((got[1, :32] == 0).all())
+        # each code is the nearest E4M3 value of x / 2^e (the table's finite values; ties to the even code)
+        fin = np.isfinite(C.E4M3)
+        vals = C.E4M3[fin].astype(np.float64)
+        for r in range(4):
+            for c in range(256):
+                s = np.ldexp(1.0, int(e[r, c // 32]))
+                d = np.abs(vals - x[r, c] / s)
+                self.assertLessEqual(abs(got[r, c] / s - x[r, c] / s), d.min() + 1e-12, (r, c))
+        rel = np.linalg.norm(got - x) / np.linalg.norm(x)
+        self.assertLess(rel, 0.04)
+
+    @needs_regex
+    def test_splice(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
             d.mkdir()
-            spec, _ = build(d, "i8")
+            spec, vals = build(d, "mx8", experts="bf16")
             tokenizer_files(d, spec.vocab)
-            one, two = Path(tmp) / "one.basalt", Path(tmp) / "two.basalt"
-            self.convert(tmp, "--checkpoint", d, "--out", one, "--dense-i8", "both")
-            self.check(one, d)
-            self.assertEqual(json.loads(ModelFile(str(one)).read("meta"))["dense_i8"]["block"], "row")
-            self.convert(tmp, "--checkpoint", d, "--out", two)
-            before = two.read_bytes()
-            undo = Path(tmp) / "undo"
-            self.convert(tmp, "--dense-i8", "both", "--into", two, "--checkpoint", d, "--undo-dir", undo)
-            self.check(two, d)
-            self.assertEqual(ModelFile(str(two)).read("dense_i8"), ModelFile(str(one)).read("dense_i8"))
-            self.convert(tmp, "--roll-back", "--into", two, "--undo-dir", undo)
-            self.assertEqual(two.read_bytes(), before)
+            base, out = Path(tmp) / "base.basalt", Path(tmp) / "mx8.basalt"
+            self.convert("--checkpoint", d, "--out", base)
+            self.convert("--splice", base, "--experts-mxfp8", "0,2-3", "--checkpoint", d, "--out", out)
+            b, m = ModelFile(str(base)), ModelFile(str(out))
+            self.assertEqual(m.names(), b.names())
+            for name in b.names():
+                if name not in ("experts", "experts.layout", "meta"):
+                    self.assertEqual(m.read(name), b.read(name), name)
+                self.assertTrue(m.verify(name), name)
+            h, ff, ne = spec.hidden, spec.moe_ff, spec.experts
+            blob = C.mxfp8_expert_bytes(h, ff)
+            self.assertEqual(blob, 2 * ff * (h // 128) * 132 + h * (ff // 128) * 132)
+            lines = [list(map(int, x.split())) for x in m.read("experts.layout").decode().splitlines()[1:] if x.strip()]
+            old = [list(map(int, x.split())) for x in b.read("experts.layout").decode().splitlines()[1:] if x.strip()]
+            self.assertTrue(m.read("experts.layout").decode().startswith("# experts v6:"))
+            off = 0
+            for (l, gt, dt, o, bb), (_, ogt, odt, oo, obb) in zip(lines, old):
+                self.assertEqual(o, off)
+                if l in (0, 2, 3):
+                    self.assertEqual((gt, dt, bb), (46, 46, blob))
+                else:
+                    self.assertEqual((gt, dt, bb), (ogt, odt, obb))
+                    self.assertEqual(m.read("experts")[o:o + bb * ne], b.read("experts")[oo:oo + obb * ne])
+                off += bb * ne
+            self.assertEqual(m.section("experts")[1], off)
+            ex = m.read("experts")
+            l, e = 2, 5
+            at = lines[l][3] + e * blob
+            p = PREFIX + f"layers.{l}.mlp.experts.{e}."
+            rows = [(vals[p + "gate_proj.weight"], ff, h), (vals[p + "up_proj.weight"], ff, h), (vals[p + "down_proj.weight"], h, ff)]
+            for w, r, c in rows:
+                n = r * (c // 128) * 132
+                self.assertEqual(ex[at:at + n], C.mxfp8_matrix(w))
+                self.assertTrue(np.array_equal(mxfp8_values(ex[at:at + n], r, c), mxfp8_values(C.mxfp8_matrix(w), r, c)))
+                at += n
+            rec = json.loads(m.read("meta"))["checkpoint"]["experts"]
+            self.assertEqual(rec["format"], "nvfp4 + mxfp8")
+            self.assertIn("layers 0, 2, 3", rec["repack"])
+            self.assertIn("other_layers", rec)
+            err = self.convert("--splice", base, "--experts-mxfp8", "4", "--checkpoint", d, "--out", Path(tmp) / "x.basalt", ok=False)
+            self.assertIn("do not exist", err)
+            err = self.convert("--splice", base, "--experts-mxfp8", "0", "--ple-q", "q8_0", "--checkpoint", d,
+                               "--out", Path(tmp) / "y.basalt", ok=False)
+            self.assertIn("--splice with --experts-mxfp8 takes --checkpoint and --out", err)
 
-    def test_fp16_scales(self):
+    @needs_regex
+    def test_pack_from_the_checkpoint(self):
+        """--checkpoint DIR --experts-mxfp8 0-3 --dense-q8-0 --head-i8: the experts and head_i8 sections are the ones the
+        splices write, the projections are Q8_0 blocks, and the layers must all be named."""
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
             d.mkdir()
-            spec, _ = build(d, "i8")
+            spec, _ = build(d, "mx8", experts="bf16")
             tokenizer_files(d, spec.vocab)
-            one = Path(tmp) / "one.basalt"
-            self.convert(tmp, "--checkpoint", d, "--out", one, "--dense-i8", "both", "--dense-i8-scale", "fp16")
-            self.assertEqual(json.loads(ModelFile(str(one)).read("meta"))["dense_i8"]["scale"], "fp16")
-            self.check(one, d)
+            base, spl, whole = (Path(tmp) / f"{n}.basalt" for n in ("base", "spl", "whole"))
+            self.convert("--checkpoint", d, "--dense-q8-0", "--out", base)
+            self.convert("--splice", base, "--experts-mxfp8", "0-3", "--checkpoint", d, "--out", spl)
+            self.convert("--checkpoint", d, "--experts-mxfp8", "0-3", "--dense-q8-0", "--head-i8", "--out", whole)
+            s, w = ModelFile(str(spl)), ModelFile(str(whole))
+            self.assertEqual(set(w.names()) - set(s.names()), {"head_i8"})
+            for name in ("dense", "dense.index", "experts", "experts.layout", "gguf", "hc8"):
+                self.assertEqual(w.read(name), s.read(name), name)
+            self.assertTrue(w.verify("head_i8"))
+            meta = json.loads(w.read("meta"))
+            self.assertEqual(meta["checkpoint"]["experts"]["format"], "mxfp8")
+            self.assertEqual(meta["head_i8"]["section"], "head_i8")
+            self.assertEqual({t["type"] for n, t in meta["tensors"].items() if n.startswith("blk.0.ffn_") and "shexp" in n and "inp" not in n},
+                             {"Q8_0"})
+            err = self.convert("--checkpoint", d, "--experts-mxfp8", "0-2", "--out", Path(tmp) / "x.basalt", ok=False)
+            self.assertIn("names every layer", err)
 
-    def test_only_copy(self):
+    @needs_regex
+    def test_nvfp4_checkpoint_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
             d.mkdir()
-            spec, _ = build(d, "i8")
+            spec, _ = build(d, "mx8")
             tokenizer_files(d, spec.vocab)
-            out = {m: Path(tmp) / f"{m}.basalt" for m in ("both", "only")}
-            for m, path in out.items():
-                self.convert(tmp, "--checkpoint", d, "--out", path, "--dense-i8", m)
-            both, only = (ModelFile(str(out[m])) for m in ("both", "only"))
-            self.assertEqual(both.read("dense_i8"), only.read("dense_i8"))
-            mb, mo = (json.loads(m.read("meta")) for m in (both, only))
-            gone = set(mb["dense_i8"]["tensors"])
-            self.assertIn("blk.3.attn_q.weight", gone)
-            self.assertIn("blk.3.indexer.q_proj.weight", gone)
-            self.assertIn("blk.2.hc_attn_down.weight", gone)
-            # the BF16 mixing matrices (hc8) and the indexer's BF16 q and k stay; the draft layer's (mtp.) never were gguf
-            gone = {n for n in gone if ".hc_" not in n and ".indexer." not in n and not n.startswith("mtp.")}
-            self.assertEqual(set(mo["tensors"]), set(mb["tensors"]) - gone)
-            self.assertTrue(mo["dense_i8"]["only_copy"])
-            self.assertLess(only.section("gguf")[1], both.section("gguf")[1])
-            self.assertEqual(only.read("hc8"), both.read("hc8"))
-
-    def test_splice_into_a_built_pack(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp) / "ck"
-            d.mkdir()
-            spec, _ = build(d, "i8")
-            tokenizer_files(d, spec.vocab)
-            plain, only, spliced = (Path(tmp) / f"{m}.basalt" for m in ("plain", "only", "spliced"))
-            self.convert(tmp, "--checkpoint", d, "--out", plain)
-            self.convert(tmp, "--checkpoint", d, "--out", only, "--dense-i8", "only")
-            self.convert(tmp, "--dense-i8", "only", "--splice", plain, "--checkpoint", d, "--out", spliced)
-            p, o, s = (ModelFile(str(x)) for x in (plain, only, spliced))
-            mp, mo, ms = (json.loads(m.read("meta")) for m in (p, o, s))
-            self.assertEqual(s.read("dense_i8"), o.read("dense_i8"))
-            self.assertEqual(ms["dense_i8"], mo["dense_i8"])
-            self.assertEqual(set(ms["tensors"]), set(mo["tensors"]))
-            for name in p.names():         # every section but gguf and meta as BASE has it
-                if name not in ("gguf", "meta"):
-                    self.assertEqual(s.sections[name][2], p.sections[name][2], name)
-            pg, sg = p.section("gguf")[0], s.section("gguf")[0]
-            for name, t in ms["tensors"].items():
-                self.assertEqual(t["offset"] % 4096, 0)
-                b = mp["tensors"][name]
-                self.assertEqual({**t, "offset": 0}, {**b, "offset": 0}, name)
-                self.assertEqual(np.fromfile(str(spliced), np.uint8, count=t["bytes"], offset=sg + t["offset"]).tobytes(),
-                                 np.fromfile(str(plain), np.uint8, count=b["bytes"], offset=pg + b["offset"]).tobytes(), name)
-            self.assertEqual({k: v for k, v in ms.items() if k not in ("tensors", "dense_i8")},
-                             {k: v for k, v in mp.items() if k != "tensors"})
-            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--dense-i8", "only",
-                                  "--splice", spliced, "--checkpoint", d, "--out", Path(tmp) / "again.basalt"],
-                                 capture_output=True, text=True)
-            self.assertNotEqual(run.returncode, 0)
-            self.assertIn("int8 dense copy already", run.stderr)
-
-    def test_splice_a_new_ple_table(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp) / "ck"
-            d.mkdir()
-            spec, _ = build(d, "i8")
-            tokenizer_files(d, spec.vocab)
-            fresh, stale, spliced = (Path(tmp) / f"{m}.basalt" for m in ("fresh", "stale", "spliced"))
-            self.convert(tmp, "--checkpoint", d, "--out", fresh, "--ple-q", "iq4_nl")
-            # BASE: the same pack with other bytes in its table
-            shutil.copyfile(fresh, stale)
-            f = ModelFile(str(stale))
-            t = json.loads(f.read("meta"))["tensors"]["per_layer_token_embd.weight"]
-            with open(stale, "r+b") as out:
-                out.seek(f.section("gguf")[0] + t["offset"])
-                out.write(b"\0" * t["bytes"])
-            self.convert(tmp, "--splice", stale, "--ple-q", "iq4_nl", "--checkpoint", d, "--out", spliced)
-            a, s = ModelFile(str(fresh)), ModelFile(str(spliced))
-            self.assertEqual(s.names(), a.names())
-            for name in a.names():
-                self.assertEqual(s.section(name), a.section(name), name)
-                self.assertEqual(s.read(name), a.read(name), name)
-            self.assertTrue(s.verify("gguf") and s.verify("meta"))
-            # another row format: the table's record changes, every other tensor keeps its bytes
-            for q in ("q8_0",):
-                built, other = Path(tmp) / f"{q}.basalt", Path(tmp) / f"{q}-spliced.basalt"
-                self.convert(tmp, "--checkpoint", d, "--out", built, "--ple-q", q)
-                self.convert(tmp, "--splice", fresh, "--ple-q", q, "--checkpoint", d, "--out", other)
-                b_, o_ = ModelFile(str(built)), ModelFile(str(other))
-                for name in b_.names():
-                    self.assertEqual(o_.read(name), b_.read(name), (q, name))
-
-    def test_rounding_against_the_stored_scale(self):
-        x = np.zeros((2, 256), np.float32)
-        x[0, :4] = [127.0, -63.5, 0.5, -0.5]
-        x[1, 0], x[1, 200] = 254.0, 1.0
-        q, s = C.i8_quantize(x)
-        self.assertEqual((s.dtype, s.tolist()), (np.float32, [1.0, 2.0]))     # one scale per row
-        self.assertEqual(q[0, :4].tolist(), [127, -64, 0, 0])      # ties to even
-        self.assertEqual((q[1, 0], q[1, 200]), (127, 0))
-        y = np.zeros((1, 128), np.float32)
-        y[0, :2] = [1.0, 0.3]
-        q16, s16 = C.i8_quantize(y, "fp16")
-        t = np.float32(np.float16(np.float32(1.0) / np.float32(127)))
-        self.assertEqual((s16.dtype, q16[0, :2].tolist()), (np.float16, [min(127, int(np.rint(1.0 / t))),
-                                                                       int(np.rint(np.float32(0.3) / t))]))
-        z, sz = C.i8_quantize(np.full((1, 128), 1e-12, np.float32), "fp16")      # underflows FP16: codes 0
-        self.assertEqual((sz.tolist(), int(np.abs(z).max())), ([0.0], 0))
+            base = Path(tmp) / "base.basalt"
+            self.convert("--checkpoint", d, "--out", base)
+            err = self.convert("--splice", base, "--experts-mxfp8", "0", "--checkpoint", d, "--out", Path(tmp) / "x.basalt", ok=False)
+            self.assertIn("not BF16", err)
 
 
 class Qwen4TokenizerTest(unittest.TestCase):
@@ -689,6 +659,7 @@ class Qwen4TokenizerTest(unittest.TestCase):
         self.assertEqual(self.kv(False, False)["tokenizer.ggml.pre"], "qwen35")
 
 
+@needs_regex
 class NoPleTest(unittest.TestCase):
     """A Qwen4-MoE config without per-layer embeddings (ple_layer_ids empty, transformers' default): a pack without the n-gram
     table and without any ple key."""
@@ -709,6 +680,7 @@ class NoPleTest(unittest.TestCase):
             self.assertEqual(meta["conversions"]["tensors"], [])
 
 
+@needs_regex
 class SeveralPleLayersPackTest(unittest.TestCase):
     def test_pack_has_a_table_per_layer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -723,44 +695,6 @@ class SeveralPleLayersPackTest(unittest.TestCase):
             for k in range(len(spec.ple_layers)):
                 name = "per_layer_token_embd.weight" if k == 0 else f"per_layer_token_embd.{k}.weight"
                 self.assertEqual(t[name]["shape"], [spec.ple_head_dim, spec.ple_rows(k)], name)
-
-
-class DensePackTest(unittest.TestCase):
-    """transformers' dense `qwen4` (tiny config pinned to its checkpoint): a qwen4exp pack (as llama.cpp converts it) with a gated MLP in each layer
-    and no experts, drafter, vision or n-gram sections."""
-
-    def test_pack_from_the_checkpoint_alone(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
-            d.mkdir()
-            spec, _ = build(d, "dense")
-            tokenizer_files(d, spec.vocab)
-            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
-                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
-            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
-            mf = ModelFile(str(out))
-            names = set(mf.names())
-            self.assertTrue({"dense", "dense.index", "gguf", "hc8", "meta"} <= names)
-            self.assertFalse([n for n in names if n.startswith(("experts", "mtp/", "vision/"))])
-            meta = json.loads(mf.read("meta"))
-            kv = meta["gguf_kv"]
-            self.assertEqual(kv["general.architecture"], "qwen4exp")
-            self.assertEqual(kv["qwen4exp.feed_forward_length"], spec.dense_ff)
-            self.assertEqual(kv["qwen4exp.block_count"], spec.layers)
-            self.assertFalse([k for k in kv if ".expert" in k or ".ple." in k])
-            t = meta["tensors"]
-            self.assertNotIn("per_layer_token_embd.weight", t)
-            self.assertEqual(t["blk.0.ffn_gate.weight"]["shape"], [spec.hidden, spec.dense_ff])
-            self.assertEqual(t["blk.3.ffn_down.weight"]["shape"], [spec.dense_ff, spec.hidden])
-            self.assertFalse([n for n in t if "ffn_gate_inp" in n or "shexp" in n])
-            self.assertIsNone(meta["checkpoint"]["experts"])
-
-    def test_missing_mlp_tensor_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp)
-            build(d, "dense", drop=(PREFIX + "layers.2.mlp.up_proj.weight",))
-            with self.assertRaisesRegex(S.ConvertError, "ffn_up"):
-                C.CheckpointDense(C.Checkpoint(d))
 
 
 class Fp8PleTableRecordTest(unittest.TestCase):

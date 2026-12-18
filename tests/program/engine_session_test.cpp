@@ -4,6 +4,8 @@
 // the community refusal of engine flags. CPU only.
 #include "basalt/program/engine_session.hpp"
 
+#include "basalt/platform/system.hpp"
+
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -22,8 +24,25 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 }
 
 // The stand-in: `--serve ok` logs a warning and an error line, then serves; `--serve die` logs an error line and exits;
-// `--serve lossy` starts as an engine with --route-tail-skip 7 does.
+// `--serve lossy` starts as an engine with --route-tail-skip 7 does. `--serve continuous` serves requests in slot 0.
 int stand_in(const std::string& mode) {
+    if (mode == "continuous") {
+        std::printf("INFO batch_slots=1 continuous=1\nREADY 4096 stop\n");
+        std::fflush(stdout);
+        int run = 0;
+        for (std::string line; std::getline(std::cin, line);) {
+            if (line == "QUIT") break;
+            if (line.rfind("BGEN 0 ", 0) != 0) return 1;
+            std::printf("T 7\nDONE 1 3 2.0 1.0 length 0 0 0 4 5 0 0 0.0 3 1 1\n");
+            // A missed CRLF terminator must fail the test instead of waiting for a BDONE that never comes.
+            if (++run == 3) std::printf("BADM 0 0\r\nERR read past BADM\n");
+            else std::printf("BADM 0 1\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 20.0 0 2 2%s\n", run == 1 ? " 27 30 4" : "");
+            std::fflush(stdout);
+        }
+        return 0;
+    }
+    if (mode == "silent") return 42;
+    if (mode == "missing-dll") basalt::platform::hard_exit(static_cast<int>(0xC0000135u));
     if (mode == "lossy") {
         std::fprintf(stderr, "basalt: warning: lossy flags enabled, these flags will affect the accuracy of the served model\n");
         std::fprintf(stderr, "basalt: warning: --route-tail-skip 7 drops low-ranked missed experts\n");
@@ -57,6 +76,12 @@ int main(int argc, char** argv) {
     check(basalt::program::fixture_vocab_refusal(248069, 0, "d").empty(), "an unknown vocabulary refuses nothing");
     check(basalt::program::fixture_vocab_refusal(248069, 120832, "d").find("token id 248069, past this model's vocabulary of 120832") != std::string::npos,
           "fixtures of another tokenizer are refused by id and vocabulary");
+    {
+        const std::string answer = "{\"arch\":\"x\",\"kv\":{\"supported\":[\"fp16\",\"int8\"],\"default\":\"fp16\",\"experimental\":[]},\"spec\":0}";
+        check(basalt::program::plan_takes_kv(answer, "int8") && basalt::program::plan_takes_kv(answer, "fp16"), "a plan's kv list takes its formats");
+        check(!basalt::program::plan_takes_kv(answer, "k8v5") && !basalt::program::plan_takes_kv("{\"arch\":\"x\"}", "int8"),
+              "a format outside the list, and a plan without one, are not taken");
+    }
 
     const std::string self = std::filesystem::absolute(argv[0]).string();
     const std::string dir = std::filesystem::temp_directory_path().string();
@@ -84,12 +109,49 @@ int main(int argc, char** argv) {
         std::filesystem::remove(log);
     }
     {
+        const std::string log = dir + "/engine_session_test_silent.log";
+        basalt::program::Engine e;
+        std::string err;
+        check(!e.start(self, {"silent"}, log, err), "a silent exit before READY fails the start");
+        check(read_all(log).empty(), "the silent exit leaves no engine log");
+        check(err.find("exit status 42") != std::string::npos, "the silent exit reports the child status", err);
+        std::filesystem::remove(log);
+    }
+    if (basalt::platform::host_os_name() == "Windows") {
+        const std::string log = dir + "/engine_session_test_missing_dll.log";
+        basalt::program::Engine e;
+        std::string err;
+        check(!e.start(self, {"missing-dll"}, log, err), "a missing DLL status before READY fails the start");
+        check(read_all(log).empty(), "the missing DLL status leaves no engine log");
+        check(err.find("0xC0000135") != std::string::npos, "the full loader status reaches the parent", err);
+        check(err.find("required DLL") != std::string::npos, "the reason points to the missing runtime dependency", err);
+        std::filesystem::remove(log);
+    }
+    {
         const std::string log = dir + "/engine_session_test_lossy.log";
         basalt::program::Engine e;
         std::string err;
         const bool up = e.start(self, {"lossy"}, log, err);
         check(up, "a start with lossy flags is a start", err);
         check(e.info["lossy"] == "--route-tail-skip", "the lossy flags are read from INFO", e.info["lossy"]);
+        e.stop();
+        std::filesystem::remove(log);
+    }
+    {
+        const std::string log = dir + "/engine_session_test_continuous.log";
+        basalt::program::Engine e;
+        basalt::program::Done d;
+        std::string err;
+        const bool up = e.start(self, {"continuous"}, log, err);
+        check(up, "a continuous engine starts", err);
+        if (up) {
+            check(e.request("", 8, {1, 2, 3}, d) && d.hits == 27 && d.lookups == 30,
+                  "BDONE gives the slot's expert counts", d.err);
+            check(e.request("", 8, {1, 2, 3}, d) && d.hits == 0 && d.lookups == 0,
+                  "a short BDONE carries no expert counts", d.err);
+            check(e.request("", 1, {1, 2, 3}, d) && d.hits == 4 && d.lookups == 5,
+                  "CRLF admission end keeps DONE's expert counts", d.err);
+        }
         e.stop();
         std::filesystem::remove(log);
     }
@@ -105,6 +167,16 @@ int main(int argc, char** argv) {
         const std::string got = basalt::program::default_engine(bench, built);
         check(got == (top / "bin" / "basalt.exe").string(), "the engine beside the program, with its suffix", got);
         check(basalt::program::default_engine("", built) == built, "a program that cannot name itself: the build's");
+        // the same rule for another program beside it: basalt-bench finds basalt-device for its hardware measurements
+        const std::string dev_built = "/build/bin/basalt-device";
+        check(basalt::program::default_beside(bench, "basalt-device", dev_built) == dev_built,
+              "no device beside the program: the build's");
+        std::ofstream((top / "bin" / "basalt-device.exe").string()) << "x";
+        fs::permissions(top / "bin" / "basalt-device.exe", fs::perms::owner_all);
+        const std::string dev_got = basalt::program::default_beside(bench, "basalt-device", dev_built);
+        check(dev_got == (top / "bin" / "basalt-device.exe").string(), "the device beside the program, with its suffix", dev_got);
+        check(basalt::program::default_beside("", "basalt-device", dev_built) == dev_built,
+              "a program that cannot name itself: the build's device");
         check(basalt::program::default_fixtures(top.string(), "/build/data/bench") == "/build/data/bench",
               "no data/bench in the install: the build's fixtures");
         fs::create_directories(top / "data" / "bench");

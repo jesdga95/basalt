@@ -3,6 +3,7 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -42,6 +43,41 @@ __global__ void mul_sigmoid_kernel(const float* __restrict__ g, float* __restric
     bk::pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= sigmoidf(g[i]);
+}
+
+template <bool SwiGlu>
+__global__ void gated_q8_planes_vec4_kernel(const float* __restrict__ g, const float* __restrict__ x,
+                                            int64_t rows, int64_t cols, int64_t sc_ld,
+                                            int8_t* __restrict__ codes, float* __restrict__ scales) {
+    const int64_t nb = cols >> 5;
+    const int64_t b0 = (((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5) * 4;
+    const int lane = (int) (threadIdx.x & 31);
+    const int sub = lane >> 3, idx = (lane & 7) * 4;
+    const int64_t b = b0 + sub;
+    if (b >= rows * nb) return;
+    const int64_t r = b / nb, k = b - r * nb;
+    const int64_t off = r * cols + (k << 5) + idx;
+    const float4 gv = *reinterpret_cast<const float4*>(g + off);
+    const float4 xv = *reinterpret_cast<const float4*>(x + off);
+    float4 v;
+    if constexpr (SwiGlu) {
+        v = make_float4((gv.x / (1.f + expf(-gv.x))) * xv.x,
+                        (gv.y / (1.f + expf(-gv.y))) * xv.y,
+                        (gv.z / (1.f + expf(-gv.z))) * xv.z,
+                        (gv.w / (1.f + expf(-gv.w))) * xv.w);
+    } else {
+        v = make_float4(xv.x * sigmoidf(gv.x), xv.y * sigmoidf(gv.y),
+                        xv.z * sigmoidf(gv.z), xv.w * sigmoidf(gv.w));
+    }
+    const unsigned mask = 0xffu << (sub * 8);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
+    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    char4 q{(signed char) __float2int_rn(v.x * id), (signed char) __float2int_rn(v.y * id),
+            (signed char) __float2int_rn(v.z * id), (signed char) __float2int_rn(v.w * id)};
+    *reinterpret_cast<char4*>(codes + off) = q;
+    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
 }
 
 // A warp per row.
@@ -130,8 +166,13 @@ __global__ void swiglu_split_kernel(const float* __restrict__ gu, float* __restr
     const int64_t r = i / n_ff, k = i - r * n_ff;
     float g = gu[r * 2 * n_ff + k], u = gu[r * 2 * n_ff + n_ff + k], sd = 1.f;
     if constexpr (TAILS) {
-        int q = 0;   // the row's expert: the last q with bounds[q] <= r
-        while (q + 1 < t.n && t.bounds[q + 1] <= r) ++q;
+        int lo = 0, hi = t.n - 1;   // the row's expert: the last q with bounds[q] <= r (O(log n))
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (t.bounds[mid] <= r) lo = mid;
+            else hi = mid - 1;
+        }
+        const int q = lo;
         const float* s = (const float*) (t.blobs + (size_t) q * t.stride + t.tail_off);
         g *= s[0];
         u *= s[1];
@@ -149,6 +190,41 @@ __global__ void wsum_tokens_kernel(const float* __restrict__ rows, const int32_t
     if (i >= n) return;
     float acc = 0.f;
     for (int k = 0; k < K; ++k) acc += w[t * K + k] * rows[(size_t) map[t * K + k] * n + i];
+    out[(size_t) t * n + i] = acc;
+}
+
+__global__ void wsum_tokens_f16_vec8_kernel(const uint16_t* __restrict__ rows, const float* __restrict__ w, int K,
+                                            int vecs, float* __restrict__ out) {
+    __shared__ float sw[32];
+    const int t = (int) blockIdx.x, tid = (int) threadIdx.x;
+    for (int s = tid; s < K; s += (int) blockDim.x) sw[s] = w[(size_t) t * K + s];
+    __syncthreads();
+    const uint4* r8 = reinterpret_cast<const uint4*>(rows);
+    float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int k = 0; k < K; ++k) {
+        const float wk = sw[k];
+        const uint4 u = r8[((size_t) t * K + k) * vecs + tid];
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
+        a0.x = fmaf(wk, f0.x, a0.x); a0.y = fmaf(wk, f0.y, a0.y);
+        a0.z = fmaf(wk, f1.x, a0.z); a0.w = fmaf(wk, f1.y, a0.w);
+        a1.x = fmaf(wk, f2.x, a1.x); a1.y = fmaf(wk, f2.y, a1.y);
+        a1.z = fmaf(wk, f3.x, a1.z); a1.w = fmaf(wk, f3.y, a1.w);
+    }
+    float4* o4 = reinterpret_cast<float4*>(out + (size_t) t * vecs * 8);
+    o4[2 * tid] = a0;
+    o4[2 * tid + 1] = a1;
+}
+
+__global__ void wsum_tokens_f16_scalar_kernel(const uint16_t* __restrict__ rows, const float* __restrict__ w, int K,
+                                              int n, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n) return;
+    float acc = 0.f;
+    for (int k = 0; k < K; ++k)
+        acc = fmaf(w[(size_t) t * K + k], __half2float(*reinterpret_cast<const __half*>(&rows[((size_t) t * K + k) * n + i])), acc);
     out[(size_t) t * n + i] = acc;
 }
 
@@ -244,6 +320,30 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
 void mul_sigmoid(const float* g, float* x, int n, void* stream) {
     if (n <= 0) return;
     bk::launch_pdl(mul_sigmoid_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, g, x, n);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, void* act, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 63) != 0 || (((uintptr_t) g | (uintptr_t) x) & 15u) != 0 || ((uintptr_t) act & 3u) != 0)
+        throw std::invalid_argument("mul_sigmoid_q8_planes: alignment or cols");
+    const int64_t nblocks = (int64_t) rows * (cols >> 5);
+    const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
+    const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
+    gated_q8_planes_vec4_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
+        g, x, rows, cols, sc_ld, static_cast<int8_t*>(act), basalt::prefill::q8::act_scales(act, rows, cols));
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* act, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 63) != 0 || (((uintptr_t) g | (uintptr_t) u) & 15u) != 0 || ((uintptr_t) act & 3u) != 0)
+        throw std::invalid_argument("swiglu_q8_planes: alignment or cols");
+    const int64_t nblocks = (int64_t) rows * (cols >> 5);
+    const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
+    const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
+    gated_q8_planes_vec4_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
+        g, u, rows, cols, sc_ld, static_cast<int8_t*>(act), basalt::prefill::q8::act_scales(act, rows, cols));
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -395,6 +495,16 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out, void* stream) {
     if (n_tok <= 0 || n <= 0) return;
     wsum_tokens_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, map, w, K, n, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void weighted_sum_tokens_f16(const uint16_t* rows, const float* w, int n_tok, int K, int n, float* out, void* stream) {
+    if (n_tok <= 0 || n <= 0) return;
+    if ((n & 7) == 0 && K <= 32 && n / 8 <= 1024 && (((uintptr_t) rows | (uintptr_t) out) & 15u) == 0) {
+        wsum_tokens_f16_vec8_kernel<<<(unsigned) n_tok, (unsigned) (n / 8), 0, (cudaStream_t) stream>>>(rows, w, K, n / 8, out);
+    } else {
+        wsum_tokens_f16_scalar_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, w, K, n, out);
+    }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

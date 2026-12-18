@@ -1,6 +1,7 @@
 // Host-only validation fixtures. CUDA is linked but must never be initialized:
 // invalid restores must return before the first CUDA call or destination write.
 #include <algorithm>
+#include "basalt/core/conversation_prefault.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 
@@ -47,7 +48,7 @@ struct Pools {
     std::array<std::vector<uint8_t>, 8> data;
     Pools(const ModelGeometry& g, int format) {
         st.max_cells = 96; st.n_pages = st.n_slots = 24; st.idx_pooled_rows = 26;
-        st.kv_int8 = format == 1; st.kv_q4 = format == 2;
+        st.kv_int8 = format == 1; st.kv_q4 = format == 2; st.kv_fp4 = format == 2;
         const size_t per = format == 2 ? basalt::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                                       : g.head_dim * (format == 1 ? 1 : 2);
         data[0].resize(96 * g.n_head_kv * per, 0xa5); data[1] = data[0];
@@ -65,7 +66,7 @@ struct Pools {
     }
     ConversationKv image(const ModelGeometry& g, bool index) const {
         ConversationKv k;
-        k.format = qsa_kv_format(st); k.cells = 12; k.page_size = 4;
+        k.format = st.kv_fp4 ? 4 : qsa_kv_format(st); k.cells = 12; k.page_size = 4;
         k.heads = g.n_head_kv; k.head_dim = g.head_dim; k.idx_dim = g.idx_key_dim;
         k.pooled_rows = index ? 3 : 0;
         k.k.resize(data[0].size() / 8, 13); k.v = k.k;
@@ -240,6 +241,40 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
 }
 
 int main() {
+    {
+        ModelGeometry g;
+        g.n_head_kv = 2; g.head_dim = 128; g.idx_key_dim = 8;
+        QsaState st;
+        st.max_cells = 8192; st.n_pages = st.n_slots = 2048;
+        st.idx_pooled_rows = 4096; st.kv_int8 = true;
+        std::vector<size_t> before, after;
+        check(conversation_kv_bytes(st, g, 4096, true, nullptr, &before) > 0 &&
+              conversation_kv_bytes(st, g, 4096 + 257, true, nullptr, &after) > 0,
+              "real KV sizing crosses the runtime's 256-position refresh window");
+        for (size_t& n : before) n += std::min<size_t>(65536, ConversationBuffer::segment_bytes - n);
+        ConversationPrefault initial(before);
+        while (initial.fill_one([](size_t) { return true; })) {}
+        ConversationSegmentPool pool;
+        initial.close(&pool);
+        const size_t held = pool.bytes(), credit = pool.reusable_bytes(after);
+        auto missing = pool.retain_for(after);
+        check(credit > 0 && !missing.empty() && missing.size() < after.size() && pool.bytes() > 0 && pool.bytes() <= held,
+              "+257 growth retains compatible scale/index buffers while identifying larger KV deficits");
+        ConversationPrefault growth(missing);
+        while (growth.fill_one([](size_t) { return true; })) {}
+        growth.close(&pool);
+        size_t wanted = 0;
+        for (size_t n : after) wanted += n;
+        check(pool.reusable_bytes(after) == wanted,
+              "real grown KV layout receives full capture credit after a supplemental close");
+        for (size_t n : after) {
+            ConversationBuffer captured;
+            captured.resize_for_overwrite(n, &pool);
+        }
+        check(pool.reusable_bytes(after) < wanted,
+              "capture consumes grown ready buffers instead of counting stale credit");
+    }
+
     for (int format : {0,1,2}) for (int experts : {256,512})
         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);

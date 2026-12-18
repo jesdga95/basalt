@@ -1,0 +1,35 @@
+{
+  "submitter": "dtran-ship-it",
+  "date": "2026-12-07",
+  "commit": "7f065b409b",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "5.0 x16"
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 9 7900X, 12 cores",
+  "ram_gbps": 35.2,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7253.6,
+  "prefill_64k_tps": 10734.3,
+  "decode_tps": 315.7,
+  "decode_conv_tps": 158.6,
+  "decode_struct_tps": 443.4,
+  "decode_prose_tps": 165.1,
+  "accept_conv_pct": 64.8,
+  "accept_struct_pct": 94.0,
+  "accept_prose_pct": 60.0,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Single-channel DDR5: one 32 GB DDR5-5200 stick (Crucial CT32G52C42U5), hence 35 GB/s RAM read."
+}

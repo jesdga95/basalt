@@ -1,0 +1,36 @@
+{
+  "submitter": "Maximo101",
+  "date": "2026-12-12",
+  "commit": "72a73de27a",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Gemma-4-26B-A4B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 25.7
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "Intel Core Ultra 5 245K, 14 cores",
+  "ram_gbps": 67.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 10181.9,
+  "prefill_64k_tps": 5412.4,
+  "decode_tps": 342.6,
+  "decode_conv_tps": 266.0,
+  "decode_struct_tps": 381.4,
+  "decode_prose_tps": 225.5,
+  "accept_conv_pct": 62.0,
+  "accept_struct_pct": 97.7,
+  "accept_prose_pct": 56.8,
+  "draft_len_conv": 3.8,
+  "draft_len_struct": 5.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0 --max-context 65361"
+}

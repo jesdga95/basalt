@@ -68,6 +68,9 @@ AutoPlan choose_auto(const AutoInputs& in) {
         p.pool_workers_src = AutoSource::Given;
     } else {
         p.pool_workers = auto_pool_workers(in, p.pool_affinity);
+        if (!g.pool_affinity)
+            p.pool_workers_low =
+                basalt::kernels::cpu::auto_pool_low_workers(in.worker_cores, in.p_cores, in.e_cores, in.hybrid, in.cpu_quota);
     }
     return p;
 }

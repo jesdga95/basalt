@@ -88,6 +88,7 @@ struct Product {
     int64_t blocks = 0;
     const int32_t* dst_ids = nullptr;
     float gate_softcap = 0.0f, up_softcap = 0.0f;
+    float swiglu_limit = 0.0f;   ///< optional clamped SwiGLU limit (> 0: gate <= limit, up in [-limit, limit], IEEE expf)
     bool two = false;   ///< the activations as two FP4 terms (quantize's `two`: planes of 2 * w_cols values a row)
     /// A layer's gate/up product (base set, swiglu): the tail-scaled GELU gate (tanh form) gelu(g s_gate) (u s_up) s_down
     /// in place of the SwiGLU (no softcaps).

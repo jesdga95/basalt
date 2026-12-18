@@ -27,6 +27,12 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
+void read_expert_counts(Done& d, const std::vector<std::string>& fields, size_t first) {
+    if (fields.size() <= first + 1) return;
+    d.hits = std::atoll(fields[first].c_str());
+    d.lookups = std::atoll(fields[first + 1].c_str());
+}
+
 // Follows the engine's log file while the start waits for READY and prints the load summary.
 class LogFollower {
 public:
@@ -116,8 +122,14 @@ bool Engine::start(const std::string& engine_bin, const std::vector<std::string>
         }
     }
     follower.stop(false);
-    err = "the engine exited before READY" + engine_failure(log_path);
-    reap();
+    const int status = reap();
+    const std::string log_error = engine_failure(log_path);
+    err = "the engine exited before READY";
+    if (!log_error.empty()) err += log_error;
+    else {
+        const std::string diagnostic = basalt::platform::child_exit_diagnostic(status);
+        if (!diagnostic.empty()) err += ": " + diagnostic;
+    }
     return false;
 }
 
@@ -157,7 +169,7 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
             d.accepted = std::atoll(f[6].c_str());
             d.offered = std::atoll(f[7].c_str());
             if (f.size() > 8) d.reused = std::atoll(f[8].c_str());
-            if (f.size() > 10) { d.hits = std::atoll(f[9].c_str()); d.lookups = std::atoll(f[10].c_str()); }
+            read_expert_counts(d, f, 9);
             if (f.size() > 14) d.read_n = std::atoll(f[14].c_str());
             d.ok = true;
             return true;
@@ -171,7 +183,7 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
 }
 
 // The request in slot 0 (BGEN): its prompt read and first token until BADM, then its windows until BDONE <slot> <n> <finish>
-// <ms> <accepted> <offered> <windows>, whose time is the decode's (from the admission on).
+// <ms> <accepted> <offered> <windows> [<hits> <lookups> <offloaded>], whose time is the decode's (from the admission on).
 bool Engine::slot_request(const std::string& keys, long long max_new, const std::vector<int64_t>& ids, Done& d) {
     std::string msg = "BGEN 0 " + std::to_string(max_new) + keys + " ";
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -181,7 +193,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
     msg += '\n';
     const auto t0 = Clock::now();
     if (!write_all(msg)) { d.err = "the engine closed its input"; return false; }
-    std::string line;
+    std::string line, admission;
     d.prompt = (long long) ids.size();
     while (read_line(line)) {
         if (line.rfind("BT 0 ", 0) == 0 || line.rfind("T ", 0) == 0) {
@@ -191,12 +203,15 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             long long read = 0, total = 0;
             double ms = 0;
             if (is >> read >> total >> ms) d.prompt_ms = ms;
+        } else if (line.rfind("DONE ", 0) == 0) {
+            admission = line;   // only a request ending here takes its expert counts from DONE
         } else if (line.rfind("BADM 0 ", 0) == 0) {
             if (d.prompt_ms <= 0) d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
             if (line == "BADM 0 0") {   // done at its first token
                 d.wall_s = secs(t0, Clock::now());
                 d.generated = 1;
                 d.finish = "length";
+                read_expert_counts(d, split(admission, ' '), 9);
                 d.ok = true;
                 return true;
             }
@@ -211,6 +226,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             d.decode_ms = std::atof(f[4].c_str());
             d.accepted = std::atoll(f[5].c_str());
             d.offered = std::atoll(f[6].c_str());
+            read_expert_counts(d, f, 8);
             d.ok = true;
             return true;
         } else if (line.rfind("ERR", 0) == 0) {
@@ -258,6 +274,7 @@ bool Engine::read_line(std::string& line) {
         const size_t nl = buf_.find('\n', rpos_);
         if (nl != std::string::npos) {
             line.assign(buf_, rpos_, nl - rpos_);
+            while (!line.empty() && line.back() == '\r') line.pop_back();
             rpos_ = nl + 1;
             if (rpos_ > (1u << 20)) { buf_.erase(0, rpos_); rpos_ = 0; }
             return true;
@@ -296,6 +313,13 @@ std::string plan_field(const std::string& plan_answer, const std::string& name) 
     return e == std::string::npos ? std::string() : plan_answer.substr(b, e - b);
 }
 
+bool plan_takes_kv(const std::string& plan_answer, const std::string& format) {
+    const size_t at = plan_answer.find("\"supported\":[");
+    if (at == std::string::npos) return false;
+    const size_t end = plan_answer.find(']', at);
+    return end != std::string::npos && plan_answer.find("\"" + format + "\"", at) < end;
+}
+
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer) {
     const std::string arch = plan_field(plan_answer, "arch");
     if (arch.empty()) return dir;
@@ -311,13 +335,17 @@ std::string fixture_vocab_refusal(int64_t max_id, int64_t n_vocab, const std::st
            "data/bench/<arch>, or give --fixtures)";
 }
 
-std::string default_engine(const std::string& self, const std::string& built) {
+std::string default_beside(const std::string& self, const std::string& name, const std::string& built) {
     if (!self.empty()) {
         const std::filesystem::path p(self);
-        const std::string beside = (p.parent_path() / ("basalt" + p.extension().string())).string();
+        const std::string beside = (p.parent_path() / (name + p.extension().string())).string();
         if (basalt::platform::path_executable(beside)) return beside;
     }
     return built;
+}
+
+std::string default_engine(const std::string& self, const std::string& built) {
+    return default_beside(self, "basalt", built);
 }
 
 std::string default_fixtures(const std::string& root, const std::string& built) {
@@ -338,10 +366,11 @@ std::string community_refusal(const std::vector<std::string>& extra, const std::
            " would make the row incomparable";
 }
 
-void Engine::reap() {
+int Engine::reap() {
     // wait for it, up to the time a normal exit needs, then let go whether or not it ended
-    (void) basalt::platform::child_wait(child_.child, 10000);
+    const int status = basalt::platform::child_wait(child_.child, 10000);
     finish_reap();
+    return status;
 }
 
 void Engine::finish_reap() {

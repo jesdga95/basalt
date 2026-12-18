@@ -64,6 +64,27 @@ bool table_true(const Cache& c) {
     return true;
 }
 
+struct FakeLoanEvents {
+    std::vector<LoanEvent> batches;
+    bool error = false;
+    int joins = 0;
+    size_t queries = 0;
+
+    bool failed() const { return error; }
+    LoanEvent query(size_t batch) {
+        ++queries;
+        if (batch >= batches.size()) return LoanEvent::Pending;
+        const LoanEvent status = batches[batch];
+        if (status == LoanEvent::Failed) error = true;
+        return status;
+    }
+    void join() {
+        ++joins;
+        for (LoanEvent& status : batches)
+            if (status == LoanEvent::Pending) status = LoanEvent::Landed;
+    }
+};
+
 struct Outcome {
     bool reads_lent_slot = false;   // a trade copied from a slot of the loan still out
     bool table_ok = true;           // after the trades and the new loan
@@ -224,6 +245,80 @@ int main() {
         CHECK(old_bad > 50);    // and the old trades broke the table in many
         std::printf("loan_moves_test: %lld random re-lends, %lld moved experts from RAM, %lld broke without the mask\n",
                     (long long) cases, (long long) with_ram, (long long) old_bad);
+    }
+    // The return's order is based on the current prompt's histogram, with profile and expert ID breaking ties.
+    {
+        std::vector<LentEntry> ordered{{2, 12}, {4, 14}, {1, 11}, {0, 10}, {3, 13}};
+        order_loan_return(ordered, {0, 3, 3, 2}, {1, 3, 0, 2});
+        const std::vector<LentEntry> want{{2, 12}, {1, 11}, {3, 13}, {0, 10}, {4, 14}};
+        CHECK(ordered == want);
+
+        std::vector<LentEntry> lent;
+        constexpr int count = (int) (2 * kLoanReturnBatch + 2);
+        std::vector<int32_t> residency((size_t) count + 1, -1);
+        for (int32_t i = 0; i < count; ++i) lent.emplace_back(i, count - i);
+        order_loan_return(lent, {}, {});
+        CHECK(loan_return_batch_end(0, lent.size()) == kLoanReturnBatch);
+        CHECK(loan_return_batch_end(kLoanReturnBatch, lent.size()) == 2 * kLoanReturnBatch);
+        CHECK(loan_return_batch_end(2 * kLoanReturnBatch, lent.size()) == lent.size());
+        CHECK(loan_return_batch_end(lent.size(), lent.size()) == lent.size());
+        auto check_prefix = [&](size_t landed) {
+            for (size_t i = 0; i < lent.size(); ++i)
+                CHECK(residency[(size_t) lent[i].first] == (i < landed ? lent[i].second : -1));
+            CHECK(residency.back() == 0);
+        };
+        LoanReturnState state;
+        int uploads = 0;
+        auto upload = [&] { ++uploads; return true; };
+        auto begin = [&] {
+            residency.assign(residency.size(), -1);
+            residency.back() = 0;
+            uploads = 0;
+            state.begin(lent, residency.size());
+        };
+
+        begin();
+        FakeLoanEvents partial{{LoanEvent::Landed, LoanEvent::Pending, LoanEvent::Pending}};
+        CHECK(!state.finish(false, partial, residency, upload));
+        check_prefix(kLoanReturnBatch);
+        CHECK(state.active() && state.reserves(0) && state.reserves((size_t) count - 1));
+        CHECK(!state.reserves((size_t) count) && uploads == 1 && partial.joins == 0);
+        CHECK(!state.finish(false, partial, residency, upload) && uploads == 1);
+        // The next read must join before it can use the same slots.
+        CHECK(state.finish(true, partial, residency, upload) == lent.size());
+        check_prefix(lent.size());
+        CHECK(!state.active() && !state.reserves(0) && uploads == 2 && partial.joins == 1);
+
+        begin();
+        FakeLoanEvents failed{{LoanEvent::Landed, LoanEvent::Failed, LoanEvent::Pending}};
+        CHECK(state.finish(false, failed, residency, upload) == kLoanReturnBatch);
+        check_prefix(kLoanReturnBatch);
+        CHECK(!state.active() && state.protected_experts.empty() && uploads == 1);
+        CHECK(state.landed == 0 && state.published == 0 && failed.queries == 2 && failed.joins == 1);
+        CHECK(!state.finish(true, failed, residency, upload) && uploads == 1);
+
+        begin();
+        FakeLoanEvents partial_submit{{LoanEvent::Pending}, true};
+        CHECK(state.finish(false, partial_submit, residency, upload) == kLoanReturnBatch);
+        check_prefix(kLoanReturnBatch);
+        CHECK(partial_submit.joins == 1 && uploads == 1 && !state.active());
+
+        begin();
+        FakeLoanEvents retry{{LoanEvent::Landed, LoanEvent::Pending, LoanEvent::Pending}};
+        auto delayed_upload = [&] {
+            ++uploads;
+            check_prefix(uploads == 1 ? kLoanReturnBatch : lent.size());
+            return uploads > 1;
+        };
+        CHECK(state.finish(false, retry, residency, delayed_upload) == lent.size());
+        CHECK(uploads == 2 && retry.joins == 1 && !state.active() && state.protected_experts.empty());
+
+        begin();
+        FakeLoanEvents unavailable{{LoanEvent::Landed, LoanEvent::Failed, LoanEvent::Pending}};
+        auto reject_upload = [&] { ++uploads; return false; };
+        CHECK(state.finish(false, unavailable, residency, reject_upload) == kLoanReturnBatch);
+        check_prefix(kLoanReturnBatch);
+        CHECK(uploads == 2 && unavailable.joins == 1 && !state.active() && state.protected_experts.empty());
     }
     // own buffers: the read's bytes fit in free memory with the reserve left free after them, and the check never
     // wraps

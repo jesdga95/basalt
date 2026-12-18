@@ -2,9 +2,23 @@
 from __future__ import annotations
 
 import codecs
+import re
 
 
 IM_END = "<|im_end|>"
+
+
+THINK_CLOSE_MAX = (1 << 31) - 1   # the engine stores the closing token IDs as int32_t
+
+
+def valid_think_close(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool) and
+            -1 <= value <= THINK_CLOSE_MAX and value == int(value))
+
+
+def valid_think_close_seq(value) -> bool:
+    return (isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}(,[0-9]{1,10}){0,3}", value) is not None and
+            all(int(token) <= THINK_CLOSE_MAX for token in value.split(",")))
 
 
 class ByteTokenizer:
@@ -110,28 +124,37 @@ class StopMatcher:
 
     def __init__(self, stops: list[str]):
         self.stops, self.held, self.hit = stops, "", None
+        unique = list(dict.fromkeys(stops))
+        self._search = re.compile("|".join(map(re.escape, unique))).search if unique else None
+        buckets: dict[str, set[str]] = {}
+        for s in unique:
+            for k in range(1, len(s)):
+                p = s[:k]
+                buckets.setdefault(p[-1], set()).add(p)
+        self._prefixes = {ch: tuple(sorted(ps, key=len, reverse=True)) for ch, ps in buckets.items()}
 
     def push(self, text: str) -> str:
         """Return the text safe to send; after a match self.hit is the stop string and nothing more comes."""
         if self.hit is not None:
             return ""
-        buf = self.held + text
-        first = None
-        for s in self.stops:
-            i = buf.find(s)
-            if i >= 0 and (first is None or i < first[0]):
-                first = (i, s)
-        if first is not None:
-            self.held, self.hit = "", first[1]
-            return buf[:first[0]]
-        keep = 0                                      # longest end of buf that starts a stop string
-        for s in self.stops:
-            for k in range(min(len(s) - 1, len(buf)), keep, -1):
-                if buf.endswith(s[:k]):
-                    keep = k
-                    break
-        self.held = buf[len(buf) - keep:] if keep else ""
-        return buf[:len(buf) - keep]
+        buf = self.held + text if self.held else text
+        if self._search is None:
+            self.held = ""
+            return buf
+        m = self._search(buf)
+        if m is not None:
+            self.held, self.hit = "", m.group(0)
+            return buf[:m.start()]
+        if self._prefixes and buf:
+            bucket = self._prefixes.get(buf[-1])
+            if bucket is not None:
+                for p in bucket:
+                    if buf.endswith(p):
+                        cut = len(buf) - len(p)
+                        self.held = buf[cut:]
+                        return buf[:cut]
+        self.held = ""
+        return buf
 
     def flush(self) -> str:
         held, self.held = self.held, ""

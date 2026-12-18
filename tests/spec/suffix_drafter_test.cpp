@@ -1,23 +1,8 @@
-// tests/spec/suffix_drafter_test.cpp - suffix-lookup drafter tests and an offline simulation.
-//
-//   suffix_drafter_test                      unit tests
-//   suffix_drafter_test --simulate [--k K] FILE.ids ...
-//
-// The simulation replays text as if a model had produced it: each step drafts up to K tokens, accepts the
-// prefix that matches the true next tokens, and commits that prefix plus one model token (the verify pass's
-// bonus). tokens/step is the lookup drafter's ceiling speedup on that text when a K+1-token verify costs the same
-// as a 1-token step. Two regimes per file:
-//   continue  history = first half of the prompt; generate its second half (natural continuation)
-//   copy      history = the whole prompt; generate its middle third again (output quoting input: edits)
-// No model runs; this measures the drafter on text, not on the model's own outputs.
+// tests/spec/suffix_drafter_test.cpp - suffix-lookup drafter unit tests.
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
-#include <string>
 #include <vector>
 
 using basalt::spec::SuffixDrafter;
@@ -26,38 +11,6 @@ namespace {
 int g_fail = 0;
 void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++g_fail; }
-}
-
-std::vector<int32_t> read_ids(const char* path) {
-    std::ifstream f(path);
-    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    for (char& c : text) if (c == ',') c = ' ';
-    std::istringstream in(text);
-    std::vector<int32_t> ids;
-    for (int32_t v; in >> v;) ids.push_back(v);
-    return ids;
-}
-
-struct Sim { long steps = 0, tokens = 0, proposals = 0, accepted = 0; };
-
-Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& target, int K) {
-    SuffixDrafter d(3, 32, history.size() + target.size() + 16);
-    d.append(history.data(), history.size());
-    Sim s;
-    std::vector<int32_t> draft(K);
-    size_t i = 0;
-    while (i < target.size()) {
-        const int n = d.propose(K, draft.data());
-        int a = 0;
-        while (a < n && i + a < target.size() && draft[a] == target[i + a]) ++a;
-        if (n > 0) { ++s.proposals; s.accepted += a; }
-        const size_t commit = std::min(target.size() - i, (size_t) a + 1);
-        d.append(&target[i], commit);
-        i += commit;
-        s.tokens += (long) commit;
-        ++s.steps;
-    }
-    return s;
 }
 
 void unit_tests() {
@@ -192,6 +145,304 @@ void unit_tests() {
         check(inc.size() == 3 && inc.propose(4, oa) == 0, "sync on shorter history resets");
         inc.sync(nullptr, 0);
         check(inc.size() == 0, "sync to empty clears history");
+    }
+    {   // an admission can copy the solo index only for the exact prompt and first pick
+        const std::vector<int32_t> prompt = {15, 16, 17, 18, 19, 20, 21, 22, 23, 77, 78, 79,
+                                             80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91,
+                                             15, 16, 17, 18, 19, 20, 21};
+        const int32_t pick = 22;
+        SuffixDrafter solo(3, 64, 32768);
+        solo.sync(prompt.data(), prompt.size());
+        solo.append(pick);
+        int32_t draft[8] = {};
+        check(solo.propose(8, draft) == 8 && draft[0] == 23 && solo.last_match() >= 8,
+              "admission fixture has a long suffix match");
+
+        // The old slot can have grown larger tables than the prepared index.
+        std::vector<int32_t> old(10000);
+        for (size_t i = 0; i < old.size(); ++i) old[i] = 1000 + (int32_t) i;
+        SuffixDrafter slot(3, 64, 32768);
+        SuffixDrafter reference(3, 64, 32768);
+        const auto start_slot = [&] {
+            slot.sync(old.data(), old.size());
+            reference.sync(old.data(), old.size());
+        };
+        const auto init_slot = [&](const std::vector<int32_t>& live, int32_t first, bool reused, const char* what) {
+            check(slot.sync_and_append(live.data(), live.size(), first, &solo) == reused, what);
+            reference.sync(live.data(), live.size());
+            reference.append(first);
+            check(slot.size() == reference.size() && slot.last_match() == 0, "admission leaves fresh match state");
+        };
+        const auto compare = [&] {
+            int32_t a[8] = {}, b[8] = {};
+            const int na = slot.propose(8, a), nb = reference.propose(8, b);
+            check(na == nb && slot.last_match() == reference.last_match() &&
+                  std::memcmp(a, b, (size_t) na * sizeof(int32_t)) == 0, "admission matches sync plus append");
+        };
+
+        start_slot();
+        init_slot(prompt, pick, true, "exact history reuses the prepared index");
+        compare();
+        slot.append(23);
+        reference.append(23);
+        compare();
+        check(solo.size() == prompt.size() + 1 && solo.last_match() >= 8, "reuse leaves the solo index warm and independent");
+
+        std::vector<int32_t> changed = prompt;
+        changed[3] = 999;   // same size and tail
+        start_slot();
+        init_slot(changed, pick, false, "an interior token mismatch rejects reuse");
+        compare();
+
+        start_slot();
+        init_slot(prompt, 999, false, "a different first pick rejects reuse");
+        compare();
+
+        changed = prompt;
+        changed.pop_back();
+        start_slot();
+        init_slot(changed, pick, false, "a different prompt length rejects reuse");
+        compare();
+
+        slot.sync(prompt.data(), prompt.size() - 1);
+        reference.sync(prompt.data(), prompt.size() - 1);
+        init_slot(prompt, pick, false, "a matching slot prefix extends without copying tables");
+        compare();
+    }
+    {   // the shortcut's token test is the window's own room: a window of 8 needs 7 proposals, which it can carry
+        check(SuffixDrafter::fill_tokens(8) == 7, "a window of 8 asks for 7 proposals");
+        check(SuffixDrafter::fill_tokens(9) == 8 && SuffixDrafter::fill_tokens(16) == SuffixDrafter::LONG_ORDER,
+              "a wider window asks for at most LONG_ORDER");
+        check(SuffixDrafter::fill_tokens(4) == 3 && SuffixDrafter::fill_tokens(2) == 1, "a narrow window asks for its own room");
+    }
+    {   // the cursor reads on from the position it found, one accepted token at a time
+        SuffixDrafter d;
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 24; ++i) doc.push_back(100 + i);          // the source
+        d.append(doc.data(), doc.size());
+        for (int i = 0; i < 8; ++i) d.append(100 + i);                // quoting it
+        int32_t out[8] = {};
+        const int n1 = d.propose(8, out);
+        check(n1 == 8 && out[0] == 108 && out[7] == 115, "the quote is answered from the source");
+        d.append(out, (size_t) n1);                                   // every token accepted
+        const int n2 = d.propose(8, out);
+        check(n2 == 8 && out[0] == 116 && out[7] == 123, "the cursor reads on from the same source");
+    }
+    {   // propose is idempotent: serve calls it twice in a round with no append in between
+        SuffixDrafter d;
+        const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+        d.append(doc.data(), doc.size());
+        const int32_t again[] = {10, 11, 12};
+        d.append(again, 3);
+        int32_t out1[8] = {}, out2[8] = {};
+        const int n1 = d.propose(6, out1);
+        const int n2 = d.propose(6, out2);
+        check(n1 == n2 && n1 > 0 && d.last_match() > 0 &&
+              std::memcmp(out1, out2, (size_t) n1 * sizeof(int32_t)) == 0,
+              "propose twice without an append returns the same proposals");
+    }
+    {   // one token off the source clears the cursor; the next proposal is the search answer
+        SuffixDrafter d;
+        SuffixDrafter fresh;
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 24; ++i) doc.push_back(100 + i);
+        d.append(doc.data(), doc.size());
+        for (int i = 0; i < 8; ++i) d.append(100 + i);
+        int32_t out[8] = {};
+        d.propose(8, out);
+        d.append(108); d.append(109);
+        d.append(999);                                                // off the source
+        for (int i = 0; i < 8; ++i) d.append(100 + i);                // quoting again
+        fresh.append(doc.data(), doc.size());
+        const int32_t tail2[] = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 999,
+                                 100, 101, 102, 103, 104, 105, 106, 107};
+        fresh.append(tail2, 19);
+        int32_t fo[8] = {};
+        const int nf = fresh.propose(8, fo);
+        const int n = d.propose(8, out);
+        check(n == 8 && n == nf && out[0] == 108 && d.last_match() == 8 &&
+              std::memcmp(out, fo, (size_t) nf * sizeof(int32_t)) == 0 &&
+              d.last_match() == fresh.last_match(),
+              "a divergent token clears the cursor and the search answers");
+    }
+    {   // last_match is the matched suffix length, not the number of proposals
+        SuffixDrafter d;
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 64; ++i) doc.push_back(7000 + i);
+        d.append(doc.data(), doc.size());
+        for (int i = 0; i < 12; ++i) d.append(7000 + i);              // quoting twelve
+        int32_t out[20] = {};
+        const int n = d.propose(20, out);
+        check(n == 20 && d.last_match() == 12, "last_match is the matched suffix, not the proposal length");
+        d.append(out, (size_t) n);
+        int32_t narrow[4] = {};
+        const int nn = d.propose(4, narrow);
+        check(nn == 4 && d.last_match() == 32, "last_match stays the matched suffix on a narrow proposal");
+    }
+    {   // periodic text: the cursor keeps the quote going round after round
+        SuffixDrafter d;
+        const std::vector<int32_t> doc = {1, 2, 3, 1, 2, 3, 1, 2, 3};
+        d.append(doc.data(), doc.size());
+        int32_t out[6] = {};
+        const int n1 = d.propose(3, out);
+        check(n1 == 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "periodic continuation");
+        d.append(out, (size_t) n1);
+        const int n2 = d.propose(3, out);
+        check(n2 == 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "the cursor keeps the periodic quote going");
+        d.append(out, (size_t) n2);
+        const int n3 = d.propose(3, out);
+        check(n3 == 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "and keeps going after another full round");
+    }
+    {   // a slot carrying a live cursor into a different admission starts fresh
+        const std::vector<int32_t> live1 = {10, 11, 12, 13, 14, 15, 16, 10, 11, 12, 13};
+        SuffixDrafter slot(3, 64, 4096);
+        slot.sync(live1.data(), live1.size());
+        int32_t out[4] = {};
+        check(slot.propose(3, out) == 3 && out[0] == 14, "the first conversation seeds the cursor");
+        const std::vector<int32_t> live2 = {90, 91, 92, 93, 94, 95, 90, 91, 92, 93};
+        const int32_t pick2 = 94;
+        SuffixDrafter prepared(3, 64, 4096);
+        prepared.sync(live2.data(), live2.size());
+        prepared.append(pick2);
+        SuffixDrafter reference(3, 64, 4096);
+        reference.sync(live2.data(), live2.size());
+        reference.append(pick2);
+        check(slot.sync_and_append(live2.data(), live2.size(), pick2, &prepared),
+              "a different admission reuses the slot");
+        int32_t sa[4] = {}, sb[4] = {};
+        const int na = slot.propose(3, sa);
+        const int nb = reference.propose(3, sb);
+        check(na == nb && na == 3 && std::memcmp(sa, sb, 3 * sizeof(int32_t)) == 0 &&
+              slot.last_match() == reference.last_match(),
+              "a stale cursor does not survive admission");
+    }
+    {   // the case the cursor is for: two copies of one suffix, different continuations, and an accept that
+        // puts the newer copy level. max_match of 8 is what the quote reaches, so both cap alike and the
+        // search tie-break (most recent first) hands the answer to the other copy; the locked source does not.
+        const std::vector<int32_t> two = {
+            90, 91, 92, 93, 94, 95, 96, 97, 98,      // the context only the older copy shares with the quote
+            100, 101, 102, 103, 104, 105,            // the suffix, older copy
+            300, 301, 302, 303, 304,                 // its continuation
+            555, 556, 557, 558,
+            60, 61, 62,                              // other context in front of the newer copy
+            100, 101, 102, 103, 104, 105,            // the same suffix, newer copy
+            300, 301, 302, 400, 401,                 // a continuation that starts alike, then goes elsewhere
+            800, 801, 97, 98,                        // the quote, with the older copy's context in front
+            100, 101, 102, 103, 104, 105,
+        };
+        SuffixDrafter d(3, 8);
+        d.append(two.data(), two.size());
+        int32_t out[4] = {};
+        const int n1 = d.propose(4, out);
+        check(n1 == 4 && out[0] == 300 && out[3] == 303 && d.last_match() == 8,
+              "the older copy answers first: its match runs deeper");
+        d.append(300); d.append(301); d.append(302);   // a partial accept: both copies still agree here
+        int32_t locked[4] = {};
+        const int n2 = d.propose(4, locked);
+        SuffixDrafter searched(3, 8);                 // the same history, searched for the first time
+        searched.append(two.data(), two.size());
+        searched.append(300); searched.append(301); searched.append(302);
+        int32_t moved[4] = {};
+        int moved_match = 0;
+        const int nm = searched.propose_after(nullptr, 0, 4, moved, &moved_match);
+        check(nm == 4 && moved[0] == 400 && moved_match == 8, "the accept puts the newer copy level and ahead");
+        check(n2 == 4 && locked[0] == 303 && locked[1] == 304 && d.last_match() == moved_match,
+              "the cursor still reads on from the position it locked");
+    }
+    {   // the launch-skip simulation answers exactly as the draft it stands for, the match included
+        SuffixDrafter d(3, 8);
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 16; ++i) doc.push_back(400 + i);   // the source
+        for (int i = 0; i < 12; ++i) doc.push_back(400 + i);   // quoting it
+        d.append(doc.data(), doc.size());
+        int32_t out[8] = {};
+        check(d.propose(8, out) == 8 && out[0] == 412, "the quote is answered from the source");
+        int32_t sim[8] = {}, real[8] = {};
+        int sim_match = 0;
+        const int ns = d.propose_after(nullptr, 0, 8, sim, &sim_match);
+        const int npr = d.propose(8, real);
+        check(ns == npr && ns > 0 && sim_match == d.last_match() &&
+              std::memcmp(sim, real, (size_t) npr * sizeof(int32_t)) == 0,
+              "the simulation with nothing to add is the draft itself");
+        const int32_t accept[] = {412, 413, 414};             // the next three tokens of the source
+        int sim_next = 0;
+        const int ns2 = d.propose_after(accept, 3, 8, sim, &sim_next);
+        d.append(accept, 3);
+        const int npr2 = d.propose(8, real);
+        check(ns2 == npr2 && ns2 == 8 && sim_next == d.last_match() &&
+              std::memcmp(sim, real, (size_t) npr2 * sizeof(int32_t)) == 0,
+              "the simulation over an accept is the next draft");
+    }
+    {   // a source that runs on into the accepted tokens themselves, as it does on periodic text
+        SuffixDrafter d;
+        const std::vector<int32_t> doc = {1, 2, 3, 1, 2, 3, 1, 2, 3};
+        d.append(doc.data(), doc.size());
+        int32_t out[3] = {};
+        d.propose(3, out);                                   // the cursor locks on the earlier period
+        const int32_t accept[] = {1, 2, 3, 1, 2};            // past where the source stops being indexed
+        int32_t sim[3] = {}, real[3] = {};
+        int sim_match = 0;
+        const int ns = d.propose_after(accept, 5, 3, sim, &sim_match);
+        d.append(accept, 5);
+        const int npr = d.propose(3, real);
+        check(ns == npr && ns == 3 && sim_match == d.last_match() &&
+              std::memcmp(sim, real, sizeof(real)) == 0,
+              "a source running into the accept is followed the same way by both");
+    }
+    {   // both arms of an admission answer a quote alike, round after round: the copied index and the rebuilt one
+        const std::vector<int32_t> prompt = {15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+                                             15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26};
+        const int32_t pick = 15;                             // and the quote runs again from the top
+        SuffixDrafter solo(3, 64, 32768);
+        solo.sync(prompt.data(), prompt.size());
+        solo.append(pick);
+        const auto same = [](const int32_t* a, int na, const int32_t* b, int nb) {
+            return na == nb && std::memcmp(a, b, (size_t) na * sizeof(int32_t)) == 0;
+        };
+        std::vector<int32_t> other(20000);
+        for (size_t i = 0; i < other.size(); ++i) other[i] = 1000 + (int32_t) i;
+        SuffixDrafter copied(3, 64, 32768), extended(3, 64, 32768), plain(3, 64, 32768);
+        copied.sync(other.data(), other.size());             // no shared prefix: the copy arm
+        check(copied.sync_and_append(prompt.data(), prompt.size(), pick, &solo), "the copy arm is taken");
+        extended.sync(prompt.data(), prompt.size() - 1);     // a matching prefix: the extending arm
+        check(!extended.sync_and_append(prompt.data(), prompt.size(), pick, &solo), "the extending arm is taken");
+        plain.sync(prompt.data(), prompt.size());            // and the arm no admission takes
+        plain.append(pick);
+        for (int round = 0; round < 4; ++round) {            // accepting each draft in full: the quote goes on
+            int32_t c[8] = {}, e[8] = {}, p[8] = {};
+            const int nc = copied.propose(8, c), ne = extended.propose(8, e), np = plain.propose(8, p);
+            check(same(c, nc, e, ne) && same(c, nc, p, np) && copied.last_match() == extended.last_match() &&
+                  extended.last_match() == plain.last_match(), "every arm answers the quote the same way");
+            copied.append(c, (size_t) nc);
+            extended.append(e, (size_t) ne);
+            plain.append(p, (size_t) np);
+        }
+    }
+    {   // a window of 8 carries 7 proposals, and a 16-token match behind the tail leaves room for them
+        std::vector<int32_t> doc;   // a 16-token stretch quoted once more: a 16-token match behind the tail
+        for (int i = 0; i < 32; ++i) doc.push_back(7000 + i);
+        for (int i = 0; i < 16; ++i) doc.push_back(7000 + i);
+        SuffixDrafter d;
+        d.append(doc.data(), doc.size());
+        int32_t out[16] = {};
+        int match = 0;
+        const int k = d.propose_after(nullptr, 0, SuffixDrafter::fill_tokens(8), out, &match);
+        check(match == 16 && k == 7, "a window of 8 carries 7 proposals behind a 16-token match");
+        check(k < SuffixDrafter::LONG_ORDER, "the fixed LONG_ORDER test could not pass in a window of 8");
+        check(out[0] == 7016 && out[6] == 7022, "the proposals are the quoted stretch's continuation");
+    }
+    {   // the shortcut's own test: a long match, proposals that fill the window, a trusting policy, and no grammar
+        using S = SuffixDrafter;
+        check(S::replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
+        check(S::replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
+        check(!S::replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");
+        check(!S::replaces_launch(16, 7, 16, true, false), "a wider window asks for LONG_ORDER proposals, not its own room");
+        check(S::replaces_launch(16, 8, 16, true, false), "a wider window with LONG_ORDER proposals skips");
+        check(!S::replaces_launch(15, 7, 8, true, false), "a match under twice LONG_ORDER does not skip");
+        check(!S::replaces_launch(16, 7, 8, false, false), "a policy that distrusts the lookup does not skip");
+        check(!S::replaces_launch(16, 7, 8, true, true), "a grammar request never skips: its prune needs the neural drafts");
+        check(!S::replaces_launch(16, 0, 1, true, false) && !S::replaces_launch(16, 0, 0, true, false),
+              "a window of one or none never skips: it carries no proposal");
     }
     {   // min_match < 3 clamps both min_match_ and max_match_ to at least 3
         SuffixDrafter d(1, 2, 1024);

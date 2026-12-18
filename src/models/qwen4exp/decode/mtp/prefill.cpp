@@ -5,6 +5,7 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 void MtpDrafter::kv_restore(int64_t upto) {
+    if (dead_) return;
     const OnDevice on_device(device_);
     if (st_.kv_mode != 2 || upto <= 0) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
@@ -30,21 +31,29 @@ void MtpDrafter::kv_restore(int64_t upto) {
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
     if (!use_main(err)) return false;
-    return prefill_cur(R_rows, next_tokens, n, cell0, err);
+    return prefill_cur(R_rows, next_tokens, n, cell0, err, first_needed());
 }
 
-bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+bool MtpDrafter::prefill_store(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                               std::string& err, int64_t first_needed) {
+    if (!use_store(id, err)) return false;
+    return prefill_cur(R_rows, next_tokens, n, cell0, err, first_needed);
+}
+
+bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                             std::string& err, int64_t first_needed) {
+    if (dead_) { err = kDeadMsg; return false; }
+    if (n <= 0 || cell0 + n <= first_needed) return true;
+    const int64_t batch = prefill_group();
+    const int64_t skip = split_bounce_first_row(first_needed, cell0, n, batch);
     const OnDevice on_device(device_);
-    note_cells(cell0, cell0 + n);
+    note_cells(cell0 + skip, cell0 + n);
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
-    // cells the window can never reach again need no K/V; the prompt is the main sequence's, so a batch slot's
-    // catch-up rows (at its own position, which can be far below the prompt's) are never cut
-    const int64_t first_needed = cur_ == n_stores_ && window_ > 0 && prompt_len_ > 0 ? prompt_len_ - window_ - 64 : 0;
     // Every group's token / step / position records are uploaded at once; each group is then device copies and a
     // graph on the one stream, with a single sync at the end.
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
-    if (n > 0) {
+    {
         if (pf_cap_ < n * per_row) {
             if (pf_dev_) cudaFree(pf_dev_);
             pf_dev_ = nullptr;
@@ -76,18 +85,16 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
         const int32_t* d_stp = d_tk + n;
         const int32_t* d_ps = d_stp + 4 * n;
         int64_t blk0 = -1;   // the first row of the block in `relay_` (rows on another GPU come over in blocks)
-        const int64_t batch = std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT);
-        for (int64_t c = 0; c < n; c += batch) {
+        for (int64_t c = skip; c < n; c += batch) {
             const int T = (int) std::min<int64_t>(batch, n - c);
-            if (cell0 + c + T <= first_needed) continue;
             const float* rows = R_rows + (size_t) c * HCN;
             if (relay_ != nullptr && R_rows != own_R_ && R_rows != relay_) {
                 if (blk0 < 0 || c + T > blk0 + kRelayRows) {
                     blk0 = c;
                     const int64_t nb = std::min<int64_t>(kRelayRows, n - c);
-                    if (cudaMemcpyAsync(relay_, R_rows + (size_t) c * HCN, (size_t) nb * HCN * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                        err = "mtp prefill: relaying the rows failed";
+                    if (const cudaError_t re = cudaMemcpyAsync(relay_, R_rows + (size_t) c * HCN, (size_t) nb * HCN * sizeof(float),
+                                                               cudaMemcpyDefault, cs_); re != cudaSuccess) {   // (or pinned host rows)
+                        err = std::string("mtp prefill: relaying the rows failed: ") + cudaGetErrorString(re);
                         return false;
                     }
                 }
@@ -108,8 +115,6 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        ms_prefill += ms_since(t0);
-        return true;
     }
     ms_prefill += ms_since(t0);
     return true;

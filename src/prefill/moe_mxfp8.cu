@@ -103,28 +103,11 @@ __device__ __forceinline__ float gelu_tanh(float g) {
     return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g)));
 }
 
-// One warp processes 128 contiguous elements (4 MXFP8 32-element blocks): 4 elements per thread via vectorized
-// float4 / uint2 loads, packed uint32_t (4x E4M3) stores, and 1 coalesced uint32_t (4x UE8M0) scale store per warp.
-template <typename T>
-__global__ void quantize_mxfp8_kernel(const T* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
-                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
-    const int gpr = (int) (cols >> 7);   // 128-element groups per row
-    const int64_t r = (int64_t) blockIdx.x;
-    const int g = (int) blockIdx.y * (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
-    if (r >= rows || g >= gpr) return;
-    const int lane = threadIdx.x & 31;
+// One warp's 128 contiguous elements of row r (4 MXFP8 32-element blocks, 4 elements a lane) as E4M3 codes and UE8M0
+// block scales: packed uint32_t (4x E4M3) stores and one coalesced uint32_t (4x UE8M0) scale store a warp.
+__device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols, int g, int lane, uint8_t* __restrict__ codes,
+                                              uint8_t* __restrict__ scales) {
     const int col = (g << 7) + (lane << 2);
-
-    float4 v;
-    if constexpr (sizeof(T) == 4) {
-        v = *reinterpret_cast<const float4*>(x + r * ld + col);
-    } else {
-        const uint2 raw = *reinterpret_cast<const uint2*>(x + r * ld + col);
-        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-        v = make_float4(lo.x, lo.y, hi.x, hi.y);
-    }
-
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
     for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
@@ -153,6 +136,57 @@ __global__ void quantize_mxfp8_kernel(const T* __restrict__ x, int64_t rows, int
         *reinterpret_cast<uint32_t*>(scales + r * (cols >> 5) + (g << 2)) =
             s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
     }
+}
+
+// One warp processes 128 contiguous elements of a row via vectorized float4 / uint2 loads.
+// `first` / `end` (device): only rows [*first, *end), block x being row *first + x; null: rows [0, rows).
+// `ids` (device, optional): row r reads row ids[r] of x.
+template <typename T>
+__global__ void quantize_mxfp8_kernel(const T* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
+                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                      const int32_t* __restrict__ first, const int32_t* __restrict__ end,
+                                      const int32_t* __restrict__ ids) {
+    const int gpr = (int) (cols >> 7);   // 128-element groups per row
+    const int64_t r = (int64_t) blockIdx.x + (first ? (int64_t) *first : 0);
+    const int g = (int) blockIdx.y * (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
+    if (r >= (end ? (int64_t) *end : rows) || g >= gpr) return;
+    const int lane = threadIdx.x & 31;
+    const int col = (g << 7) + (lane << 2);
+    const int64_t src = ids ? (int64_t) ids[r] : r;
+
+    float4 v;
+    if constexpr (sizeof(T) == 4) {
+        v = *reinterpret_cast<const float4*>(x + src * ld + col);
+    } else {
+        const uint2 raw = *reinterpret_cast<const uint2*>(x + src * ld + col);
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        v = make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+    store_mxfp8_4(v, r, cols, g, lane, codes, scales);
+}
+
+// The clamped SwiGLU of the prompt path's dense FFN (llama.cpp's MMQ quantizer's clamped_swiglu_val, fast exp), each row's
+// n_ff values then quantized as quantize_mxfp8_kernel quantizes a row: gate [rows][2 n_ff] (gate, then up) when up is
+// null, else gate and up [rows][n_ff].
+__global__ void swiglu_clamped_mxfp8_kernel(const float* __restrict__ gate, const float* __restrict__ up, int64_t rows,
+                                            int64_t n_ff, float limit, uint8_t* __restrict__ codes,
+                                            uint8_t* __restrict__ scales) {
+    const int gpr = (int) (n_ff >> 7);
+    const int64_t r = blockIdx.x;
+    const int g = (int) blockIdx.y * (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
+    if (r >= rows || g >= gpr) return;
+    const int lane = threadIdx.x & 31;
+    const int col = (g << 7) + (lane << 2);
+    const float4 gv = *reinterpret_cast<const float4*>(gate + r * (up ? n_ff : 2 * n_ff) + col);
+    const float4 uv = up ? *reinterpret_cast<const float4*>(up + r * n_ff + col)
+                         : *reinterpret_cast<const float4*>(gate + r * 2 * n_ff + n_ff + col);
+    const auto h = [limit](float gx, float ux) {
+        gx = fminf(gx, limit);
+        ux = fminf(fmaxf(ux, -limit), limit);
+        return __fdiv_rn(gx, 1.0f + __expf(-gx)) * ux;
+    };
+    store_mxfp8_4(make_float4(h(gv.x, uv.x), h(gv.y, uv.y), h(gv.z, uv.z), h(gv.w, uv.w)), r, n_ff, g, lane, codes, scales);
 }
 
 // ---------------------------------------------------------------------------------------- GEMM
@@ -401,7 +435,7 @@ void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, voi
     const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
     auto* codes = static_cast<uint8_t*>(act);
     quantize_mxfp8_kernel<float><<<grid, threads, 0, (cudaStream_t) stream>>>(
-        x, rows, cols, ld, codes, codes + scale_off(rows, cols));
+        x, rows, cols, ld, codes, codes + scale_off(rows, cols), nullptr, nullptr, nullptr);
     ck("quantize_tokens");
 }
 
@@ -416,8 +450,71 @@ void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, voi
     const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
     auto* codes = static_cast<uint8_t*>(act);
     quantize_mxfp8_kernel<uint16_t><<<grid, threads, 0, (cudaStream_t) stream>>>(
-        x, rows, cols, ld, codes, codes + scale_off(rows, cols));
+        x, rows, cols, ld, codes, codes + scale_off(rows, cols), nullptr, nullptr, nullptr);
     ck("quantize_f16");
+}
+
+void quantize_range(const float* x, int64_t cols, int64_t ld, void* act, int64_t act_rows, const int32_t* first,
+                    const int32_t* end, int64_t max_rows, void* stream) {
+    if (max_rows <= 0) return;
+    if (cols % 128 != 0) {
+        basalt::log::error("basalt", "prefill mxfp8: quantize_range cols %lld", (long long) cols);
+        std::exit(1);
+    }
+    const int gpr = (int) (cols >> 7);
+    const int threads = gpr <= 32 ? gpr * 32 : 256;
+    const dim3 grid((unsigned) max_rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
+    auto* codes = static_cast<uint8_t*>(act);
+    quantize_mxfp8_kernel<float><<<grid, threads, 0, (cudaStream_t) stream>>>(
+        x, act_rows, cols, ld, codes, codes + scale_off(act_rows, cols), first, end, nullptr);
+    ck("quantize_range");
+}
+
+void quantize_rows(const float* x, const int32_t* ids, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
+    if (rows <= 0) return;
+    if (cols % 128 != 0) {
+        basalt::log::error("basalt", "prefill mxfp8: quantize_rows cols %lld", (long long) cols);
+        std::exit(1);
+    }
+    const int gpr = (int) (cols >> 7);
+    const int threads = gpr <= 32 ? gpr * 32 : 256;
+    const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
+    auto* codes = static_cast<uint8_t*>(act);
+    quantize_mxfp8_kernel<float><<<grid, threads, 0, (cudaStream_t) stream>>>(
+        x, rows, cols, ld, codes, codes + scale_off(rows, cols), nullptr, nullptr, ids);
+    ck("quantize_rows");
+}
+
+void swiglu_clamped_quantize(const float* gate, const float* up, int64_t rows, int64_t n_ff, float limit, void* act,
+                             void* stream) {
+    if (rows <= 0) return;
+    if (n_ff % 128 != 0) {
+        basalt::log::error("basalt", "prefill mxfp8: swiglu_clamped_quantize n_ff %lld", (long long) n_ff);
+        std::exit(1);
+    }
+    const int gpr = (int) (n_ff >> 7);
+    const int threads = gpr <= 32 ? gpr * 32 : 256;
+    const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
+    auto* codes = static_cast<uint8_t*>(act);
+    swiglu_clamped_mxfp8_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, rows, n_ff, limit, codes,
+                                                                             codes + scale_off(rows, n_ff));
+    ck("swiglu_clamped_quantize");
+}
+
+namespace {
+__global__ void write_table_kernel(const BlobTable t, unsigned long long* __restrict__ dst) {
+    if ((int) threadIdx.x < t.n) dst[threadIdx.x] = (unsigned long long) (uintptr_t) t.blob[threadIdx.x];
+}
+}  // namespace
+
+void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
+    if (t.n <= 0) return;
+    if (t.n > kTableMax) {
+        basalt::log::error("basalt", "prefill mxfp8: write_table n=%d", t.n);
+        std::exit(1);
+    }
+    write_table_kernel<<<1, kTableMax, 0, (cudaStream_t) stream>>>(t, dst);
+    ck("write_table");
 }
 
 void run(const Product& p, void* stream) {

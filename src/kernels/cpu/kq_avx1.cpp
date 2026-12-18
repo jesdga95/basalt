@@ -4,7 +4,7 @@
 // It replaces a scalar std::fma fallback that is orders of magnitude slower on a layer's router
 // [512 experts x 5120 embeddings], with no extra memory (the weights stay bf16).
 //
-// Compiled for AVX (/arch:AVX, -mavx; CMakeLists.txt sets that per source); it is only ever called behind
+// Compiled for AVX (/arch:AVX, -mavx; cmake/cpu_prefill_libs.cmake sets that per source); it is only ever called behind
 // cpu_avx1_ok(), so no CPU that lacks AVX can reach it.
 #include "basalt/kernels/cpu/kq_avx1.hpp"
 

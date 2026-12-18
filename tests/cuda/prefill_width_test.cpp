@@ -56,7 +56,7 @@ int failures = 0;
 
 // Runs `batch_rows` rows placed as the callers of the product would, and compares the rows that also ran at WIDE.
 void check_width(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g, int64_t batch_rows,
-                 const std::vector<uint16_t>& weights, const std::vector<uint16_t>& wide_x,
+                 const uint16_t* w, const std::vector<uint16_t>& wide_x,
                  const std::vector<float>& wide_y, uint16_t* x, float* y) {
     const int64_t N = g.N, K = g.K, ldy = N;
     // Narrow: row r of the wide problem sits at (r + 7) % batch_rows.  Wider: the first WIDE rows stay in place.
@@ -68,8 +68,8 @@ void check_width(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g, int6
     }
     cudaMemcpy(x, host_x.data(), host_x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
     cudaMemset(y, 0, (size_t) ldy * batch_rows * sizeof(float));
-    if (bf16) gemm.bf16(x, weights.data(), y, batch_rows, N, K, ldy, 0.0f);
-    else gemm.f16(x, weights.data(), y, batch_rows, N, K, ldy, 0.0f);
+    if (bf16) gemm.bf16(x, w, y, batch_rows, N, K, ldy, 0.0f);   // the weights on the device (a host pointer reads only under HMM)
+    else gemm.f16(x, w, y, batch_rows, N, K, ldy, 0.0f);
     cudaDeviceSynchronize();
 
     std::vector<float> got((size_t) ldy * batch_rows);
@@ -122,8 +122,11 @@ void run_geometry(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g) {
     std::vector<float> wide_y((size_t) ldy * WIDE);
     cudaMemcpy(wide_y.data(), y, wide_y.size() * sizeof(float), cudaMemcpyDeviceToHost);
 
-    for (int64_t rows : NARROW) check_width(gemm, bf16, g, rows, weights, wide_x, wide_y, x, y);
-    check_width(gemm, bf16, g, WIDER, weights, wide_x, wide_y, x, y);
+    uint64_t hash = 1469598103934665603ull;   // the wide product's bits, to compare two builds of a kernel
+    for (float v : wide_y) { uint32_t u; std::memcpy(&u, &v, sizeof u); hash = (hash ^ u) * 1099511628211ull; }
+    std::printf("  %-10s T=%lld product hash %016llx\n", g.name, (long long) WIDE, (unsigned long long) hash);
+    for (int64_t rows : NARROW) check_width(gemm, bf16, g, rows, w, wide_x, wide_y, x, y);
+    check_width(gemm, bf16, g, WIDER, w, wide_x, wide_y, x, y);
 
     cudaFree(w);
     cudaFree(x);
@@ -143,6 +146,7 @@ int main(int argc, char** argv) {
 
     const Geometry geometries[] = {
         {2560, 6144, "ssm_out"}, {2560, 2560, "attn_kv"}, {6144, 2560, "attn_gate"}, {640, 2560, "shared_ff"},
+        {256, 8192, "hc_down"}, {32, 2048, "gdn_gate"},   // the thin kernel's (N <= 256)
     };
     basalt::prefill::Gemm gemm;
     std::string err;

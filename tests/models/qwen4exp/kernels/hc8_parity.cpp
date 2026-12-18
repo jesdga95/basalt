@@ -256,27 +256,40 @@ int main(int argc, char** argv) {
         cudaStreamSynchronize(st);
         const std::vector<float> y0 = get(Y0, (size_t) s.T * ldy), y1 = get(Y1, (size_t) s.T * ldy),
                                  y2 = get(Y2, (size_t) s.T * ldy);
-        Err eb, ex;
+        Err eb, ex, exact_whole, exact_sliced, es;
+        int64_t worst_t = 0, worst_n = 0;
         for (int64_t t = 0; t < s.T; ++t)
-            for (int64_t n = 0; n < s.N; ++n) eb.add(y1[t * ldy + n], y0[t * ldy + n]);
+            for (int64_t n = 0; n < s.N; ++n) {
+                eb.add(y1[t * ldy + n], y0[t * ldy + n]);
+                if (std::fabs(y2[t * ldy + n] - y1[t * ldy + n]) > es.abs) {
+                    worst_t = t;
+                    worst_n = n;
+                }
+                es.add(y2[t * ldy + n], y1[t * ldy + n]);
+            }
         std::uniform_int_distribution<int64_t> pt(0, s.T - 1), pn(0, s.N - 1);
-        for (int k = 0; k < 256; ++k) {   // the copy's exact values in double
-            const int64_t t = pt(rng), n = pn(rng);
-            double ref = 0;
+        for (int k = 0; k <= 256; ++k) {   // sample and check the largest row-slice difference explicitly
+            const int64_t t = k == 256 ? worst_t : pt(rng), n = k == 256 ? worst_n : pn(rng);
+            double ref = 0, rounded = 0;
             for (int64_t i = 0; i < s.K; ++i) {
                 const double x = (double) f32(X[t * s.K + i]);
-                ref += x * (double) hq[n * s.K + i] * (double) f16f(hs[n * v.srow + i / 32]);
+                const float w = (float) hq[n * s.K + i] * f16f(hs[n * v.srow + i / 32]);
+                ref += x * (double) w;
+                rounded += x * (double) f32(bf16(w));
             }
             ex.add(y1[t * ldy + n], (float) ref);
+            exact_whole.add(y1[t * ldy + n], (float) rounded);
+            exact_sliced.add(y2[t * ldy + n], (float) rounded);
         }
-        Err es;   // row slices: cuBLAS may pick another kernel for the narrower product (another summation order)
-        for (int64_t t = 0; t < s.T; ++t)
-            for (int64_t n = 0; n < s.N; ++n) es.add(y2[t * ldy + n], y1[t * ldy + n]);
-        const bool sliced = es.rel() < 1e-5;
+        // Slicing may select another cuBLAS reduction. Compare both reductions to the bf16-rounded weights in
+        // double, separately from the approximation introduced by rounding the 8-bit copy to bf16.
+        const bool sliced = es.rel() < 2e-5;
         std::printf("%s: vs bf16 max abs %.3e (rel %.3e) | vs the copy in double max abs %.3e (rel %.3e) | sliced vs whole "
                     "rel %.1e\n", s.what, eb.abs, eb.rel(), ex.abs, ex.rel(), es.rel());
         expect(ex.rel() < 5e-3, "the product against the copy in double");
         expect(eb.rel() < 5e-2, "the product against bf16");
+        std::printf("  vs rounded copy in double: whole rel %.1e, sliced rel %.1e\n", exact_whole.rel(), exact_sliced.rel());
+        expect(exact_whole.rel() < 2e-5 && exact_sliced.rel() < 2e-5, "the products against the rounded copy in double");
         expect(sliced, "row slices");
         cudaFree(dX); cudaFree(Y0); cudaFree(Y1); cudaFree(Y2);
     }

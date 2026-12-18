@@ -21,6 +21,9 @@ ROOT = Path(__file__).resolve().parents[2]
 CTX = 4096
 FAILED = "verify: a device wait timed out (mid chain: kind 2, line 69, block 3); the window is discarded; restart the engine"
 REFUSED = "prompt (5000 tokens) + max_new (20) exceeds the context (4096)"
+KV_WHY = ("elastic KV: 700416 cells of KV (+8017 MiB) would take the expert cache below the 452 slots the next prompt "
+          "chunk needs (9734 now, 112 MiB free above the reserve)")
+KV_ROOM = f"context_kv_room prompt=700000: prompt (700000 tokens) exceeds the context the KV pool has room for ({KV_WHY})"
 BODIES = [("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}),
           ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}),
           ("/v1/responses", {"input": "hi", "max_output_tokens": 20})]
@@ -92,6 +95,16 @@ class EngineErrStatus(unittest.TestCase):
         for path, code, text in self.statuses(REFUSED):
             self.assertEqual(code, 400, (path, text))
             self.assertIn("exceeds the context", text, path)
+
+    def test_a_prompt_the_kv_pool_cannot_back_is_a_400_with_the_pools_reason(self):
+        for path, code, text in self.statuses(KV_ROOM):
+            self.assertEqual(code, 400, (path, text))
+            error = json.loads(text)["error"]
+            self.assertEqual(error["type"], "invalid_request_error", path)
+            self.assertIn("request exceeds the context window: prompt (700000 tokens)", error["message"], path)
+            self.assertIn(KV_WHY, error["message"], path)
+            if path == "/v1/responses":
+                self.assertEqual(error["code"], "context_length_exceeded")
 
 
 if __name__ == "__main__":

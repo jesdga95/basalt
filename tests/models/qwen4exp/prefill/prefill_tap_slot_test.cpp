@@ -1,0 +1,43 @@
+// prefill_tap_slot_test - which layer taps the drafter at the model's end (#2082), host only.
+//
+// The tap runs the final norm's hc matrices (output_hc_*) over the chunk's last rows. It belongs to the model's last layer:
+// a prompt split's first stage ends at layer LE < n_layers, and with the drafter's target layers {19, 23, 27, 31, 35} the
+// stage-end test `df_layer + 1 == LE` fired at layer 19 of a split at 20, on packs whose output_hc has no bf16 scratch
+// (null operands into the thin product). The tap is chosen against the layer count only.
+#include "models/qwen4exp/prefill/tap.hpp"
+
+#include <cstdio>
+#include <vector>
+
+using basalt::prefill::detail::last_layer_tap_slot;
+using basalt::prefill::detail::output_hc_bf16_scratch;
+
+static int bad = 0;
+#define CHECK(c)                                                  \
+    do {                                                          \
+        if (!(c)) {                                               \
+            std::printf("FAIL line %d: %s\n", __LINE__, #c);      \
+            ++bad;                                                \
+        }                                                         \
+    } while (0)
+
+int main() {
+    const std::vector<int> df = {19, 23, 27, 31, 35};   // the shipped drafter: none is the last layer (39)
+    for (int64_t l = 0; l < 40; ++l) CHECK(last_layer_tap_slot(l, 40, df) == -1);
+    // the first stage of a split at 20: layer 19 is its last, and df_layers[0] + 1 == 20 == LE, but it is not the model's end
+    CHECK(last_layer_tap_slot(19, 40, df) == -1);
+    CHECK(last_layer_tap_slot(34, 40, df) == -1);
+    // a drafter that does tap the last layer: only that layer, and its slot
+    const std::vector<int> last = {19, 39};
+    for (int64_t l = 0; l < 40; ++l) CHECK(last_layer_tap_slot(l, 40, last) == (l == 39 ? 1 : -1));
+    CHECK(last_layer_tap_slot(39, 40, {}) == -1);
+    // the bf16 scratch: all three or none
+    int a = 0;
+    CHECK(!output_hc_bf16_scratch(nullptr, nullptr, nullptr));
+    CHECK(!output_hc_bf16_scratch(&a, &a, nullptr));
+    CHECK(!output_hc_bf16_scratch(nullptr, &a, &a));
+    CHECK(output_hc_bf16_scratch(&a, &a, &a));
+    if (bad) return 1;
+    std::printf("prefill_tap_slot_test: ok\n");
+    return 0;
+}

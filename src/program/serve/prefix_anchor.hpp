@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <string>
 #include <string_view>
 #include <vector>
 
@@ -28,54 +27,71 @@ inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
     return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
 }
 
-/// The held ids past the common prefix that may be respelled: a reply's worth.
-constexpr int64_t kRespellMax = 1 << 17;
-
 /// `bytes(id)` is the raw bytes a token stands for (empty when it has none). An exact prefix meets a prompt only when it is
 /// shorter than it: the prompt's last token always starts the first window. With `respell` false only an exact
-/// prefix meets the prompt.
+/// prefix meets the prompt. The held ids past the common prefix are walked as a byte stream against the prompt's,
+/// at any length: a prompt token may span held ids and the other way, but an id without bytes meets only its
+/// equal at a token boundary on both sides.
 template <class Bytes>
 HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
     if (h < 1 || n < 1) return {};
     const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
     if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
-    if (!respell || k == 0 || h - k > kRespellMax) return {};
+    if (!respell || k == 0) return {};
     int64_t i = k, j = k;
-    std::string want;
+    size_t ioff = 0, joff = 0;
     while (i < h) {
-        if (bytes(held[i]).empty()) {
+        if (j >= n) return {};
+        const std::string_view hb = bytes(held[i]);
+        const std::string_view pb = bytes(prompt[j]);
+        if (ioff == 0 && joff == 0) {
             // An id without bytes (e.g. a chat-template turn marker): match by exact id so a respelled reply
             // from an earlier turn stays matched across subsequent turns.
-            if (j >= n || prompt[j] != held[i]) return {};
+            if (hb.empty() || pb.empty()) {
+                if (!hb.empty() || !pb.empty() || prompt[j] != held[i]) return {};
+                ++i;
+                ++j;
+                continue;
+            }
+        } else if (hb.empty() || pb.empty()) {
+            return {};
+        }
+        const size_t take = std::min(hb.size() - ioff, pb.size() - joff);
+        if (hb.compare(ioff, take, pb.data() + joff, take) != 0) return {};
+        ioff += take;
+        joff += take;
+        if (ioff == hb.size()) {
+            ioff = 0;
             ++i;
-            ++j;
-            continue;
         }
-        want.clear();
-        while (i < h) {
-            const std::string_view b = bytes(held[i]);
-            if (b.empty()) break;
-            want.append(b);
-            ++i;
-        }
-        size_t got = 0;
-        while (got < want.size() && j < n) {
-            const std::string_view piece = bytes(prompt[j]);
-            if (piece.empty() || piece.size() > want.size() - got || want.compare(got, piece.size(), piece) != 0)
-                return {};
-            got += piece.size();
+        if (joff == pb.size()) {
+            joff = 0;
             ++j;
         }
-        if (got != want.size()) return {};
     }
-    if (j >= n) return {};
+    if (joff != 0 || j >= n) return {};
     return {h, j, false};
 }
 
-/// Whether a prompt that grows from `n` to `grown` tokens still leaves `want` tokens of answer in a context of `ctx`
-/// (the engine keeps 8 free). A prompt that does not grow always fits: the request was admitted with it.
-inline bool respell_fits(int64_t grown, int64_t n, int64_t want, int64_t ctx) {
-    return grown <= n || (ctx >= 8 && grown <= ctx - 8 && want <= ctx - 8 - grown);
+/// Answer tokens after respelling, or zero to keep the admitted prompt. Only a pass asking for all remaining
+/// room with clipping enabled can give any of it up. A thinking budget or a fixed answer must still fit in full.
+inline int64_t respell_cap(int64_t grown, int64_t n, int64_t want, int64_t ctx, bool clip) {
+    if (grown <= n) return want;
+    if (ctx <= 8 || grown >= ctx - 8) return 0;
+    const int64_t room = ctx - 8 - grown;
+    if (want <= room) return want;
+    return clip && want == ctx - 8 - n ? room : 0;
+}
+
+// Keep the longest eligible spelling and its answer cap together. An ineligible longer prefix cannot hide a shorter one.
+inline bool respell_offer(const HeldMeet& candidate, int64_t n, int64_t want, int64_t ctx, bool clip,
+                         int64_t first_image, HeldMeet& best, int64_t& best_cap) {
+    if (candidate.held <= best.held || (first_image >= 0 && candidate.resume > first_image)) return false;
+    const int64_t cap = respell_cap(candidate.held + n - candidate.resume, n, want, ctx, clip);
+    if (!cap) return false;
+    best = candidate;
+    best_cap = cap;
+    return true;
 }
 
 /// The ids two sequences share from the start.

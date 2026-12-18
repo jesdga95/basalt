@@ -19,6 +19,7 @@ namespace basalt::models::deepseek41 {
 // The hyper-connection kernels are shared (basalt/kernels/mhc.hpp).
 using kernels::HcArgs;
 using kernels::hc_mixes;
+using kernels::hc_mixes_prompt;
 using kernels::hc_mixes_workspace_floats;
 using kernels::hc_post;
 using kernels::hc_pre;
@@ -31,6 +32,7 @@ using kernels::kHcSplits;
 // The router is shared (basalt/kernels/router.hpp); DeepSeek's gate is the default, sqrt-softplus, and its k is at most 8.
 using kernels::RouterArgs;
 using kernels::router;
+using kernels::router_select;
 
 // ---- row norms ------------------------------------------------------------------------------------------------
 
