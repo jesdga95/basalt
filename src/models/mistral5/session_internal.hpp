@@ -126,6 +126,7 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
+    model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     std::string info_words() const override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;

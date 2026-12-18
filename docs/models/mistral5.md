@@ -87,6 +87,25 @@ layer on a 32 GB card), placed by the shared expert tier.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs.
 
+## Dynamic VRAM reserve (experimental)
+
+On one card with one slot, `POST /v1/vram` with `{"reserve_mib": N}` lends expert copies to other GPU programs and takes
+them back without restarting the engine or reloading the conversation. Raising the reserve is accepted only from a fully
+restored tier. Lowering it reclaims the copies and must finish with no missing baseline residents, an empty recall queue
+and `closed_wanted() == 0`; extra copies that fit are allowed. A failed operation rolls back to the previous reserve and
+placement. An unrecoverable rollback is fatal: the engine exits with an error so its supervisor can start a clean process.
+Multiple cards and multiple slots are refused in this experimental path. The qwen4exp-only `--vram-elastic` flag is not
+used by this hook.
+
+For a ComfyUI cycle, raise the reserve, run the image job, call ComfyUI's `POST /free` with
+`{"unload_models": true, "free_memory": true}` so its cached models leave the card, then restore the startup reserve with
+`{"reserve_mib": null}` or an explicit number. `tools/mistral5_vram_gate.py` checks the baseline, lend, generation during
+the lend, greedy identity after restore, and rollback after an impossible reserve.
+
+Do not let ComfyUI start loading models before the reserve is applied: its queue has no pause endpoint. A coordinated
+client first clears cached models, applies the reserve and waits for `status=ok`, then submits the prompt and restores in
+`finally`. Run only one reserve owner; the independent `vram-lender` service must be stopped while such a client is used.
+
 ## Chat format
 
 The v15 Mistral format: `[SYSTEM_PROMPT]`, the tools as JSON in `[AVAILABLE_TOOLS]` and the reasoning effort in

@@ -276,6 +276,7 @@ Flow Runtime::dispatch() {
             vram_command(line, verr, false);
         }
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
+        if (vram_fatal_.load()) return Flow::error;
         std::fflush(stdout);
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;

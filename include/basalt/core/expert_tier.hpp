@@ -265,7 +265,17 @@ public:
     /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
     /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
     uint64_t closed_wanted(uint64_t free_bytes) const;
+    /// Usable base and extra slot bytes backed now, and the bytes the current plan opens on a full restore.
+    uint64_t open_bytes() const;
+    uint64_t planned_bytes() const;
+    /// Keep the current base and extra placement as the minimum plan for later reclaim operations.
+    void preserve_plan();
     uint64_t free_floor() const { return free_floor_; }
+    int64_t start_floor_mib() const { return (int64_t) (start_floor_ >> 20); }
+    /// Whether any copies taken off the card are still waiting for restore.
+    bool recall_pending() const { return recalled(); }
+    /// The identities in each layer's restore queue, in restore order.
+    std::vector<std::vector<int32_t>> recall_snapshot() const { return recall_; }
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
 
@@ -333,7 +343,7 @@ public:
     void promote(int layer, const Lookup& lk);
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
-    void settle();
+    bool settle();
     /// Where a resident copy of (layer, e) lives: a main card slot, a second card slot or the pinned RAM tier; all null
     /// when only the file has it. Read-only: no stamp, no promotion.
     struct Source {
@@ -461,7 +471,7 @@ private:
     void issue_peer(int layer, int pieces);
     /// The copies queued for `layer` (or every layer) land: the experts take their places.
     void land(int layer);
-    void land_all();
+    bool land_all();
     void apply(const Pending& p);
     void apply(const PeerMove& m);
     /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.

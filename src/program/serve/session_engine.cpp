@@ -153,6 +153,15 @@ bool SessionRuntime::vram_command(const std::string& cmd, std::string& e, bool, 
     const long long reserve = cmd.size() > 4 ? std::strtoll(cmd.c_str() + 4, &end, 10) : -1;
     if (cmd.size() > 4 && (end == cmd.c_str() + 4 || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
     if (reserve >= 0) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            e = "cannot query card memory for the VRAM reserve";
+            return false;
+        }
+        if ((uint64_t) reserve > (total_b >> 20)) {
+            e = "VRAM reserve exceeds the card's physical memory";
+            return false;
+        }
         const int floor = vram_floor_mib();
         if (reserve < floor) {
             e = "VRAM reserve is below " + std::to_string(floor) + " MiB";
@@ -164,7 +173,9 @@ bool SessionRuntime::vram_command(const std::string& cmd, std::string& e, bool, 
         }
     }
     int64_t slots = 0;
-    if (const basalt::model::Result r = session().set_vram_reserve(reserve, slots); !r.ok()) {
+    const basalt::model::Result r = session().set_vram_reserve(reserve, slots);
+    if (r.status == basalt::model::Status::Fatal) vram_fatal_.store(true);
+    if (!r.ok()) {
         e = r.message;
         return false;
     }

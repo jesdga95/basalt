@@ -83,7 +83,7 @@ struct TokenizerSpec {
 /// Refused: the request cannot run (no room for its positions or its prompt's workspaces) and the session holds what it
 /// held before it; the engine serves on: a batch admission beside running slots waits for room (BWAIT), any other request
 /// ends with ERR. Error: the session cannot go on.
-enum class Status { Ok, NotImplemented, Error, Refused };
+enum class Status { Ok, NotImplemented, Error, Refused, Fatal };
 
 struct Result {
     Status status = Status::Ok;

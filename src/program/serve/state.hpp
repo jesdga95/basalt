@@ -438,6 +438,7 @@ public:
     void prompt_command(const std::string& line);
     std::atomic<bool> stop_req{};
     std::atomic<bool> stdin_lost{};
+    std::atomic<bool> vram_fatal_{};
     std::thread reader_{};
     std::atomic<bool> reader_stop_{};
     std::mutex in_mu{};

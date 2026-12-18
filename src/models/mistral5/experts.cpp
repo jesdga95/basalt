@@ -226,8 +226,7 @@ struct TierExperts::Impl {
 
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err) {
-        tier->settle();
-        return place(stream, err);
+        return tier->settle() && place(stream, err);
     }
 
     // The pending window's choices through the tier's lookups and promotions (their copies wait for the next window's

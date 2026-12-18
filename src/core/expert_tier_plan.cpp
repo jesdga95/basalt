@@ -722,6 +722,27 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 
 bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
 
+uint64_t ExpertTier::open_bytes() const {
+    return (uint64_t) cache_.bytes() + (uint64_t) ext_.bytes();
+}
+
+void ExpertTier::preserve_plan() {
+    planned_per_layer_ = std::max(planned_per_layer_, per_layer_);
+    ext_n_ = std::max(ext_n_, ext_per_layer_);
+}
+
+uint64_t ExpertTier::planned_bytes() const {
+    const bool tiered_copies = homes_.main == 0 && any_per_expert();
+    const uint64_t from_members = tiered_copies ? tiered_base_bytes(planned_per_layer_)
+                                                : (uint64_t) planned_per_layer_ * one_each_;
+    const uint64_t from_cache = cache_.valid() ? (uint64_t) cache_.full_bytes() : 0;
+    uint64_t planned = std::max(from_members, from_cache);
+    if (ext_n_ > 0)
+        planned += any_per_expert() ? tiered_ext_bytes(ext_n_) - core::ExpertCache::kReadPast
+                                    : (uint64_t) ext_n_ * one_each_;
+    return planned;
+}
+
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
