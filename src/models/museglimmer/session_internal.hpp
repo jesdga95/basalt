@@ -149,9 +149,12 @@ private:
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
-    void attn_rows(const Attn& a, int64_t qd, int rows);
-    void product(const Mat& m, float* y, int64_t ld_y, int rows, const void* act);
+    void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
+    void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void body(int rows, int head, int64_t full_keys, float* logits);
+    // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
+    // final norm's output, else x.act the next layer's attention input), on stream st
+    void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st);
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
 
