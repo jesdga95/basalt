@@ -25,10 +25,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 - **Prompt attention:** eight adjacent queries walk the union of their selected blocks once (FP16 MMAs, FP32
   accumulation) when that union holds at most 2,048 blocks; any other tile takes split-D per query, which sums in
   another order. A query's bits depend on its tile alone; `qsa_prompt_union_parity` bounds both kernels against FP64.
-- **Batching:** with every expert a window needs on the GPU, or with `--mmap-experts` (no page-locked copy), every slot's
-  tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots). With the page-locked RAM copy
-  (the default when experts spill to RAM), a batch window stages some of a layer's CPU misses to the GPU (`dm_stage_split`),
-  which rounds them differently from the CPU pool, so a slot decoding beside others can part from its tokens alone.
+- **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
 
