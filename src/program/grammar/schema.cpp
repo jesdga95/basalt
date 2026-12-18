@@ -606,7 +606,12 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                              (ps->get("anyOf") || ps->get("oneOf") || ps->get("allOf") || ps->get("const") ||
                               ps->get("properties") || ps->get("items"));
                 const auto choices = ps->is(Type::Object) ? string_choice_union(*ps) : std::vector<std::string>{};
-                if (en && en->is(Type::Array) && !en->items.empty()) {
+                const auto* fixed = ps->get("const");
+                bool has_string = false;
+                if (sections && fixed && fixed->is(Type::String) && ty && ty->is(Type::String) && ty->s == "string" && !en) {
+                    value = text_literal(fixed->s);
+                    raw = true;
+                } else if (en && en->is(Type::Array) && !en->items.empty()) {
                     bool all_str = std::all_of(en->items.begin(), en->items.end(),
                                                [](const JsonValue& v) { return v.is(Type::String); });
                     if (all_str) {
@@ -617,6 +622,9 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     }
                 } else if (!choices.empty()) {
                     value = c.add_rule(fn_id + "-" + m.first + "-choices", "(" + join(choices, " | ") + ")");
+                    raw = true;
+                } else if (sections && ((plain_text_branch(ps, has_string) && has_string) || text_union(ps, params))) {
+                    // The parser reserves the literal null for nullable text.
                     raw = true;
                 } else if (split_mids) {
                     bool has_text = false;

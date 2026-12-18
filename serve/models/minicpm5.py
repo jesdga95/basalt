@@ -1,8 +1,9 @@
 """MiniCPM5 text chat with the pack's template and its boolean thinking switch."""
+import math
 import re
 
 from serve import frontend
-from serve.tool_calls import ToolCall, _decode_param, _tool_properties
+from serve.tool_calls import ToolCall, _decode_param, _text_kinds, _tool_properties
 from serve.models import Dialect
 from serve.util.text import IM_END
 
@@ -43,6 +44,8 @@ class MiniCPM5(Dialect):
 
 
 class MiniCPM5Parser(frontend.OutputParser):
+    param_types = {"array": (list,), "object": (dict,), "integer": (int,), "number": (int, float),
+                   "boolean": (bool,), "null": (type(None),)}
     call_open = '<function name="'
     function_prefix = ""
     call_close = "</function>"
@@ -77,6 +80,8 @@ class MiniCPM5Parser(frontend.OutputParser):
             key, value = match.groups()
             if key in args:
                 raise ValueError("duplicate function parameter")
+            prop = schema.get(key)
+            kind = prop.get("type") if isinstance(prop, dict) else None
             if value.startswith("<![CDATA["):
                 if not value.endswith("]]>"):
                     raise ValueError("unterminated CDATA parameter")
@@ -86,14 +91,13 @@ class MiniCPM5Parser(frontend.OutputParser):
                         raise ValueError("ambiguous CDATA split")
                     sections[i] = sections[i][9:]
                 value = "".join(sections)
-            elif "<" in value:
+            elif "<" in value or (_text_kinds(prop)[0] and ("&" in value or "\n" in value or "]]>" in value)):
                 raise ValueError("unescaped markup in function parameter")
-            prop = schema.get(key)
             decoded = _decode_param(value, prop)
-            if isinstance(prop, dict) and prop.get("type") in ("array", "object"):
-                expected = list if prop["type"] == "array" else dict
-                if not isinstance(decoded, expected):
-                    raise ValueError("invalid JSON container parameter")
+            if isinstance(kind, str) and kind in self.param_types:
+                # bool is a subclass of int in Python, but a distinct JSON type.
+                if type(decoded) not in self.param_types[kind] or (isinstance(decoded, float) and not math.isfinite(decoded)):
+                    raise ValueError(f"invalid {kind} parameter")
             args[key] = decoded
             pos = match.end()
         return ToolCall(name=name, arguments=args)

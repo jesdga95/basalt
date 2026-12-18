@@ -16,6 +16,32 @@ class MiniCPM5Tools(unittest.TestCase):
                          [("run", {"code": "x < y & z\n", "count": 2}), ("ping", {})])
         self.assertEqual(model.forced_opening("ping"), '<function name="ping">')
 
+    def test_typed_arguments(self):
+        props = {"opt": {"type": ["string", "null"]}, "alt": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                 "fixed": {"type": "string", "const": "a&b"}, "flag": {"type": "boolean"}}
+        parser = MiniCPM5().parser(False, [{"name": "run", "parameters": {"properties": props}}])
+        text = ('<function name="run"><param name="opt">null</param><param name="alt">123</param>'
+                '<param name="fixed"><![CDATA[a&b]]></param><param name="flag">false</param></function>')
+        events = parser.feed(text) + parser.finish()
+        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"],
+                         [{"opt": None, "alt": "123", "fixed": "a&b", "flag": False}])
+
+        parser = MiniCPM5().parser(False, [{"name": "run", "parameters": {"properties": props}}])
+        text = '<function name="run"><param name="opt"><![CDATA[null]]></param></function>'
+        events = parser.feed(text) + parser.finish()
+        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"opt": None}])
+
+    def test_reject_invalid_scalars(self):
+        for kind, value in (("integer", "true"), ("integer", "1.2"), ("number", "oops"), ("number", "NaN"),
+                            ("boolean", "1"), ("boolean", "yes"), ("string", "x]]>"), ("string", "a&b"),
+                            (["string", "null"], "a&b")):
+            with self.subTest(kind=kind, value=value):
+                tools = [{"name": "run", "parameters": {"properties": {"x": {"type": kind}}}}]
+                parser = MiniCPM5().parser(False, tools)
+                text = f'<function name="run"><param name="x">{value}</param></function>'
+                events = parser.feed(text) + parser.finish()
+                self.assertFalse(any(e.kind == "tool_call" for e in events))
+
     def test_close_tag_in_cdata(self):
         tools = [{"name": "run", "parameters": {"properties": {"code": {"type": "string"}}}}]
         parser = MiniCPM5().parser(False, tools)
