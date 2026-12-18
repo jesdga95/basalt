@@ -211,6 +211,44 @@ int main() {
         CHECK(checked == kLayers * kSlots);
         cudaFreeHost(h_rows);
     }
+
+    // a dense lead layer in the tier holds no routed pairs: the spill report counts the layers that do
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test-dense0";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 1;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.layers[0].blob_bytes = 0;   // the lead layer is dense: no expert bytes
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kExperts;   // every expert in RAM
+        spec.diag_tier_vram = kSlots;
+        core::ExpertTier tier(spec);
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        core::LoadPlan plan;
+        std::string err;
+        core::ExpertTier::Reserve reserve;
+        bool ok = tier.open(reserve, h_rows, plan, err);
+        if (ok) {
+            core::Loader loader;
+            ok = loader.run(plan, err) && tier.attach(err);
+        }
+        if (!ok) std::fprintf(stderr, "dense0: %s\n", err.c_str());
+        CHECK(ok);
+        if (ok) {
+            const program::ExpertSpill s = tier.spill();
+            CHECK(s.total == (int64_t) (kLayers - 1) * kExperts);   // the dense layer adds no pairs
+            CHECK(s.experts == 0);                                  // every expert is in RAM
+        }
+        cudaFreeHost(h_rows);
+    }
     // a bounded lend (ExpertTierSpec::lend_segment) with copies weighted by layer: half the arena goes, every layer keeps a
     // prefix of its slots in proportion to its share and its most recently used experts, every slot it says it holds has
     // the pack's bytes, and reclaim maps the slots again

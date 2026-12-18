@@ -743,7 +743,10 @@ void ExpertTier::fill_share_rates() {
 program::ExpertSpill ExpertTier::spill() const {
     uint64_t one_each = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) one_each += e.blob_bytes;
-    return {(int64_t) n_layers_ * homes_.file, (int64_t) n_layers_ * n_expert_, one_each * (uint64_t) homes_.file};
+    int64_t routed = 0;   // a dense layer in the tier holds no routed pairs (the expert map drops it too)
+    for (int l = 0; l < n_layers_; ++l)
+        if (layer_bytes(l) != 0) ++routed;
+    return {routed * homes_.file, routed * (int64_t) n_expert_, one_each * (uint64_t) homes_.file};
 }
 
 bool ExpertTier::has_per_expert(int layer) const {
