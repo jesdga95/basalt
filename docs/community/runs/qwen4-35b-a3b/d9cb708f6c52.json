@@ -31,5 +31,6 @@
   "draft_len_conv": 2.9,
   "draft_len_struct": 6.9,
   "draft_len_prose": 2.1,
+  "notes": "PenguinBurner Auto-UV Performance profile: 2910 MHz core at 920 mV; memory offset 0 MHz.",
   "engine_args": "--gpu 0 --max-context 66661 --kv int8"
 }
