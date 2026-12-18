@@ -41,6 +41,16 @@ A conversation whose last message is the assistant's own text (no tool calls), w
 from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, or on a template whose thinking
 off still opens a short thinking block, such a message stays a finished turn and the reply starts after it.
 
+### Varying the thinking budget in a Qwen4 conversation
+
+The Qwen4 encoder puts the effort before your system message. Switching from `high` to `low`
+changes the start of the prompt, so even an unchanged history can require a full read.
+To limit thinking on shorter turns while keeping the same prefix, keep `reasoning_effort` fixed
+and vary `reasoning_budget_tokens`. For example, send `"reasoning_effort": "high"` with
+`"reasoning_budget_tokens": 512` for a lookup and `8192` for an edit. This caps the number
+of thinking tokens. It does not change the effort instruction. If you need different instructions,
+keep a separate conversation for each level.
+
 ## Prompt progress
 
 A streamed Chat Completions request with `return_progress: true` (llama.cpp's field) gets `prompt_progress` on the chunks sent
