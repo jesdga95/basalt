@@ -11,6 +11,14 @@ A start refused for its settings (a KV floor, the context or the slots do not fi
 retry it: the same flags would be refused again. Any other failed start of a later load (a load from the picker, a swap, a
 restart after the engine died) is retried after 15 s: once with several models configured, twice with one.
 
+## External GPU ownership through unloading
+
+On Windows or Linux send `POST /pause` with `{"unload":true}`. New inference and load requests receive 503.
+Check `unload` even on HTTP 200. A `busy` value means previously admitted work may still use GPU resources.
+Wait for outstanding requests to drain and retry until `unloaded` or `not loaded`. Remain paused throughout
+external GPU use. Send `POST /wake` with `{}` to resume admission. Weights reload on demand.
+Unloading discards live engine state.
+
 ## Concurrent requests
 
 A model of several slots runs one request at a time unless `--max-running N` (config `"max-running"`) asks for more, up to its most
@@ -104,6 +112,11 @@ context from the start prints its size and tokens. A model whose KV grows with t
   `context.elastic_kv_ceiling` and keeps current as other allocations take or free VRAM. A slot's first conversation also
   backs the slot's own state, so conversations spread over many slots hold somewhat fewer tokens than one long one.
 - DeepSeek's line states the caches of one whole conversation.
+
+The configured `--max-context` limits one conversation. It does not reserve that many tokens. If the elastic KV
+ceiling is lower, even one conversation can run out of room before that limit. Qwen4 and ERNIE warn at startup
+when the estimate falls short. Allow room for generated tokens and other active slots. Reduce the context limit
+or free VRAM. A larger `--kv-pool` floor reserves space up front at the cost of expert cache capacity.
 
 Each request ends with one `done` line:
 
@@ -268,6 +281,12 @@ RAM copy of the experts stay (a dense model has no cache to give back first: the
 free RAM with 8 GiB to spare. `--idle-unload` ends the process instead. With several models loaded at once, each sleeps or
 unloads after its own idle time.
 
+For a desktop that must release VRAM even when RAM is full, set both timers.
+For example, `--idle-sleep 300 --idle-unload 600` tries to sleep at five minutes
+and unloads at ten minutes of uninterrupted inactivity, even if sleep succeeded.
+A RAM refusal leaves the unload timer running. After unload, the next request
+reloads the pack from storage. In-memory conversations can be lost.
+
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
 ### External GPU ownership: `POST /sleep` and `POST /wake`
@@ -404,12 +423,13 @@ default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside 
 layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows
 then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
 prompt. Gemma 4
-reads images with `dynamic` only, from the room it keeps free beside its caches. Which
+reads images with `dynamic` only, from the room it keeps free beside its caches. Mistral 5 Nano reads images with `dynamic` only, from
+the expert copies it lends while a picture is encoded. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
 
 ## Video
 
-With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash and Gemma 4 do not). A user message names a video as it names an image, from
+With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message names a video as it names an image, from
 the same [sources](configuration/image-sources.md):
 
 | API | Part |

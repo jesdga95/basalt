@@ -399,7 +399,7 @@ bool FileExpertSource::plan_cache_complement(
             if (!huge)
                 basalt::log::info("basalt", "FileExpertSource: the complement reaches into the CMA pageblocks: base "
                                             "pages, so its pin moves no huge page");
-            if (allocation.allocate(bytes, true, huge)) arena = allocation.data();
+            if (allocation.allocate(bytes, true, huge, complement_all_devices_)) arena = allocation.data();
             if (arena != nullptr) {
                 register_arena = true;
             } else {

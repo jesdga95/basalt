@@ -1,13 +1,13 @@
-// src/models/inkling2/draft_vocab_test.cpp - the draft vocabulary reader: headers, ids, the shipped/given rules and the
+// tests/spec/draft_vocab_test.cpp - the draft vocabulary reader: headers, ids, the shipped/given rules and the
 // layout over chunks. Writes its fixtures to the working directory.
-#include "models/inkling2/draft_vocab.hpp"
+#include "basalt/spec/draft_vocab.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
-using basalt::models::inkling2::read_draft_vocab;
+using basalt::spec::read_draft_vocab;
 
 namespace {
 
@@ -17,7 +17,7 @@ std::string fixture(const std::string& name, const std::string& body) {
     const std::string path = "draft_vocab_test_" + name + ".txt";
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f || std::fwrite(body.data(), 1, body.size(), f) != body.size() || std::fclose(f) != 0) {
-        std::printf("inkling2_draft_vocab_test: cannot write the fixture %s\n", path.c_str());
+        std::printf("spec_draft_vocab_test: cannot write the fixture %s\n", path.c_str());
         std::exit(1);
     }
     return path;
@@ -48,7 +48,7 @@ Run run(const std::string& name, const std::string& body, bool given, int n_voca
 }  // namespace
 
 int main() {
-    std::printf("inkling2_draft_vocab_test:\n");
+    std::printf("spec_draft_vocab_test:\n");
     const std::string ten = ids_line(100, 10);
 
     {   // the shipped header's form: ids dealt over 3 chunks of 4 (the last holds 2)
@@ -88,6 +88,6 @@ int main() {
                read_draft_vocab("draft_vocab_test_absent.txt", false, 1000, 4, 4, ids, note).empty() && ids.empty());
         expect("missing given list: refused", !read_draft_vocab("draft_vocab_test_absent.txt", true, 1000, 4, 4, ids, note).empty());
     }
-    std::printf("inkling2_draft_vocab_test: %d failures\n", failures);
+    std::printf("spec_draft_vocab_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }

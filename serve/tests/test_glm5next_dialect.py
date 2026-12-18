@@ -96,6 +96,24 @@ class Parser(unittest.TestCase):
                 self.assertEqual([c.arguments for c in calls], [{"message": want}])
                 self.assertEqual(json.loads(streamed), {"message": want})
 
+    def test_boolean_schema_parameter_parses_cleanly(self):
+        tools = [
+            {"name": "empty", "parameters": {"type": "object", "properties": {"raw": {}}}},
+            {"name": "disabled", "parameters": {"type": "object", "properties": {"raw": False}}},
+            {"name": "direct", "parameters": {"type": "object", "properties": {"raw": True}}},
+            {"name": "via_ref", "parameters": {
+                "type": "object", "properties": {},
+                "oneOf": [{"type": "object", "properties": {"flag": {"$ref": "#/$defs/a~1b"}}}],
+                "$defs": {"a/b": True}}},
+        ]
+        for fn, key, val in (("empty", "raw", "42"), ("disabled", "raw", "42"),
+                             ("direct", "raw", "hello"), ("via_ref", "flag", "42")):
+            text = call(fn, **{key: val})
+            for cuts in ((), range(1, len(text))):
+                _, _, calls, streamed = parse(text, thinking=False, tools=tools, cuts=cuts)
+                self.assertEqual([c.arguments for c in calls], [{key: val}])
+                self.assertEqual(json.loads(streamed), {key: val})
+
     def test_a_call_that_takes_no_arguments_is_still_a_call(self):
         _, _, calls, streamed = parse(THINK + "just do it" + THINK_END + call("ping"))
         self.assertEqual([(c.name, c.arguments) for c in calls], [("ping", {})])
