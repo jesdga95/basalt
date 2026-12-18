@@ -286,6 +286,11 @@ static void test_text_unions() {
         for (const char* value : {"intro\n\n## heading", "  <b>hello</b>\nworld", "true", "42", "null", "[1]", "",
                                   "\"{text}\"", "text with {braces}"})
             CHECK(call_ok(either, head + value + tail));
+        for (const char* value : {"{", "{draft} update", " \n{ \tlabel}", "{<b>note", "{{name}}"})
+            CHECK(call_ok(either, head + value + tail));
+        CHECK(!call_ok(either, head + "{ \t}" + tail));
+        CHECK(!call_ok(either, head + "{ \n\"type\":\"bogus\"}" + tail));
+        CHECK(!pre(either, head + "{draft}</parameter>\n<parameter=q>"));
         CHECK(call_ok(either, head + R"({"type":"stop","reason":"x"})" + tail));
         CHECK(call_ok(either, head + R"({"type":"approve"})" + tail));
         CHECK(!call_ok(either, head + R"({"type":"bogus"})" + tail));

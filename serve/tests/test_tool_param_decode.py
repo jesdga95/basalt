@@ -215,6 +215,8 @@ class StringOrObjectUnion(unittest.TestCase):
     def test_raw_text_keeps_type(self):
         for value in ("a\n\n## b", "true", "42", "null", "[1]", "text with {braces}", ""):
             self.check([value], value)
+        for value in ("{", "{draft} update", "{ label}", "{{name}}"):
+            self.check([value], value)
         self.check(['"{text}"'], "{text}")
 
     def test_object_keeps_type(self):
