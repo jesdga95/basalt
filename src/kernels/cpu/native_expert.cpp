@@ -354,6 +354,9 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 void quantize_q8_0_precise_dispatch(const float* x, void* dst, int64_t n) {
     static const bool avx512 = cpu_avx512_ok();
     if (avx512) quantize_q8_0_precise_avx512(x, dst, n);
+#if defined(__x86_64__) || defined(_M_X64)
+    else if (cpu_avx2_ok()) quantize_q8_0_precise_avx2(x, dst, n);
+#endif
     else quantize_q8_0_precise(x, dst, n);
 }
 
@@ -408,6 +411,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         if (f.act_precise) {   // the card's fused relu2: the pinned tanh, the ternary clamp pinning +-0 and NaN to +0
             if (cpu_avx512_ok()) {
                 for (int t = 0; t < nt; ++t) relu2_pinned_avx512(ff[t] + r0, r1 - r0, c);
+#if defined(__x86_64__) || defined(_M_X64)
+            } else if (cpu_avx2_ok()) {
+                for (int t = 0; t < nt; ++t) relu2_pinned_avx2(ff[t] + r0, r1 - r0, c);
+#endif
             } else {
                 for (int t = 0; t < nt; ++t)
                     for (int r = r0; r < r1; ++r) ff[t][r] = basalt::kernels::relu2_pinned(ff[t][r], c);
@@ -561,6 +568,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     if (f.act_precise && f.d_type == GGML_TYPE_MXFP4 && f.d_act == GGML_TYPE_Q8_0 && n % 32 == 0) {
         if (avx512 && n % 256 == 0 && n <= 4096)
             native_mxfp4_rows_precise_avx512(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+#if defined(__x86_64__) || defined(_M_X64)
+        else if (avx2 && n % 256 == 0 && n <= 4096)
+            (avxvnni ? mxfp4_256_precise_vnni : mxfp4_256_precise_base)(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+#endif
         else
             native_mxfp4_rows_precise(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;

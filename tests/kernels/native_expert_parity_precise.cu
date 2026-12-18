@@ -15,6 +15,7 @@
 //
 // .cu, not .cpp: the selftest runs the primitives on the device.
 #include "native_expert_parity_precise_reference.cuh"
+#include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 
 namespace native_expert_parity_test {
 namespace {
@@ -305,16 +306,13 @@ int check_precise_quantizer_cpu() {
 
 // ------------------------------------------------- the AVX-512 row kernel against the scalar oracle
 //
-// The AVX-512 entry point, bitwise against the scalar one, over widths, token counts (including batches past the
+// The vector entry points, bitwise against the scalar one, over widths, token counts (including batches past the
 // four-token pack) and the weight / activation edges a production row can carry: the subnormal and the top E8M0
 // exponents, all sixteen nibble codes, zero and saturated codes, and zero / inf / NaN / denormal / max activation
 // scales.  The end-to-end gate covers the model's own geometry; this one covers the entry point itself, including
 // row subranges, because the pool splits rows across threads.
-int check_precise_rows_avx_oracle() {
-    if (!cpu::cpu_avx512_ok()) {
-        std::printf("precise avx512 rows: no AVX-512 on this CPU, oracle skipped\n");
-        return 0;
-    }
+int check_precise_rows_avx_oracle(decltype(&cpu::native_mxfp4_rows_precise) kernel, const char* isa) {
+    std::printf("precise row oracle for %s\n", isa);
     int failures = 0;
     std::mt19937 rng(20261218);
     const int widths[] = {256, 512, 768, 1024, 2048, 4096};
@@ -367,7 +365,7 @@ int check_precise_rows_avx_oracle() {
                 gp[t] = got[t];
             }
             cpu::native_mxfp4_rows_precise(w.data(), row_bytes, n, ap, nt, rp, 0, rows_n);
-            cpu::native_mxfp4_rows_precise_avx512(w.data(), row_bytes, n, ap, nt, gp, 0, rows_n);
+            kernel(w.data(), row_bytes, n, ap, nt, gp, 0, rows_n);
             size_t bad = 0;
             std::string first;
             for (int t = 0; t < nt; ++t)
@@ -380,23 +378,23 @@ int check_precise_rows_avx_oracle() {
                     }
                     if (bad < 3) {
                         char buf[160];
-                        std::snprintf(buf, sizeof(buf), "n %d nt %d token %d row %d: scalar %a, avx512 %a", n, nt, t, r,
+                        std::snprintf(buf, sizeof(buf), "n %d nt %d token %d row %d: scalar %a, vector %a", n, nt, t, r,
                                       (double) ref[t][r], (double) got[t][r]);
                         if (first.empty()) first = buf;
                     }
                     ++bad;
                 }
             if (bad) {
-                std::printf("FAIL precise avx512 rows: %zu of %d outputs differ (n %d, nt %d)\n%s\n", bad,
+                std::printf("FAIL precise vector rows: %zu of %d outputs differ (n %d, nt %d)\n%s\n", bad,
                             rows_n * nt, n, nt, first.c_str());
                 failures += (int) bad;
             }
             cpu::native_mxfp4_rows_precise(w.data(), row_bytes, n, ap, nt, rp, 1, 4);
-            cpu::native_mxfp4_rows_precise_avx512(w.data(), row_bytes, n, ap, nt, gp, 1, 4);
+            kernel(w.data(), row_bytes, n, ap, nt, gp, 1, 4);
             for (int t = 0; t < nt; ++t)
                 for (int r = 1; r < 4; ++r)
                     if (std::memcmp(&ref[t][r], &got[t][r], 4) != 0 && !(nan_bits(ref[t][r]) && nan_bits(got[t][r]))) {
-                        std::printf("FAIL precise avx512 rows: subrange differs (n %d, nt %d, token %d, row %d)\n", n,
+                        std::printf("FAIL precise vector rows: subrange differs (n %d, nt %d, token %d, row %d)\n", n,
                                     nt, t, r);
                         ++failures;
                     }
@@ -406,14 +404,14 @@ int check_precise_rows_avx_oracle() {
                 float* one_ref[1] = {single_ref};
                 float* one_got[1] = {single_got};
                 cpu::native_mxfp4_rows_precise(w.data(), row_bytes, n, one_act, 1, one_ref, 0, rows_n);
-                cpu::native_mxfp4_rows_precise_avx512(w.data(), row_bytes, n, one_act, 1, one_got, 0, rows_n);
+                kernel(w.data(), row_bytes, n, one_act, 1, one_got, 0, rows_n);
                 for (int r = 0; r < rows_n; ++r) {
                     const bool scalar_same = std::memcmp(&single_ref[r], &ref[t][r], 4) == 0 ||
                                              (nan_bits(single_ref[r]) && nan_bits(ref[t][r]));
                     const bool avx_same = std::memcmp(&single_got[r], &got[t][r], 4) == 0 ||
                                           (nan_bits(single_got[r]) && nan_bits(got[t][r]));
                     if (!scalar_same || !avx_same) {
-                        std::printf("FAIL precise avx512 rows: batch-dependent output (n %d, nt %d, token %d, row %d)\n",
+                        std::printf("FAIL precise vector rows: batch-dependent output (n %d, nt %d, token %d, row %d)\n",
                                     n, nt, t, r);
                         ++failures;
                     }
@@ -422,15 +420,14 @@ int check_precise_rows_avx_oracle() {
         }
     }
     if (!failures)
-        std::printf("precise avx512 rows: bitwise == the scalar oracle over %zu outputs (%zu NaN pairs)\n", checked,
+        std::printf("precise vector rows: bitwise == the scalar oracle over %zu outputs (%zu NaN pairs)\n", checked,
                     nans);
     return failures;
 }
 
-// The AVX-512 quantizer against the scalar canonical quantizer, over every edge and random block.  NaN scale halves
+// The vector quantizers against the scalar canonical quantizer, over every edge and random block.  NaN scale halves
 // compare equal as on the GPU; codes are compared exactly.
-int check_precise_quantizer_avx() {
-    if (!cpu::cpu_avx512_ok()) return 0;
+int check_precise_quantizer_avx(decltype(&cpu::quantize_q8_0_precise) kernel) {
     const std::vector<edge_case> edges = edge_cases();
     const size_t nb = edges.size();
     std::vector<uint8_t> scalar(nb * 34), avx(nb * 34);
@@ -438,7 +435,7 @@ int check_precise_quantizer_avx() {
     std::string first;
     for (size_t b = 0; b < nb; ++b) {
         cpu::quantize_q8_0_precise(edges[b].x.data(), scalar.data() + b * 34, 32);
-        cpu::quantize_q8_0_precise_avx512(edges[b].x.data(), avx.data() + b * 34, 32);
+        kernel(edges[b].x.data(), avx.data() + b * 34, 32);
         const uint8_t* sp = scalar.data() + b * 34;
         const uint8_t* ap = avx.data() + b * 34;
         const uint16_t sd = le16(sp), ad = le16(ap);
@@ -457,11 +454,11 @@ int check_precise_quantizer_avx() {
         }
     }
     if (bad) {
-        std::printf("FAIL precise quantizer (avx512): %zu of %zu blocks differ from scalar\n%s\n", bad, nb,
+        std::printf("FAIL precise vector quantizer: %zu of %zu blocks differ from scalar\n%s\n", bad, nb,
                     first.c_str());
         return (int) bad;
     }
-    std::printf("precise quantizer (avx512): bitwise == scalar over %zu blocks\n", nb);
+    std::printf("precise vector quantizer: bitwise == scalar over %zu blocks\n", nb);
     return 0;
 }
 
@@ -770,8 +767,25 @@ int check_gateless_precise(cudaStream_t s) {
     failures += check_relu2(s);
     failures += check_precise_quantizer(s);      // the precise quantizer's GPU entry points, bitwise vs the reference
     failures += check_precise_quantizer_cpu();   // the CPU's precise Q8_0 quantizer, bitwise vs the same reference
-    failures += check_precise_quantizer_avx();   // the AVX-512 quantizer, bitwise vs the scalar canonical one
-    failures += check_precise_rows_avx_oracle(); // the AVX-512 row kernel, bitwise vs the scalar oracle
+    if (cpu::cpu_avx512_ok()) failures += check_precise_quantizer_avx(cpu::quantize_q8_0_precise_avx512);
+    if (cpu::cpu_avx512_ok()) failures += check_precise_rows_avx_oracle(cpu::native_mxfp4_rows_precise_avx512, "AVX-512");
+#if defined(__x86_64__) || defined(_M_X64)
+    if (cpu::cpu_avx2_ok()) failures += check_precise_rows_avx_oracle(cpu::mxfp4_256_precise_base, "AVX2");
+    if (cpu::cpu_avx2_ok()) {
+        failures += check_precise_quantizer_avx(cpu::quantize_q8_0_precise_avx2);
+        for (const auto& edge : edge_cases()) {
+            auto got = edge.x;
+            cpu::relu2_pinned_avx2(got.data(), 31, 16.f);
+            for (int i = 0; i < 31; ++i)
+                if (fbits(got[i]) != fbits(relu2_ref(edge.x[i], 16.f))) {
+                    std::printf("FAIL precise AVX2 relu2 for %a\n", edge.x[i]);
+                    ++failures;
+                    break;
+                }
+        }
+    }
+    if (cpu::cpu_avxvnni_ok()) failures += check_precise_rows_avx_oracle(cpu::mxfp4_256_precise_vnni, "AVX-VNNI");
+#endif
     failures += check_precise_relu2_grouped(s);  // the fused precise relu2 + quantize, bitwise vs the reference
     failures += check_precise_end_to_end(s);     // the whole gateless path, cpu vs gpu bitwise
     failures += report_legacy_quantizer_divergence(s);
