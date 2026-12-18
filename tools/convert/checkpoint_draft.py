@@ -138,7 +138,8 @@ class PleFloat:
             for r in range(0, rows, self.chunk_rows):
                 yield (str(path), off + r * self.dim * w, dt, min(self.chunk_rows, rows - r), self.dim, self.quant)
 
-    def chunks(self, pool, depth: int = 16):
+    def chunks(self, pool, depth: int | None = None):
+        depth = depth or 4 * getattr(pool, "_processes", 16)   # a result is ~4.7 MB
         yield from bounded_imap(pool, _ple_float_job, self.jobs(), depth)
 
 

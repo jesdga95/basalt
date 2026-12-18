@@ -424,6 +424,11 @@ def jq4_k(x: np.ndarray, weights: np.ndarray | None = None, chunk: int = 8192) -
     n_sb = sb.shape[0]
     if n_sb == 0:
         return b""
+    if weights is None:                      # plain path: compiled, byte-identical to the numpy code below
+        import jq4k_native
+        native = jq4k_native.load()
+        if native is not None:
+            return native(x)
     w = None if weights is None else np.broadcast_to(weights, x.shape).reshape(n_sb, 256)
     out = np.empty((n_sb, 144), np.uint8)
     kv = JQ4K_TABLE

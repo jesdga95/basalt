@@ -670,21 +670,33 @@ class ExpertsJq4:
     def layout_text(self) -> bytes:
         return S.nvfp4_layout_text(self.n_expert, self.total, [x[:5] for x in self.layout])
 
-    def parts(self, pool, depth: int = 16):
-        """The experts section as add_parts parts: a layer's JQ4_K blobs streamed, another layer's base bytes copied."""
+    def parts(self, pool, depth: int | None = None):
+        """The experts section as add_parts parts: a layer's JQ4_K blobs streamed, another layer's base bytes copied.
+        ONE bounded window of jobs runs across every layer, so workers never idle at a layer boundary, and the
+        window is 4 x workers deep (a result is ~14 MB, so this is ~2 GB at 32 workers)."""
         from model_file import Stream
+        depth = depth or 4 * getattr(pool, "_processes", 16)
+        per_layer = -(-self.n_expert // self.GROUP)
+        st = self.stats
+
+        def all_jobs():
+            for l, *_ in self.layout:
+                if l not in self.layers:
+                    continue
+                for s in range(0, self.n_expert, self.GROUP):
+                    yield (self.entries[l][s:s + self.GROUP],
+                           None if st is None else [(st[0][l][e], st[1][l][e])
+                                                     for e in range(s, min(s + self.GROUP, self.n_expert))])
+        results = bounded_imap(pool, _jq4_expert_job, all_jobs(), depth)   # lazy: starts on the first next()
+
         for l, _, _, _, bb, boff in self.layout:
             if l not in self.layers:
                 yield (self.base_path, self.base_off + boff, bb * self.n_expert)
                 continue
 
             def chunks(l=l):
-                st = self.stats
-                jobs = ((self.entries[l][s:s + self.GROUP],
-                         None if st is None else [(st[0][l][e], st[1][l][e])
-                                                  for e in range(s, min(s + self.GROUP, self.n_expert))])
-                        for s in range(0, self.n_expert, self.GROUP))
-                for b in bounded_imap(pool, _jq4_expert_job, jobs, depth):
+                for _ in range(per_layer):
+                    b = next(results)
                     if isinstance(b, str):
                         raise S.ConvertError(f"layer {l}: {b}")
                     yield b
