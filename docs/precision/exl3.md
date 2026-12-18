@@ -21,7 +21,7 @@ The converter and kernels support integer K from 1 through 8 and half-integer K 
 trellis bits per weight. Gate and up share a K. Down may use a different K. Each pair applies to every expert in
 the layer. [File layout](../model-file/qwen38-flash-next.md#flash-next-exl3-pack)
 
-EXL3 experts run on Arm64 with NEON kernels and on x86-64 with AVX kernels. A second GPU in `--gpu-mode peer` holds experts and computes their rows in every decode window; during prompts the peer's experts are computed on the main card from their blobs (no peer prompt share yet). `split` is refused.
+EXL3 experts run on Arm64 with NEON kernels and on x86-64 with AVX kernels. A second GPU in `--gpu-mode peer` holds experts and computes their rows in every decode window (windows wider than the peer's 640 entries run that share on the CPU); during prompts the peer's experts are computed on the main card from their blobs (no peer prompt share yet). `split` is refused.
 
 | Path | Weights | Activations and accumulation |
 |---|---|---|
