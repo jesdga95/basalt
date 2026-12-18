@@ -149,7 +149,7 @@ class Qwen4(Qwen):
         """The frontend's level as the encoder takes it: it knows xhigh, high and low, so medium is high, its default."""
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
-        return {"max": "xhigh", "xhigh": "xhigh", "extreme": "xhigh", "high": "high", "medium": "high", "low": "low"}.get(level, level)
+        return {"max": "xhigh", "xhigh": "xhigh", "high": "high", "medium": "high", "low": "low"}.get(level, level)
 
 
 def is_qwen4_template(source: str) -> bool:

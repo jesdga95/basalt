@@ -58,12 +58,14 @@ layer (top-8) plus one shared expert. Partial rotary (a quarter of each head) wi
 The pack names its chat protocol (`tokenizer.chat_protocol = qwen4`), and the server renders conversations with Qwen's own
 encoder (`encoding_qwen4.py`, in `serve/models/qwen4_encoding.py`) rather than the compatibility Jinja template: tool
 schemas, tool results in their own role, and the reasoning effort (`xhigh`, `high`, `low`, `off`) in the system turn.
-`reasoning_effort` is case-insensitive and takes the aliases `none` and `disabled` (off), `medium` (high), and `max`,
-`maximum` and `extreme` (xhigh); `enable_thinking: false` wins over an effort.
+The serve frontend already accepts the client effort spellings `none` and `disabled` (off), `medium` (high), and `max`,
+`maximum` and `extreme` (xhigh), and lets `enable_thinking: false` win over an effort; Qwen4 maps those onto the
+encoder's `off`, `low`, `high` and `xhigh` levels (`minimal` is thinking off, the model has no such level).
 The encoder can append the [Qwen Sharp](https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates) terse block
-to the last leading system message (its own system turn when none leads): `chat_template_kwargs.terse: true` asks for
-it, off by default; the server's `--terse` (config `"terse": true`) makes it the default for requests that set no
-`terse` switch.
+to the last leading client system message (trimmed content, two newlines, the block), or as its own system turn after
+the effort/tools turn when none leads: `chat_template_kwargs.terse: true` asks for it, off by default; the server's
+`--terse` (config `"terse": true`) makes it the default for requests that set no `terse` switch. The Sharp card reports
+answers about 37 % shorter and thinking 21 % shorter with the block, and lists MMLU-Pro 86.3 -> 81.7 with it on.
 If the server cannot identify the Qwen4 protocol from the pack's metadata and the pack has no chat template, it reports
 that it uses the bundled compatibility template. The protocol can also be inferred from the pack's pre-tokenizer.
 With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 encoder defaults to `high`.
