@@ -44,7 +44,10 @@ constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 
 /// Allocate the kernel's scratch on the current device (outside a stream capture, once).
 void mid_chain_init();
-/// The current device and these arguments run the kernel (device, row count, projection types, alignment).
+/// Load the kernel for a layer width and projection type triple on the current device, every window width (stamps: the
+/// bench's stamping instances); outside a stream capture, after mid_chain_init.  Only readied triples run the kernel.
+void mid_chain_ready(int n_embd, int type_q, int type_z, int type_o, bool stamps = false);
+/// The current device and these arguments run the kernel (device, row count, projection types readied, alignment).
 bool mid_chain_supported(const MidChainArgs& a);
 // the pair ring's slot count for a type triple (always even)
 int mid_chain_ring_slots(int type_q, int type_z, int type_o);

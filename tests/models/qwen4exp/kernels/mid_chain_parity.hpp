@@ -1,4 +1,5 @@
-// tests/models/qwen4exp/kernels/mid_chain_parity.hpp - random projection weights and uploads for mid_chain_parity.
+// tests/models/qwen4exp/kernels/mid_chain_parity.hpp - mid_chain_parity's shared helpers: random weights of each projection
+// type, uploads, and the A3B bench (mid_chain_parity_a3b_bench.cpp).
 #pragma once
 
 #include "basalt/kernels/native_mmvq.hpp"
@@ -67,4 +68,6 @@ inline std::vector<uint8_t> rand_i8row_host(int n_out, int n_in, std::mt19937& r
 inline std::vector<uint8_t> rand_weights_host(int type, int n_out, int n_in, std::mt19937& r) {
     return type == K::kNativeI8Row ? rand_i8row_host(n_out, n_in, r) : rand_type_host(type, (size_t) n_out * (n_in / 256), r);
 }
+// --a3b-bench (mid_chain_parity_a3b_bench.cpp)
+int a3b_bench(int ty);
 }  // namespace mid_chain_parity_test
