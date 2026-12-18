@@ -21,7 +21,7 @@ static void require(model::Result result) {
 static int run(const char* pack, bool int8) {
     model::LoadRequest req;
     req.paths = {pack};
-    req.max_context = int8 ? 4096 : 8192;
+    req.max_context = int8 ? 2048 : 8192;
     if (int8) req.kv = "int8";
     req.spec = models::minicpm5::VerifyRows;
     req.draft = true;
@@ -105,6 +105,10 @@ static int run(const char* pack, bool int8) {
     window.n_tokens = width;
     int32_t picks[width];
     window.row_tokens = picks;
+    std::vector<int32_t> history(width * 4096);
+    kernels::penalty_rows(prompt, n, block.data(), width, 4096, history.data());
+    window.history = history.data();
+    window.history_len = 4096;
     require(session.decode_window(window));
     std::vector<std::vector<float>> expected(width, std::vector<float>(started.model->desc().n_vocab));
     for (int i = 0; i < width; ++i) require(session.copy_logits(i, expected[i].data()));
@@ -126,6 +130,8 @@ static int run(const char* pack, bool int8) {
     // The target samples each row at its absolute draw index, including rows after a rejected proposal.
     for (uint64_t seed : {42, 43, 44}) {
         kernels::SamplerParams sampling;
+        sampling.penalty_last_n = 4096;
+        sampling.penalty_repeat = 1.2f;
         sampling.seed = seed;
         sampling.counter = 17;
         sampling.temperature = 0.8f;
@@ -138,6 +144,8 @@ static int run(const char* pack, bool int8) {
             single.pos = n + i;
             single.n_tokens = 1;
             single.row_tokens = &token;
+            single.history = history.data() + i * window.history_len;
+            single.history_len = window.history_len;
             single.sampling = &sampling;
             require(session.decode_window(single));
             if (token != picks[i]) {

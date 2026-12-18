@@ -9,6 +9,12 @@
 
 namespace basalt::core::policy {
 
+// A diagnostic placement overrides automatic sizing and the resident byte budget.
+inline int ram_slots(int available, int experts, uint64_t one_each, uint64_t budget, int fixed) {
+    if (fixed >= 0) return std::min(fixed, experts);
+    return budget ? (int) std::min<uint64_t>(available, budget / one_each) : available;
+}
+
 constexpr int kPromoteWindow = 64;              // tokens within which a repeat miss earns a VRAM slot
 constexpr uint64_t kPieceBytes = 1ull << 20;    // largest single promotion copy
 constexpr int kPeerGapPieces = 3;               // second card exchange pieces per layer: about what one head leaves its bus

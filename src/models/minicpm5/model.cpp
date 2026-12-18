@@ -31,14 +31,14 @@ void read_layout(const core::ModelFile& file, core::ExpertTierSpec& spec) {
     std::istringstream input(std::string(bytes.begin(), bytes.end()));
     std::string line;
     if (!std::getline(input, line) || !line.starts_with("# experts v6:")) throw std::runtime_error("expected experts.layout v6");
-    spec.layers.resize(Layers);
+    spec.layers.resize(Layers - 1);
     for (int i = 1; i < Layers; ++i) {
         int layer, gu, down;
         uint64_t offset, size;
         if (!(input >> layer >> gu >> down >> offset >> size) || layer != i || gu != 40 || down != 40 ||
             offset != (i - 1) * Experts * Blob || size != Blob)
             throw std::runtime_error("bad expert layout for layer " + std::to_string(i));
-        spec.layers[i] = {gu, down, offset, size};
+        spec.layers[i - 1] = {gu, down, offset, size};
     }
     if (input >> line) throw std::runtime_error("extra expert layout row");
 }
@@ -71,7 +71,10 @@ StartPlan Model::measure(const model::LoadRequest& r, const core::ModelFile& fil
     read_layout(file, spec);
     spec.area = "basalt minicpm5";
     spec.name = "minicpm5";
-    spec.n_layers = Layers;
+    spec.n_layers = Layers - 1;
+    // Expert profiles use the original transformer layer numbers.
+    spec.profile_layers = Layers;
+    spec.profile_layer_lo = 1;
     spec.n_expert = Experts;
     spec.top_k = Used;
     spec.n_embd = H;
@@ -94,11 +97,10 @@ StartPlan Model::measure(const model::LoadRequest& r, const core::ModelFile& fil
     spec.admit_margin = 2;
     auto& reserve = plan.reserve;
     reserve.homes = reserve.copies = reserve.modules = 256ull << 20;
-    plan.minimum = core::ExpertTier::least_free(spec, reserve);
-    // An explicit cache asks for a fixed slot count, even when it exceeds the routing width.
-    const int requested = std::min(Experts, spec.expert_cache / spec.n_layers);
-    if (requested > Used)
-        plan.minimum += uint64_t(requested - Used) * (Layers - 1) * ((Blob + 255) / 256 * 256);
+    // One home keeps the CPU path available for the other routes. An explicit cache must fit in full.
+    auto minimum = spec;
+    minimum.top_k = std::clamp(spec.expert_cache / spec.n_layers, 1, Experts);
+    plan.minimum = core::ExpertTier::least_free(minimum, reserve);
     plan.unified = core::current_device_unified_memory();
     Model preview;
     plan.size = preview.layout(r, file, nullptr);

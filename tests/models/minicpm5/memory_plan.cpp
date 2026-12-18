@@ -42,9 +42,9 @@ void check_plan(const core::ModelFile& file, bool draft) {
         const uint64_t tables = layers > Layers ? uint64_t(Vocab) * (H + Rank) * sizeof(uint16_t) : 0;
         require(full.host.pinned == sizeof(Staging) + tables, "mapped lookup tables");
         require(card.weights && card.workspace && full.verdict == "fits", "large card placement " + full.why);
-        constexpr uint64_t slots = (Layers - 1) * Used * ((Blob + 255) / 256 * 256);
+        constexpr uint64_t slots = (Layers - 1) * ((Blob + 255) / 256 * 256);
         const uint64_t room = card.used() - card.expert_bytes + card.reserve + (256ull << 20) + slots;
-        require(at(8192, room).host.expert_bytes <= uint64_t(Experts - Used) * (Layers - 1) * Blob,
+        require(at(8192, room).host.expert_bytes <= uint64_t(Experts - 1) * (Layers - 1) * Blob,
                 "GPU expert homes must not be duplicated in RAM");
         require(at(8192, room).verdict == "ram", "minimum tier should fit");
         const auto over = at(8193, room);
@@ -52,6 +52,21 @@ void check_plan(const core::ModelFile& file, bool draft) {
         require(at(8192, room - 1).verdict == "no", "one byte short");
         require(at(MaxContext + 1, 64ull << 30).verdict == "no", "model limit");
     }
+    ask.req.expert_cache = (Layers - 1) * Experts;
+    ask.reads = std::make_shared<model::PackReads>();
+    const auto exact = at(8192, 64ull << 30);
+    require(exact.cards.front().experts == (Layers - 1) * Experts, "cache counts only routed layers");
+    const auto& card = exact.cards.front();
+    require(at(8192, card.used() + card.reserve + (256ull << 20) - 1).verdict == "no", "explicit cache must fit");
+    ask.req.expert_cache = Layers - 1;
+    ask.req.resident_budget = (Layers - 1) * Blob;
+    ask.reads = std::make_shared<model::PackReads>();
+    const auto limited = at(8192, 64ull << 30);
+    require(limited.cards.front().experts == Layers - 1 && limited.host.expert_bytes <= ask.req.resident_budget,
+            "one GPU home and bounded RAM");
+    ask.req.resident_budget = 0;
+    ask.req.expert_cache = 0;
+    ask.reads = std::make_shared<model::PackReads>();
     const auto json = model::memory_json(*adapter, ask);
     require(json.find("\"largest_context\":{\"fp16\":") != std::string::npos &&
                 json.find("\"int8\":{\"starts\":") != std::string::npos, "missing KV alternatives");
