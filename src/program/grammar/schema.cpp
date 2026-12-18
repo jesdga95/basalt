@@ -240,6 +240,22 @@ std::vector<std::string> string_choice_union(const JsonValue& schema) {
     return choices;
 }
 
+// An allOf whose every branch only checks a string ({"allOf":[{"pattern":"^[a-z]+$"},{"maxLength":300}]}). A string
+// under it takes raw text like a plain string, which leaves these checks to the client too. Any other key in a branch
+// (const, enum, a bound on a number) keeps the string a JSON value.
+bool string_checks(const JsonValue* all) {
+    if (!all || !all->is(Type::Array) || all->items.empty()) return false;
+    for (const JsonValue& b : all->items) {
+        if (!b.is(Type::Object)) return false;
+        for (const auto& m : b.members)
+            if (m.first != "pattern" && m.first != "minLength" && m.first != "maxLength" && m.first != "format" &&
+                m.first != "title" && m.first != "description" &&
+                !(m.first == "type" && m.second.is(Type::String) && m.second.s == "string"))
+                return false;
+    }
+    return true;
+}
+
 // Splits plain-string branches out of a parameter schema for tool forms whose text and JSON delimiters differ.
 // Sets `has_text` when at least one unconstrained string branch is found, and returns true with `out` holding
 // the remaining non-text JSON branches (false when no JSON branch remains).
@@ -280,21 +296,12 @@ bool split_text_branches(const JsonValue* node, const JsonValue* root, bool& has
         return true;
     }
 
-    // A parameter that is a string whose allOf only adds string checks (pattern, length, format) is text, like the same
-    // string without it. Inside a union it stays JSON, which is how the server decodes such a branch.
+    // A string under an allOf of string checks is text at the top of a parameter. Inside a union it stays a JSON value,
+    // as the parser decodes that branch.
     const JsonValue* all = node->get("allOf");
-    const bool string_checks = depth == 0 && all && all->is(Type::Array) && !all->items.empty() &&
-                               std::all_of(all->items.begin(), all->items.end(), [](const JsonValue& b) {
-                                   if (!b.is(Type::Object)) return false;
-                                   for (const auto& m : b.members)
-                                       if (m.first != "pattern" && m.first != "minLength" && m.first != "maxLength" &&
-                                           m.first != "format" && m.first != "description" && m.first != "title" &&
-                                           !(m.first == "type" && m.second.is(Type::String) && m.second.s == "string"))
-                                           return false;
-                                   return true;
-                               });
     const bool has_struct = node->get("enum") || node->get("const") || node->get("anyOf") || node->get("oneOf") ||
-                            (all && !string_checks) || node->get("properties") || node->get("items");
+                            (all && !(depth == 0 && string_checks(all))) || node->get("properties") ||
+                            node->get("items");
     if (const JsonValue* ty = node->get("type")) {
         if (ty->is(Type::String)) {
             if (ty->s == "string" && !has_struct) {
