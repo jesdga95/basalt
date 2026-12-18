@@ -68,6 +68,21 @@ scales) is the format the model was trained in.
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
 
+### Routed expert arithmetic
+
+The paired decode comparison used the same assistant reference, all 417 conversations and 491,059 scored rows.
+The main card held 225 copies per layer with all 512 homes in RAM and promotion disabled. The table gives one
+standard error from 2,000 conversation bootstrap samples. The last column uses the same samples for both builds.
+
+| Metric | Previous (`72a72749b`) | Matched rounding (`8f37dc75d`) | Change ± paired error |
+| --- | ---: | ---: | ---: |
+| Mean KLD | 0.006006 ± 0.000159 | 0.005993 ± 0.000159 | −0.000013 ± 0.000020 |
+| Top-1 agreement | 97.2753% ± 0.0584 | 97.3044% ± 0.0599 | +0.0291 ± 0.0186 percentage points |
+| PPL ratio | 1.005271 ± 0.000206 | 1.005323 ± 0.000191 | +0.000052 ± 0.000097 |
+
+The KLD and perplexity changes are smaller than their paired errors. The top-1 estimate increased.
+This comparison used FP8 KV on one card. It does not measure peer placement or int8 KV.
+
 ## Reproduce
 
 ```sh
