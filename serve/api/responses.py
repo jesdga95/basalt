@@ -19,6 +19,7 @@ typed SSE events.
     not encrypted) rides along on request; whichever form is sent back is restored into the prompt.
   * Event order: response.created, response.in_progress, output_item.added, deltas, done events,
     output_item.done, then response.completed / incomplete / failed.
+  * Message items carry a `phase`: `commentary` while the round still feeds a tool call, `final_answer` on the message `finish` closes; call and reasoning items carry none.
 
 Based on a contribution by CC-David-CC (item/event assembler, namespace tools, tool-result ordering).
 """
@@ -584,7 +585,7 @@ class Assembler:
     def index(self) -> int:
         return len(self.response["output"]) - 1
 
-    def close(self, status="completed") -> list[dict]:
+    def close(self, status="completed", phase=None) -> list[dict]:
         if self.item is None:
             return []
         self._flush_text()
@@ -592,6 +593,8 @@ class Assembler:
         self.item, self._call_idx = None, None
         at, out = self.index, []
         item["status"] = status
+        if phase and item["type"] == "message":
+            item["phase"] = phase
         if call_idx is not None:
             item["logprobs"] += self.lps_tools.pop(call_idx, [])
         if item["type"] == "message":
@@ -684,7 +687,7 @@ class Assembler:
             out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text, logprobs=lps))
         elif kind == "tool_start":
-            out += self.close()
+            out += self.close(phase="commentary")
             out += self._open(self._call_item(ev))
         elif kind == "tool_args":
             item = self.item
@@ -704,7 +707,7 @@ class Assembler:
         elif kind == "tool_call":
             item = self.item
             if item is None or item.get("call_id") != ev.call.id:     # a call that was not announced while written
-                out += self.close()
+                out += self.close(phase="commentary")
                 out += self._open(self._call_item(ev))
                 item = self.item
                 if item["type"] == "function_call":
@@ -736,7 +739,7 @@ class Assembler:
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
         unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
-        out = self.close("incomplete" if length or unfinished else "completed")
+        out = self.close("incomplete" if length or unfinished else "completed", phase="final_answer")
         if self.lps:                                         # held-back answer tokens after the message item closed
             msg = next((o for o in reversed(self.response["output"]) if o["type"] == "message"), None)
             if msg is not None:
