@@ -214,7 +214,16 @@ __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restric
 // block its decay and betas.
 // Row r of a window (proj, state, out, in_copy and ab its own; the raw decay inputs and betas at ab_in, prepared into
 // ab): the block's vector `vec`.
-__device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
+constexpr int kMaxTaps = 9;   // gdp_conv's taps at most
+
+// The block's channel's taps (vector `vec`, thread t its column): weights, read before pdl_wait.
+__device__ __forceinline__ void conv_taps(const float* __restrict__ w, int cols, int taps, int vec, float (&wt)[kMaxTaps]) {
+    const int c = vec * kGdpK + threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < kMaxTaps; ++j) wt[j] = j < taps && c < cols ? w[(size_t) c * taps + j] : 0.f;
+}
+
+__device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, int64_t ld, const float (&wt)[kMaxTaps],
                                               const float* __restrict__ state, int cols, int taps, float* __restrict__ out,
                                               float* __restrict__ in_copy, const float* ab_in, float* ab, int64_t ld_ab,
                                               const float* __restrict__ a_log, const float* __restrict__ dt_bias, int heads,
@@ -235,7 +244,7 @@ __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, in
     for (int j = 0; j < taps; ++j) {
         const int tt = r - (taps - 1) + j;
         const float x = tt >= 0 ? proj[(size_t) tt * ld + c] : state[(size_t) (taps - 1 + tt) * cols + c];
-        acc += w[(size_t) c * taps + j] * x;
+        acc += wt[j] * x;
         if (in_copy && j == taps - 1) in_copy[(size_t) r * cols + c] = x;
     }
     float y = acc / (1.0f + expf(-acc));
@@ -261,9 +270,11 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __res
                                                               float* __restrict__ in_copy, float* __restrict__ ab,
                                                               int64_t ld_ab, const float* __restrict__ a_log,
                                                               const float* __restrict__ dt_bias, int heads, int n) {
+    float wt[kMaxTaps];
+    conv_taps(w, cols, taps, blockIdx.x, wt);
     bk::pdl_wait();
     __shared__ float v[kGdpK];
-    conv_prep_row(proj, ld, w, state, cols, taps, out, in_copy, ab, ab, ld_ab, a_log, dt_bias, heads, n, blockIdx.y, blockIdx.x, v);
+    conv_prep_row(proj, ld, wt, state, cols, taps, out, in_copy, ab, ab, ld_ab, a_log, dt_bias, heads, n, blockIdx.y, blockIdx.x, v);
 }
 
 // A batch window's rows, each segment's on its own session's state and records (layer offsets `off`): a block resolves
@@ -274,13 +285,15 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* 
                                                                    const float* __restrict__ a_log,
                                                                    const float* __restrict__ dt_bias, int heads, int n,
                                                                    const GdpSeg* __restrict__ segs, int nseg, GdpOff off) {
+    float wt[kMaxTaps];
+    conv_taps(w, cols, taps, blockIdx.x, wt);
     bk::pdl_wait();
     __shared__ float v[kGdpK];
     const int rg = blockIdx.y;
     int k = 0;
     while (k + 1 < nseg && rg >= segs[k + 1].row0) ++k;
     const GdpSeg sg = segs[k];
-    conv_prep_row(proj + (size_t) sg.row0 * ld, ld, w, sg.conv_state + off.conv_state, cols, taps, sg.rec_conv + off.rec,
+    conv_prep_row(proj + (size_t) sg.row0 * ld, ld, wt, sg.conv_state + off.conv_state, cols, taps, sg.rec_conv + off.rec,
                   sg.rec_in + off.rec, ab_in + (size_t) sg.row0 * ld_ab, sg.rec_ab + off.ab, ld_ab, a_log, dt_bias, heads, n,
                   rg - sg.row0, blockIdx.x, v);
 }
@@ -375,9 +388,13 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_segs_kernel(int64_t 
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
                                      const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
                                      Q81* __restrict__ yq) {
-    bk::pdl_wait();
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    float wn[2] = {0.f, 0.f};   // the norm's weights, read before the wait
+    if (h < heads)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) wn[i] = w[h * kGdpV + lane + 32 * i];
+    bk::pdl_wait();
     if (h >= heads) return;
     const float* xr = x + ((size_t) r * heads + h) * kGdpV;
     const float* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;
@@ -392,7 +409,7 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
     float* yr = y + ((size_t) r * heads + h) * kGdpV;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const float v = t[i] * inv * w[h * kGdpV + lane + 32 * i];
+        const float v = t[i] * inv * wn[i];
         yr[lane + 32 * i] = v;
         if (yq) q8_1_put(v, yq, ((int64_t) r * heads + h) * kGdpV + lane + 32 * i);
     }
