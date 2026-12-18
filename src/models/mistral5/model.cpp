@@ -56,6 +56,7 @@ Mistral5Model::~Mistral5Model() {
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
+    if (dctx_host_) cudaFreeHost(dctx_host_);
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
@@ -103,7 +104,8 @@ bool Mistral5Model::draft_vocab(std::string& err) {
         err = "out of device memory for the draft head";
         return false;
     }
-    if (!(dctx_ids_ = static_cast<int32_t*>(device_buf((uint64_t) kDraftCtxRows * 4)))) {
+    if (!(dctx_ids_ = static_cast<int32_t*>(device_buf((uint64_t) kDraftCtxRows * 4))) ||
+        cudaMallocHost((void**) &dctx_host_, (size_t) kDraftCtxRows * 4) != cudaSuccess) {
         err = "out of device memory for the draft head";
         return false;
     }
@@ -125,7 +127,9 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
     const int64_t k = (int64_t) ids.size(), rb = (int64_t) mx8_bytes(1, head_.K);
     const cudaStream_t s = (cudaStream_t) stream;
     // the rows first, then the map: a draft read in between scores a token's row as its old token, some token's own row
-    cudaMemcpyAsync(dctx_ids_ + (at - dbase_), ids.data(), (size_t) k * 4, cudaMemcpyHostToDevice, s);
+    // staged in page-locked memory at the rows' own offset, so the copy never holds the host back
+    std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
+    cudaMemcpyAsync(dctx_ids_ + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
     kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
     basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
     cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);

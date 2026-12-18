@@ -173,6 +173,7 @@ private:
     spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
     int32_t* dctx_ids_ = nullptr;      // the spare rows' tokens, staged for their gather
+    int32_t* dctx_host_ = nullptr;     // page-locked: their copy's source
     std::mutex dctx_mu_;
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
