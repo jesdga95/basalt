@@ -646,7 +646,8 @@ static int top_chunks(int rows, int64_t max_keys) {
 
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     const int64_t by_keys = std::min<int64_t>((max_keys + kTopChunkKeys - 1) / kTopChunkKeys, kTopMaxChunks);
-    if (by_keys < 2 || rows >= multiprocessors()) return 0;
+    // rows is the capacity. A shorter final pass can split even when a full pass uses one block per row.
+    if (by_keys < 2) return 0;
     const int64_t blocks = std::min<int64_t>(multiprocessors(), (int64_t) rows * by_keys);
     return (size_t) blocks * (top_k * sizeof(uint64_t) + sizeof(int)) + 256;
 }
