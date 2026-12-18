@@ -168,8 +168,7 @@ void PromptPath::forward(int rows, int64_t pos0, const int32_t* pos, const std::
         fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
         fp4d::product(w.gate.w, w.gate.scale, F, E, a4_, gs_, rows, g_, F, false, st);
         fp4d::product(w.up.w, w.up.scale, F, E, a4_, gs_, rows, u_, F, false, st);
-        swiglu_mul(g_, u_, rows, (int) F, F, st);
-        fp4d::quantize_static(g_, rows, F, F, w.in_down, a4_, gs_, st);
+        fp4d::swiglu_quantize_static(g_, u_, rows, F, F, w.in_down, a4_, gs_, st);
         fp4d::product(w.down.w, w.down.scale, E, F, a4_, gs_, rows, mlp_, E, false, st);
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
