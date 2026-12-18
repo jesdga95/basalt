@@ -97,6 +97,14 @@ void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64
     check("swiglu_clamped");
 }
 
+void swiglu_clamped_q8_1(const float* g, const float* u, float limit, void* x_q8_1, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if (n % 32 != 0) { basalt::log::error("basalt", "swiglu_clamped_q8_1: n %lld", (long long) n); std::exit(1); }
+    launch_pdl(swiglu_clamped_q8_1_kernel, blocks_for(n), dim3(256), 0, (cudaStream_t) stream, g, u, limit,
+               static_cast<Q81Fm*>(x_q8_1), n);
+    check("swiglu_clamped_q8_1");
+}
+
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
     if (T <= 0) return;
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
