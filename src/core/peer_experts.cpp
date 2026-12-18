@@ -145,10 +145,10 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     if (!prepare(device, src, n_layers, n_expert, n_embd, n_ff, err)) return false;
     // the pairs the primary does not hold, in rank order, as many as fit
     On on(device);
-    size_t free_b = 0, total_b = 0;
-    if (!ck(basalt::core::gpu_mem_info(&free_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
+    size_t budget_b = 0, total_b = 0;
     const uint64_t reserve = (uint64_t) std::max(reserve_mib, 128) << 20;
-    const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
+    if (!ck(basalt::core::gpu_mem_info_after_reserve((size_t) reserve, &budget_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
+    const uint64_t budget = budget_b;
     std::vector<std::pair<int32_t, int32_t>> pick;
     uint64_t used = 0;
     for (const auto& pr : ranked) {

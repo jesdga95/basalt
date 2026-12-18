@@ -56,6 +56,8 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     const bool injects = Inject && blockIdx.x < 4;
     uint4 iw{};
     if (injects) iw = load_ldg<uint4>(inject_w + (blockIdx.x * 4 + s) * H + i * 8);
+    float gain[8];   // the norm gain, a weight: before the wait too
+    gain8(o.w_norm + s * H + i * 8, gain);
     if (tid == 0) trigger_dependents();
     wait_for_dependencies();
     const bool writer = lane == (int) blockIdx.x;
@@ -94,7 +96,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
 #pragma unroll
     for (int t = 0; t < Columns; ++t) {
         const int row = t * 4 + s;
-        xn[t] = normalize8(v[t], o.w_norm + s * H + i * 8, inverse[t][s]);
+        xn[t] = normalize8(v[t], gain, inverse[t][s]);
         if (writer) store_vec(normalized + (std::int64_t) row * H + i * 8, load_vec<uint4>(&xn[t]));
         float2 x[4];
         float maximum = 0;

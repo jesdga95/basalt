@@ -233,9 +233,9 @@ drafter.help = "a pack with an MTP and a block drafter: dmtp (the MTP's first to
 drafter.doc = {type = "`dmtp`, `dflash2`, `mtp`", default = "`dmtp` on one card or beside a peer when the pack has its section, else `dflash2`", text = "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split."}
 dmtp-weights.flag = {value = "FORMAT", type = "choice", choices = ["bf16", "nvfp4"], default = "nvfp4", error = "--dmtp-weights: bf16 or nvfp4", models = ["qwen4exp"]}
 dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)"
-draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2"]}
-draft-vocab.help = "the token list the DFlash 2 drafter scores (default: the model's list shipped in\ndata/draft-vocab; none = the whole vocabulary)"
-draft-vocab.doc = {type = "file or `none`", default = "the shipped `data/draft-vocab/inkling2-dflash2.txt`", text = "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."}
+draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2", "qwen4exp"]}
+draft-vocab.help = "the token list the drafter's head scores instead of the model's own: a text\nlist of ids where the engine ships one (none = every token), else int32 ids as\nthe converter's --draft-vocab takes them, in place of the pack's list (a\ndrafter whose head scores the whole vocabulary refuses it)"
+draft-vocab.doc = {type = "file or `none`", default = "Inkling 2 Mini: the shipped `data/draft-vocab/inkling2-dflash2.txt`; Qwen4-35B-A3B: the pack's", text = "The token list the drafter's head scores. Inkling 2 Mini: a text list of ids, `none` scores the whole vocabulary. Qwen4-35B-A3B: int32 ids (the converter's `--draft-vocab` form, checked at start) in place of the pack's `mtp/draft_vocab`; a head that scores the whole vocabulary refuses it. [drafting](../models/qwen4-35b-a3b.md#drafting)"}
 draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
 draft-experts.help = "a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\nthe N most routed by the shipped ranking takes 32, 64, 96 or 128 (default {default}; 0 = all);\none that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\ndefault and any negative N: sized by the card's free VRAM)"
 draft-experts.doc = {type = "DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128", default = "DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM", text = "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."}
@@ -320,8 +320,8 @@ trace-gap-ms.flag = {value = "MS", eq = true, type = "custom"}
 trace-gap-ms.help = "a decode gap of MS ms or more dumps the flight recorder too, at\nmost once a minute (serve path)"
 trace-gap-ms.doc = {binary = "serve", text = "A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute."}
 decode-timing.flag = {models = ["qwen4exp"]}
-decode-timing.help = "decode windows, host phases and adaptive swap bytes (serve path)"
-decode-timing.doc = {binary = "serve", text = "Qwen4: decode windows, host phases and adaptive swap bytes."}
+decode-timing.help = "decode windows, host phases, adaptive swap bytes and the time to the\nfirst token by phase (serve path)"
+decode-timing.doc = {binary = "serve", text = "Qwen4: decode windows, host phases, adaptive swap bytes and the time to the first token by phase."}
 draft-log.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next"]}
 draft-log.help = "one line per decode window for draft-policy study"
 draft-log.doc = {binary = "serve", text = "One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window)."}
@@ -647,6 +647,9 @@ reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max
 reasoning-budget-tokens.flag = {value = "N", type = "budget", scope = "entry"}
 reasoning-budget-tokens.help = "default thinking budget for requests that leave reasoning_budget_tokens out (0 = none): at the budget the thinking is closed and the answer starts, so set it below the request's max_tokens"
 reasoning-budget-tokens.doc = {type = "integer", default = "`0`", text = "Thinking budget for requests that name none. A request's own value wins."}
+reasoning-wrap-up.flag = {choices = ["model", "bare"], default = "model", scope = "entry"}
+reasoning-wrap-up.help = "how a thinking budget closes: model uses the model's wrap-up (default), bare writes only its close"
+reasoning-wrap-up.doc = {type = "`model` or `bare`", default = "`model`", text = "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."}
 thinking-loop-tokens.flag = {value = "N", type = "budget", default = 256, scope = "entry"}
 thinking-loop-tokens.help = "end the thinking and let the model answer when it repeats one token this many times in a row inside the thinking (0 = never)"
 thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thinking when one token repeats this many times in a row; `0` turns it off."}
