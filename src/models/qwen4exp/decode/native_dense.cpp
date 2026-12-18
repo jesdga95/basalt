@@ -224,15 +224,19 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             for (const auto& tensor : gguf.tensors()) {
                 int block_elements = 0, block_bytes = 0;
                 uint64_t elements = 1;
-                if (tensor.shape.empty() || !basalt::block_geometry(tensor.type, block_elements, block_bytes) ||
-                    tensor.shape[0] % (uint64_t) block_elements != 0) {
-                    err = "native dense: invalid block geometry " + tensor.name; return false;
-                }
                 for (uint64_t dimension : tensor.shape) {
                     if (!dimension || elements > (std::numeric_limits<uint64_t>::max)() / dimension) {
                         err = "native dense: invalid tensor extent " + tensor.name; return false;
                     }
                     elements *= dimension;
+                }
+                // A block is whole rows of shape[0], or spans them when the type's block covers several rows
+                // (JQ4_K's 256-value superblock over the PLE table's 128-value rows: 256 / shape[0] rows share one).
+                if (tensor.shape.empty() || !basalt::block_geometry(tensor.type, block_elements, block_bytes) ||
+                    (tensor.shape[0] % (uint64_t) block_elements != 0 &&
+                     ((uint64_t) block_elements % tensor.shape[0] != 0 ||
+                      elements % (uint64_t) block_elements != 0))) {
+                    err = "native dense: invalid block geometry " + tensor.name; return false;
                 }
                 const uint64_t blocks = elements / (uint64_t) block_elements;
                 if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) block_bytes) {
