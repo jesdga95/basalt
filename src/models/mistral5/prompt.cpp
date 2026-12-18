@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -29,6 +31,7 @@ constexpr uint64_t kBlasWorkspace = 32ull << 20;
 constexpr int kTypeMxfp4 = 39, kTypeMxfp8 = 46;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
+constexpr int kFileExperts = 16;            // experts a batch of reads from the pack holds
 
 }  // namespace
 
@@ -37,8 +40,10 @@ PromptPath::PromptPath(Mistral5Model& m, Session& s) : m_(m), s_(s), w_(std::mak
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
     free_all();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, file_copied_[0], file_copied_[1]})
         if (e) cudaEventDestroy(e);
+    for (uint8_t* p : file_host_)
+        if (p) cudaFreeHost(p);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
@@ -49,7 +54,7 @@ bool PromptPath::init(std::string& err) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &file_copied_[0], &file_copied_[1]})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create the prompt's events";
             return false;
@@ -199,14 +204,22 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     ram_.assign((size_t) NL, {});
+    file_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
         int k = 0;
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
         for (int e = 0; e < NE; ++e) {
             const uint8_t* dev = tier->locate(l, e).dev;
             if (!dev) {
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
-                ram_[(size_t) l].push_back({k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes});
+                const uint8_t* pinned = tier->pinned_blob(l, e);
+                const Staged x{k++, pinned, el.blob_bytes, m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes};
+                (pinned ? ram_ : file_)[(size_t) l].push_back(x);
+                if (!pinned && !open_file(err)) {
+                    free_all();
+                    return false;
+                }
             }
             up[(size_t) l * NE + e] = dev;
             dn[(size_t) l * NE + e] = dev + L.down_off;
@@ -253,7 +266,46 @@ void PromptPath::issue(int l) {
     cudaStreamWaitEvent(copy_, done_[b], 0);
     for (const Staged& x : ram_[(size_t) l])
         cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+    from_file(l, b);
     cudaEventRecord(copied_[b], copy_);
+}
+
+// The pinned buffers and the reads of the experts only the pack holds, at the first prompt that stages one.
+bool PromptPath::open_file(std::string& err) {
+    if (reads_.is_open()) return true;
+    const uint64_t A = platform::DirectFile::alignment();
+    file_stride_ = (m_.stage_slot() + A - 1) / A * A;
+    for (uint8_t*& p : file_host_)
+        if (!p && cudaHostAlloc((void**) &p, (size_t) kFileExperts * file_stride_, cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            p = nullptr;
+            err = "cannot pin the buffers of the experts read from the pack";
+            return false;
+        }
+    return reads_.open(m_.pack().experts_range.path, m_.fd(), err);
+}
+
+// Layer l's experts only the pack holds, kFileExperts at a time: read into a pinned buffer, then copied to their staging
+// slots on the copy stream; a buffer is read into again once the copies out of it have left.
+void PromptPath::from_file(int l, int b) {
+    const std::vector<Staged>& xs = file_[(size_t) l];
+    const uint64_t slot = m_.stage_slot();
+    std::vector<core::FileReads::Blob> blobs;
+    for (size_t i0 = 0; i0 < xs.size(); i0 += kFileExperts) {
+        const size_t n = std::min<size_t>(kFileExperts, xs.size() - i0);
+        const int h = file_next_;
+        file_next_ ^= 1;
+        cudaEventSynchronize(file_copied_[h]);
+        blobs.clear();
+        for (size_t j = 0; j < n; ++j) blobs.push_back({xs[i0 + j].off, xs[i0 + j].bytes, file_host_[h] + j * file_stride_});
+        reads_.start(blobs);
+        std::string err;
+        if (!reads_.wait(err)) throw std::runtime_error("mistral5 prompt: experts of layer " + std::to_string(l) + ": " + err);
+        for (size_t j = 0; j < n; ++j)
+            cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + xs[i0 + j].k) * slot, file_host_[h] + j * file_stride_,
+                            xs[i0 + j].bytes, cudaMemcpyHostToDevice, copy_);
+        cudaEventRecord(file_copied_[h], copy_);
+    }
 }
 
 void PromptPath::start(cudaStream_t st) {
