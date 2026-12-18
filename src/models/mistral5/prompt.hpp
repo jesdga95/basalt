@@ -80,7 +80,11 @@ private:
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
+    static constexpr int kBoundsSlots = 16;
     int32_t *iota_ = nullptr, *bounds1_ = nullptr;   // 0.. rows_ * k; {0, rows}
+    int32_t* bounds1_h_ = nullptr;                   // pinned [kBoundsSlots * 2]
+    int bounds1_slot_ = 0;
+    int bounds1_rows_ = -1;
     void* xq_ = nullptr;                             // q8_1 or MXFP8 planes of a product's input
     uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
     void* blas_ = nullptr;                           // cublasHandle_t
