@@ -341,6 +341,24 @@ void test_gdp() {
         expect(host(f_ab, ab.size()) == host(p_ab, ab.size()), "gdp_conv_prep: decays and betas are bitwise");
         for (void* p : {(void*) f_conv, (void*) f_ab, (void*) f_in, (void*) p_conv, (void*) p_ab}) cudaFree(p);
     }
+    {   // a chunk's rows (a block a vector of 8 rows): the bits of gdp_conv then gdp_prep
+        const int RC = 600;
+        auto pj = rnd((size_t) RC * ld, -1, 1, 51);
+        auto ab2 = rnd((size_t) RC * ABW, -2, 2, 52);
+        float *d_pj = dev(pj), *f_ab = dev(ab2), *p_ab = dev(ab2);
+        float *f_conv = zeros<float>((size_t) RC * C), *p_conv = zeros<float>((size_t) RC * C), *f_in = zeros<float>((size_t) RC * C);
+        gdp_conv_prep(d_pj, ld, d_w, d_st0, RC, s, f_conv, f_in, f_ab, ABW, d_al, d_dt, nullptr);
+        gdp_conv(d_pj, ld, d_w, d_st0, RC, s, p_conv, nullptr, nullptr);
+        gdp_prep(p_conv, p_ab, ABW, d_al, d_dt, RC, s, nullptr);
+        expect(host(f_conv, (size_t) RC * C) == host(p_conv, (size_t) RC * C), "gdp_conv_prep of a chunk: conv and norms are bitwise");
+        expect(host(f_ab, ab2.size()) == host(p_ab, ab2.size()), "gdp_conv_prep of a chunk: decays and betas are bitwise");
+        const auto inc = host(f_in, (size_t) RC * C);
+        bool same = true;
+        for (int r = 0; r < RC; ++r)
+            for (int c = 0; c < C; ++c) same = same && inc[(size_t) r * C + c] == pj[(size_t) r * ld + c];
+        expect(same, "gdp_conv_prep of a chunk: the inputs' copy");
+        for (void* q : {(void*) d_pj, (void*) f_ab, (void*) p_ab, (void*) f_conv, (void*) p_conv, (void*) f_in}) cudaFree(q);
+    }
     {   // a batch window's segments in one launch each (gdp_conv_prep_segs, gdp_scan_segs): each segment the bits of its own
         // window's calls on its own buffers
         const int row0[2] = {0, 16}, rows[2] = {16, R - 16};
