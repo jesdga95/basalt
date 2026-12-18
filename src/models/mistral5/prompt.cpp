@@ -210,15 +210,24 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         int k = 0;
         const ExpertLayer& el = m_.pack().experts[(size_t) l];
         for (int e = 0; e < NE; ++e) {
-            const uint8_t* dev = tier->locate(l, e).dev;
+            const core::ExpertTier::Source src = tier->locate(l, e);
+            const uint8_t* dev = src.dev;
             if (!dev) {
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
                 const uint8_t* pinned = tier->pinned_blob(l, e);
-                const Staged x{k++, pinned, el.blob_bytes, m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes};
-                (pinned ? ram_ : file_)[(size_t) l].push_back(x);
-                if (!pinned && !open_file(err)) {
-                    free_all();
-                    return false;
+                if (pinned || src.peer) {
+                    ram_[(size_t) l].push_back({k++, pinned ? pinned : tier->host_blob(l, e), el.blob_bytes, 0});
+                } else {   // only the pack holds it
+                    const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+                    file_[(size_t) l].push_back({k++, nullptr, el.blob_bytes, off});
+                    if (!open_file(err)) {
+                        free_all();
+                        std::string e2;
+                        tier->reclaim(e2, true);
+                        tier->grow();
+                        m_.experts()->prompt_begin(st, e2);
+                        return false;
+                    }
                 }
             }
             up[(size_t) l * NE + e] = dev;
