@@ -287,6 +287,28 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             return fail(err);
     }
 
+    // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
+    // region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the
+    // region stays free beside the caches
+    uint64_t vision_extra = 0;
+    if (req.vision) {
+        vision::Geometry vg;
+        const core::Json* kv = pack_.file.meta().get("gguf_kv");
+        if (!kv || !vision::read_geometry(*kv, g.n_embd, g.rms_eps, vg, err)) return fail("--vision: the pack has no image encoder: " + err);
+        const vision::TensorFind find = [this](const std::string& n, int& type, uint64_t& off, uint64_t& bytes) {
+            const TensorRef* t = pack_.find(n);
+            if (!t) return false;
+            type = t->type, off = t->offset, bytes = t->bytes;
+            return true;
+        };
+        if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
+        vision_extra = vision_room(pack_, true);
+        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
+                          "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
+                          (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
+                          (double) PromptPath::bytes(g) / (double) kGiB);
+    }
+
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
@@ -297,8 +319,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     program::log_vram_reserve("basalt museglimmer", reserve);
     const uint64_t spare = (uint64_t) reserve.mib * kMiB;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    pool_spare_ = spare;
-    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess) + spare + kSessionOwn + conv_bytes(g, want, kv_);
+    card_spare_ = spare;
+    pool_spare_ = spare + vision_extra;
+    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
@@ -373,6 +396,16 @@ uint64_t MuseGlimmerModel::pool_room() const {
 
 // The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table and its context check against
 // what they leave.
+uint64_t vision_room(const Pack& pack, bool vision) {
+    if (!vision) return 0;
+    vision::Geometry vg;
+    std::string err;
+    const core::Json* kv = pack.file.meta().get("gguf_kv");
+    if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
+    const uint64_t region = vision::region_bytes(vg), lent = PromptPath::bytes(pack.geo);
+    return region > lent ? region - lent : 0;
+}
+
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     if (ask.cards.size() != 1) {
@@ -416,7 +449,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
-    c.reserve = (uint64_t) reserve.mib * kMiB;
+    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess);
     const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv);

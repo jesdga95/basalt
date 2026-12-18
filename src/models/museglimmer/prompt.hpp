@@ -34,6 +34,14 @@ public:
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight.
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
+    /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
+    /// the next multiple of kChunk, through every layer as chunk() runs them.
+    void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st);
+    /// [vision] The buffers go back to the driver while a request's pictures are encoded (park) and come back after
+    /// (unpark: false when the card no longer has their room). Nothing may run a chunk between the two.
+    void park();
+    bool unpark(std::string& err);
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
     cudaStream_t beside_stream() const { return beside_; }
     /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
