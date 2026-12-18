@@ -37,6 +37,8 @@ INVOKE_END = "</atem:invoke>"
 PARAM_END = "</atem:parameter>"
 IMAGE_PAD = "<|patch|>"
 VIDEO_PAD = "<|video|>"
+IMAGE_START, IMAGE_END = "<|image_start|>", "<|image_end|>"
+VID_START, VID_END, VID_SEP = "<|vid_start|>", "<|vid_end|>", "<|vid_frame_separator|>"
 OWN_TOKENS = (BOS, END_TEXT, START, MESSAGE, EOM, EOT, IMAGE_PAD, VIDEO_PAD)
 MARK0 = 0xF2600                         # the marks of the dialect's own tokens while a message is rendered
 EFFORTS = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
@@ -181,6 +183,20 @@ class GlimmerParser:
         return out
 
 
+def image_ids(tok, pad: int, rows: int) -> list[int]:
+    """One picture as MuseGlimmerProcessor writes it in place of the template's <|patch|>: <|image_start|>, a <|patch|>
+    per row, <|image_end|>. Two pictures back to back stay two runs."""
+    start, end = (tok.encode(t, parse_special=True)[0] for t in (IMAGE_START, IMAGE_END))
+    return [start] + [pad] * rows + [end]
+
+
+def video_text(times: list[float], rows: int) -> str:
+    """One video in place of the template's <|video|>: <|vid_start|>, per two-frame group "Time: {t:.1f}s" and a
+    <|video|> per row, the groups joined by <|vid_frame_separator|>, then <|vid_end|>. `times`: each group's first
+    frame's time in seconds."""
+    return VID_START + VID_SEP.join(f"Time: {t:.1f}s" + VIDEO_PAD * rows for t in times) + VID_END
+
+
 class _Renderer:
     """The pack's template, with the template's own `bos_token`, transformers' `strftime_now` (the template writes the day's
     date with it unless the render names `current_date`), each tool result named after its call (the server
@@ -228,6 +244,7 @@ class MuseGlimmer(Dialect):
     image_pad = IMAGE_PAD
     image_start = ""
     video_pad = VIDEO_PAD
+    video_marker = VIDEO_PAD
     in_engine_vision = True
     # chat_template.jinja: tools and several calls per turn, four effort levels, system messages, and every assistant
     # message's reasoning_content kept in the prompt
@@ -255,6 +272,12 @@ class MuseGlimmer(Dialect):
 
     def template(self, source):
         return _Renderer(source)
+
+    def image_ids(self, tok, pad, rows):
+        return image_ids(tok, pad, rows)
+
+    def video_text(self, times, rows):
+        return video_text(times, rows)
 
     def parser(self, thinking, tools, stream_tools=True):
         return GlimmerParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
