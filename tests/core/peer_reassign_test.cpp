@@ -199,13 +199,17 @@ int main() {
             v8out.close();
             check((bool) v8out, "write the v8 expert fixture");
             const std::string q = std::to_string(GGML_TYPE_Q4_K);
+            const std::string narrow = std::to_string(42);   // Q2_0: its blocks make nn = w / 2 at this geometry
             std::string v8layout = "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " +
                                    std::to_string(experts) + ", total " + std::to_string(total) + ")\n" +
                                    "0 " + q + " " + q + " 0 " + std::to_string(w) + " " + q + "\n" +
                                    "1 " + q + " " + q + " " + std::to_string(l0) + " " + std::to_string(w) + " " + q + "\n";
-            for (int e = 0; e < experts; ++e)
-                v8layout += "e 0 " + std::to_string(e) + " " + q + " " + q + " " + q + " " +
-                            std::to_string(e % 2 == 1 ? nn : w) + "\n";
+            for (int e = 0; e < experts; ++e) {
+                const bool narrow_e = e % 2 == 1;
+                const std::string t = narrow_e ? narrow : q;
+                v8layout += "e 0 " + std::to_string(e) + " " + t + " " + t + " " + t + " " +
+                            std::to_string(narrow_e ? nn : w) + "\n";
+            }
             check(expert_layout_load_text(v8layout, layers, experts, err, dim, dim), err);
             run_v8_mixed(v8file.path, w, nn);
         }
