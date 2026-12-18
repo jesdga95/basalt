@@ -428,7 +428,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     // a window wider than one tile: tiles of 8 tokens side by side, two or four weight rows a block (each activation
     // row read once per block)
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
-    const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : 1;
+    const int rows = tiles >= 4 ? 4 : 2;   // a window of up to 16 tokens: two weight rows a block, so a block reads each activation row once for both
     if (tiles >= 2 && n_in == 2048 && mmvf_block_size(n_in) == 256) {
         // one block a tile of eight tokens and RB weight rows (2 blocks/SM -> wave = 2 * sm_count):
         // pick the smallest RB that keeps the grid to one wave, else RB = 32
@@ -450,9 +450,9 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
                                n_tok, (int) n_out); \
     else if (tiles > 1) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, \
                                    (int) n_in, n_tok, (int) n_out); \
-    else if (n_tok <= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, 1>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, \
+    else if (n_tok <= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, \
                                     (int) n_in, n_tok, (int) n_out); \
-    else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 1>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, \
+    else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, \
                     (int) n_out); \
     break
     switch (mmvf_block_size(n_in)) {
