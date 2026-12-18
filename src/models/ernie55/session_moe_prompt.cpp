@@ -44,8 +44,12 @@ bool ErnieSession::moe_prompt_stq(int l, int moe_l, int T, const float* x_lat, c
         kernels::NativeExpertLayout Lb{};
         core::ExpertTier::Source src{};
     };
-    std::vector<ActiveExp> used;
+    // --gpu-mode peer: chunks >= 64 tokens hand the peer card its own resident experts plus a rate-balanced RAM share;
+    // under 64 tokens the per-layer activation copy and row returns cost more than parallel execution saves.
+    StqPeerPrefill* const sp = T >= 64 ? stq_peer_for(moe_l) : nullptr;
+    std::vector<ActiveExp> used, peer_list, ram_list;
     used.reserve((size_t) NE);
+    double main_bytes = 0.0;
     for (int e = 0; e < NE; ++e) {
         if (h_cnt_[(size_t) e] == 0) continue;
         ActiveExp ae;
@@ -59,7 +63,85 @@ bool ErnieSession::moe_prompt_stq(int l, int moe_l, int T, const float* x_lat, c
             return false;
         }
         ae.src = tier->locate(moe_l, e);
+        if (sp) {
+            if (ae.src.peer) {
+                peer_list.push_back(ae);
+                continue;
+            }
+            if (!ae.src.dev && ae.src.pinned) {
+                ram_list.push_back(ae);
+                continue;
+            }
+            if (!ae.src.dev) main_bytes += (double) ae.ebytes;
+        }
         used.push_back(ae);
+    }
+
+    if (sp && (!ram_list.empty() || !peer_list.empty())) {
+        // Pull tiny fused experts (ne <= kStqFusedRows) out of peer_list to unlock half-size FP16 x_copy
+        // only when the FP16 x_copy byte savings strictly outweigh the extra peer blob copies.
+        bool peer_f16_ok = false;
+        if (big_.stq_x_f16 != nullptr) {
+            uint64_t fused_peer_bytes = 0;
+            for (const ActiveExp& ae : peer_list)
+                if (ae.ne <= kStqFusedRows) fused_peer_bytes += ae.ebytes;
+            const uint64_t x_f16_bytes = (uint64_t) T * (uint64_t) L * sizeof(uint16_t);
+            if (fused_peer_bytes == 0) {
+                peer_f16_ok = true;
+            } else if (fused_peer_bytes * 2 < x_f16_bytes) {
+                size_t w = 0;
+                for (size_t i = 0; i < peer_list.size(); ++i) {
+                    if (peer_list[i].ne <= kStqFusedRows) {
+                        main_bytes += (double) peer_list[i].ebytes;
+                        used.push_back(peer_list[i]);
+                    } else {
+                        peer_list[w++] = peer_list[i];
+                    }
+                }
+                peer_list.resize(w);
+                peer_f16_ok = true;
+            }
+        }
+        if (const prefill::ShareRates* rates = tier->share_rates_for(moe_l)) {
+            std::vector<ActiveExp> ram_elig;
+            ram_elig.reserve(ram_list.size());
+            for (const ActiveExp& ae : ram_list) {
+                if (peer_f16_ok && ae.ne <= kStqFusedRows) {
+                    main_bytes += (double) ae.ebytes;
+                    used.push_back(ae);
+                } else {
+                    ram_elig.push_back(ae);
+                }
+            }
+            std::sort(peer_list.begin(), peer_list.end(),
+                      [](const ActiveExp& a, const ActiveExp& b) { return a.ne > b.ne; });
+            std::sort(ram_elig.begin(), ram_elig.end(),
+                      [](const ActiveExp& a, const ActiveExp& b) { return a.ne < b.ne; });
+
+            auto exp_work = [](int64_t ne) -> double {
+                return ne > kStqFusedRows ? (320.0 + 0.70 * (double) ne) : (40.0 + (double) ne);
+            };
+            double main_work = 0.0;
+            for (const ActiveExp& ae : used) main_work += exp_work(ae.ne);
+
+            std::vector<StqPeerItem> p_items, r_items;
+            p_items.reserve(peer_list.size());
+            r_items.reserve(ram_elig.size());
+            for (const ActiveExp& ae : peer_list) p_items.push_back({ae.ne, ae.ebytes});
+            for (const ActiveExp& ae : ram_elig) r_items.push_back({ae.ne, ae.ebytes});
+
+            const StqPeerSplit split = plan_stq_peer_split(rates->link0, rates->link1, rates->rows0, rates->rows1, T,
+                                                           L, kStqFusedRows, peer_f16_ok, main_work, main_bytes,
+                                                           p_items, r_items);
+            if (split.pull_from_peer > 0) {
+                used.insert(used.end(), peer_list.begin(), peer_list.begin() + (ptrdiff_t) split.pull_from_peer);
+                peer_list.erase(peer_list.begin(), peer_list.begin() + (ptrdiff_t) split.pull_from_peer);
+            }
+            peer_list.insert(peer_list.end(), ram_elig.begin(), ram_elig.begin() + (ptrdiff_t) split.give_from_ram);
+            used.insert(used.end(), ram_elig.begin() + (ptrdiff_t) split.give_from_ram, ram_elig.end());
+        } else {
+            used.insert(used.end(), ram_list.begin(), ram_list.end());
+        }
     }
 
     // Wait for prior layer's map/tok H2D and prior parity layer's fused plan H2D before overwriting host staging.
@@ -70,16 +152,20 @@ bool ErnieSession::moe_prompt_stq(int l, int moe_l, int T, const float* x_lat, c
     int32_t* const map_h = big_.h_pair_map;
     int32_t* const tok_h = big_.h_launch_tok;
     int64_t pos = 0;
-    for (ActiveExp& ae : used) {
-        ae.pos = pos;
-        const int32_t i0 = h_off_[(size_t) ae.e], i1 = h_off_[(size_t) ae.e + 1];
-        for (int32_t idx = i0; idx < i1; ++idx) {
-            const int32_t p = h_pairs_[(size_t) idx];
-            map_h[(size_t) p] = (int32_t) (pos + (idx - i0));
-            tok_h[pos + (idx - i0)] = p / K;
+    auto assign_rows = [&](std::vector<ActiveExp>& list) {
+        for (ActiveExp& ae : list) {
+            ae.pos = pos;
+            const int32_t i0 = h_off_[(size_t) ae.e], i1 = h_off_[(size_t) ae.e + 1];
+            for (int32_t idx = i0; idx < i1; ++idx) {
+                const int32_t p = h_pairs_[(size_t) idx];
+                map_h[(size_t) p] = (int32_t) (pos + (idx - i0));
+                tok_h[pos + (idx - i0)] = p / K;
+            }
+            pos += i1 - i0;
         }
-        pos += i1 - i0;
-    }
+    };
+    assign_rows(used);
+    if (sp) assign_rows(peer_list);
 
     const float one = 1.0f, zero = 0.0f;
     uint16_t* const x_f16 = (uint16_t*) big_.xq1;
@@ -88,7 +174,45 @@ bool ErnieSession::moe_prompt_stq(int l, int moe_l, int T, const float* x_lat, c
         err = "ernie55: cuBLAS stream failed in STQ prompt";
         return false;
     }
-    if (big_.stq_x_f16 && !used.empty()) cast_f32_to_f16(x_lat, big_.stq_x_f16, (int64_t) T * L, st);
+    if (big_.stq_x_f16 && (!used.empty() || !peer_list.empty()))
+        cast_f32_to_f16(x_lat, big_.stq_x_f16, (int64_t) T * L, st);
+
+    bool peer_launched = false;
+    struct PeerJoinGuard {
+        StqPeerPrefill* sp = nullptr;
+        bool* launched = nullptr;
+        cudaStream_t st = nullptr;
+        ~PeerJoinGuard() {
+            if (sp && launched && *launched) {
+                std::string ignore;
+                sp->join(st, ignore);
+                *launched = false;
+            }
+        }
+    } peer_guard{sp, &peer_launched, st};
+
+    if (sp && !peer_list.empty()) {
+        std::vector<StqPeerPrefill::Expert> pex;
+        pex.reserve(peer_list.size());
+        int64_t prows = 0;
+        for (const ActiveExp& ae : peer_list) {
+            StqPeerPrefill::Expert x1;
+            x1.on_peer = ae.src.peer != nullptr;
+            x1.blob = x1.on_peer ? (const uint8_t*) ae.src.peer : (const uint8_t*) ae.src.pinned;
+            x1.L = ae.Lb;
+            x1.ebytes = ae.ebytes;
+            x1.tok = tok_h + ae.pos;
+            x1.n = (int) ae.ne;
+            x1.out_off = ae.pos;
+            prows += ae.ne;
+            pex.push_back(x1);
+        }
+        if (!sp->run(x_lat, T, g_.gate_softcap, g_.up_softcap, pex, big_.pair_rows, st, err, big_.stq_x_f16))
+            return false;
+        peer_launched = true;
+        n_prompt_peer_ += (int64_t) pex.size();
+        n_prompt_peer_rows_ += prows;
+    }
 
     // Batch experts so each stage[slot].tok upload stays <= kLaunchRows.
     // Single hot experts with ne > kLaunchRows (e.g. pp8192/pp16384) run solo and upload tok per kStqChunkRows slice.
@@ -206,6 +330,13 @@ bool ErnieSession::moe_prompt_stq(int l, int moe_l, int T, const float* x_lat, c
             cudaEventRecord(big_.stq_dq_free[d], st);
         }
         u0 = u1;
+    }
+
+    if (peer_launched) {
+        const double tw = now_ms();
+        peer_launched = false;
+        if (!sp->join(st, err)) return false;
+        t_prompt_peer_wait_ms_ += now_ms() - tw;
     }
 
     cudaMemcpyAsync(big_.pair_map, map_h, n_pairs * sizeof(int32_t), cudaMemcpyHostToDevice, st);

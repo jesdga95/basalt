@@ -7,6 +7,7 @@
 #include "basalt/platform/file.hpp"
 #include "models/ernie55/context_policy.hpp"
 #include "models/ernie55/pack.hpp"
+#include "models/ernie55/stq_peer_prefill.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -364,6 +365,26 @@ int main(int argc, char** argv) {
             // 3 matrices * (128x128 tiles) * 80 B/tile + 6 * 2048 * 2 B vectors = 3,932,160 + 24,576 = 3,956,736 B
             expect(nf.bytes == 3956736u, "ERNIE 2048x2048 PAIR1 n=40 exact blob size");
         }
+    }
+
+    // 6. STQ peer prefill split planner (symmetric dual-GPU rate balancing)
+    {
+        const double link = 40e9, rows = 400000.0;
+        std::vector<StqPeerItem> peer_heavy(60, {200, 4000000});
+        std::vector<StqPeerItem> ram_empty;
+        const StqPeerSplit s_pull =
+            plan_stq_peer_split(link, link, rows, rows, 4096, 2048, 24, true, 1000.0, 0.0, peer_heavy, ram_empty);
+        expect(s_pull.pull_from_peer > 0 && s_pull.pull_from_peer < peer_heavy.size(),
+               "peer-heavy split pulls largest peer experts to main");
+        expect(s_pull.give_from_ram == 0 && s_pull.peer_f16_ok, "peer-heavy split gives no RAM experts");
+
+        std::vector<StqPeerItem> peer_light(10, {100, 4000000});
+        std::vector<StqPeerItem> ram_heavy(120, {100, 4000000});
+        const StqPeerSplit s_give =
+            plan_stq_peer_split(link, link, rows, rows, 4096, 2048, 24, true, 2000.0, 0.0, peer_light, ram_heavy);
+        expect(s_give.give_from_ram > 0 && s_give.give_from_ram < ram_heavy.size(),
+               "main-heavy split hands RAM experts to peer");
+        expect(s_give.pull_from_peer == 0, "main-heavy split pulls no peer experts");
     }
 
     // Optional real-pack check when invoked with a pack path

@@ -469,6 +469,7 @@ void ErnieSession::release() {
         joiner_.join();
     }
     close_split_shares();
+    close_stq_peers();
     for (int c = 0; c < nc_; ++c) {
         set_card(c);   // the card's state stands in the members, its device is current
         ring_close();  // belt and braces: the ring and its threads die before the streams they use

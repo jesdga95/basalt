@@ -9,6 +9,7 @@
 #pragma once
 
 #include "models/ernie55/session.hpp"
+#include "models/ernie55/stq_peer_prefill.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -495,6 +496,9 @@ private:
                         int64_t main_rows, double main_bytes, int64_t peer_rows) const;
     void open_split_shares(int total);
     void close_split_shares();
+    StqPeerPrefill* stq_peer_for(int moe_l) const;
+    void open_stq_peers(int total);
+    void close_stq_peers();
     bool open_prompt(int total, std::string& err);
     bool open_prompt_card(int total, std::string& err);
     void open_prompt_ring(int total, int R);
@@ -813,6 +817,7 @@ private:
     std::vector<unsigned long long> h_grp_ptr_;
     std::unique_ptr<prefill::PeerShare> split_share_[2];
     prefill::ShareRates split_share_rates_[2]{};
+    std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;
 };
 
 }  // namespace basalt::models::ernie55

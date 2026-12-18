@@ -336,11 +336,63 @@ void ErnieSession::close_split_shares() {
     split_share_[1].reset();
 }
 
+StqPeerPrefill* ErnieSession::stq_peer_for(int moe_l) const {
+    if (split_ || stq_peers_.empty()) return nullptr;
+    core::ExpertTier* tier = m_.shared_tier(0).tier.get();
+    if (!tier) return nullptr;
+    core::PeerExperts* p = tier->peer_for(moe_l);
+    if (!p) return nullptr;
+    const auto& peers = tier->peers();
+    for (size_t c = 0; c < peers.size() && c < stq_peers_.size(); ++c)
+        if (peers[c].get() == p) return stq_peers_[c].get();
+    return nullptr;
+}
+
+void ErnieSession::open_stq_peers(int total) {
+    (void) total;
+    if (!m_.has_stq_layers() || split_ || prompt_rows_ < 64) return;
+    core::ExpertTier* tier = m_.shared_tier(0).tier.get();
+    if (!tier || !tier->peer() || !stq_peers_.empty()) return;
+    const int cap_tok = prompt_rows_;
+    uint64_t max_blob = 0;
+    for (const ExpertLayer& e : m_.pack().experts) {
+        if (!e.present || !layer_is_exl3(e)) continue;
+        for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
+    }
+    stq_peers_.resize(tier->peers().size());
+    for (size_t c = 0; c < tier->peers().size(); ++c) {
+        StqPeerPrefill::Dims dims;
+        dims.main_device = m_.card_device(0);
+        dims.peer_device = tier->peers()[c]->device();
+        dims.n_embd = g_.n_latent;
+        dims.n_ff = g_.n_ff_exp;
+        dims.max_tokens = cap_tok;
+        dims.max_rows = (int64_t) cap_tok * g_.n_used;
+        dims.max_blob_bytes = max_blob;
+        dims.peer_reserve_bytes = tier->peer_reserve_bytes(c);
+        auto sp = std::make_unique<StqPeerPrefill>();
+        std::string pe;
+        if (!sp->open(dims, pe)) {
+            basalt::log::warn("basalt ernie55",
+                              "peer STQ prefill unavailable on card %d (%s): the main card stages those experts",
+                              dims.peer_device, pe.c_str());
+            continue;
+        }
+        stq_peers_[c] = std::move(sp);
+    }
+}
+
+void ErnieSession::close_stq_peers() {
+    for (auto& p : stq_peers_)
+        if (p) p->close();
+    stq_peers_.clear();
+}
+
 // A prompt chunk every card of the split can run: each opens its own buffers beside its tier, or none runs the
 // MMQ path at all. prompt_rows_ is the width all of them hold (the same doubling plan usually gives them all one).
 bool ErnieSession::open_prompt(int total, std::string& err) {
     int rows = 0;
-    bool share_room_ok = split_ && !same_dev_ && total >= kMinSplitShareTokens;
+    bool share_room_ok = !m_.has_stq_layers() && split_ && !same_dev_ && total >= kMinSplitShareTokens;
     for (int c = 0; c < nc_; ++c) {
         ToCard there{*this, c};
         if (!big_.ready && !open_prompt_card(total, err)) {
@@ -356,6 +408,7 @@ bool ErnieSession::open_prompt(int total, std::string& err) {
     }
     prompt_rows_ = rows;
     if (share_room_ok && !split_share_[0] && !split_share_[1]) open_split_shares(total);
+    if (m_.has_stq_layers() && !split_) open_stq_peers(total);
     return true;
 }
 
@@ -523,6 +576,7 @@ void ErnieSession::release_prompt() {
         if (stream_) cudaStreamSynchronize(stream_);
     }
     close_split_shares();   // free partner-card PeerShare buffers before tier->reclaim() so decode gets 100% VRAM
+    close_stq_peers();
     for (int c = 0; c < nc_; ++c) {
         ToCard there{*this, c};
         release_prompt_card();
