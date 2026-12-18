@@ -647,6 +647,9 @@ reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max
 reasoning-budget-tokens.flag = {value = "N", type = "budget", scope = "entry"}
 reasoning-budget-tokens.help = "default thinking budget for requests that leave reasoning_budget_tokens out (0 = none): at the budget the thinking is closed and the answer starts, so set it below the request's max_tokens"
 reasoning-budget-tokens.doc = {type = "integer", default = "`0`", text = "Thinking budget for requests that name none. A request's own value wins."}
+reasoning-wrap-up.flag = {choices = ["model", "bare"], default = "model", scope = "entry"}
+reasoning-wrap-up.help = "how a thinking budget closes: model uses the model's wrap-up (default), bare writes only its close"
+reasoning-wrap-up.doc = {type = "`model` or `bare`", default = "`model`", text = "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."}
 thinking-loop-tokens.flag = {value = "N", type = "budget", default = 256, scope = "entry"}
 thinking-loop-tokens.help = "end the thinking and let the model answer when it repeats one token this many times in a row inside the thinking (0 = never)"
 thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thinking when one token repeats this many times in a row; `0` turns it off."}
