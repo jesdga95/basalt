@@ -14,11 +14,20 @@ namespace basalt::models::mistral5 {
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as its
 // buffers hold, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
-bool Session::chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err) {
-    if (!prompt_->begin(stream_, rows, err)) return false;
+bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
+    const int E = g_.n_embd;
+    const bool tail = rows <= chunk_from();
+    if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
+    if (windows || tail) {
+        rows = std::min(kRows, rows);
+        if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "cannot copy the picture's rows";
+            return false;
+        }
+        return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
+    }
     rows = std::min(rows, prompt_->chunk_rows());
     Work& w = prompt_->work();
-    const int E = g_.n_embd;
     prompt_->stage(tokens, rows, pos0, stream_);
     prompt_->start(stream_);
     try {
@@ -71,14 +80,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
     int done = 0;
+    bool windows = false;
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
-        const int left = r.n_tokens - t0;
-        int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
+        int n = std::min(PromptPath::kMaxChunk, r.n_tokens - t0);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        const bool ok = n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err) : forward(r.tokens + t0, n, at, 0, nullptr, err);
-        if (!ok) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
@@ -157,18 +165,12 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
+    bool windows = false;
     for (int t0 = 0; t0 < n_rows;) {
-        const int left = n_rows - t0;
-        int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
+        int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-        bool ok;
-        if (n > kRows) {
-            ok = chunk(nullptr, rows + (size_t) t0 * E, n, pos + t0, err);
-        } else {
-            ok = cudaMemcpyAsync(w_.hn, rows + (size_t) t0 * E, (size_t) n * E * 4, cudaMemcpyHostToDevice, stream_) == cudaSuccess &&
-                 forward(nullptr, n, pos + t0, 0, w_.hn, err);
-        }
-        if (!ok) return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the picture's rows failed") : err)};
+        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err))
+            return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;
     }

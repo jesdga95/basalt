@@ -127,7 +127,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
-bool PromptPath::alloc_all(std::string& err) {
+cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
     const int64_t R = rows_, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
@@ -148,13 +148,11 @@ bool PromptPath::alloc_all(std::string& err) {
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
     blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
-        cudaGetLastError();
-        free_all();
-        err = "out of device memory for the prompt path's buffers";
-        return false;
+        const cudaError_t status = cudaGetLastError();
+        return status == cudaSuccess ? cudaErrorUnknown : status;
     }
     plan_rows_ = 0;
-    return true;
+    return cudaSuccess;
 }
 
 void PromptPath::free_all() {
@@ -167,7 +165,7 @@ void PromptPath::free_all() {
     eb_ = ExpertBufs{};
 }
 
-bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
+bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
@@ -183,6 +181,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         return false;
     }
     tier->settle();
+    const auto fallback = [&] {
+        free_all();
+        if (!restore_tier(st, err)) return false;
+        basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
+        windows = true;
+        return true;
+    };
     const auto most_off = [&] {
         int most = 0;
         for (int l = 0; l < NL; ++l) {
@@ -198,7 +203,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     for (int round = 0;; ++round) {
         const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            err = "cannot query free memory for the prompt path";
+            return false;
+        }
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
         if (avail >= need) break;
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
@@ -216,27 +224,25 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         if (!lent) {
             basalt::log::warn("basalt mistral5", "prompt path: %llu MiB short after %d lends (%d experts a layer off the card)",
                               (unsigned long long) (short_b >> 20), round, most);
-            tier->reclaim(err, true);
-            tier->grow();
-            m_.experts()->prompt_begin(st, err);
-            err = "no room on the card for the prompt path (" + std::to_string(short_b >> 20) + " MiB short)";
-            return false;
+            return fallback();
         }
         tier->settle();
         most = most_off();
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
-    if (!alloc_all(err)) return false;
+    cudaError_t status = alloc_all();
     stage_n_ = most;
-    if (most > 0) {
+    if (status == cudaSuccess && most > 0) {
         const size_t bytes = 2 * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
-        if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            staging_ = nullptr;
-            free_all();
-            err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
-            return false;
-        }
+        status = cudaMalloc((void**) &staging_, bytes);
+        if (status == cudaSuccess) status = cudaMemset(staging_, 0, bytes);
+    }
+    if (status != cudaSuccess) {
+        cudaGetLastError();
+        if (status == cudaErrorMemoryAllocation) return fallback();
+        free_all();
+        err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
+        return false;
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
@@ -281,10 +287,17 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
     free_all();
+    return restore_tier(st, err);
+}
+
+bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
     core::ExpertTier* tier = m_.tier();
     if (!tier->reclaim(err, true)) return false;
     tier->grow();
-    return m_.experts()->prompt_begin(st, err) && cudaStreamSynchronize(st) == cudaSuccess;
+    if (!m_.experts()->prompt_begin(st, err)) return false;
+    if (cudaStreamSynchronize(st) == cudaSuccess) return true;
+    err = "cannot restore the expert tables after the prompt";
+    return false;
 }
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
