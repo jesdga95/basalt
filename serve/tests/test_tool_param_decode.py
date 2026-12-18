@@ -89,6 +89,35 @@ class StreamedCall(unittest.TestCase):
         self.check("count", "null", None)
 
 
+class LiteralParameterClosers(unittest.TestCase):
+    def test_grammar_accepted_parameter_values(self):
+        # The same value shapes as test_tools in grammar_schema_test.cpp, before or after the other required argument.
+        schema = {"name": "get_weather", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}, "metric": {"type": "boolean"}}, "required": ["city", "metric"]}}
+        metric = "<parameter=metric>\ntrue\n</parameter>\n"
+        expected = {"metric": True}
+        for value, last in (("ab</parameter> x", False), ("a\n</parameter>\nb", False), ("a</parameter> \t\nb", False),
+                            ("ends with the tag\n</parameter>", True), ("<parameter=x>\n</parameter>\n</pre>", True),
+                            ("x\n</parameter>\nmore", True), ("x</parameter>\u00a0</function>y", True),
+                            ("x</parameter>\u3000<parameter=bogus>y", False),
+                            ("x</parameter> \u2028</function>y", True), ("x</parameter>\x1c<parameter=z>y", False)):
+            city = f"<parameter=city>\n{value}\n</parameter>\n"
+            body = "<function=get_weather>\n" + (metric + city if last else city + metric) + "</function>"
+            wanted = {**expected, "city": value}
+            self.assertEqual(parse_tool_call(body, schema).arguments, wanted)
+            text = "<tool_call>\n" + body + "\n</tool_call>"
+            for step in (1, 7, len(text)):
+                with self.subTest(value=value, step=step):
+                    p = OutputParser(thinking=False, tools=[schema], stream_tools=True)
+                    events = []
+                    for i in range(0, len(text), step):
+                        events += p.feed(text[i:i + step])
+                    events += p.finish()
+                    self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), wanted)
+                    self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [wanted])
+                    self.assertFalse([e for e in events if e.kind == "content" and e.text.strip()])
+
+
 BARE = {"name": "log_visit", "parameters": {"type": "object", "properties": {
     "day": {"anyOf": [{"type": "number"}, {"type": "string"}]},
     "listed": {"type": ["number", "string"]},
