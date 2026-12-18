@@ -4,8 +4,9 @@ The pack (`Muse-Glimmer-1.5-30B-NVFP4.basalt`) is built from Meta's NVFP4 releas
 ([meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), Apache-2.0):
 NVIDIA Model Optimizer's `MIXED_PRECISION` export of the quantization-aware trained weights.
 [checkpoint_museglimmer.py](../../tools/convert/checkpoint_museglimmer.py) is what `convert.py --checkpoint` runs on a
-directory whose `config.json` has `model_type` `muse_glimmer`; `--head` and `--dflash2` do not apply. The text
-model only: the vision tower is not converted yet. `--drafter` adds Meta's DFlash 2 drafter
+directory whose `config.json` has `model_type` `muse_glimmer`; `--head` and `--dflash2` do not apply. The vision tower is
+converted with it, by [checkpoint_museglimmer_vision.py](../../tools/convert/checkpoint_museglimmer_vision.py). `--drafter` adds
+Meta's DFlash 2 drafter
 ([meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant),
 Apache-2.0) as `dflash.*` tensors ([checkpoint_museglimmer_drafter.py](../../tools/convert/checkpoint_museglimmer_drafter.py)).
 
@@ -30,6 +31,9 @@ moves bytes in three lossless ways, and the verify step undoes each one:
   (`weight_scale_2`), which the converter checks and the release's quantization spec states.
 - The token embedding and the output head have 202,048 rows, which is not a multiple of 128. They are padded with zero rows
   to 202,112.
+- The vision tower's MXFP8 matrices (E4M3 codes, one UE8M0 scale per 32 values) are laid out as MXFP8 blocks (type 46): per
+  128 values the four scale bytes of its 32-value groups, then the 128 codes. A layer's `q_proj`, `k_proj` and `v_proj`
+  are stacked by rows into one matrix, `v.blk.N.attn_qkv`, and their biases one after the other.
 
 ## What the file holds
 
@@ -42,6 +46,9 @@ no rotary positions), hidden 6,656, 32 query heads and 2 key/value heads of 128,
 | Attention projections (`attn_qgkv`: q, gate, k, v; `attn_output`), MLP (`ffn_gate`, `ffn_up`, `ffn_down`), token embedding, output head | NVFP4 (type 45, `NVFP4_PLANES`): E2M1 codes as stored, then the UE4M3 block scales in tiles; the FP32 `weight_scale_2` as `<name>.scale` |
 | The MLP's static activation scales (`input_scale`) | F32 `<name>.input_scale`, as stored (the engine scales the MLP's prompt activations per token, as the model was trained) |
 | Norms (a layer's four centered norms, the final norm) | BF16, as stored (the engine applies `1 + w` for the centered norms) |
+| Vision attention (`v.blk.N.attn_qkv`, `v.blk.N.attn_out`) and the MLP's second product (`v.blk.N.ffn_down`) | MXFP8 (type 46), codes and scales as stored |
+| Vision MLP's first product (`v.blk.N.ffn_up`) | NVFP4 (type 45), as the text model's |
+| Vision patch embedding, position table, layer norms, biases, adapter (`v.adapter_fc1`, `v.adapter_fc2`), projection (`v.projection`) | BF16, as stored |
 
 The drafter (`dflash.*`): five non-causal sliding-window layers whose attention and MLP sit inside two-tap dynamic
 convolutions, a projection of the outputs of five of the model's layers, and a low-rank candidate selector. It has no
@@ -77,8 +84,9 @@ python3 tools/convert/convert.py --verify Muse-Glimmer-1.5-30B-NVFP4.basalt --ch
 reads the pack back against the release it was built from and writes nothing. It checks every section's SHA-256, the sources
 and `config.json` against `meta`, the tensor table against the converter's plan, and the tokenizer sections. It then checks
 the release's bits independently of the converter: for every pack tensor it undoes the moves above (splits the stack, checks
-that the padding rows are zero and drops them, takes the block scales back out of their tiles) and compares the result byte
-for byte with the release's tensor. It also checks that every text tensor of the release is in the pack. A pack with the
-drafter takes `--drafter DIR` as well: the drafter's file and `config.json` are checked against `meta.drafter`, and every
-drafter tensor byte for byte the same way. It exits 0 when everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
+that the padding rows are zero and drops them, takes the block scales back out of their tiles, splits the MXFP8 blocks back
+into codes and scales) and compares the result byte for byte with the release's tensor. It also checks that every text and
+vision tensor of the release is in the pack. A pack with the drafter takes `--drafter DIR` as well: the drafter's file and
+`config.json` are checked against `meta.drafter`, and every drafter tensor byte for byte the same way. It exits 0 when
+everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
 that a flipped byte is refused.

@@ -1,8 +1,8 @@
 """A museglimmer pack (Meta's Muse Glimmer 1.5: a dense decoder of gated attention layers, three sliding-window layers
 to one global layer without rotary positions, sandwich norms, a SwiGLU MLP) straight from Meta's NVFP4 release
 (meta-models/Muse-Glimmer-1.5-30B-NVFP4: NVIDIA Model Optimizer's MIXED_PRECISION export of the quantization-aware
-trained weights), for tools/convert/convert.py. The text model only; the vision tower is not converted. With --drafter
-DIR, Meta's DFlash 2 drafter for it (the -assistant release) as dflash.* tensors (checkpoint_museglimmer_drafter.py).
+trained weights), for tools/convert/convert.py. The vision tower's tensors are written by checkpoint_museglimmer_vision.py. With
+--drafter DIR, Meta's DFlash 2 drafter for it (the -assistant release) as dflash.* tensors (checkpoint_museglimmer_drafter.py).
 
   gguf                every text tensor in GGUF names:
                         NVFP4 projections, the token embedding and the output head: NVFP4_PLANES (type 45), the E2M1
@@ -15,6 +15,8 @@ DIR, Meta's DFlash 2 drafter for it (the -assistant release) as dflash.* tensors
                           kept with the release's bytes; the engine rounds the MLP's prompt activations with a scale per
                           token, as the model was trained
                         norms BF16 as stored (a layer's four centered norms hold w; the engine applies 1 + w)
+                        the vision tower under v.* (checkpoint_museglimmer_vision.py): MXFP8 in blocks, fc1 NVFP4_PLANES,
+                          the rest BF16 as stored
                       Every value is the release's bytes: the codes and the tensor scales copied, the block scales moved
                       into tiles, rows padded with zeros. verify_museglimmer.py undoes those moves and compares bytes.
   tokenizer/*, meta   from config.json, generation_config.json, the tokenizer files, the chat template and the card
@@ -34,6 +36,7 @@ import numpy as np
 
 import checkpoint as C
 import checkpoint_museglimmer_drafter as D
+import checkpoint_museglimmer_vision as V
 import model_sections as S
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -41,7 +44,7 @@ sys.path.insert(0, str(HERE.parent))
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "museglimmer"
-TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45}
+TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45, "MXFP8": V.MXFP8}
 TEXT = "model.language_model."
 # the pre-tokenizer split of the release's tokenizer.json (OpenAI's o200k expression, digits in threes from the left)
 SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -189,6 +192,8 @@ class Plan:
         self.dg = None
         if dck is not None:
             D.add(self, dck)
+        if V.present(ck):
+            V.add(self)
 
     def add(self, name, type_name, ne, fn, how, srcs):
         self.items.append((name, type_name, ne, fn, how, srcs))
@@ -245,13 +250,15 @@ class Plan:
     def type_bytes(type_name, ne):
         if type_name == "NVFP4_PLANES":
             return planes_bytes(ne[1], ne[0])
+        if type_name == "MXFP8":
+            return V.type_bytes(type_name, ne)
         return (2 if type_name == "BF16" else 4) * int(np.prod(ne))
 
     def tensor_bytes(self, item):
         """A tensor's bytes, whole or as chunks (Stream)."""
         name, type_name, ne, fn, _, _ = item
         n = self.type_bytes(type_name, ne)
-        if type_name == "NVFP4_PLANES":
+        if type_name in ("NVFP4_PLANES", "MXFP8"):
             return Stream(n, fn())
         b = fn()
         if len(b) != n:
@@ -303,6 +310,8 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None) -> dict:
     })
     if dg is not None:
         kv.update(D.kv(dg))
+    if V.present(ck):
+        kv.update(V.kv(ck))
     kv.update(C.tokenizer_kv(ck, ARCH, SPLIT))
     return kv
 
@@ -375,7 +384,9 @@ def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, d
                      "128-row tiles; the MLP's input_scale as <name>.input_scale",
             "norms": "BF16 as stored (the engine applies 1 + w for a layer's centered norms)",
             "bits": "every value the release's bytes: codes and tensor scales copied, block scales tiled, zero padding",
-            "vision": "not converted",
+            "vision": "v.*: the q, k, v, proj and fc2 projections MXFP8 (type 46: per 128 values the 4 UE8M0 scales, then "
+                      "the 128 E4M3 codes, as stored), q, k and v stacked by rows as attn_qkv and their biases one after the "
+                      "other; fc1 NVFP4_PLANES as the text model's; everything else BF16 as stored",
         },
     }
     if dck is not None:
