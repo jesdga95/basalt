@@ -29,6 +29,9 @@ constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
+// A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
+uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
+
 }  // namespace
 
 static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
@@ -163,6 +166,14 @@ void PromptPath::free_all() {
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
+    pass_streams_.clear();
+    pass_io_.clear();
+    hold_ = false;
+}
+
+void PromptPath::use(int s) {
+    w_->streams = pass_streams_[(size_t) s];
+    w_->io = pass_io_[(size_t) s];
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
@@ -229,6 +240,37 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         tier->settle();
         most = most_off();
     }
+    // the pass: narrower chunks leave room for more chunks' streams and rows beside the buffers, and the chunks of a pass
+    // share each layer's staging, so the experts off the card are copied in once a pass. The widest chunks whose pass
+    // covers the current prompt piece are taken, or else those whose pass covers the most of it; with every
+    // expert on the card, or no room for a second chunk, a pass is one chunk at the width found above.
+    int pass = 1;
+    if (most > 0 && rows_ < want) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            err = "cannot query free memory for prompt passes";
+            return false;
+        }
+        const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        const uint64_t stage_b = 2 * (uint64_t) most * slot, row_b = pass_row_bytes(g);
+        const int64_t goal = rows;
+        const int top = std::min(kMaxChunk, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+        int best_r = 0, best_s = 1;
+        int64_t best_n = 0;
+        for (int r = top; r >= kMinChunk; r -= kMinChunk) {
+            const uint64_t own_r = work_bytes(r) + kMargin + stage_b;
+            if (own_r > avail) continue;
+            const int64_t s = std::min<int64_t>({(int64_t) kMaxPass, 1 + (int64_t) ((avail - own_r) / ((uint64_t) r * row_b)),
+                                                 (goal + r - 1) / r});
+            const int64_t n = std::min<int64_t>(s * r, goal);
+            if (n > best_n) best_r = r, best_s = (int) s, best_n = n;
+            if (n >= goal) break;
+        }
+        if (best_s > 1) {
+            rows_ = fit_ = best_r;
+            pass = best_s;
+        }
+    }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     cudaError_t status = alloc_all();
     stage_n_ = most;
@@ -244,6 +286,24 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
         return false;
     }
+    pass_streams_.assign(1, w_->streams);
+    pass_io_.assign(1, w_->io);
+    for (int s = 1; s < pass; ++s) {
+        bool ok = true;
+        float* sb = (float*) core::device_take(bufs_, (size_t) rows_ * kStreams * g.n_embd * 4, ok);
+        int32_t* io = ok ? (int32_t*) core::device_take(bufs_, (size_t) 2 * rows_ * 4, ok) : nullptr;
+        if (!ok) {   // fewer chunks a pass: those that fit
+            if (cudaGetLastError() == cudaErrorMemoryAllocation) break;
+            free_all();
+            err = "cannot allocate the prompt pass";
+            return false;
+        }
+        pass_streams_.push_back(sb);
+        pass_io_.push_back(io);
+    }
+    if (pass_cap() > 1)
+        basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
+                          "pass)", pass_cap(), rows_);
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     ram_.assign((size_t) NL, {});
@@ -482,7 +542,7 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st);
-    if (staging_) {   // the buffer is free for the layer after the next
+    if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
     }

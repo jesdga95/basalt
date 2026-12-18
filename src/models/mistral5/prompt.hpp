@@ -65,6 +65,14 @@ public:
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
+    /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
+    /// block, so every chunk of the pass reads each layer's staged experts and those off the card are copied in once a
+    /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
+    int pass_cap() const { return (int) pass_streams_.size(); }
+    /// The work's streams and rows to chunk `s` of the pass.
+    void use(int s);
+    /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
+    void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
@@ -146,6 +154,11 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
+    static constexpr int kMaxPass = 64;
+    std::vector<float*> pass_streams_;
+    std::vector<int32_t*> pass_io_;
+    bool hold_ = false;
 };
 
 }  // namespace basalt::models::mistral5
