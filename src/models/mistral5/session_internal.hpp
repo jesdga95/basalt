@@ -187,6 +187,7 @@ private:
     size_t gs_floats_ = 0;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
+    std::set<uint64_t> nocapture_;   // shapes whose graph did not fit in device memory: they run uncaptured
     std::map<std::vector<uint64_t>, core::CapturedGraph> batch_graphs_;   // by keys' bound and rows: the slots are in tables
     std::set<std::vector<uint64_t>> batch_direct_;
     std::set<std::vector<uint64_t>> batch_nocapture_;   // keys whose graph did not fit in device memory: they run uncaptured
