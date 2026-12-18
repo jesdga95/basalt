@@ -6,11 +6,11 @@
 // geometry; this is the one that runs it.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
 
-#include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
@@ -83,13 +83,13 @@ void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const flo
     if (nq <= 0) return;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535) {
         basalt::log::error("basalt", "qsa_block_scores_wide: unsupported indexer geometry");
-        std::exit(1);
+        core::end_engine(1);
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const dim3 grid((unsigned) ((reach + WARPS - 1) / WARPS), (unsigned) nq);
     block_scores_wide_kernel<<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_wide: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_wide: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
 
 void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq,
@@ -97,13 +97,13 @@ void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const i
     if (nq <= 0) return;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535 || t.n_rows < nq) {
         basalt::log::error("basalt", "qsa_block_scores_seg_wide: unsupported indexer geometry or row count");
-        std::exit(1);
+        core::end_engine(1);
     }
     // 256 CTAs wide like the 128-wide kernel: each strides over the query's blocks
     block_scores_seg_wide_kernel<<<dim3(256, (unsigned) nq), WARPS * 32, 0, (cudaStream_t) stream>>>(t, q_idx, steps, (int) nq,
                                                                                                     max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg_wide: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg_wide: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
 
 }  // namespace basalt::kernels
