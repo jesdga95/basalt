@@ -202,7 +202,7 @@ void test_residual() {
 
     // the ends of the kernel's shape: a width that is not a multiple of the block, the most columns and slots, a single
     // slot of a few columns
-    for (const auto [K2, L2] : {std::pair<int, int>{3, 1000}, {16, 1024}, {1, 5}}) {
+    for (const auto& [K2, L2] : {std::pair<int, int>{3, 1000}, {16, 1024}, {1, 5}}) {
         auto e2 = rnd((size_t) R * K2 * L2, -1, 1, 11), w2 = rnd((size_t) R * K2, 0, 1, 12), n2 = rnd(L2, 0.5f, 1.5f, 13);
         float *d_e2 = dev(e2), *d_w2 = dev(w2), *d_n2 = dev(n2), *d_o2 = zeros<float>((size_t) R * L2);
         latent_combine(d_e2, d_w2, R, K2, L2, d_n2, eps, d_o2, nullptr);
