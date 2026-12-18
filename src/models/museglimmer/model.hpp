@@ -47,6 +47,7 @@ struct LayerWeights {
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
 class PromptPath;
+struct DraftWeights;
 
 class MuseGlimmerModel final : public model::LoadedModel {
 public:
@@ -68,8 +69,9 @@ public:
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
-    /// The pack holds a drafter (its dflash.* tensors) and it is loaded; none yet.
-    bool has_drafter() const { return false; }
+    /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
+    bool has_drafter() const { return draft_ != nullptr; }
+    const DraftWeights& drafter() const { return *draft_; }
     /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     /// Each layer's projection bytes on the card (the server's weight map).
@@ -87,6 +89,10 @@ private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
+    // drafter_load.cpp
+    bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+    float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
+    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
     uint64_t pool_room() const;   ///< the device memory the pool may take now
 
@@ -96,6 +102,7 @@ private:
     std::vector<LayerWeights> layers_;
     std::vector<void*> dev_;                 ///< every device allocation, freed with the model
     Mat embd_, head_;
+    std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     RopeTab rope_swa_, rope_full_;
     uint64_t weight_bytes_ = 0;

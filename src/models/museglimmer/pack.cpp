@@ -1,6 +1,8 @@
 // src/models/museglimmer/pack.cpp - reads the Muse Glimmer pack's meta section.
 #include "models/museglimmer/pack.hpp"
 
+#include "models/museglimmer/model.hpp"
+
 #include "basalt/model/pack_json.hpp"
 
 namespace basalt::models::museglimmer {
@@ -67,6 +69,37 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": a Muse Glimmer attention layout this engine does not run (heads of 128, at most " +
               std::to_string(kMaxHeads) + " query heads, a power of two up to " + std::to_string(kMaxGroup) + " per key head)";
         return false;
+    }
+    if (kv->get("museglimmer.dflash.block_count")) {   // the drafter (tools/convert/checkpoint_museglimmer_drafter.py)
+        DraftGeometry& d = g.draft;
+        d.layers = (int) num("dflash.block_count");
+        d.block = (int) num("dflash.block_size");
+        d.mask_id = (int) num("dflash.mask_token_id");
+        d.targets = ints(k("dflash.target_layers"));
+        d.conv_kernel = (int) num("dflash.conv_kernel");
+        d.conv_group = (int) num("dflash.conv_group");
+        d.rank = (int) num("dflash.selector_rank");
+        d.top_k = (int) num("dflash.selector_top_k");
+        d.window = (int) num("dflash.sliding_window");
+        d.n_head = (int) num("dflash.attention.head_count");
+        d.n_kv = (int) num("dflash.attention.head_count_kv");
+        d.hd = (int) num("dflash.attention.key_length");
+        d.n_ff = (int) num("dflash.feed_forward_length");
+        d.rope_base = (float) num("dflash.rope.freq_base");
+        d.eps = (float) num("dflash.attention.layer_norm_rms_epsilon");
+        if (!missing.empty()) {
+            err = path + ": meta.gguf_kv lacks " + missing;
+            return false;
+        }
+        bool targets_ok = (int) d.targets.size() == kTaps;
+        for (int j = 0; targets_ok && j < kTaps; ++j) targets_ok = d.targets[(size_t) j] == kTapLayers[j];
+        if (d.layers < 1 || d.block < 2 || d.block > kRows || d.mask_id < 0 || d.mask_id >= g.n_vocab || !targets_ok ||
+            d.conv_kernel != 2 || d.conv_group < 1 || g.n_embd % d.conv_group || d.hd != 128 || d.n_kv < 1 || d.n_head % d.n_kv ||
+            d.rank % 32 || d.rank < 32 || d.top_k < 1 || d.top_k > 64 || d.window < 1 || d.rope_base <= 0.f || d.eps <= 0.f) {
+            err = path + ": a Muse Glimmer drafter this engine does not run (target layers 1, 13, 25, 37, 49, heads of 128, two-tap "
+                  "convolutions, blocks of at most " + std::to_string(kRows) + " rows)";
+            return false;
+        }
     }
     for (const auto& [name, t] : tj->members) {
         TensorRef r;

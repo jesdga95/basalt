@@ -42,6 +42,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     stale_ = false;
+    draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
     return {};
 }
 
@@ -88,6 +89,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     cudaStreamSynchronize(stream_);
+    draft_reset(positions);
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
