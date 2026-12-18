@@ -112,7 +112,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
-        int n = std::min(PromptPath::kMaxChunk * prompt_->pass_limit(), r.n_tokens - t0);   // up to a pass of chunks
+        // the chunks left, spread evenly over the passes they need (7 chunks, 3 a pass: 3, 2, 2), so the last pass is not a lone
+        // short tail that waits for a whole sweep of the staging
+        const int left = r.n_tokens - t0;
+        const int chunks = (left + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
+        const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
+        int n = std::min(left, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
