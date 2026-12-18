@@ -47,9 +47,15 @@ The drafter (`dflash.*`): five non-causal sliding-window layers whose attention 
 convolutions, a projection of the outputs of five of the model's layers, and a low-rank candidate selector. It has no
 embedding or head of its own; it reads the model's.
 
+When the pack holds the drafter the engine runs it (`--spec`, default 16 with a drafter, 0 without; 0 or 1 turns it
+off): each tapped layer's output goes through its block of the projection as the layer ends, in prompt chunks and decode
+windows alike, and a draft is one block of 16 rows (the last token, then 15 mask tokens) scored by the model's head before
+its multiplier and softcap, as the release scores candidates. The model checks every draft, so greedy output is the same
+with or without it.
+
 | Part | Format |
 | --- | --- |
-| Feature projection (`dflash.fc`, the five layers' outputs side by side, one matrix), attention (`attn_q`, `attn_k`, `attn_v`, `attn_output`) and MLP (`ffn_gate`, `ffn_up`, `ffn_down`) projections | NVFP4 (type 45, `NVFP4_PLANES`) as the model's, each with its FP32 `weight_scale_2` as `<name>.scale` |
+| Feature projection (`dflash.fc.0` .. `dflash.fc.4`: the release's matrix over the five layers' outputs side by side, cut into its five column blocks, one per layer, codes and scales unchanged), attention (`attn_q`, `attn_k`, `attn_v`, `attn_output`) and MLP (`ffn_gate`, `ffn_up`, `ffn_down`) projections | NVFP4 (type 45, `NVFP4_PLANES`) as the model's, each with its FP32 `weight_scale_2` as `<name>.scale` |
 | Convolutions (`attn_conv` / `ffn_conv`: `.weight` the kernel projection, `.base` the base kernel), norms, selector (`selector.hidden.weight`, `selector.pred`, `selector.succ`) | BF16, as stored |
 
 ## Sections
