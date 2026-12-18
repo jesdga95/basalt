@@ -1,6 +1,7 @@
 #include "models/minicpm5/model.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/sampler.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -121,6 +122,31 @@ static int run(const char* pack, bool int8) {
             std::fprintf(stderr, "MiniCPM5 verify mismatch at row %d\n", i);
             return 1;
         }
+    }
+    // The target samples each row at its absolute draw index, including rows after a rejected proposal.
+    for (uint64_t seed : {42, 43, 44}) {
+        kernels::SamplerParams sampling;
+        sampling.seed = seed;
+        sampling.counter = 17;
+        sampling.temperature = 0.8f;
+        window.sampling = &sampling;
+        require(session.decode_window(window));
+        for (int i = 0; i < width; ++i) {
+            model::DecodeRequest single;
+            int32_t token = -1;
+            single.tokens = block.data() + i;
+            single.pos = n + i;
+            single.n_tokens = 1;
+            single.row_tokens = &token;
+            single.sampling = &sampling;
+            require(session.decode_window(single));
+            if (token != picks[i]) {
+                std::fprintf(stderr, "MiniCPM5 sampled verify mismatch at row %d, seed %d\n", i, (int) seed);
+                return 1;
+            }
+            ++sampling.counter;
+        }
+        window.sampling = nullptr;
     }
     const auto before = decode();
     int32_t pick = (int32_t) (std::max_element(before.begin(), before.end()) - before.begin());
