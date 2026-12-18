@@ -1,0 +1,178 @@
+// src/models/museglimmer/session.cpp - a Muse Glimmer session's setup: the forward scratch its sessions share, the session's
+// own buffers, and make_session.
+#include "models/museglimmer/session_internal.hpp"
+#include "basalt/core/alloc_granule.hpp"
+
+namespace basalt::models::museglimmer {
+
+Shared::~Shared() {
+    for (void* p : bufs) cudaFree(p);
+}
+
+namespace {
+
+// The forward's scratch of `R` rows, one allocation each through `a` (bytes -> pointer, null once one failed): what
+// Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits.
+template <class A>
+void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a) {
+    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
+    auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
+    s.qg = f(R * QG), s.qp = f(R * qd);
+    s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
+    s.act_h = a(wg::act_bytes(g.n_ff));
+    s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
+    s.hraw = f(R * g.vocab_rows());
+    s.blog = blog ? f(R * g.n_vocab) : nullptr;
+    s.io = (int32_t*) a(2 * R * 4);
+    window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
+    const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
+    s.ws.partial_floats *= (size_t) groups;
+    s.ws.tickets_n *= (size_t) groups;
+    if (s.ws.tickets_n) {
+        s.ws.partial = f((int64_t) s.ws.partial_floats);
+        s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
+    }
+}
+
+// A session's own buffers beside the pool: the picks and the logprobs' rows.
+template <class A>
+void lay_own(int32_t*& pick, float*& lp, const Geometry& g, A&& a) {
+    pick = (int32_t*) a(4 * 32);
+    lp = (float*) a((bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4);
+}
+
+}  // namespace
+
+uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
+    const Geometry& g = pack.geo;
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    {
+        Shared s;
+        lay_shared(s, g, window_rows(sessions), sessions > 1, count);
+        if (sessions > 1) lay_shared(s, g, kRows, false, count);   // the side scratch
+    }
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g));
+    int32_t* pick = nullptr;
+    float* lp = nullptr;
+    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, g, count);
+    return sum;
+}
+
+bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err) {
+    R = rows;
+    bool ok = true;
+    auto a = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 256)) != cudaSuccess) {
+            ok = false;
+            return nullptr;
+        }
+        bufs.push_back(p);
+        return p;
+    };
+    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a);
+    if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for the forward's scratch";
+        return false;
+    }
+    if (!main) return true;
+    if (!prompt.init(m, err)) return false;
+    if (m.sessions() > 1) {   // a slot's short prompt chunk beside the batch windows
+        side = std::make_unique<Shared>();
+        if (!side->init(m, kRows, false, err)) return false;
+    }
+    return true;
+}
+
+Session::~Session() {
+    if (stream_) cudaStreamSynchronize(stream_);
+    graphs_.clear();
+    for (void* p : bufs_) cudaFree(p);
+    for (void* p : pinned_) cudaFreeHost(p);
+    for (cudaEvent_t e : stage_ev_)
+        if (e) cudaEventDestroy(e);
+    if (stream_) cudaStreamDestroy(stream_);
+}
+
+bool Session::init(std::string& err) {
+    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "cannot create a stream";
+        return false;
+    }
+    bool ok = true;
+    caches_.assign((size_t) g_.n_layers, SegKv{});
+    // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
+    // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
+    // while the session holds a conversation
+    uint8_t* fixed = (uint8_t*) pooled_.add_fixed(pool_fixed_bytes(g_), err);
+    if (!fixed) return false;
+    std::vector<void*> full_at, ring_at;
+    int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
+    {
+        std::vector<uint64_t> full, ring;
+        pool_cells(g_, m_.kv_type(), full, ring, ring_cap);
+        if (!full.empty() && (full_cs = pooled_.add_cells(full, m_.context(), full_at, err)) == 0) return false;
+        if (!ring.empty() && (ring_cs = pooled_.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
+    }
+    size_t full_next = 0, ring_next = 0;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        SegKv& c = caches_[(size_t) l];
+        if (g_.swa[(size_t) l]) {
+            c.cap = ring_cap;
+            c.k = ring_at[ring_next++];
+            c.v = ring_at[ring_next++];
+            c.cs = c.vcs = ring_cs;
+        } else {
+            c.cap = m_.context();
+            c.k = full_at[full_next++];
+            c.v = full_at[full_next++];
+            c.cs = c.vcs = full_cs;
+        }
+    }
+    logits_ = (float*) fixed;
+    pooled_.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
+    m_.set_least(pooled_.least_backing());
+    lay_own(pick_, lp_, g_, [&](size_t bytes) { return alloc(bytes, ok); });
+    draws_.init((int) g_.n_vocab, [this](size_t bytes) {
+        bool took = true;
+        void* p = alloc(bytes, took);
+        if (!took) cudaGetLastError();
+        return p;
+    });
+    if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
+    else if (ok) pinned_.push_back(pick_h_);
+    if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
+    else if (ok) pinned_.push_back(io_h_);
+    for (cudaEvent_t& e : stage_ev_)
+        if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for the session";
+        return false;
+    }
+    sh_ = std::static_pointer_cast<Shared>(m_.shared().lock());
+    if (!sh_) {
+        sh_ = std::make_shared<Shared>();
+        if (!sh_->init(m_, m_.window_rows(), true, err)) return false;
+        sh_->batch.set_slots(m_.sessions());
+        m_.shared() = sh_;
+    }
+    x_ = sh_.get();
+    return true;
+}
+
+std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err) {
+    auto s = std::make_unique<Session>(model);
+    if (!s->init(err)) return nullptr;
+    return s;
+}
+
+}  // namespace basalt::models::museglimmer

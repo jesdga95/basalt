@@ -1,0 +1,180 @@
+// src/models/museglimmer/kernels/glue.cu - the glue between the products (basalt/models/museglimmer/kernels.hpp): a block
+// per row, its sums in a fixed order, so a row's bits do not depend on the rows beside it.
+#include "basalt/models/museglimmer/kernels.hpp"
+
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/pdl.hpp"
+
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <stdexcept>
+#include <string>
+
+namespace basalt::models::museglimmer {
+namespace {
+
+namespace bk = basalt::kernels;
+
+constexpr int kThreads = 256;
+constexpr int kEndThreads = 1024;
+
+void check(const char* what) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+}
+
+// The block's sum of v (every thread gets it), in a fixed order.
+template <int T = kThreads>
+__device__ float block_sum(float v) {
+    __shared__ float part[T / 32];
+    __shared__ float total;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.f;
+        for (int i = 0; i < T / 32; ++i) s += part[i];
+        total = s;
+    }
+    __syncthreads();
+    const float r = total;
+    __syncthreads();
+    return r;
+}
+
+// 1 / rms of a row of `width` values.
+template <int T = kThreads>
+__device__ float inv_rms(const float* __restrict__ x, int width, float eps) {
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += T) ss += x[i] * x[i];
+    return 1.0f / sqrtf(block_sum<T>(ss) / (float) width + eps);
+}
+
+__device__ __forceinline__ float e2m1(int c) {
+    constexpr float v[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    return c & 8 ? -v[c & 7] : v[c & 7];
+}
+
+// One row: its NVFP4 values (code x group scale x tensor scale) into shared memory, then the weightless norm.
+__global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restrict__ table, const float* __restrict__ scale,
+                                                          int64_t n_rows, const int32_t* __restrict__ tokens, int width, float eps,
+                                                          bool norm, float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    extern __shared__ float row[];
+    const int r = blockIdx.x;
+    const int64_t tok = tokens[r];
+    const uint8_t* codes = table + tok * (width / 2);
+    const uint8_t* scales = table + bk::nvfp4p::scale_offset(n_rows, width);
+    const float s2 = *scale;
+    float ss = 0.f;
+    for (int b = threadIdx.x; b < width / 2; b += kThreads) {
+        const uint8_t c = codes[b];
+        const float gs = float(*reinterpret_cast<const __nv_fp8_e4m3*>(scales + bk::nvfp4p::scale_index(tok, b / 8, width))) * s2;
+        const float lo = e2m1(c & 15) * gs, hi = e2m1(c >> 4) * gs;
+        row[2 * b] = lo;
+        row[2 * b + 1] = hi;
+        ss += lo * lo + hi * hi;
+    }
+    const float total = block_sum(ss);
+    const float inv = norm ? 1.0f / sqrtf(total / (float) width + eps) : 1.0f;
+    for (int i = threadIdx.x; i < width; i += kThreads) out[(size_t) r * width + i] = row[i] * inv;
+}
+
+__global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ x, const float* __restrict__ y,
+                                                             const float* __restrict__ w, float eps, int width) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.x;
+    const float* yr = y + (size_t) r * width;
+    const float inv = inv_rms(yr, width, eps);
+    for (int i = threadIdx.x; i < width; i += kThreads) x[(size_t) r * width + i] += yr[i] * inv * w[i];
+}
+
+__global__ void __launch_bounds__(kThreads) swiglu_mul_kernel(float* __restrict__ g, const float* __restrict__ u, int n, int64_t ld) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * kThreads + threadIdx.x;
+    if (i >= n) return;
+    const float a = g[r * ld + i];
+    g[r * ld + i] = a / (1.0f + expf(-a)) * u[r * ld + i];
+}
+
+__global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int width) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    extern __shared__ float b[];   // the row's new residual
+    const int r = blockIdx.x;
+    const float* mlp = f.mlp + (size_t) r * width;
+    const float ip = inv_rms<kEndThreads>(mlp, width, f.eps_post);
+    float* x = f.x + (size_t) r * width;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kEndThreads) {
+        const float v = x[i] + mlp[i] * ip * f.n_post[i];
+        x[i] = v;
+        b[i] = v;   // each thread rereads its own values
+        ss += v * v;
+    }
+    if (!f.next_w) return;
+    const float in = 1.0f / sqrtf(block_sum<kEndThreads>(ss) / (float) width + f.eps);
+    for (int i = threadIdx.x; i < width; i += kEndThreads) {
+        const float v = b[i] * in * f.next_w[i];
+        if (f.act) static_cast<uint16_t*>(f.act)[(size_t) r * width + i] = bk::bf16_from_f32(v);
+        if (f.xn) f.xn[(size_t) r * width + i] = v;
+    }
+}
+
+__global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int64_t n, float mult, float cap, float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.y;
+    const float inv = 1.0f / cap;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        out[r * n + i] = cap * tanhf(in[r * ld_in + i] * mult * inv);
+}
+
+}  // namespace
+
+void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
+                float* out, void* stream, bool norm) {
+    if (rows <= 0) return;
+    if (width % 64) throw std::invalid_argument("museglimmer embed_rows: a width not a multiple of 64");
+    const size_t smem = (size_t) width * sizeof(float);
+    cudaFuncSetAttribute(embed_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, scale, n_rows, tokens,
+                   width, eps, norm, out);
+    check("embed_rows");
+}
+
+void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(add_norm_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, y, w, eps, width);
+    check("add_norm");
+}
+
+void swiglu_mul(float* g, const float* u, int rows, int n, int64_t ld, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(swiglu_mul_kernel, dim3((unsigned) ((n + kThreads - 1) / kThreads), (unsigned) rows), dim3(kThreads), 0,
+                   (cudaStream_t) stream, g, u, n, ld);
+    check("swiglu_mul");
+}
+
+void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    const size_t smem = (size_t) width * sizeof(float);
+    cudaFuncSetAttribute(ffn_end_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), smem, (cudaStream_t) stream, f, width);
+    check("ffn_end");
+}
+
+void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(softcap_kernel, dim3(64, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, in, ld_in, n, mult, cap, out);
+    check("softcap_rows");
+}
+
+}  // namespace basalt::models::museglimmer
