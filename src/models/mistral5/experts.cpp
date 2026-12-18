@@ -217,11 +217,15 @@ struct TierExperts::Impl {
         return true;
     }
 
-    // The pending window's choices through the tier's lookups and promotions, after the copies the window before carried
-    // landed and the tables took them.
-    bool learn(cudaStream_t stream, std::string& err) {
+    // The copies the window before carried land and the tables take them.
+    bool ready(cudaStream_t stream, std::string& err) {
         tier->settle();
-        if (!place(stream, err)) return false;
+        return place(stream, err);
+    }
+
+    // The pending window's choices through the tier's lookups and promotions (their copies wait for the next window's
+    // merges, issue_copies).
+    bool learn(std::string& err) {
         if (log_rows <= 0) return true;
         const int n = log_rows * k;
         tier->begin_token(log_rows);
@@ -326,7 +330,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     if (!p.off) return true;
     if (failed(err)) return false;
     p.wake();
-    return p.learn(stream, err);
+    return p.ready(stream, err);
 }
 
 void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
@@ -352,6 +356,8 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStr
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
     if (!p.off) return;
+    // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
+    if (std::string err; !p.learn(err)) p.fail(err);
     for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
 }
 
@@ -369,7 +375,7 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
-    return p.learn(stream, err);
+    return p.ready(stream, err) && p.learn(err);
 }
 
 bool TierExperts::failed(std::string& err) const {

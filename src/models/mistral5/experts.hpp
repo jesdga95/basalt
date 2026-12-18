@@ -22,10 +22,11 @@ class Mistral5Model;
 /// (moe_merge) takes once the ticket is done. A layer without such a pair neither rings nor waits; with every expert on the
 /// card (off_card() false) the windows hold no hand-off at all.
 ///
-/// The tables follow the placement a window late: a window's choices go through the tier's lookups and promotions when
-/// the next window begins (begin_window), the promotions' copies go out behind each layer's experts in that window
-/// (issue_copies, after the layer's recorded event) and land before the one after it, so no copy sits between two
-/// windows and a window never reads a slot being written. A prompt settles every copy first (prompt_begin).
+/// The tables follow the placement a window late: a window's choices go through the tier's lookups and promotions once
+/// the next window is launched (issue_copies, on the host while that window runs), the promotions' copies go out behind
+/// each layer's experts in that window (after the layer's recorded event) and land before the one after it, so no copy
+/// sits between two windows and a window never reads a slot being written. A prompt settles every copy first
+/// (prompt_begin).
 class TierExperts {
 public:
     ~TierExperts();
@@ -37,20 +38,21 @@ public:
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 
-    /// Before a window: the last window's choices through the tier's lookups and promotions, the copies the one before it
-    /// carried landed and the tables written again (on `stream`) when the placement moved. The doorbell's thread spins
-    /// from here.
+    /// Before a window: the copies the one before carried land and the tables are written again (on `stream`) when the
+    /// placement moved. The doorbell's thread spins from here.
     bool begin_window(cudaStream_t stream, std::string& err);
     /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the experts' latent input
     /// rows); and the window's choices into the log.
     void ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the layer's event.
     void merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
-    /// Once the window is launched: each layer's queued copies go out behind its event.
+    /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
+    /// layer's queued copies go out behind its event.
     void issue_copies();
-    /// At the window's end (before its sync): the choices' log to the host, for the next begin_window.
+    /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
     void end_window(int rows, cudaStream_t stream);
-    /// Before a prompt: every queued copy lands and the tables follow (the prompt reads the places as they are).
+    /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
+    /// window's choices go through the lookups.
     bool prompt_begin(cudaStream_t stream, std::string& err);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
