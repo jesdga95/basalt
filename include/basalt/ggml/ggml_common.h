@@ -397,6 +397,18 @@ typedef struct {
 } block_iq4_xs;
 static_assert(sizeof(block_iq4_xs) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/2, "wrong iq4_xs block size/padding");
 
+// JQ4_K: 4.5 bpw K-class superblock quant with a fitted 16-level codebook and one phase bit per 16-value
+// subblock (llama.cpp PR #30715, EAddario, MIT; upstream numbers the JQ family 46-50, Basalt's MXFP8 holds
+// 46, so JQ4_K takes 47).  6-bit scales per subblock in two planes, 4-bit codes, one fp16 superblock scale.
+typedef struct {
+    ggml_half d;
+    uint16_t  extra;
+    uint8_t   scales_h[QK_K/64];
+    uint8_t   scales_l[QK_K/32];
+    uint8_t   qs[QK_K/2];
+} block_jq4_k;
+static_assert(sizeof(block_jq4_k) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/32 + QK_K/2, "wrong jq4_k block size/padding");
+
 #endif // GGML_COMMON_DECL
 
 #endif // GGML_COMMON_DECL
@@ -1044,6 +1056,12 @@ GGML_TABLE_END()
 GGML_TABLE_BEGIN(int8_t, kvalues_iq4nl, 16)
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 GGML_TABLE_END()
+
+// JQ4_K codebook and phase offset (llama.cpp PR #30715, EAddario, MIT)
+GGML_TABLE_BEGIN(int8_t, kvalues_jq4k, 16)
+    -127, -96, -78, -62, -47, -34, -22, -11, -1, 11, 23, 36, 51, 67, 85, 104,
+GGML_TABLE_END()
+#define JQ4K_PHASE 15
 
 // e2m1 values (doubled), shared by MXFP4 and NVFP4
 // ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf

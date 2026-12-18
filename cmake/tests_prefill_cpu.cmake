@@ -343,6 +343,16 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME kq_cpu_rows_test COMMAND kq_cpu_rows_test)
   set_tests_properties(kq_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
+  # JQ4_K CPU rows: the reference quantizer's determinism and round-trip, and the dot on each instruction set against a double reference
+  add_executable(jq4_k_cpu_test tests/kernels/cpu/jq4_k_cpu_test.cpp)
+  target_link_libraries(jq4_k_cpu_test PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME jq4_k_cpu_test COMMAND jq4_k_cpu_test)
+  if(BASALT_ARM64)
+    set_tests_properties(jq4_k_cpu_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;neon")
+  else()
+    set_tests_properties(jq4_k_cpu_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  endif()
+
   # Both tests run on a synthetic expert fixture by default; --file experts.bin (the pack's experts section) checks real blobs.
 
   # tiny batches with sleeping workers, as on a big-VRAM card; a hang fails it

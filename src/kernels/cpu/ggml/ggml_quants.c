@@ -1093,6 +1093,207 @@ void dequantize_row_q6_K(const block_q6_K * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+// ====================== JQ4_K (de)-quantization
+
+// From llama.cpp PR #30715 (EAddario, MIT): a 16-level fitted codebook, one phase bit per subblock, 6-bit
+// scales around a single fp16 superblock scale.
+
+static inline int best_index_int8(int n, const int8_t * val, float x) {
+    // val is sorted, so x picks level i once it reaches the midpoint of val[i-1] and val[i].
+    // n must be a power of 2
+    const float x2 = x + x;
+    int idx = 0;
+    for (int step = n >> 1; step > 0; step >>= 1) {
+        const int j = idx + step;
+        idx = (x2 >= (float)(val[j-1] + val[j])) ? j : idx;
+    }
+    return idx;
+}
+
+static inline int best_index_jqk(int nlevels, const int8_t * val, const uint8_t * index, float x) {
+    if (!index) { return best_index_int8(nlevels, val, x); }
+    if (x <= val[0]) { return 0; }
+    if (!(x < val[nlevels - 1])) { return nlevels - 1; }
+    const int k = index[(int)floorf(x) - val[0]];
+    return k < nlevels ? k : (x + x >= (float)(val[k - nlevels] + val[k - nlevels + 1]) ? k - nlevels + 1 : k - nlevels);
+}
+
+static void quantize_row_jqk_impl(const float * GGML_RESTRICT x, const float * quant_weights,
+        const int nlevels, const int8_t * values, const uint8_t * index, const int phase,
+        const int ls_min, const int ls_max, const int ls_step, const int ls_off, const int ntry,
+        ggml_fp16_t * dh, uint16_t * extra, int8_t * ls, uint8_t * L) {
+
+    const int nsb = QK_K / 16;
+
+    float sigma2 = 0;
+    for (int j = 0; j < QK_K; ++j) sigma2 += x[j] * x[j];
+    sigma2 *= 2.f / QK_K;
+
+    int8_t cb[2][64];
+    for (int i = 0; i < nlevels; ++i) {
+        cb[0][i] = values[i];
+        cb[1][i] = values[i] + phase;
+    }
+
+    *extra = 0;
+
+    float scales[QK_K/16];
+    float max_scale = 0, amax_scale = 0;
+    for (int ib = 0; ib < nsb; ++ib) {
+        const float * xb = x + 16*ib;
+        float weight[16];
+        if (quant_weights) {
+            const float * qw = quant_weights + 16 * ib;
+            for (int j = 0; j < 16; ++j) { weight[j] = qw[j] * sqrtf(sigma2 + xb[j] * xb[j]); }
+        } else {
+            for (int j = 0; j < 16; ++j) { weight[j] = xb[j] * xb[j]; }
+        }
+
+        float amax = 0, max = 0;
+        for (int j = 0; j < 16; ++j) {
+            float ax = fabsf(xb[j]);
+            if (ax > amax) {
+                amax = ax;
+                max = xb[j];
+            }
+        }
+
+        if (amax < GROUP_MAX_EPS) {
+            scales[ib] = 0;
+            continue;
+        }
+
+        float d = 0, best = 0;
+        int best_p = 0;
+        for (int p = 0; p < 2; ++p) {
+            for (int is = 0; is < 2; ++is) {
+                const float v0 = is == 0 ? cb[p][0] : cb[p][nlevels-1];
+                for (int itry = -ntry; itry <= ntry; ++itry) {
+                    const float id = (itry + v0)/max;
+                    float sumqx = 0, sumq2 = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        float q = cb[p][best_index_jqk(nlevels, cb[p], index, id * xb[j])];
+                        float w = weight[j];
+                        sumqx += w * q * xb[j];
+                        sumq2 += w * q * q;
+                    }
+
+                    if (sumq2 > 0 && sumqx * sumqx > best * sumq2) {
+                        d = sumqx/sumq2;
+                        best = d*sumqx;
+                        best_p = p;
+                    }
+                }
+            }
+        }
+
+        scales[ib] = d;
+        if (best_p) { *extra |= 1 << ib; }
+        float abs_d = fabsf(d);
+        if (abs_d > amax_scale) {
+            amax_scale = abs_d;
+            max_scale = d;
+        }
+    }
+
+    float d = max_scale/ls_min;
+    ggml_fp16_t h = GGML_FP32_TO_FP16(d);
+    // d is often subnormal. Round it away from zero
+    if (fabsf(GGML_FP16_TO_FP32(h)) < fabsf(d)) { h++; }
+    dh[0] = h;
+    d = GGML_FP16_TO_FP32(h);
+    const float id  = d ? 1 / (d * ls_step) : 0.f;
+    const float off = (float)ls_off / ls_step;
+    for (int ib = 0; ib < nsb; ++ib) {
+        int l = ls_step * nearest_int(id*scales[ib] - off) + ls_off;
+        l = MAX(ls_min, MIN(ls_max, l));
+        ls[ib] = l;
+        const float dl = d * l;
+        const float idl = dl ? 1 / dl : 0.f;
+        const int8_t * v = cb[(*extra >> ib) & 1];
+        const float * xb = x + 16 * ib;
+        for (int j = 0; j < 16; ++j) { L[16 * ib + j] = best_index_jqk(nlevels, v, index, idl * xb[j]); }
+    }
+
+    // refit d by weighted least squares
+    float sumqx = 0, sumq2 = 0;
+    for (int ib = 0; ib < nsb; ++ib) {
+        const float * xb = x + 16 * ib;
+        const int8_t * v = cb[(*extra >> ib) & 1];
+        for (int j = 0; j < 16; ++j) {
+            const float w = quant_weights ? quant_weights[16 * ib + j] * sqrtf(sigma2 + xb[j] * xb[j]) : xb[j] * xb[j];
+            const float q = (float)v[L[16 * ib + j]] * ls[ib];
+            sumqx += w * q * xb[j];
+            sumq2 += w * q * q;
+        }
+    }
+
+    if (sumq2 > 0) {
+        dh[0] = GGML_FP32_TO_FP16(sumqx / sumq2);
+        d = GGML_FP16_TO_FP32(dh[0]);
+        for (int ib = 0; ib < nsb; ++ib) {
+            const float dl = d * ls[ib];
+            const float idl = dl ? 1 / dl : 0.f;
+            const int8_t * v = cb[(*extra >> ib) & 1];
+            const float * xb = x + 16 * ib;
+            for (int j = 0; j < 16; ++j) { L[16 * ib + j] = best_index_jqk(nlevels, v, index, idl * xb[j]); }
+        }
+    }
+}
+
+void quantize_row_jq4_k_ref(const float * GGML_RESTRICT x, block_jq4_k * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nblock = k / QK_K;
+    uint8_t L[QK_K];
+    int8_t ls[QK_K / 16];
+    for (int64_t ibl = 0; ibl < nblock; ++ibl) {
+        quantize_row_jqk_impl(x + QK_K * ibl, NULL, 16, kvalues_jq4k, NULL, JQ4K_PHASE, -32, 31, 1, 0, 7,
+                &y[ibl].d, &y[ibl].extra, ls, L);
+        memset(y[ibl].scales_h, 0, sizeof(y[ibl].scales_h));
+        for (int ib = 0; ib < QK_K / 16; ++ib) {
+            const uint8_t l = ls[ib] + 32;
+            if (ib % 2 == 0) { y[ibl].scales_l[ib / 2]  =  l & 0xf; }
+            else { y[ibl].scales_l[ib / 2] |= (l & 0xf) << 4; }
+            y[ibl].scales_h[ib / 4] |= (l >> 4) << 2 * (ib % 4);
+        }
+
+        for (int i = 0; i < QK_K / 32; ++i) {
+            for (int j = 0; j < 16; ++j) {
+                y[ibl].qs[16 * i + j] = L[32 * i + j] | (L[32 * i + 16 + j] << 4);
+            }
+        }
+    }
+}
+
+void dequantize_row_jq4_k(const block_jq4_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    for (int i = 0; i < nb; i++) {
+
+        const uint8_t * qs = x[i].qs;
+
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        for (int ib = 0; ib < QK_K/16; ib += 2) {
+            const uint8_t hb = x[i].scales_h[ib / 4];
+            const int ls1 = ((x[i].scales_l[ib / 2] & 0xf) | (((hb >> (2 * (ib % 4)    )) & 3) << 4)) - 32;
+            const int ls2 = ((x[i].scales_l[ib / 2] >>  4) | (((hb >> (2 * (ib % 4) + 2)) & 3) << 4)) - 32;
+            const float dl1 = d * ls1;
+            const float dl2 = d * ls2;
+            const int ph1 = x[i].extra & (1 << (ib + 0)) ? JQ4K_PHASE : 0;
+            const int ph2 = x[i].extra & (1 << (ib + 1)) ? JQ4K_PHASE : 0;
+            for (int j = 0; j < 16; ++j) {
+                y[j+ 0] = dl1 * (kvalues_jq4k[qs[j] & 0xf] + ph1);
+                y[j+16] = dl2 * (kvalues_jq4k[qs[j] >>  4] + ph2);
+            }
+
+            y  += 32;
+            qs += 16;
+        }
+    }
+}
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -1706,6 +1907,7 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     TYPE(GGML_TYPE_MXFP4, "mxfp4", QK_MXFP4, block_mxfp4, dequantize_row_mxfp4, quantize_row_mxfp4_ref),
     TYPE(GGML_TYPE_NVFP4, "nvfp4", QK_NVFP4, block_nvfp4, dequantize_row_nvfp4, quantize_row_nvfp4_ref),
     TYPE(GGML_TYPE_MXFP8, "mxfp8", QK_MXFP8, block_mxfp8, dequantize_row_mxfp8, quantize_row_mxfp8_ref),
+    TYPE(GGML_TYPE_JQ4_K, "jq4_k", QK_K, block_jq4_k, dequantize_row_jq4_k, quantize_row_jq4_k_ref),
 #undef TYPE
 };
 
