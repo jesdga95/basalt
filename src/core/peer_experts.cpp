@@ -375,8 +375,10 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, Loa
 bool PeerExperts::verify_fill(std::string& err) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
+    // the dealt expert's own bytes, not the layer's widest: a v8 pack mixes rates per expert and the fill copied
+    // exactly blob_size into the slot
     if (!cache_.verify_slot(res_[(size_t) (first_.first * n_expert_ + first_.second)], src_->blob(first_.first, first_.second), err,
-                            (int64_t) lay.blob_bytes(first_.first))) {
+                            (int64_t) lay.blob_size(first_.first, first_.second))) {
         err = "peer experts: " + err;
         return false;
     }
