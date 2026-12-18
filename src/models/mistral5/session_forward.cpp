@@ -236,7 +236,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int n = std::min(pass, rows - r0);
         idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, cr, keys, w.scores, keys,
                    stream_);
-        idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, w.top_scr, stream_);
+        idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, w.attn_scr, stream_);
         sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, cr, keys, w.attn_scr,
                     w.att + (size_t) r0 * qd, stream_);
     }
