@@ -276,6 +276,112 @@ static int check_gateless_groups(cudaStream_t s) {
     return failures;
 }
 
+// One group of every size from 1 to 8 and then 12, 13, 14 and 25 entries, in one launch: the chunks of six entries a group
+// is read in (a whole chunk, a short last chunk of 1 to 5, several chunks), each entry a different token, a token in more
+// than one group and in one group twice, and the rows of the output scattered so no entry sits next to its neighbour.
+// The kernels the build picks must give the generic kernels' bits.
+static int check_gateless_group_sizes(cudaStream_t s) {
+    constexpr int64_t GH = 768, GF = 4096;
+    constexpr int NTOK = 32;
+    constexpr float cap = 16.f;
+    const int sizes[] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 25};
+    constexpr int NG = (int) (sizeof(sizes) / sizeof(sizes[0]));
+    constexpr int PAIRS = 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 12 + 13 + 14 + 25;
+    const int t39 = GGML_TYPE_MXFP4;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(t39, t39, GH, GF, f, err)) {
+        std::printf("gateless group sizes: %s\n", err.c_str());
+        return 1;
+    }
+    cpu::native_fmt_gateless(f, cap);
+    auto L = basalt::kernels::native_expert_layout(t39, t39, GH, GF);
+    basalt::kernels::native_expert_gateless(L, cap);
+    const size_t stride = (L.bytes + 255) / 256 * 256;
+    std::mt19937 rng(23);
+    std::normal_distribution<float> nd(0.f, 0.05f), xd(0.f, 8.f);
+    const auto* tf = ggml_get_type_traits((ggml_type) t39);
+    std::vector<uint8_t> blob(f.bytes);
+    std::vector<float> row((size_t) std::max(GH, GF));
+    uint8_t* dblob = nullptr;
+    cudaMalloc((void**) &dblob, stride * NG);
+    for (int g = 0; g < NG; ++g) {
+        for (int64_t r = 0; r < GF; ++r) {
+            for (int64_t i = 0; i < GH; ++i) row[i] = nd(rng);
+            tf->from_float_ref(row.data(), blob.data() + r * f.up_row, GH);
+        }
+        for (int64_t r = 0; r < GH; ++r) {
+            for (int64_t i = 0; i < GF; ++i) row[i] = nd(rng);
+            tf->from_float_ref(row.data(), blob.data() + f.down_off + r * f.d_row, GF);
+        }
+        cudaMemcpy(dblob + stride * g, blob.data(), blob.size(), cudaMemcpyHostToDevice);
+    }
+    std::vector<float> x((size_t) NTOK * GH);
+    for (auto& v : x) v = xd(rng);
+    std::vector<unsigned long long> ptr;
+    std::vector<int32_t> start{0}, dst, tok;
+    int entry = 0;
+    for (int g = 0; g < NG; ++g) {
+        ptr.push_back((unsigned long long) (dblob + stride * g));
+        for (int j = 0; j < sizes[g]; ++j, ++entry) {
+            tok.push_back((g * 7 + j * 3) % NTOK);   // a token repeats inside the larger groups
+            dst.push_back((entry * 7) % PAIRS);       // 7 is prime to the pair count: every output row once
+        }
+        start.push_back((int32_t) tok.size());
+    }
+    const int32_t ng = NG;
+    void *dx, *dxq, *dscr;
+    float* dout;
+    unsigned long long* dptr;
+    int32_t *dstart, *dn, *ddst, *dtok;
+    cudaMalloc(&dx, x.size() * 4);
+    cudaMalloc(&dxq, (size_t) NTOK * GH / 32 * 36);
+    cudaMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(L, PAIRS));
+    cudaMalloc((void**) &dout, (size_t) PAIRS * GH * 4);
+    cudaMalloc((void**) &dptr, NG * 8);
+    cudaMalloc((void**) &dstart, (NG + 1) * 4);
+    cudaMalloc((void**) &dn, 4);
+    cudaMalloc((void**) &ddst, PAIRS * 4);
+    cudaMalloc((void**) &dtok, PAIRS * 4);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dptr, ptr.data(), ptr.size() * 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(dstart, start.data(), start.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dn, &ng, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(ddst, dst.data(), dst.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice);
+    basalt::kernels::quantize_q8_1_rows((const float*) dx, NTOK, GH, dxq, s);
+    std::vector<float> got((size_t) PAIRS * GH), gen(got.size());
+    int failures = 0;
+    for (int generic = 0; generic < 2; ++generic) {
+        cudaMemset(dout, 0, got.size() * 4);
+        basalt::kernels::iq_set_old_kernels(generic != 0);
+        basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, NG, PAIRS, dxq, dscr, dout, s);
+        cudaError_t e = cudaStreamSynchronize(s);
+        if (e == cudaSuccess) e = cudaGetLastError();
+        basalt::kernels::iq_set_old_kernels(false);
+        if (e != cudaSuccess) {
+            std::printf("gateless group sizes: %s kernels: %s\n", generic ? "generic" : "picked", cudaGetErrorString(e));
+            ++failures;
+        }
+        cudaMemcpy((generic ? gen : got).data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
+    }
+    // every output row was written by exactly one entry: none left at the zero it started from
+    int untouched = 0;
+    for (int p = 0; p < PAIRS; ++p) {
+        bool any = false;
+        for (int64_t i = 0; i < GH; ++i) any = any || got[(size_t) p * GH + i] != 0.0f;
+        untouched += any ? 0 : 1;
+    }
+    const bool same = std::memcmp(got.data(), gen.data(), got.size() * 4) == 0;
+    std::printf("gateless group sizes 1-8, 12, 13, 14, 25 (%d entries, %d rows left unwritten): %s\n", PAIRS, untouched,
+                same && !untouched ? "bitwise equal to the generic kernels" : "DIFFERENT");
+    failures += (same && !untouched) ? 0 : 1;
+    for (void* q : {(void*) dx, (void*) dxq, (void*) dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn,
+                    (void*) ddst, (void*) dtok, (void*) dblob})
+        cudaFree(q);
+    return failures;
+}
+
 int check_gateless(cudaStream_t s) {
     constexpr int64_t GH = 768, GF = 4096;
     constexpr float cap = 16.f;
@@ -421,7 +527,7 @@ int check_gateless(cudaStream_t s) {
         for (void* q : {dblob, dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok})
             cudaFree(q);
     }
-    return failures + check_gateless_groups(s);
+    return failures + check_gateless_groups(s) + check_gateless_group_sizes(s);
 }
 
 }  // namespace native_expert_parity_test
