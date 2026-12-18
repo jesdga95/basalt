@@ -560,6 +560,14 @@ int main() {
         DirectFile f;
         std::string error;
         call_ok(f.open(name, error), error, "open");
+#if defined(__linux__)
+        const auto t_start = std::chrono::steady_clock::now();
+        Completion timed;
+        for (int j = 0; j < 20; ++j) check(f.wait(&timed, 1, 1) == 0, "unexpected completion");
+        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_start).count();
+        std::printf("20 idle 1ms waits: %lld us\n", (long long)micros);
+        check(micros >= 18000, "1 ms positive wait behaves as a poll");
+#endif
         check(!f.submit(1, memory, 4096, 0, error), "unaligned request accepted");
         for (unsigned i = 0; i < 17; ++i)
             call_ok(f.submit(i * 4096, static_cast<char*>(memory) + i * 4096, 4096, i, error), error, "submit");
