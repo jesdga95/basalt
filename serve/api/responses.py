@@ -8,7 +8,8 @@ typed SSE events.
     `/cancel` route are a 404 (`not_found`) naming the stateless contract. A `store: true` is not refused (OpenAI's
     SDKs send `store: false`; a client that asks is served the answer it wants and just cannot retrieve it later).
   * Leading `instructions`/`developer` messages merge into one system message so the cache prefix is stable.
-  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped; `additional_tools` items,
+  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped except `tool_search`, which
+    Codex serves itself (its calls leave as dedicated `tool_search_call` items); `additional_tools` items,
     the tool declarations Codex replays from a session's history, are skipped.
   * Replayed agent messages retain explicit input text as assistant history. Encrypted parts are unavailable.
   * Foreign compaction items are skipped. Visible history before and after them is retained.
@@ -189,6 +190,19 @@ def _arguments(raw, param) -> dict:
     return value if isinstance(value, dict) else {"arguments": value}
 
 
+def _search_arguments(raw) -> dict:
+    """A tool_search call's arguments as the JSON object the client's router deserializes."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return {"query": raw}
+        return value if isinstance(value, dict) else {"query": raw}
+    return {"query": str(raw)} if raw is not None else {}
+
+
 def _tool_output(item, param):
     out = item.get("output")
     if isinstance(out, dict):
@@ -274,6 +288,32 @@ def input_messages(req: dict) -> list[dict]:
             messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": call_id})
             open_turn = None
             thinking.clear()
+        elif kind == "tool_search_call":
+            # replayed history: the model's own tool_search call, which the client executed itself
+            call_id = item.get("call_id")
+            if call_id is not None and not isinstance(call_id, str):
+                raise ResponsesError("call_id must be a string", param + ".call_id")
+            args = item.get("arguments")
+            if not isinstance(args, dict):
+                args = _search_arguments(args)
+            target = open_turn if open_turn is not None and not thinking else turn()
+            target.setdefault("tool_calls", []).append({"function": {"name": "tool_search", "arguments": args},
+                                                        "_call_id": call_id})
+        elif kind == "tool_search_output":
+            # the client's search result: the deferred tools it found, as this call's tool result
+            call_id = item.get("call_id")
+            if call_id is not None and not isinstance(call_id, str):
+                raise ResponsesError("call_id must be a string", param + ".call_id")
+            tools = item.get("tools")
+            if isinstance(tools, list) and tools:
+                content = json.dumps(tools, ensure_ascii=False)
+            elif isinstance(tools, str):
+                content = tools
+            else:
+                content = "No matching deferred tools were found."
+            messages.append({"role": "tool", "content": content, "_call_id": call_id})
+            open_turn = None
+            thinking.clear()
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")
@@ -346,6 +386,8 @@ def request_tools(req: dict):
         if not isinstance(name, str) or not name:
             raise ResponsesError("a tool needs a name", param + ".name")
         flat = f"{namespace}.{name}" if namespace else name
+        if names.get(flat) == (None, "tool_search", "tool_search"):
+            raise ResponsesError("tool_search conflicts with a declared tool", param + ".name")
         description = tool.get("description")
         if description is not None and not isinstance(description, str):
             raise ResponsesError("tool description must be a string", param + ".description")
@@ -392,10 +434,75 @@ def request_tools(req: dict):
                 if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
                 add({"type": "function", **member}, f"{param}.tools[{j}]", ns_name, ns_desc or "")
+        elif kind == "tool_search":
+            # Codex loads its deferred tool namespaces (goals, apps, MCP) through tool_search and
+            # serves the call itself. The declaration goes to the model as a plain function tool,
+            # but its calls must leave as dedicated tool_search_call items (execution "client"):
+            # the client's tool_search handler rejects plain function_call items as an unsupported
+            # payload, so a passthrough function_call would kill the turn.
+            if tool.get("execution") not in (None, "client"):
+                skipped.append(kind)
+                continue
+            if tool.get("name") not in (None, "tool_search"):
+                raise ResponsesError("the hosted tool_search has a fixed name", param + ".name")
+            if "tool_search" in names:
+                raise ResponsesError("tool_search conflicts with a declared tool", param + ".name")
+            params = tool.get("parameters")
+            if not isinstance(params, dict):
+                params = {"type": "object",
+                          "properties": {"query": {"type": "string",
+                                                   "description": "Search query for deferred tools."},
+                                         "limit": {"type": "number",
+                                                   "description": "Maximum number of tools to return."}},
+                          "required": ["query"]}
+            add({"type": "function", "name": "tool_search",
+                 "description": tool.get("description")
+                                or "Search the available deferred tools (apps, namespaces) by keyword",
+                 "parameters": params}, param)
+            names["tool_search"] = (None, "tool_search", "tool_search")
         elif kind in HOSTED_TOOLS or isinstance(kind, str):
             skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
             raise ResponsesError("a tool needs a type", param + ".type")
+    # Codex defers tools until tool_search finds them, but the request's tools array stays the
+    # live set: found tools are not re-advertised, and the engine can only call tools the template
+    # advertises. Re-advertise what earlier tool_search_output items in the history found. A
+    # namespaced tool keeps its namespace (advertised as the flat "ns.tool"): the client resolves a
+    # call to ToolName{namespace, name}, so a flattened plain name misses the registration (the goal
+    # tools live under the "goals" namespace) and is rejected as an unsupported call.
+    input_items = req.get("input")
+    if names.get("tool_search") == (None, "tool_search", "tool_search") and isinstance(input_items, list):
+        def redeclare(entry, namespace=None, ns_description=""):
+            if not isinstance(entry, dict):
+                return
+            if entry.get("type") == "namespace":
+                ns, members = entry.get("name"), entry.get("tools")
+                desc = entry.get("description")
+                if namespace is None and isinstance(ns, str) and ns and isinstance(members, list):
+                    for member in members:
+                        redeclare(member, ns, desc if isinstance(desc, str) else "")
+                return
+            if entry.get("type") not in (None, "function"):
+                return
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                return
+            flat = f"{namespace}.{name}" if namespace else name
+            if flat in names:
+                return
+            params = entry.get("parameters")
+            desc = entry.get("description")
+            add({"type": "function", "name": name,
+                 "description": desc if isinstance(desc, str) else "",
+                 "parameters": params if isinstance(params, dict) else None},
+                "input.tool_search_output.tools", namespace, ns_description)
+
+        for item in input_items:
+            if isinstance(item, dict) and item.get("type") == "tool_search_output":
+                found = item.get("tools")
+                if isinstance(found, list):
+                    for entry in found:
+                        redeclare(entry)
     choice = req.get("tool_choice")
     if choice == "none":
         return None, names, skipped
@@ -711,6 +818,8 @@ class Assembler:
                     item["arguments"] = json.dumps(ev.call.arguments, ensure_ascii=False)
                     out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                           output_index=self.index, delta=item["arguments"]))
+            if item["type"] == "tool_search_call":                  # the arguments travel whole, as an object
+                item["arguments"] = _search_arguments(ev.call.arguments)
             if item["type"] == "custom_tool_call":
                 value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
@@ -724,6 +833,10 @@ class Assembler:
         if kind == "custom":
             item = {"id": new_id("ctc"), "type": "custom_tool_call", "status": "in_progress", "call_id": ev.call.id,
                     "name": name, "input": ""}
+        elif kind == "tool_search":
+            # the hosted envelope the client parses: no name field; arguments travel as a JSON object
+            item = {"id": new_id("tsc"), "type": "tool_search_call", "status": "in_progress",
+                    "call_id": ev.call.id, "execution": "client", "arguments": {}}
         else:
             item = {"id": new_id("fc"), "type": "function_call", "status": "in_progress", "call_id": ev.call.id,
                     "name": name, "arguments": ""}
@@ -735,7 +848,8 @@ class Assembler:
         """Close open items, then complete the response or mark a cut-off reply incomplete."""
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
-        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
+        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call",
+                                                                     "tool_search_call")
         out = self.close("incomplete" if length or unfinished else "completed")
         if self.lps:                                         # held-back answer tokens after the message item closed
             msg = next((o for o in reversed(self.response["output"]) if o["type"] == "message"), None)

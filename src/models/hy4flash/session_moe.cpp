@@ -79,8 +79,8 @@ bool Session::ensure_tier(std::string& err) {
             return false;
         }
         if (!t->open(r, shared.h_rows, *reads, err)) return false;
-        if (t->pool() && t->pool()->groups() == 0) t->pool()->split_by_groups(platform::cpu_l3_groups());   // the split's
-        // two tiers share one pool: the first tier to open pins it, the second joins it
+        // The split's two tiers share one pool: the first tier to open pins it, the second joins it.
+        if (t->pool() && t->pool()->groups() == 0) t->pool()->split_by_groups(platform::cpu_l3_groups(/*respect_affinity=*/true));
         shared.tier = std::move(t);
     }
     tier_ = shared.tier;

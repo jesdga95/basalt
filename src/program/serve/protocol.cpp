@@ -153,6 +153,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core
         return false;
     }
     (void) shed_park_pool();
+    (void) conversations->take_freed();
     basalt::platform::release_free_heap();
     if (capture_admit(need, floor, &why)) return true;
     // Physical-pressure eviction can also drop idle slots, but never the retained reuse buffers.
@@ -163,6 +164,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
         [&] {
+            (void) conversations->take_freed();
             basalt::platform::release_free_heap();
             return capture_admit(need, floor);
         },

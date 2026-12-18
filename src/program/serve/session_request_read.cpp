@@ -18,7 +18,10 @@ Flow SessionRequest::admit_room() {
     else r = rt_.pool_back(b, want, b != 0);
     if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
     mark_first_phase(FirstTokenTiming::Kv);
-    if (r.ok()) return Flow::proceed;
+    if (r.ok()) {
+        runtime_.admit_backed = want;
+        return Flow::proceed;
+    }
     if (r.status != basalt::model::Status::Refused) {
         std::printf("ERR %s\n", r.message.c_str());
         return Flow::error;
@@ -106,12 +109,19 @@ Flow SessionRequest::prepare_image() {
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
-    // A shorter admitted request can still owe its first windows. Give it a bounded turn before the parked read.
-    if (at == read_from && resumed_partial && rt_.session().prefill_yieldable()) {
+    // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
+    // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
+    const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
+    const bool first_turn_fresh =
+        at == read_from && !resumed_partial &&
+        prompt_first_windows_before_read(rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
+                                         rt_.session().prefill_between_min_rows(), rt_.session().prefill_beside_rows());
+    if (first_turn_resumed || first_turn_fresh) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
-                                  [&] { return rt_.prompt_window_ready(); },
+                                  [&] { return first_turn_fresh ? rt_.read_window_ready() : rt_.prompt_window_ready(); },
                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
+        if (!rt_.drain_split_pipeline()) return Flow::error;
         mark_first_phase(FirstTokenTiming::Slots);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
     }
