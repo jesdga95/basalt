@@ -165,6 +165,7 @@ private:
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err);
     bool prompt_end(std::string& err);
+    bool ensure_records(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
     /// The picks of `rows` rows of the logits, on `on` (null: this session's stream).
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t on = nullptr);
@@ -183,7 +184,9 @@ private:
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
     // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
-    float *rec_in_ = nullptr, *rec_ab_ = nullptr;
+    float *rec_in_ = nullptr, *rec_ab_ = nullptr;   // a multi-row window's records (null until the first one: lean_)
+    bool lean_ = false, rec_ready_ = true;
+    bool whole_ = false;   // the window being run is kept whole as it goes (no records)
     size_t gs_floats_ = 0;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;

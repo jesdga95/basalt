@@ -93,6 +93,13 @@ bool Session::check(std::string& err) {
 // A window of `rows` rows at pos0 (rows <= kRows): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
+    // A window of one row cannot be partly kept, and with several slots and no drafter nor can one that gives no picks (a
+    // prompt's rows; nothing drafts, so a position inside it is never asked for): those are kept as they go and a later
+    // position inside them is refused (settle). The records of any other window are taken at its first one, before anything
+    // of the window runs; with no room for them the window fails.
+    const bool whole = rows == 1 || (lean_ && !m_.mtp() && head == 0);
+    if (!whole && !ensure_records(err)) return false;
+    whole_ = whole;
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err)) return false;
     stage(w_, tokens, rows, pos0);
@@ -140,7 +147,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     ex->end_window(rows, stream_);
     win_pos_ = pos0;
     win_rows_ = rows;
-    win_in_place_ = false;
+    win_in_place_ = whole;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
     return ok && check(err) && !ex->failed(err);
@@ -171,11 +178,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, Session
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     mx8(w, b.gdp.in, w.xa, rows, w.proj);
-    float* ab = window ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
+    const bool rec = window && !whole_;   // a window kept whole moves the states on as a prompt slice's rows do
+    float* ab = rec ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
-    if (window) {
+    if (rec) {
         float* in = rec_in_ + (size_t) b.state * kRows * cc;
         float* conv = w.conv;   // not kept: a partly kept window makes it again from `in` (settle)
         cudaMemcpy2DAsync(in, (size_t) cc * 4, w.proj, (size_t) P * 4, (size_t) cc * 4, (size_t) rows, cudaMemcpyDeviceToDevice, stream_);

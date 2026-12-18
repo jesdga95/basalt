@@ -291,8 +291,18 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // a session's own bytes for each slot (the graphs' room and the batch window's scratch once for all)
     const uint64_t one = session_bytes(g, want, kv_, mtp_);
     const uint64_t graphs = 128ull << 20;
-    const uint64_t need = slots_ > 1 ? (one - graphs) * (uint64_t) slots_ + graphs + batch_scratch_bytes(g, want) + vision_room
+    // several slots: the records of a multi-row window are taken by the session that first runs one, so the plan holds them
+    // for every slot with a drafter (its windows are many rows) and for kLeanRecords otherwise
+    constexpr uint64_t kLeanRecords = 2;
+    const uint64_t records = record_bytes(g);
+    const uint64_t rec_slots = mtp_ ? (uint64_t) slots_ : std::min<uint64_t>(kLeanRecords, (uint64_t) slots_);
+    const uint64_t need = slots_ > 1 ? (one - records - graphs) * (uint64_t) slots_ + records * rec_slots + graphs +
+                                           batch_scratch_bytes(g, want) + vision_room
                                      : one + vision_room;
+    if (slots_ > 1)
+        basalt::log::info("basalt mistral5", "%d sessions: %llu MiB each beside %llu MiB of window records for %llu of them, %llu MiB in all",
+                          slots_, (unsigned long long) ((one - records) >> 20), (unsigned long long) (records >> 20),
+                          (unsigned long long) rec_slots, (unsigned long long) (need >> 20));
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +

@@ -156,6 +156,8 @@ private:
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes a session takes for `context` positions beside the weights: its caches, its states and its scratch.
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
+uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp, bool records = true);
+/// The bytes of a session's window records (session_bytes without them, plus these, is session_bytes with them).
+uint64_t record_bytes(const Geometry& g);
 
 }  // namespace basalt::models::mistral5

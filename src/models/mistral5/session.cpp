@@ -76,9 +76,20 @@ struct Own {
     int32_t* pick = nullptr;
 };
 
+// What a multi-row window records for a partly kept window: the state after its rows, and each layer's inputs of the
+// convolution and prepared decay inputs of its rows.
 template <class A>
-void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&& a) {
-    const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
+void lay_records(Own& o, const Geometry& g, A&& a) {
+    const int64_t cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n), ng = g.gdp_layers();
+    const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
+    auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    o.gs_win = f(ng * sf);
+    o.rec_in = f(ng * kRows * cc), o.rec_ab = f(ng * kRows * ab);
+}
+
+template <class A>
+void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, bool records, A&& a) {
+    const int64_t E = g.n_embd, cc = g.gdp.conv_cols();
     const int ng = g.gdp_layers(), ns = g.sdsa_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     o.caches.assign((size_t) ns, SdsaCache{});
@@ -93,8 +104,8 @@ void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&&
         o.mtp.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
     }
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
-    o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
-    o.rec_in = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
+    o.gs = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
+    if (records) lay_records(o, g, a);
     o.logits = f((int64_t) kRows * g.n_vocab);
     o.lp = f((int64_t) bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (int64_t) kRows * bk::kLogprobStride);
     o.tap = f(kRows * E), o.h_last = f(E);
@@ -130,7 +141,7 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector
     return ok;
 }
 
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp, bool records) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -140,12 +151,23 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
     Work w;
     lay_work(w, g, kRows, context, count);
     Own o;
-    lay_own(o, g, context, kv, mtp, count);
+    lay_own(o, g, context, kv, mtp, records, count);
     if (mtp) {
         Drafts d;
         lay_drafts(d, g, context, count);
     }
     return sum + PromptPath::bytes(g, context) + (128ull << 20);   // and the graphs
+}
+
+uint64_t record_bytes(const Geometry& g) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    Own o;
+    lay_records(o, g, [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    });
+    return sum;
 }
 
 BatchScratch::~BatchScratch() {
@@ -184,6 +206,35 @@ Session::~Session() {
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
+// The records of a window that may be partly kept, in one block (all or none), taken when the first one runs.
+bool Session::ensure_records(std::string& err) {
+    if (rec_ready_) return true;
+    constexpr size_t kAlign = 256;
+    alignas(16) static uint8_t mark[16];
+    size_t total = 0;
+    Own o;
+    lay_records(o, g_, [&](size_t b) -> void* {
+        total += (std::max<size_t>(b, 16) + kAlign - 1) / kAlign * kAlign;
+        return mark;
+    });
+    bool ok = true;
+    uint8_t* base = (uint8_t*) alloc(total, ok);
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for the window's records";
+        return false;
+    }
+    size_t at = 0;
+    lay_records(o, g_, [&](size_t b) -> void* {
+        void* p = base + at;
+        at += (std::max<size_t>(b, 16) + kAlign - 1) / kAlign * kAlign;
+        return p;
+    });
+    gs_win_ = o.gs_win, rec_in_ = o.rec_in, rec_ab_ = o.rec_ab;
+    rec_ready_ = true;
+    return true;
+}
+
 bool Session::work_init(Work& w, int R, std::string& err) {
     bool ok = true;
     lay_work(w, g_, R, m_.context(), [&](size_t b) { return alloc(b, ok); });
@@ -208,7 +259,9 @@ bool Session::init(std::string& err) {
     bool ok = true;
     const auto a = [&](size_t b) { return alloc(b, ok); };
     Own o;
-    lay_own(o, g_, m_.context(), m_.kv_fmt(), m_.mtp() != nullptr, a);
+    lean_ = m_.batch() != nullptr;   // several sessions: the window's records when a multi-row window needs them
+    rec_ready_ = !lean_;
+    lay_own(o, g_, m_.context(), m_.kv_fmt(), m_.mtp() != nullptr, rec_ready_, a);
     if (m_.mtp()) lay_drafts(ds_, g_, m_.context(), a);
     {   // the batch window's tables: segments, then each layer's pointers of each row, aligned for the pointers
         const size_t gl = (size_t) g_.gdp_layers(), sl = (size_t) g_.sdsa_layers();
@@ -307,6 +360,10 @@ bool Session::settle(int64_t pos, std::string& err) {
         err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
         return false;
     }
+    if (win_in_place_ && kept != win_rows_) {
+        err = "position " + std::to_string((long long) pos) + " is not reachable: the window before it was kept whole";
+        return false;
+    }
     const int n = (int) kept;
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
@@ -322,6 +379,7 @@ bool Session::settle(int64_t pos, std::string& err) {
                 // state is moved on below) and the same norms; the decay and betas are kept as prepared (rec_ab_), so the
                 // norms run beside a scratch copy of them
                 float* conv = w_.conv;
+                cudaMemsetAsync(w_.ab, 0, (size_t) win_rows_ * abw * 4, stream_);
                 gdp_conv(rec_in_ + (size_t) b.state * kRows * cc, cc, b.gdp.conv, gconv_ + (size_t) b.state * (gs.conv - 1) * cc,
                          win_rows_, gs, conv, stream_);
                 gdp_prep(conv, w_.ab, abw, b.gdp.a_log, b.gdp.dt_bias, win_rows_, gs, stream_);
