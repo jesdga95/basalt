@@ -345,6 +345,38 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     return true;
 }
 
+bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h,
+                                 const std::function<bool(const std::vector<float>&, int)>& group, int& per_group, std::string& err) {
+    if (!impl_) {
+        err = "started without --vision";
+        return false;
+    }
+    const size_t bytes = (size_t) w * h * 3;
+    if (n < 1 || frames.size() < bytes * (size_t) n) {
+        err = "a video of no frames";
+        return false;
+    }
+    const ImagePlan p = plan_image(w, h, impl_->g.max_frame_tokens);
+    per_group = p.cells();
+    auto frame = [&](int i) {
+        Rgb f;
+        f.w = w;
+        f.h = h;
+        f.px.assign(frames.begin() + (ptrdiff_t) (bytes * i), frames.begin() + (ptrdiff_t) (bytes * (i + 1)));
+        return resize_lanczos(f, p.w(), p.h());
+    };
+    std::vector<float> rows;
+    for (int i = 0; i < n; i += 2) {
+        const Rgb a = frame(i), b = frame(std::min(i + 1, n - 1));
+        if (!run(a, &b, rows, err)) return false;
+        if (!group(rows, per_group)) {
+            err = "the video's rows could not be written";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ImageEncoder::run(const Rgb& a, const Rgb* b, std::vector<float>& out, std::string& err) {
     if (!impl_) {
         err = "started without --vision";

@@ -43,6 +43,11 @@ public:
     /// The rows of one frame pair (a video group; `b` the second frame) or one picture (`b` null), both already at a plan's
     /// size (whole 28-pixel cells, at most the largest picture's).
     bool run(const Rgb& a, const Rgb* b, std::vector<float>& rows, std::string& err);
+    /// A video's sampled frames (`n` frames of w x h, RGB, in time order) a two-frame group at a time, each pair resized
+    /// to the video plan (at most max_frame_tokens cells; an odd last frame paired with itself): `group(rows, n)` takes
+    /// each group's rows (false: stop). `per_group` the rows of a group.
+    bool encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h,
+                       const std::function<bool(const std::vector<float>&, int)>& group, int& per_group, std::string& err);
     /// The region goes back to the driver and its room to the lender.
     void release();
 

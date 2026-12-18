@@ -1,6 +1,8 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/vision/video.hpp"
+
 namespace basalt::models::museglimmer {
 
 // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
@@ -63,7 +65,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 
 // ---- [vision] pictures (vision/encoder.hpp): each <|patch|> run's rows are the projector's, read in place of the tokens'
 // embeddings after their norm, at plain sequential positions and under the causal mask, as a prompt's chunks are.
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+model::Result Session::lend_encoder() {
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
@@ -85,14 +87,46 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                     [sh] {
                         std::string e;
                         if (!sh->prompt.unpark(e)) {   // no prompt may run without them: the card is out of memory it just had
-                            basalt::log::error("basalt museglimmer", "the prompt path's buffers lent to the image encoder cannot come back: %s",
-                                       e.c_str());
+                            basalt::log::error("basalt museglimmer",
+                                               "the prompt path's buffers lent to the image encoder cannot come back: %s", e.c_str());
                             std::abort();
                         }
                     }});
+    return {};
+}
+
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    if (model::Result r = lend_encoder(); !r.ok()) return r;
     std::string err;
-    if (!enc.encode(data, bytes, rows, n_rows, err)) return {model::Status::Error, "museglimmer: " + err};
+    if (!m_.encoder().encode(data, bytes, rows, n_rows, err)) return {model::Status::Error, "museglimmer: " + err};
     grid = {};
+    return {};
+}
+
+// A video as MuseGlimmerVideoProcessor reads it: frames sampled at `fps` (at most max_frames, an even count), decoded at
+// their own size, each pair resized to the video plan and encoded as one group; a group's time is its first frame's.
+model::Result Session::encode_video(const std::string& path, double fps, int max_frames,
+                                    const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                                    model::ImageGrid& grid, std::vector<double>& times) {
+    if (model::Result r = lend_encoder(); !r.ok()) return r;
+    vision::ImageEncoder& enc = m_.encoder();
+    const vision::Geometry& vg = enc.geometry();
+    basalt::vision::VideoOptions vo;
+    const int most = std::min(max_frames, vg.video_max_frames);
+    vo.sample = [&](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, fps, most); };
+    vo.source_size = true;
+    vo.max_held_pixels = 1ll << 30;   // the frames at their own size, 3 GiB of RGB at most
+    basalt::vision::Video v;
+    std::string err;
+    if (!basalt::vision::read_video(path, vo, v, err)) return {model::Status::Error, "museglimmer: " + err};
+    const int n = (int) v.indices.size();
+    int per = 0;
+    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, group, per, err)) return {model::Status::Error, "museglimmer: " + err};
+    groups = (n + 1) / 2;
+    const vision::ImagePlan p = vision::plan_image(v.canvas.w, v.canvas.h, vg.max_frame_tokens);
+    grid = {p.cols, p.rows};
+    times.clear();
+    for (int g = 0; g < groups; ++g) times.push_back((double) v.indices[(size_t) (2 * g)] / (v.fps > 0 ? v.fps : 24.0));
     return {};
 }
 
