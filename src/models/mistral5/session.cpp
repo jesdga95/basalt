@@ -61,8 +61,9 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.pass = (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     w.scores = f(w.score_cap);
     w.sel = (int32_t*) a((size_t) w.pass * g.top_k * 4);
-    w.attn_scr = a(attn_scratch_bytes(w.pass, g.n_head, g.top_k, context));
-    w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(w.pass, g.top_k, context), 256));
+    // Top-k completes before attention consumes its selected indices on the same stream.
+    w.attn_scr = a(std::max(attn_scratch_bytes(w.pass, g.n_head, g.top_k, context),
+                            idx_topk_scratch_bytes(w.pass, g.top_k, context)));
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
