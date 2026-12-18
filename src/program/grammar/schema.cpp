@@ -354,8 +354,6 @@ bool split_text_branches(const JsonValue* node, const JsonValue* root, bool& has
     return true;
 }
 
-// Free-text rules live in schema_free_text.cpp.
-
 // The object variants of a oneOf/anyOf union, nested unions flattened.
 void collect_variants(const JsonValue* root, const JsonValue* s, std::vector<const JsonValue*>& out, int depth) {
     s = deref(root, s);

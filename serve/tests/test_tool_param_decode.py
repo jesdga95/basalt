@@ -98,7 +98,9 @@ class LiteralParameterClosers(unittest.TestCase):
         expected = {"metric": True}
         for value, last in (("ab</parameter> x", False), ("a\n</parameter>\nb", False), ("a</parameter> \t\nb", False),
                             ("ends with the tag\n</parameter>", True), ("<parameter=x>\n</parameter>\n</pre>", True),
-                            ("x\n</parameter>\nmore", True)):
+                            ("x\n</parameter>\nmore", True), ("x</parameter>\u00a0</function>y", True),
+                            ("x</parameter>\u3000<parameter=bogus>y", False),
+                            ("x</parameter> \u2028</function>y", True), ("x</parameter>\x1c<parameter=z>y", False)):
             city = f"<parameter=city>\n{value}\n</parameter>\n"
             body = "<function=get_weather>\n" + (metric + city if last else city + metric) + "</function>"
             wanted = {**expected, "city": value}
