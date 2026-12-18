@@ -20,6 +20,8 @@
 namespace native_expert_parity_test {
 namespace {
 
+constexpr int NT = 3;  // tokens in the grouped and end-to-end fixtures
+
 // ---------------------------------------------------------------- the precise paths: hard bitwise gates
 
 // A stored half that is a NaN: f16_from_f32 keeps the sign and the quiet bit and drops the payload, and a NaN's

@@ -1,16 +1,25 @@
 // Reference arithmetic, edge cases and device self-tests for the gateless expert parity suite.
 #pragma once
 
-#include "native_expert_parity.hpp"
-
+// Keep the host-only SIMD headers out of nvcc's device pass on Arm64.
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_precise_rows.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/native_precise.hpp"
 
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <map>
 #include <random>
+#include <string>
+#include <vector>
 
+namespace cpu = basalt::kernels::cpu;
 namespace native_expert_parity_test {
 namespace {
 
