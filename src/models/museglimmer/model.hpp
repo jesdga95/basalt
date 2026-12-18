@@ -10,6 +10,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
+#include "models/museglimmer/vision/encoder.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -82,6 +83,9 @@ public:
     cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
     /// What a running session takes from the pool at least (set by each session made).
     void set_least(uint64_t bytes) { least_ = bytes; }
+    /// [vision] The image encoder (staged with --vision, else empty) and the card's spare its region's room is lent beside.
+    vision::ImageEncoder& encoder() const { return vis_; }
+    uint64_t card_spare() const { return card_spare_; }
     /// The global layers' bytes of one position.
     uint64_t position_bytes() const;
 
@@ -116,7 +120,13 @@ private:
     cudaStream_t clear_stream_ = nullptr;
     uint64_t least_ = 0, pool_spare_ = 0, floor_extra_ = 0;
     core::KvFloorShape floor_shape_;
+    mutable vision::ImageEncoder vis_;       ///< [vision]
+    uint64_t card_spare_ = 0;
 };
+
+/// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
+/// with a pack without the tower).
+uint64_t vision_room(const Pack& pack, bool vision);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);

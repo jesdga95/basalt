@@ -52,4 +52,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+/// The device bytes of the region for a picture of `cells` cells (0: the largest picture), from the geometry alone.
+uint64_t region_bytes(const Geometry& g, int cells = 0);
+
 }  // namespace basalt::models::museglimmer::vision

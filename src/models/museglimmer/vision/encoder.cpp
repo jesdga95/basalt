@@ -177,10 +177,7 @@ void ImageEncoder::set_lender(basalt::vision::RegionLender lender) {
     if (impl_) impl_->lender = std::move(lender);
 }
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
-uint64_t ImageEncoder::region_bytes(int cells) const {
-    if (!impl_) return 0;
-    return impl_->carve(nullptr, 4 * (cells > 0 ? cells : impl_->g.max_image_tokens)).bytes;
-}
+uint64_t ImageEncoder::region_bytes(int cells) const { return impl_ ? vision::region_bytes(impl_->g, cells) : 0; }
 
 void ImageEncoder::release() {
     if (!impl_) return;
@@ -191,37 +188,40 @@ void ImageEncoder::release() {
     }
 }
 
-bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err) {
-    auto m = std::make_unique<Impl>();
-    m->g = g;
+namespace {
+struct Want {
+    std::string name;
+    int type;
+    uint64_t bytes;   // as stored
+    uint64_t ImageEncoder::Impl::*at;
+    bool widen;
+};
+}  // namespace
+
+// The globals' offsets in the staged image (the patch embedding, the position table and the norms widened to fp32: the
+// pixels and the stream are fp32; the adapter and projection BF16 as stored) and a layer's slices.
+static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
+    const Geometry& g = m.g;
     const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width, G = g.grid;
-    // the globals: the patch embedding and the position table widened to fp32 (the pixels and the stream are fp32), the
-    // layer norms fp32, the adapter and projection BF16 as stored
-    struct Want {
-        std::string name;
-        int type;
-        uint64_t bytes;   // as stored
-        uint64_t* at;
-        bool widen;
-    };
+    using I = ImageEncoder::Impl;
     std::vector<Want> globals = {
-        {"v.patch_embd", kTypeBF16, (uint64_t) W * kPatchRow * 2, &m->g_patch, true},
-        {"v.position_embd", kTypeBF16, (uint64_t) G * G * W * 2, &m->g_pos, true},
-        {"v.ln_pre.weight", kTypeBF16, (uint64_t) W * 2, &m->g_pre_w, true},
-        {"v.ln_pre.bias", kTypeBF16, (uint64_t) W * 2, &m->g_pre_b, true},
-        {"v.ln_post.weight", kTypeBF16, (uint64_t) W * 2, &m->g_post_w, true},
-        {"v.ln_post.bias", kTypeBF16, (uint64_t) W * 2, &m->g_post_b, true},
-        {"v.adapter_fc1", kTypeBF16, (uint64_t) P * 4 * W * 2, &m->g_fc1, false},
-        {"v.adapter_fc2", kTypeBF16, (uint64_t) P * P * 2, &m->g_fc2, false},
-        {"v.projection", kTypeBF16, (uint64_t) E * P * 2, &m->g_proj, false},
+        {"v.patch_embd", kTypeBF16, (uint64_t) W * kPatchRow * 2, &I::g_patch, true},
+        {"v.position_embd", kTypeBF16, (uint64_t) G * G * W * 2, &I::g_pos, true},
+        {"v.ln_pre.weight", kTypeBF16, (uint64_t) W * 2, &I::g_pre_w, true},
+        {"v.ln_pre.bias", kTypeBF16, (uint64_t) W * 2, &I::g_pre_b, true},
+        {"v.ln_post.weight", kTypeBF16, (uint64_t) W * 2, &I::g_post_w, true},
+        {"v.ln_post.bias", kTypeBF16, (uint64_t) W * 2, &I::g_post_b, true},
+        {"v.adapter_fc1", kTypeBF16, (uint64_t) P * 4 * W * 2, &I::g_fc1, false},
+        {"v.adapter_fc2", kTypeBF16, (uint64_t) P * P * 2, &I::g_fc2, false},
+        {"v.projection", kTypeBF16, (uint64_t) E * P * 2, &I::g_proj, false},
     };
     uint64_t o = 0;
     for (Want& w : globals) {
-        *w.at = o;
+        m.*w.at = o;
         o += align(w.widen ? w.bytes * 2 : w.bytes);
     }
-    m->g_bytes = o;
-    Slices& ls = m->ls;
+    m.g_bytes = o;
+    Slices& ls = m.ls;
     o = 0;
     auto slice = [&](uint64_t b) {
         const uint64_t at = o;
@@ -241,6 +241,22 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
     ls.down = slice(mx8_bytes(W, F));
     ls.down_b = slice((uint64_t) W * 4);
     ls.bytes = o;
+    return globals;
+}
+
+uint64_t region_bytes(const Geometry& g, int cells) {
+    ImageEncoder::Impl m;
+    m.g = g;
+    lay_out(m);
+    return m.carve(nullptr, 4 * (cells > 0 ? cells : g.max_image_tokens)).bytes;
+}
+
+bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err) {
+    auto m = std::make_unique<Impl>();
+    m->g = g;
+    const std::vector<Want> globals = lay_out(*m);
+    const Slices& ls = m->ls;
+    const int W = g.width, F = g.ff;
     m->host_bytes = m->g_bytes + (uint64_t) g.layers * ls.bytes;
     if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
         return false;
@@ -268,7 +284,7 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
         return true;
     };
     for (const Want& w : globals)
-        if (!read(w.name, w.type, w.bytes, m->host + *w.at, w.widen)) return false;
+        if (!read(w.name, w.type, w.bytes, m->host + (*m).*w.at, w.widen)) return false;
     m->up_scale.resize((size_t) g.layers);
     for (int l = 0; l < g.layers; ++l) {
         uint8_t* b = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
