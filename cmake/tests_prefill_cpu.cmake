@@ -147,7 +147,9 @@ if(BUILD_TESTING)
     tests/kernels/native_expert_parity_cpu.cpp
     tests/kernels/native_expert_parity_gpu_pair.cpp
     tests/kernels/native_expert_parity_mxfp4.cpp
-    tests/kernels/native_expert_parity_gateless.cpp)
+    tests/kernels/native_expert_parity_gateless.cpp
+    tests/kernels/native_expert_parity_precise.cu)
+  set_target_properties(native_expert_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
   if(BASALT_BUILD_BENCH)
@@ -232,6 +234,8 @@ if(BUILD_TESTING)
   # Gemma 4's GELU experts, NVFP4 and MXFP8 (the padded down), CPU tier and GPU against a double reference
   basalt_gpu_test(NAME native_expert_parity_gemma4 COMMAND native_expert_parity --gemma4)
   basalt_gpu_test(NAME native_expert_parity_gateless COMMAND native_expert_parity --gateless)   # gateless squared-ReLU MXFP4 experts, CPU tier and GPU
+  # the precise decode path's pinned arithmetic against itself, and the legacy paths' divergence recorded
+  basalt_gpu_test(NAME native_expert_parity_gateless_precise COMMAND native_expert_parity --gateless-precise)
   # the AVX-512 Q8_K activation quantizer bit for bit against ggml's reference
   basalt_cpu_test(NAME native_expert_parity_q8k_quant COMMAND native_expert_parity --q8k-quant)
   # MXFP4 down experts at the deepseek41 geometry: dequantizer, the AVX-2/AVX-512 dots and one native expert

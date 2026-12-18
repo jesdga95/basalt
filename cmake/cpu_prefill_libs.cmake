@@ -96,7 +96,9 @@ foreach(_isa avx2 avx512)
 endforeach()
 # part of kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
 # one-pass static linking has no cycle to resolve)
-target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
+target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/native_precise_rows.cpp
+                                         src/kernels/cpu/native_precise_rows_avx512.cpp
+                                         src/kernels/cpu/iq_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
                                          src/kernels/cpu/nvfp4_avx2_dpbusd.cpp
@@ -111,6 +113,18 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/stq_pair_cpu.cpp src/kernels/cpu/stq_pair_avx2.cpp
                                          src/kernels/cpu/stq_pair_avx2_vnni.cpp src/kernels/cpu/stq_pair_avx512.cpp
                                          $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
+# the pinned decode path's scalar reference: no contraction, so the explicit precise_mul / precise_fma of
+# native_precise.hpp are the only roundings its code performs (the same rule ggml_quants follows for its reference)
+if(NOT MSVC)
+  set_source_files_properties(src/kernels/cpu/native_precise_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+# The vector form uses explicit rounded multiply/FMA intrinsics too; keep the compiler from contracting anything else.
+if(MSVC)
+  set_source_files_properties(src/kernels/cpu/native_precise_rows_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
+else()
+  set_source_files_properties(src/kernels/cpu/native_precise_rows_avx512.cpp PROPERTIES
+                              COMPILE_OPTIONS "${_isa_avx512_flags};-ffp-contract=off")
+endif()
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it). MSVC compiles the
 # intrinsics without a switch.
 if(MSVC)
