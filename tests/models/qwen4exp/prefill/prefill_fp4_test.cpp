@@ -955,6 +955,18 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    {
+        int m0 = 0, n0 = 0, m1 = 0, n1 = 0;
+        if (ndev > 1 &&
+            cudaDeviceGetAttribute(&m0, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+            cudaDeviceGetAttribute(&n0, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess &&
+            cudaDeviceGetAttribute(&m1, cudaDevAttrComputeCapabilityMajor, 1) == cudaSuccess &&
+            cudaDeviceGetAttribute(&n1, cudaDevAttrComputeCapabilityMinor, 1) == cudaSuccess &&
+            (m0 * 10 + n0 != m1 * 10 + n1 || m1 * 10 + n1 < 120)) {
+            std::printf("prefill_fp4_test: GPU 1 is sm_%d%d beside GPU 0 sm_%d%d (mixed architectures); skipped\n", m1, n1, m0, n0);
+            return 77;
+        }
+    }
     bool do_bench = true;
     for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
     try {

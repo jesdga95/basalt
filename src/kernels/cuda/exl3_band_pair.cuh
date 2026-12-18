@@ -135,12 +135,12 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_static(
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
                     lw.states(w0, st);
                     tile_frag<0, N>(st, a);
-                    mma16816(dh0, a, h[i].x, h[i].y);
+                    turing_mma_f16(dh0, a, h[i].x, h[i].y);
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
                     lw.states(w0, st);
                     tile_frag<0, N>(st, a);
-                    mma16816(dh1, a, h[i].x, h[i].y);
+                    turing_mma_f16(dh1, a, h[i].x, h[i].y);
                 }
                 __syncwarp();
                 stage ^= 1;
@@ -220,11 +220,11 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_dyn(
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
                     lw.frag(w0, mult, mask0, mask1, a);
-                    mma16816(dh0, a, hv.x, hv.y);
+                    turing_mma_f16(dh0, a, hv.x, hv.y);
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
                     lw.frag(w0, mult, mask0, mask1, a);
-                    mma16816(dh1, a, hv.x, hv.y);
+                    turing_mma_f16(dh1, a, hv.x, hv.y);
                 }
                 __syncwarp();
                 stage ^= 1;
@@ -319,13 +319,13 @@ __device__ __forceinline__ void band_pair_cpasync_wide_dyn(
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
                     lw.frag(w0, mult, mask0, mask1, a);
-                    mma16816(dh0, a, hv.x, hv.y);
-                    mma16816(dl0, a, lv.x, lv.y);
+                    turing_mma_f16(dh0, a, hv.x, hv.y);
+                    turing_mma_f16(dl0, a, lv.x, lv.y);
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
                     lw.frag(w0, mult, mask0, mask1, a);
-                    mma16816(dh1, a, hv.x, hv.y);
-                    mma16816(dl1, a, lv.x, lv.y);
+                    turing_mma_f16(dh1, a, hv.x, hv.y);
+                    turing_mma_f16(dl1, a, lv.x, lv.y);
                 }
                 __syncwarp();
                 stage ^= 1;

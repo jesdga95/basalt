@@ -35,8 +35,8 @@ basalt_embed_manifest(basalt-load)
 endif()
 
 # Peer-tier compilation: the expert-window decode kernels, the peer prefill mmq/iota kernels and the
-# small utility kernels that run on the peer card additionally compile for sm_89 (Ada) or sm_86/sm_80 (Ampere),
-# so a non-Blackwell card can serve as the expert tier. Both options may be on at once. Must be set
+# small utility kernels that run on the peer card additionally compile for sm_89 (Ada), sm_86/sm_80 (Ampere) or
+# sm_75 (Turing), so a non-Blackwell card can serve as the expert tier. The options may be on at once. Must be set
 # BEFORE the targets that compile these files are defined.
 set(BASALT_PEER_ARCH_FLAGS "")
 if(PEER_ADA)
@@ -48,18 +48,18 @@ if(PEER_AMPERE)
   list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_86,code=sm_86")
   list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_80,code=sm_80")
 endif()
-if(BASALT_PEER_ARCH_FLAGS)
+if(PEER_TURING)
+  add_compile_definitions(BASALT_PEER_TURING=1)
+endif()
+# sm_75 takes the peer kernels except the MMQ ones: mmq_common.cuh refuses anything below 8.0, so a Turing peer takes
+# no share of a prompt chunk (the main card and the RAM path read those experts during a prompt).
+set(BASALT_PEER_TURING_FLAGS ${BASALT_PEER_ARCH_FLAGS})
+if(PEER_TURING)
+  list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_75,code=sm_75")
+endif()
+if(BASALT_PEER_ARCH_FLAGS OR BASALT_PEER_TURING_FLAGS)
   set_source_files_properties(
-    src/core/device.cu
-    src/core/region_copy.cu
     src/prefill/mmq/quantize_swiglu.cu
-    src/models/qwen4exp/kernels/dec_moe.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
-    src/models/qwen4exp/kernels/dec_moe_vram.cu
-    src/models/qwen4exp/kernels/pk_moe.cu
     src/prefill/moe_mmq.cu
     src/prefill/mmq/mmq_host.cu
     src/prefill/mmq/quantize.cu
@@ -83,6 +83,19 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_q5_k.cu
     src/prefill/mmq/instances/mmq_q6_k.cu
     src/prefill/mmq/instances/mmq_nvfp4.cu   # NVFP4 experts on the peer (integer per-16-scale dot, no FP4 tensor cores)
+    PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_TURING_FLAGS}")
+endif()
+if(BASALT_PEER_ARCH_FLAGS)
+  set_source_files_properties(
+    src/core/device.cu
+    src/core/region_copy.cu
+    src/models/qwen4exp/kernels/dec_moe.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_vram.cu
+    src/models/qwen4exp/kernels/pk_moe.cu
     src/kernels/cuda/iq_kernels.cu
     src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/quantize_act.cu

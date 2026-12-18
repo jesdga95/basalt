@@ -223,6 +223,10 @@ int main() {
         const std::vector<GpuCard> ampere = {card(0, "RTX 5090", 12, kOursMinor, 1792, 32), card(1, "RTX 3090", 8, 6, 936, 24)};
         CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ampere), "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; Hy4-flash runs peer on " + kOurs + " cards");
         CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, ampere), "");
+        // an sm_75 peer (a -DPEER_TURING=ON build) is refused by the same models
+        const std::vector<GpuCard> turing = {card(0, "RTX 5090", 12, kOursMinor, 1792, 32), card(1, "RTX 2080 Ti", 7, 5, 616, 22)};
+        CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, turing), "gpu-mode peer: GPU 1 (RTX 2080 Ti) is sm_75; Hy4-flash runs peer on " + kOurs + " cards");
+        CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, turing), "");
     }
     // The same cards with the slower one first.
     {
@@ -290,6 +294,27 @@ int main() {
                   "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80; peer takes sm_80 in a -DPEER_AMPERE=ON build");
         CHECK_STR(pick("all", v, "peer").error,
                   "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80; peer takes sm_80 in a -DPEER_AMPERE=ON build");
+#endif
+    }
+    // A Turing card (sm_75): never the main card; a peer only in a -DPEER_TURING=ON build; never in split or tensor
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 5090", 12, kOursMinor, 1792, 32), card(1, "RTX 2080 Ti", 7, 5, 616, 22)};
+        CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 2080 Ti) is sm_75; the main card must be " + kOurs);
+        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 2080 Ti) is sm_75; the main card must be " + kOurs);
+        CHECK_STR(pick("0,1", v, "split").error,
+                  "gpu-mode split: GPU 1 (RTX 2080 Ti) is sm_75; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
+        CHECK_STR(pick("0,1", v, "tensor").error,
+                  "gpu-mode tensor: GPU 1 (RTX 2080 Ti) is sm_75; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
+#if defined(BASALT_PEER_TURING)
+        CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
+        CHECK_STR(cards(pick("all", v, "peer")), "0,1");
+#else
+        CHECK_STR(pick("0,1", v, "peer").error,
+                  "gpu-mode peer: GPU 1 (RTX 2080 Ti) is sm_75; peer takes sm_75 in a -DPEER_TURING=ON build");
+        CHECK_STR(pick("all", v, "peer").error,
+                  "gpu-mode peer: GPU 1 (RTX 2080 Ti) is sm_75; peer takes sm_75 in a -DPEER_TURING=ON build");
 #endif
     }
     // A laptop's own card beside a desktop card in an enclosure: the order is the user's, and unset is GPU 0 alone.

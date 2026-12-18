@@ -13,6 +13,7 @@ __pycache__/
 /packs/
 /mtp/
 /.ccache/
+/.nvcc-tmp/
 /data/profiles/qwen4exp-dq6k.prof
 .DS_Store
 tools/convert/libfp4q_cuda.so

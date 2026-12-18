@@ -209,6 +209,15 @@ int main() {
         std::printf("peer_share_parity: needs two GPUs, skipped\n");
         return 77;
     }
+    {
+        int m1 = 0, n1 = 0;
+        if (cudaDeviceGetAttribute(&m1, cudaDevAttrComputeCapabilityMajor, 1) == cudaSuccess &&
+            cudaDeviceGetAttribute(&n1, cudaDevAttrComputeCapabilityMinor, 1) == cudaSuccess &&
+            m1 * 10 + n1 < 80) {
+            std::printf("peer_share_parity: GPU 1 is sm_%d%d, below sm_80; skipped\n", m1, n1);
+            return 77;
+        }
+    }
     try {
         std::mt19937 rng(7);
         const Geo g;

@@ -9,6 +9,7 @@
 
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/turing_mma.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -33,13 +34,6 @@ struct RowsArgs {
     const uint32_t* grp_mat_off = nullptr; // null: scalar mat_off; non-null: per-group byte offset
     int bucket_n = 0;                      // count of groups in grp_idx when grp_idx != nullptr
 };
-
-// d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
-__device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
 // l / 4 + 8 (steps 4..7) against inputs 2 (l % 4) + {0, 1, 8, 9}, the fragment's rows g, g + 8 and columns 2 t,
@@ -117,8 +111,8 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
                     uint32_t st[8], a[4];
                     lw.states(w[i], st);
                     tile_frag<K2, N>(st, a);
-                    mma16816(dh, a, h[i].x, h[i].y);
-                    if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                    turing_mma_f16(dh, a, h[i].x, h[i].y);
+                    if constexpr (!NARROW) turing_mma_f16(dl, a, l[i].x, l[i].y);
                 }
             }
         } else {
@@ -138,8 +132,8 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
                 uint32_t st[8], a[4];
                 lw.states(w[i], st);
                 tile_frag<K2, N>(st, a);
-                mma16816(dh, a, h[i].x, h[i].y);
-                if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                turing_mma_f16(dh, a, h[i].x, h[i].y);
+                if constexpr (!NARROW) turing_mma_f16(dl, a, l[i].x, l[i].y);
             }
         }
 #pragma unroll
@@ -345,8 +339,8 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
             for (int i = 0; i < 4; ++i) {
                 uint32_t a[4];
                 lw.frag(w[i], mult, mask0, mask1, a);
-                mma16816(dh, a, h[i].x, h[i].y);
-                if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                turing_mma_f16(dh, a, h[i].x, h[i].y);
+                if constexpr (!NARROW) turing_mma_f16(dl, a, l[i].x, l[i].y);
             }
         }
         const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);

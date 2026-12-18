@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -159,6 +160,20 @@ struct StqPeerPrefill::Impl {
         d = dims;
         main_device = d.main_device;
         peer_device = d.peer_device;
+        // EXL3/STQ prompt work stays off a card below sm_80: the exl3 dequantizer needs 66048 bytes of shared memory
+        // and sm_75 allows 65536 per block, and the peer takes no share of a prompt chunk anyway (docs/models/deepseek41.md).
+        int peer_major = 0, peer_minor = 0;
+        const bool have_cc = cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, peer_device) == cudaSuccess &&
+                             cudaDeviceGetAttribute(&peer_minor, cudaDevAttrComputeCapabilityMinor, peer_device) == cudaSuccess;
+        if (!have_cc) (void) cudaGetLastError();
+        if (!have_cc || peer_major * 10 + peer_minor < 80) {
+            err = have_cc ? ("deepseek41: stq peer prefill: peer GPU " + std::to_string(peer_device) + " is sm_" +
+                             std::to_string(peer_major) + std::to_string(peer_minor) +
+                             ": prompt STQ rows stay on the main card")
+                          : ("deepseek41: stq peer prefill: compute capability unavailable on peer GPU " +
+                             std::to_string(peer_device));
+            return false;
+        }
         if (d.n_embd <= 0 || d.n_ff <= 0 || d.max_tokens <= 0 || d.max_rows <= 0) {
             err = "deepseek41: stq peer prefill: invalid dimensions";
             return false;

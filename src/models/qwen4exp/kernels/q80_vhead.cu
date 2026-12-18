@@ -7,6 +7,7 @@
 #include "basalt/kernels/q80p.cuh"
 #include "smem_opt_in.cuh"
 #include "basalt/kernels/q80p_dot.cuh"
+#include "basalt/kernels/turing_mma.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -233,13 +234,6 @@ constexpr int kTileStride = 32 * NB + 32;   // bytes of a decoded row: padded so
 template <int NB>
 constexpr size_t kWideSmem = (size_t) kWideMt * 16 * (kTileStride<NB> + 4 * NB);   // the rows' codes, then their scales
 
-__device__ __forceinline__ void mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
-                                       uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
-}
-
 // x is the launch before's output: plain loads (no __restrict__, no __ldg), so none moves above pdl_wait.
 template <int NB>
 __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_kernel(const uint8_t* __restrict__ w,
@@ -300,7 +294,7 @@ __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_kernel(const uint
                         const uint2 lo = *reinterpret_cast<const uint2*>(ra);
                         const uint2 hi = *reinterpret_cast<const uint2*>(ra + 8 * kTileStride<NB>);
                         int d[4];
-                        mma_s8(d, lo.x, hi.x, lo.y, hi.y, b0, b1);
+                        turing_mma_s8(d, lo.x, hi.x, lo.y, hi.y, b0, b1);
                         const float w0 = dw[(16 * m + g) * NB + b], w1 = dw[(16 * m + g + 8) * NB + b];
                         const float dd[4] = {__fmul_rn(w0, dx0), __fmul_rn(w0, dx1), __fmul_rn(w1, dx0), __fmul_rn(w1, dx1)};
 #pragma unroll
@@ -518,26 +512,8 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
-        unsigned run = 0, row_v = 0;
-        int rw = -1;
-#pragma unroll
-        for (int i = VHIST / 32 - 1; i >= 0; --i)
-            if (rw < 0) {
-                if (run + tot[i] >= want) { rw = i; row_v = v[i]; }
-                else run += tot[i];
-            }
-        int bin = -1;
-        if (rw >= 0) {
-            unsigned suf = row_v;   // this bin's count and those of the bins above it in the row
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
-                if (lane + o < 32) suf += u;
-            }
-            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= want);
-            bin = rw * 32 + 31 - __clz((int) m);
-        }
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = turing_warp_sum_add(v[i]);
+        const int bin = turing_screen_bin<VHIST / 32>(v, tot, want, lane);
         if (lane == 0)   // fewer than K maxima, the lowest bin, or a column without finite scales: every row
             vs->thr[c] = bin > 0 && !bad[c] ? (float) (bin - VHIST / 2) / VBIN : __int_as_float(0xff800000);
         for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;

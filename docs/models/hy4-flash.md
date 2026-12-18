@@ -98,7 +98,7 @@ refused with the modes it runs.
 
 - **Peer:** the shared expert tier as DeepSeek's: each peer holds the experts of one block of layers, sized to its free memory (or by
   `gpu-share`), computes them in every decode window and takes its share of each prompt chunk. A peer that would hold nothing is
-  refused. An sm_89 peer is taken in a `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for
+  refused. An sm_89 peer is taken in a `-DPEER_ADA=ON` build, an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build, and an sm_75 peer in a `-DPEER_TURING=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)); an sm_75 peer takes no share of a prompt chunk. Best for
   asymmetric pairs (such as a 32 GB main card paired with a 16 GB peer) or three to four cards.
 - **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..41`
   with the output head, sampling, and the DFly2 drafter; each card runs its own expert tier over one shared CPU expert pool and

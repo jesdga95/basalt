@@ -720,6 +720,23 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     cudaGetDevice(&main_dev);
     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots
     const int dev = peers_[card]->device();
+    // the share's products are the MMQ kernels, which are not built below sm_80: the card keeps its experts and its
+    // decode rows, and a prompt chunk's expert rows stay on the main card and the RAM path. A query that fails is the
+    // same as an unsupported card: opening the share would launch a kernel the card has no image for.
+    int major = 0, minor = 0;
+    const bool have_cc = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+    if (!have_cc) (void) cudaGetLastError();
+    if (!have_cc || major * 10 + minor < 80) {
+        if (have_cc)
+            basalt::log::info("basalt prefill", "peer GPU %d is sm_%d%d: a prompt chunk's expert rows stay on the main card",
+                              dev, major, minor);
+        else
+            basalt::log::info("basalt prefill",
+                              "peer GPU %d: compute capability unavailable; a prompt chunk's expert rows stay on the main card",
+                              dev);
+        return true;
+    }
     auto share = std::make_unique<prefill::PeerShare>();
     if (!share->open(main_dev, dev, d, err)) return false;
     shares_.push_back(std::move(share));

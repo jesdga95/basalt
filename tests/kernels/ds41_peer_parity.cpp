@@ -433,6 +433,10 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
     // Second card: PeerExperts with per-expert mixed STQ rates
     basalt::core::PeerExperts peer;
     std::string err;
+    int peer_major = 0, peer_minor = 0;
+    const bool peer_sm75 = cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, 1) == cudaSuccess &&
+                           cudaDeviceGetAttribute(&peer_minor, cudaDevAttrComputeCapabilityMinor, 1) == cudaSuccess &&
+                           peer_major * 10 + peer_minor < 80;
     if (!peer.open_plain(1, 1, NB, H, FF, h_rows, err)) {
         std::printf("FAIL: stq open: %s\n", err.c_str());
         ++g_fail;
@@ -460,7 +464,8 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
     Lp.swiglu_limit = kLimit;
 
     // 1. Shares of 1..6 mixed-rate experts landing in non-sequential rows
-    bool same = true;
+    bool same = true, share_close = true;
+    double share_max_abs = 0.0, share_max_rel = 0.0;
     for (int n = 1; n <= 6; ++n) {
         int32_t ids[8] = {}, kind[8] = {};
         for (int i = 0; i < n; ++i) {
@@ -473,12 +478,26 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
             ++g_fail;
             return;
         }
-        for (int i = 0; i < n; ++i)
-            same = same && !std::memcmp(h_rows + (size_t) (n - 1 - i) * H, main_rows.data() + (size_t) ((i * 3) % NB) * H,
-                                        (size_t) H * sizeof(float));
+        for (int i = 0; i < n; ++i) {
+            const float* got = h_rows + (size_t) (n - 1 - i) * H;
+            const float* ref = main_rows.data() + (size_t) ((i * 3) % NB) * H;
+            for (int j = 0; j < H; ++j) {
+                if (std::memcmp(got + j, ref + j, sizeof(float)) != 0) same = false;
+                const double d = std::fabs((double) got[j] - (double) ref[j]);
+                const double refj = std::fabs((double) ref[j]);
+                share_max_abs = std::max(share_max_abs, d);
+                share_max_rel = std::max(share_max_rel, d / std::max(1e-6, refj));
+                share_close = share_close && d < std::max(1e-6, 1e-5 * refj);
+            }
+        }
     }
-    check(same, "STQ v8 second card rows differ from main card");
-    std::printf("STQ-v8 /mixed   second card vs main card, shares of 1..6: %s\n", same ? "bitwise same" : "DIFFER");
+    // The sm_75 f16 fallback (2 x m16n8k8) sums 8+8 products where sm_80+ sums 16 in one instruction: last-bit
+    // rounding may differ, unlike the integer GSQ-RCO products above (which are bitwise).
+    const bool share_ok = peer_sm75 ? share_close : same;
+    check(share_ok, "STQ v8 second card rows differ from main card");
+    std::printf("STQ-v8 /mixed   second card vs main card, shares of 1..6: %s (max abs %.2e rel %.2e%s)\n",
+                same ? "bitwise same" : share_ok ? "equal within f16 rounding" : "DIFFER", share_max_abs,
+                share_max_rel, peer_sm75 ? ", sm_75 peer" : "");
 
     // 2. Multi-token window + empty share + resident & fetched + fetched-only
     {
@@ -502,10 +521,19 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
             ok = ok && peer.raise(0, rd.ids, rd.kind, err) && peer.run_fetched(err) && peer.finish(nullptr, err);
             for (int r = 0; r < kTok * kK; ++r) {
                 const bool act = std::find(rd.active_rows.begin(), rd.active_rows.end(), r) != rd.active_rows.end();
-                if (act)
-                    ok = ok && !std::memcmp(h_rows + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H, (size_t) H * sizeof(float));
-                else
+                if (act) {
+                    const float* got = h_rows + (size_t) r * H;
+                    const float* ref = main_rows.data() + (size_t) rd.ids[r] * H;
+                    if (peer_sm75) {
+                        for (int i = 0; i < H; ++i)
+                            ok = ok && std::fabs((double) got[i] - (double) ref[i]) <
+                                           std::max(1e-6, 1e-5 * std::fabs((double) ref[i]));
+                    } else {
+                        ok = ok && !std::memcmp(got, ref, (size_t) H * sizeof(float));
+                    }
+                } else {
                     for (int i = 0; i < H; ++i) ok = ok && h_rows[(size_t) r * H + (size_t) i] == -1.0f;
+                }
             }
         }
         // Empty share leaves rows untouched

@@ -434,7 +434,15 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
         return;
     }
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA path is built on sm_90+ only
+#if defined(BASALT_PEER_TURING)
+    int tma_dev = 0, tma_major = 0;
+    const bool tma_here = kind == 1 && cudaGetDevice(&tma_dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&tma_major, cudaDevAttrComputeCapabilityMajor, tma_dev) == cudaSuccess &&
+                          tma_major >= 9;
+    if (kind == 1 && tma_here) {
+#else
     if (kind == 1) {
+#endif
         if (cap != kDmCap && cap > kDmTmaCap) {
             basalt::log::error("basalt", "dec_moe_vram: TMA cap %d exceeds %d", cap, kDmTmaCap);
             std::exit(1);
@@ -454,7 +462,11 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
         return;
     }
 #endif  // the TMA path
+#if !defined(BASALT_PEER_TURING)
     if (kind == 1) { basalt::log::error("basalt", "dec_moe_vram: the TMA path is not built for this device"); std::exit(1); }
+#else
+    // below sm_90 (and on a build without the TMA kernel) the plain one-launch kernel gives the same products
+#endif
     blocks = dm_vram_pair_launch(L, false, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
     if (blocks <= 0) {
         basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);

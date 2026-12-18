@@ -182,6 +182,15 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_tma_kernel(const DmPlan* _
     dm_experts_tma<TG, TD>(sm, ng, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x, 0);
     if (dm_arrive(sync, gridDim.x, sync + 1, ng)) sync[0] = 0u;
 }
+#elif defined(BASALT_PEER_TURING)  // below sm_90: keep the kernel's symbols in every peer image
+template<int TG, int TD>
+__global__ void dm_vram_tma_kernel(const DmPlan* __restrict__ plan, const block_q8_1* __restrict__ xq,
+                                   NativeExpertLayout L, float* gate, float* up, float* out, unsigned int* sync) {}
+#define DM_TMA_STUB(TG, TD)                                                                            \
+    template __global__ void dm_vram_tma_kernel<TG, TD>(const DmPlan*, const block_q8_1*, NativeExpertLayout, \
+                                                         float*, float*, float*, unsigned int*);
+DM_PAIRS(DM_TMA_STUB)
+#undef DM_TMA_STUB
 #endif  // sm_90+ (the TMA pipeline)
 
 // ---------------------------------------------------------------- the VRAM share as three launches, NR rows a warp

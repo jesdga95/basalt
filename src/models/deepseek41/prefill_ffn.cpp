@@ -175,9 +175,26 @@ bool PrefillFfnImpl::init(std::string& err) {
         }
         stq_peers_.resize(tier_->peers().size());
         for (size_t c = 0; c < tier_->peers().size(); ++c) {
+            const int peer_dev = tier_->peers()[c]->device();
+            // Prompt-chunk expert rows stay off a card below sm_80 (docs/models/deepseek41.md): the main card
+            // stages those experts. A failed query counts as unsupported.
+            int major = 0, minor = 0;
+            const bool have_cc = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, peer_dev) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, peer_dev) == cudaSuccess;
+            if (!have_cc) (void) cudaGetLastError();
+            if (!have_cc || major * 10 + minor < 80) {
+                if (have_cc)
+                    basalt::log::info("basalt deepseek41",
+                                      "peer GPU %d is sm_%d%d: prompt STQ rows stay on the main card", peer_dev, major, minor);
+                else
+                    basalt::log::info("basalt deepseek41",
+                                      "peer GPU %d: compute capability unavailable; prompt STQ rows stay on the main card",
+                                      peer_dev);
+                continue;
+            }
             StqPeerPrefill::Dims dims;
             dims.main_device = device_;
-            dims.peer_device = tier_->peers()[c]->device();
+            dims.peer_device = peer_dev;
             dims.n_embd = g_.n_embd;
             dims.n_ff = g_.n_ff_exp;
             dims.max_tokens = cap_;
