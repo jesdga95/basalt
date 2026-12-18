@@ -770,6 +770,7 @@ int main(int argc, char** argv) {
     native_case(make_matrix(46, 6144, 5120, 12), 17, false);     // 16-warp multi-wave long-K path (nb >= 160)
     native_case(make_matrix(46, 4096, 1280, 3), 17, bench);
     native_case(make_matrix(46, 256, 4224, 8), 17, false);       // 32-warp / 8-row path with non-multiple-of-32 block tail
+    native_case(make_matrix(46, 256, 512, 20), 33, false);       // single-chunk n_in = 512 (< 3-stage prologue) across ct=1,2,4
     native_case(make_matrix(30, 1024, 5120, 4), 33, bench);
     native_case(make_matrix(30, 128, 160, 9), 17, false);        // short-K BF16 (nb < 128)
     native_case(make_matrix(30, 256, 4192, 10), 17, false);      // 32-warp BF16 with non-multiple-of-32 block tail

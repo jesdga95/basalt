@@ -7,8 +7,8 @@
 // one of four fp32 chains (j mod 4). Each logical warp's chains are added as (c0 + c2) + (c1 + c3), the warps as
 // ((w0 + w4) + (w2 + w6)) + ((w1 + w5) + (w3 + w7)). A 16-warp block pairs (c0, c2) on warps 0..7 and (c1, c3) on
 // warps 8..15; a 32-warp block splits all four chains across four physical warps per logical warp (wp = 8 c + w). All
-// variants replay the exact same tree, so every output is bitwise identical across warp counts, row block sizes, load
-// widths, and column counts.
+// variants (mx_mmvq_stage, mx_mmvq_cpasync_stage, pair, grouped, rows) replay the exact same tree, so every output is
+// bitwise identical across warp counts, row block sizes, load widths, and column counts.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "mx_mma.cuh"
@@ -31,8 +31,7 @@ __host__ __device__ constexpr int64_t row_bytes(int n_in) {
     return TY == 46 ? (int64_t) n_in / 128 * kMxBlock : (int64_t) n_in * 2;
 }
 
-int device_sms(cudaStream_t stream) {
-    static std::atomic<int> known[64];
+int stream_device(cudaStream_t stream) {
     int dev = -1;
 #if CUDART_VERSION >= 12080
     if (stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
@@ -54,45 +53,44 @@ int device_sms(cudaStream_t stream) {
 #endif
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
-        return 0;
+        return -1;
     }
-    if (dev < 0 || dev >= 64) return 0;
-    int v = known[dev].load(std::memory_order_acquire);
-    if (v == 0) {
-        int sms = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
-            v = sms;
-        } else {
-            (void) cudaGetLastError();
-            v = -1;
-        }
-        known[dev].store(v, std::memory_order_release);
-    }
-    return v > 0 ? v : 0;
+    return (dev >= 0 && dev < 64) ? dev : -1;
 }
 
-bool device_is_integrated_mx(cudaStream_t stream) {
-    static std::atomic<int> known[64];
-    int dev = -1;
-#if CUDART_VERSION >= 12080
-    if (stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
-            if (cudaStreamGetDevice(stream, &dev) != cudaSuccess) { (void) cudaGetLastError(); dev = -1; }
+struct MxDeviceInfo {
+    int sms = 0;
+    bool integrated = false;
+};
+
+MxDeviceInfo device_info(cudaStream_t stream) {
+    static std::atomic<int> known_sms[64];
+    static std::atomic<int> known_integ[64];
+    const int dev = stream_device(stream);
+    if (dev < 0) return {};
+    int sv = known_sms[dev].load(std::memory_order_acquire);
+    if (sv == 0) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            sv = sms;
+        } else {
+            (void) cudaGetLastError();
+            sv = -1;
         }
+        known_sms[dev].store(sv, std::memory_order_release);
     }
-#else
-    (void) stream;
-#endif
-    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    if (dev < 0 || dev >= 64) return false;
-    int v = known[dev].load(std::memory_order_acquire);
-    if (v == 0) {
+    int iv = known_integ[dev].load(std::memory_order_acquire);
+    if (iv == 0) {
         int integ = 0;
-        v = (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess && integ != 0) ? 1 : -1;
-        known[dev].store(v, std::memory_order_release);
+        if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess) {
+            iv = integ != 0 ? 1 : -1;
+        } else {
+            (void) cudaGetLastError();
+            iv = -1;
+        }
+        known_integ[dev].store(iv, std::memory_order_release);
     }
-    return v > 0;
+    return {sv > 0 ? sv : 0, iv > 0};
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -588,7 +586,8 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     if constexpr (TY == 46) {
-        if (device_is_integrated_mx(s) && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0 && (ct == 1 || ct == 2 || ct == 4)) {
+        const MxDeviceInfo dev = device_info(s);
+        if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
             if (ct == 1)
                 launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
             else if (ct == 2)
@@ -596,10 +595,11 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
             else
                 launch_pdl(mx_mmvq_cpasync_kernel<4, 8, 3>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
             const cudaError_t e = cudaGetLastError();
-            if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 cp.async MMVQ launch: ") + cudaGetErrorString(e));
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("native MXFP8 cp.async MMVQ launch: ") + cudaGetErrorString(e));
             return;
         }
-        const int sms = device_sms(s);
+        const int sms = dev.sms;
         const int blocks = row_blocks * y_tiles;
         // Wave-fit warp and row-block selection from SM count and K length:
         // - <= sms/4 blocks with long K (ct==1): 8 rows/block x 32 warps doubles active SM occupancy.
@@ -671,7 +671,7 @@ void launch_pair(const void* weights0, const void* weights1, const void* x_q8_1,
     const int y_tiles = (ncols + 8 * ct - 1) / (8 * ct);
     const int nb = n_in / 32;
     const auto s = static_cast<cudaStream_t>(stream);
-    const int sms = device_sms(s);
+    const int sms = device_info(s).sms;
     const int blocks = 2 * row_blocks * y_tiles;
     const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
     const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
