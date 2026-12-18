@@ -61,7 +61,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
-            } else if (direct_.insert(key).second) {   // a shape's first window runs direct
+            } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true);
             } else {
@@ -72,7 +72,17 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     body(w_, rows, head, keys, true);
                     ok = gr.end(stream_, err) && gr.launch(stream_, err);
                 }
-                if (ok) graphs_.emplace(key, std::move(gr));
+                if (ok) {
+                    graphs_.emplace(key, std::move(gr));
+                } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
+                    (void) cudaGetLastError();
+                    err.clear();
+                    graphs_.clear();
+                    nocapture_.insert(key);
+                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    body(w_, rows, head, keys, true);
+                    ok = true;
+                }
             }
         }
     } catch (const std::exception& e) {
