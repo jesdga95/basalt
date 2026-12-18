@@ -825,11 +825,14 @@ def main():
         ap.error("--dense-i8 goes with a qwen4 --checkpoint")
     if a.checkpoint:
         qwen4 = Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) in Q4.TEXT_TYPES
-        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or (a.dense_q8_0 and not qwen4) \
+        m5n = Path(a.checkpoint).is_dir() and (Path(a.checkpoint) / "params.json").is_file() \
+            and (Path(a.checkpoint) / "tekken.json").is_file()
+        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or (a.dense_q8_0 and not (qwen4 or m5n)) \
                 or a.stream_shards or a.dry_run:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also --dense-q8-0, "
-                     "--ple-q, --head-i8, --expert-stats and the --dense-i8 options)")
+                     "--ple-q, --head-i8, --expert-stats and the --dense-i8 options; a Mistral 5 checkpoint "
+                     "also --dense-q8-0)")
         if a.head_i8 and not qwen4:
             ap.error("--head-i8 goes with a Qwen4 --checkpoint")
         if a.drafter and not Path(a.drafter).is_dir():
