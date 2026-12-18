@@ -50,6 +50,9 @@ if(PEER_AMPERE)
 endif()
 if(BASALT_PEER_ARCH_FLAGS)
   set_source_files_properties(
+    src/core/device.cu
+    src/core/region_copy.cu
+    src/prefill/mmq/quantize_swiglu.cu
     src/models/qwen4exp/kernels/dec_moe.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
@@ -70,7 +73,6 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_iq3_s.cu
     src/prefill/mmq/instances/mmq_iq4_nl.cu
     src/prefill/mmq/instances/mmq_mxfp4.cu
-    src/prefill/mmq/instances/mmq_nvfp4.cu
     src/prefill/mmq/instances/mmq_iq4_xs.cu
     src/prefill/mmq/instances/mmq_q8_0.cu
     src/prefill/mmq/instances/mmq_q5_0.cu
@@ -108,6 +110,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/native_mmvq_wide_kquant.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
+                        src/kernels/cuda/mx_screen.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
@@ -197,6 +200,8 @@ if(BASALT_PEER_ARCH_FLAGS)
       src/models/qwen4exp/kernels/cvec.cu
       src/kernels/cuda/native_mmvq.cu
       src/kernels/cuda/native_mmvq_mx.cu
+      src/kernels/cuda/native_mmvq_wide_q80.cu   # wide (ncols > 8) MMVQ windows the peer's head split dispatches to
+      src/kernels/cuda/native_mmvq_wide_kquant.cu
       APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
 endif()
 
@@ -248,6 +253,7 @@ if(BASALT_MODEL_QWEN4EXP)
 # the learned expert profile (--expert-profile-save): its order and file format (CPU only)
 if(BUILD_TESTING)
   add_executable(expert_profile_save_test tests/core/expert_profile_save_test.cpp)
+  target_include_directories(expert_profile_save_test PRIVATE src/models/qwen4exp/serve)
   target_link_libraries(expert_profile_save_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(expert_profile_save_test)
   basalt_cpu_test(NAME expert_profile_save_test COMMAND expert_profile_save_test)

@@ -27,8 +27,8 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20 (bandwidth)
 ```
 
-The start prints this line before the load and each card's part after it. `--gpu-plan` prints the choice as JSON, with the mode and
-the shares, and checks the model's modes without loading it.
+The start prints this line before the load and each card's part after it. The direct engine's `--gpu-plan` checks the model's modes,
+prints the choice and shares as one JSON object, and exits. The `basalt serve` subcommand starts the Python server.
 
 ### What fits: the plan's memory section
 
@@ -38,6 +38,8 @@ would place there with the same sizes the start uses. No weight is read, so the 
 ranges. Pass the flags you would start with (`--max-context`, `--kv`, `--gpu`, `--gpu-mode`, `--ple-io`, `--vram-reserve-mib`,
 `--expert-cache`); the plan answers for them, and for every `--kv` value gives the largest context that starts and the largest that
 keeps all routed experts on the cards with the whole context in use.
+
+To plan the dynamic image reader, add the bare engine switch `--vision`. The server launcher spells it `--vision dynamic`.
 
 ```
 basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
@@ -95,6 +97,7 @@ The dry run covers:
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
+- Mistral 5 Nano: one card, and peer with one second card (experts); split is refused.
 - Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;
   split at the start's cut, each card with every expert of its layers.
 - DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as
@@ -133,7 +136,8 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards: layers up to a cut, the rest with the head | refused |
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
-| [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards | refused |
+| [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 6 cards: experts, a block of layers each | 2 cards | refused |
+| [Mistral 5 Nano](../models/mistral5.md#two-cards) | 2 cards: experts | refused | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
@@ -149,10 +153,15 @@ sizes. Pool mode has no `gpu-share` setting.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity. A session ID keeps the conversation on the last replica that served it.
-Without a session ID, the server prefers the replica with the longest recently seen prompt prefix. Both preferences
-yield when the preferred replica has at least two more outstanding requests than the least busy replica. Each response
-is generated on one GPU, so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
-GPU and state. When the router switches to another configured model, it waits for requests on every replica to finish.
+Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix. Both preferences use a
+less busy replica when the preferred replica is full and the other has room.
+
+With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the replica
+with the fewest outstanding requests. If loads are equal, the longest shared prefix still wins. Session routing
+uses the same policy with or without this option. Spreading can require reading a prompt again on a colder replica.
+
+Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and
+state. When the router switches to another configured model, it waits for requests on every replica to finish.
 
 ## Shares
 
@@ -295,5 +304,5 @@ What such a peer does:
   Split and tensor need sm_120 cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 
-Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three or four cards are
-welcome ([community](../community.md)).
+Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three to six cards
+are welcome ([community](../community.md)).

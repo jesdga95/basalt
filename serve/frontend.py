@@ -24,7 +24,7 @@ from serve.output_parser import CodeTracker, JsonPrefix, OutputParser, ends_in_a
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START,  # noqa: F401
                               THINK_END, THINK_QUOTE_WINDOW, Event, ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS,
                               _QUOTED_OPEN, _closes_again, _decode_param, _deref, _full_close_end, _hold_prefixes,
-                              _is_string_choice_union, _param_end_info, _tail, _text_kinds, _tool_properties,
+                              _is_string_choice_union, _param_end_info, _string_object_union, _tail, _text_kinds, _tool_properties,
                               _union_variants, call_end, forced_call, hold_back, param_end, parse_tool_call,
                               tool_choice_of)
 
@@ -628,7 +628,7 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     shape = ('{"type": "function", "function": {"name": ..., "parameters": {...}}}' if wrapper else
              '{"name": ..., "input_schema": {...}}')
     try:
-        tools = _object_list(value, "tools")
+        tools = _object_list(value, "tools").copy()
     except ValueError:
         raise ValueError(f"tools must be a list of tool objects, each {shape}") from None
     key = "parameters" if wrapper else "input_schema"
@@ -636,6 +636,13 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
         fn = t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
             raise ValueError(f"tools[{i}] has no name: each tool must be {shape}")
+        # MCP tools/list entries can arrive alongside native function definitions.
+        # Normalize before validation so the template and the grammar see the same schema.
+        if "inputSchema" in fn and key not in fn:
+            normalized = fn.copy()
+            normalized[key] = normalized.pop("inputSchema")
+            tools[i] = normalized if fn is t else {**t, wrapper: normalized}
+            fn = normalized
         schema = fn.get(key)
         if schema is not None and not isinstance(schema, dict):
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '

@@ -126,6 +126,10 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // the CPU expert pool keeps its speed while the window is in the background
     if (!basalt::platform::keep_full_speed())
         basalt::log::warn("basalt", "full-speed scheduling refused: decode slows while the window is in the background");
+    // a scheduled task starts its program at below-normal priority, and its pages are then the first to go to the page
+    // file when memory runs short
+    if (basalt::platform::leave_background_priority())
+        basalt::log::info("basalt", "started at background priority (a scheduled task's default): raised to normal");
     // Windows' battery usage lists the engine under its own name instead of adding its energy to "System"
     (void) basalt::platform::show_in_battery_usage();
     // Kernels load on first use: loading every kernel of the engine and of cuBLAS at context creation holds a few

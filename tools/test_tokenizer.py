@@ -124,6 +124,15 @@ class PieceMemo(unittest.TestCase):
             self.assertEqual(memo.encode(s), plain.encode(s))
         self.assertLessEqual(len(memo._piece_ids), 5)
 
+    def test_long_runs_do_not_stay_in_the_memo(self):
+        memo, plain = make(*self.data), make(*self.data, cap=0)
+        for n in range(4096, 4104):
+            text = "a" * n
+            self.assertEqual(memo.encode(text), plain.encode(text))
+        self.assertFalse(any(len(piece) >= 4096 for piece in memo._piece_ids))
+        memo.encode("short")
+        self.assertTrue(memo._piece_ids)
+
     def test_cached_lists_not_aliased(self):
         memo = make(*self.data)
         a = memo.encode("hello world")

@@ -423,6 +423,7 @@ private:
     bool ffn(int l, int R, std::string& err, bool fuse_tail = false);
     // What a card's expert tier leaves free beside its slots.
     static core::ExpertTier::Reserve tier_reserve() { return expert_tier_reserve(); }
+    bool ensure_tier_staging(std::string& err);
     bool ensure_tier(std::string& err);
     bool moe(int l, int R, std::string& err, bool fuse_tail = false);
     void moe_head(int l, int R, bool prompt);
