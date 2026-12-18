@@ -214,6 +214,20 @@ class VisionCache(BothPaths):
                 finally:
                     shutil.rmtree(v.dir, ignore_errors=True)
 
+    def test_video_reuse_obeys_encoder_budget(self):
+        for v in self.each_path():
+            def encode(video, out, words):
+                out.write_bytes(SVE)
+                return "OK 3 3 2 12 0.3,1.5,2.4"
+            v._encv = mock.Mock(side_effect=encode)
+            v.cache_limit = len(SVE)
+            for budget, calls in ((len(SVE), 1), (0, 1), (0, 2)):
+                v.cache_limit = budget
+                path, _ = v.encode_media([("video", b"clip", {})])
+                self.assertEqual(path.read_bytes(), SVE)
+                self.assertEqual(v._encv.call_count, calls)
+                self.assertLessEqual(v.cache_bytes, budget)
+
     def test_a_request_with_more_images_than_fit(self):
         for v in self.each_path():
             images = [f"a{i}" for i in range(80)]
