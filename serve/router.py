@@ -29,9 +29,11 @@ import time
 from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, QueueFull,
                                  QueueTimeout, ServerPaused, ServerStarting)
 from serve.live import LiveRequests
+from serve.model_feed import ModelFeed
 from serve.parking import ModelCache
 from serve.prometheus import Peaks, note_peaks
 from serve.router_status import RouterStatus
+from serve.router_models import RouterModels
 from serve.service_core import Outcome
 from serve.service_sleep import available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
@@ -85,7 +87,7 @@ def load_failure(name: str, e: Exception) -> Exception:
     return (type(e) if isinstance(e, (GpuBusy, EngineStuck)) else EngineDied)(text)
 
 
-class Router(RouterStatus):
+class Router(RouterStatus, RouterModels):
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
                  max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0, pool_spread: bool = False):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
@@ -129,6 +131,8 @@ class Router(RouterStatus):
         self.worker = None
         self.live = LiveRequests()                      # the running requests, for answer now
         self.peaks = Peaks()                            # each model's high-water marks since start, for /metrics
+        self.pending: set[int] = set()                  # id(service) of each background load not yet finished
+        self.feed: ModelFeed | None = None              # GET /models/sse, made with its first subscriber
 
     def replicas_for(self, svc):
         return self.pools.get(svc, (svc,))
@@ -255,33 +259,6 @@ class Router(RouterStatus):
             target = self.swap["svc"] if self.swap else self.external_sleep or self.current
         return target or self.front
 
-    def models(self) -> list[dict]:
-        """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
-        not registered yet (or refused) come from the config alone."""
-        if self.registry is not None:
-            return [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
-                    for slot in list(self.registry.slots)]
-        return [self._row(svc) for svc in self.services]
-
-    def _row(self, svc) -> dict:
-        model = svc.model_entry()
-        if svc in self.pools and any(r.loading for r in self.pools[svc]):
-            model["status"] = {"value": "loading"}
-        elif svc in self.pools and any(r.loaded() for r in self.pools[svc]):
-            model["status"] = {"value": "loaded"}
-        why = self.errors.get(id(svc))
-        if why and model["status"]["value"] == "unloaded":
-            model["status"] = {"value": "failed", "error": why}
-        if self.cache is not None:
-            with self.park_lock:
-                held = [self.cache.held_mib(r) for r in self.replicas_for(svc) if r in self.cache]
-                model["parked_mib"] = sum(held) if held else None
-        if self.max_loaded > 1:                         # each loaded model's own load: its requests granted and waiting
-            with self.cv:
-                model["running"] = self.busy[svc]
-                model["queued"] = sum(t.holds for t in self.queue if t.svc is svc)
-        return model
-
     def starting_frame(self) -> dict:
         """What the page shows before any model is registered: the configured models and how far their checks are."""
         return {"live": {"state": "starting"}, "engine": {}, "history": {}, "requests": [], "slots": [],
@@ -399,6 +376,9 @@ class Router(RouterStatus):
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             self.queue.clear()
             self.cv.notify_all()
+            feed = self.feed
+        if feed is not None:
+            feed.close()
         for svc in self.engines:
             svc.stop()
         with self.cv:
