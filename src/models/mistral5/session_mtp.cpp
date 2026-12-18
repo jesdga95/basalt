@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <stdexcept>
 
 namespace basalt::models::mistral5 {
@@ -158,12 +159,21 @@ void Session::draft_chain(int n) {
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
+        // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
+        // the shared expert (as a window's blocks)
+        cudaEventRecord(fork_ev_, stream_);
+        cudaStreamWaitEvent(side_, fork_ev_, 0);
+        std::swap(stream_, side_);
+        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+        std::swap(stream_, side_);
+        cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, m_.context(), w.upd);
         add(ds_.x, w.upd, ds_.res, E, stream_);
         bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
-        moe(w, mt.moe, w.xr, 1, false, w.routed);   // the experts on the card: no wait on the host's
+        cudaStreamWaitEvent(stream_, join_ev_, 0);
+        moe_finish(w, mt.moe, 1, false, w.routed);
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
