@@ -714,6 +714,8 @@ def main():
         ap.error("--experts-jq4 goes with a --checkpoint (Qwen4 MoE) and no --sections-from, or with --splice and a qwen4exp --checkpoint")
     if a.experts_mxfp8 and a.experts_jq4:
         ap.error("--experts-mxfp8 and --experts-jq4 round the same experts to one format")
+    if a.experts_jq4 and a.expert_device == "cuda":
+        ap.error("--expert-device cuda rounds NVFP4 experts; the JQ4_K experts run on the CPU workers")
     a.trunk_bf16 = (a.trunk == "bf16")
     if a.dry_run and (
         a.mtp or a.splice or a.into or a.roll_back or a.undo_dir or a.verify

@@ -751,6 +751,9 @@ class ExpertsJq4Test(unittest.TestCase):
             err = self.convert("--splice", base, "--experts-mxfp8", "0", "--experts-jq4", "0", "--checkpoint", d,
                                "--out", Path(tmp) / "z.basalt", ok=False)
             self.assertIn("round the same experts", err)
+            err = self.convert("--checkpoint", d, "--experts-jq4", "0-3", "--expert-device", "cuda",
+                               "--out", Path(tmp) / "w.basalt", ok=False)
+            self.assertIn("run on the CPU workers", err)
 
     @needs_regex
     def test_expert_stats(self):
