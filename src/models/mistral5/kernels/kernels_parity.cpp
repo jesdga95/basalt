@@ -237,6 +237,25 @@ void test_residual() {
     }
     expect(rel_err(host(d_lc, lc.size()), lc, 1e-2) < 1e-4, "latent_combine");
 
+    // split_expert_ids + latent_partial_sum + latent_combine_add against FP64 latent_combine reference
+    std::vector<int32_t> h_ids((size_t) R * K);
+    std::vector<uint8_t> h_mask(64);
+    for (int i = 0; i < 64; ++i) h_mask[i] = (uint8_t) (i & 1);
+    for (size_t i = 0; i < h_ids.size(); ++i) h_ids[i] = (int32_t) ((i * 7 + 3) % 64);
+    int32_t *d_ids = dev(h_ids), *d_loc = zeros<int32_t>(h_ids.size()), *d_pr = zeros<int32_t>(h_ids.size());
+    uint8_t* d_mask = dev(h_mask);
+    float *d_part = zeros<float>((size_t) R * L), *d_lca = zeros<float>((size_t) R * L);
+    split_expert_ids(d_ids, d_mask, (int) h_ids.size(), d_loc, d_pr, nullptr);
+    auto got_loc = host(d_loc, h_ids.size()), got_pr = host(d_pr, h_ids.size());
+    for (size_t i = 0; i < h_ids.size(); ++i) {
+        const bool is_p = h_mask[(size_t) h_ids[i]] != 0;
+        expect(got_loc[i] == (is_p ? -1 : h_ids[i]) && got_pr[i] == (is_p ? h_ids[i] : -1), "split_expert_ids");
+    }
+    latent_partial_sum(d_e, d_pr, d_wr, R, K, L, d_part, nullptr);
+    latent_combine_add(d_e, d_loc, d_wr, d_part, R, K, L, d_nm, eps, d_lca, nullptr);
+    expect(rel_err(host(d_lca, lc.size()), lc, 1e-2) < 1e-4, "latent_combine_add");
+    cudaFree(d_ids); cudaFree(d_loc); cudaFree(d_pr); cudaFree(d_mask); cudaFree(d_part); cudaFree(d_lca);
+
     // mtp_concat
     auto he = rnd((size_t) R * W, -1, 1, 11), hh = rnd((size_t) R * W, -3, 3, 12);
     float *d_he = dev(he), *d_hh = dev(hh), *d_cat = zeros<float>((size_t) R * 2 * W);

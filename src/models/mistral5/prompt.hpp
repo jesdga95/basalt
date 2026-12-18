@@ -26,6 +26,7 @@ struct RouterArgs;
 
 namespace basalt::models::mistral5 {
 
+class PeerPrompt;
 class Session;
 struct Work;
 
@@ -98,7 +99,10 @@ public:
     const void* lat_planes() const { return xq_lat_; }
     /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
-    void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void experts(int l, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st);
+    /// Combines local expert outputs with any peer-side partial sum and applies latent RMSNorm.
+    void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
+                 cudaStream_t st);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -158,6 +162,7 @@ private:
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     bool hold_ = false;
+    std::unique_ptr<PeerPrompt> peer_;
 };
 
 }  // namespace basalt::models::mistral5
