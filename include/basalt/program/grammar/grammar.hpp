@@ -99,6 +99,8 @@ public:
     uint64_t id() const { return id_; }
     /// Longest token in the trie matching a prefix of `text`, writing its byte length to `len`; -1 if none.
     int32_t longest_match(std::string_view text, size_t& len) const;
+    /// All tokens in the trie whose bytes are a non-empty prefix of `text`.
+    void prefix_matches(std::string_view text, std::vector<int32_t>& out) const;
 
 private:
     friend class GrammarState;

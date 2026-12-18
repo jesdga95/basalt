@@ -14,6 +14,7 @@
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/prefill_ffn_parity_cpu.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
@@ -614,6 +615,7 @@ int main() {
     for (int b = 0; b < NB; ++b) ex.push_back(make_expert(rng));
     std::vector<uint8_t> staged(stride * NB, 0);
     for (int b = 0; b < NB; ++b) std::memcpy(staged.data() + stride * b, ex[(size_t) b].blob.data(), L.bytes);
+    dstest::test_cpu_rows(v, st, H, FF, kLimit, staged.data(), stride);
     Dev<uint8_t> blobs(staged);
 
     // rows per expert (expert 2 takes none), tokens in a mixed order

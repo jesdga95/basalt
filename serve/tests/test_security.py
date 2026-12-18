@@ -568,6 +568,22 @@ class ApiKeyForms(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "--api-key-file"):
                 api_key_from_file(str(path) + ".missing")
 
+    def test_a_key_file_with_utf8_bom(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "key-bom.txt"
+            path.write_bytes(b"\xef\xbb\xbfs3cret\r\nnotes\r\n")
+            key = api_key_of(api_key_from_file(str(path)))
+            self.assertEqual(key, "s3cret")
+            self.assertTrue(key_matches("s3cret", key))
+            path.write_bytes(b"\xef\xbb\xbf" + "clé".encode("utf-8"))
+            key = api_key_of(api_key_from_file(str(path)))
+            self.assertEqual(key, "clé")
+            self.assertTrue(key_matches("clé".encode("utf-8").decode("latin-1"), key))
+            for blank in (b"\xef\xbb\xbf\r\ns3cret\n", b"\xef\xbb\xbf \t \r\ns3cret\n", b"\xef\xbb\xbf"):
+                path.write_bytes(blank)
+                with self.assertRaisesRegex(ValueError, "no key in its first line"):
+                    api_key_from_file(str(path))
+
     def test_a_key_outside_ascii_matches_as_utf8_and_as_latin1(self):
         def as_read(key, enc):                                    # what http.server hands the handler
             return key.encode(enc).decode("latin-1")

@@ -69,9 +69,10 @@ int cache_size(Context& context) {
     // what the peer's prompt buffers take on its card: they are allocated after its tier is filled, so the tier leaves them
     // free.  A peer takes the rows of the routed-only chunks up to kPeerSlowRows (kPeerNoFp4Rows for an NVFP4 pack on a
     // card without FP4 tensor cores), no streamed chunk.
-    auto peer_prompt_bytes = [&]() -> uint64_t {
-        return o.serve && o.peer_device >= 1 ? basalt::prefill::Prefill::peer_bytes(o.prefill_chunk, o.peer_device) : 0;
-    };
+    const auto peer_prompt = o.serve && o.peer_device >= 1
+        ? basalt::prefill::Prefill::peer_memory(g, o.prefill_chunk, o.peer_device)
+        : basalt::prefill::Prefill::PeerMemory{};
+    auto peer_prompt_bytes = [&]() -> uint64_t { return peer_prompt.peer; };
     // the GDN mixer split is priced once, before either card sizes its experts: its peer reserve displaces experts
     // only when the cards cannot hold them all
     int64_t peer_room_bytes = 0;   // what the peer's expert tier may hold
@@ -162,6 +163,7 @@ int cache_size(Context& context) {
         // included (on a layer split too)
         la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? (multi_gpu ? (*context.split_at)[0] : g.n_layers) : 0;
         la.draft_bind = (uint64_t) draft_bind;
+        la.peer_prompt = peer_prompt.main;
         const int64_t reserve_b = (int64_t) o.vram_reserve_mib << 20;
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
         int64_t gs_b = 0;

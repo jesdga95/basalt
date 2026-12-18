@@ -69,6 +69,10 @@ class Dialect:
         server where it is."""
         raise NotImplementedError
 
+    def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
+        """Start a parser for a rendered prompt; some templates may have already opened the reasoning channel."""
+        return self.parser(thinking, tools, stream_tools=stream_tools)
+
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""

@@ -83,6 +83,17 @@ inline int64_t respell_cap(int64_t grown, int64_t n, int64_t want, int64_t ctx, 
     return clip && want == ctx - 8 - n ? room : 0;
 }
 
+// Keep the longest eligible spelling and its answer cap together. An ineligible longer prefix cannot hide a shorter one.
+inline bool respell_offer(const HeldMeet& candidate, int64_t n, int64_t want, int64_t ctx, bool clip,
+                         int64_t first_image, HeldMeet& best, int64_t& best_cap) {
+    if (candidate.held <= best.held || (first_image >= 0 && candidate.resume > first_image)) return false;
+    const int64_t cap = respell_cap(candidate.held + n - candidate.resume, n, want, ctx, clip);
+    if (!cap) return false;
+    best = candidate;
+    best_cap = cap;
+    return true;
+}
+
 /// The ids two sequences share from the start.
 inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int64_t bn) {
     const int64_t lim = std::min(an, bn);

@@ -4,6 +4,8 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
+#include "peer_keep.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -445,6 +447,52 @@ int main() {
         MemoryPlan p;
         plan_peers(c, rooms, s, std::vector<uint64_t>(4, 0), p);
         CHECK(p.cards.size() == 3 && has(p.why, "GPU 3"));
+    }
+    // #2941: the plan's peer keep is the start's keep sizing over the same terms - the mappings locked after the cache
+    // and the first peer's split and prompt rows beside the tier's own loads - so a deal over the start's measured
+    // figure and over the plan's idle figure hold the same experts; the keep that left the mappings and the split rows
+    // out dealt more than the start's room holds
+    {
+        using basalt::core::verify_detail::gdn_keep_heads;
+        using basalt::core::verify_detail::gdn_stream_saving;
+        const basalt::core::ModelGeometry g;
+        CHECK(gdn_keep_heads(g, 600e9, 400e9) == 10);
+        CHECK(gdn_keep_heads(g, 1000e9, 100e9) == 0);
+        CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 1) > 0.0);
+        CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 8) < 0.0);
+        constexpr uint64_t kTier = 512 * kMiB, kPin = 640 * kMiB, kSplit = 300 * kMiB, kPrompt = 200 * kMiB;
+        using basalt::models::qwen4exp::engine_local::peer_keep_bytes;
+        using basalt::models::qwen4exp::engine_local::PeerKeep;
+        // the start's keep: its figure is measured after the tier loads, so the tier's term is 0
+        const uint64_t start_keep = peer_keep_bytes(PeerKeep{0, kPin, kSplit, kPrompt}, true);
+        CHECK(start_keep == ((kPin + kSplit + kPrompt + kMiB - 1) / kMiB) * kMiB);
+        // the plan's keep over the idle figure: the same terms plus the tier's own loads
+        const uint64_t plan_keep = peer_keep_bytes(PeerKeep{kTier, kPin, kSplit, kPrompt}, true);
+        CHECK(plan_keep == start_keep + kTier);
+        // a peer after the first: the mappings alone
+        CHECK(peer_keep_bytes(PeerKeep{0, kPin, kSplit, kPrompt}, false) == ((kPin + kMiB - 1) / kMiB) * kMiB);
+        // 300 experts of 32 MiB over a 10 GiB peer: the plan over the idle figure and the start over its measured
+        // figure leave the same room and deal the same; the pre-fix keep (the tier's loads and the prompt rows alone)
+        // deals more than the start's room holds
+        std::vector<CardRoom> rooms;
+        const GpuCards c = gpu_cards(basalt::program::GpuMode::Peer, {32, 10}, rooms);
+        PeerSpec s;
+        s.deal = PeerDeal::Experts;
+        s.reserve = 128 * kMiB;
+        s.unit.assign(300, 32 * kMiB);
+        MemoryPlan p_plan, p_start, p_pre;
+        plan_peers(c, rooms, s, {0, plan_keep}, p_plan);
+        std::vector<CardRoom> measured = rooms;
+        measured[1].free -= kTier;
+        plan_peers(c, measured, s, {0, start_keep}, p_start);
+        plan_peers(c, rooms, s, {0, kTier + kPrompt}, p_pre);
+        CHECK(p_plan.why.empty() && p_start.why.empty() && p_pre.why.empty());
+        CHECK(p_plan.cards.size() == 1 && p_start.cards.size() == 1 && p_pre.cards.size() == 1);
+        CHECK(p_plan.cards[0].runtime == plan_keep);
+        const int64_t held_plan = p_plan.cards[0].experts, held_start = p_start.cards[0].experts,
+                      held_pre = p_pre.cards[0].experts;
+        CHECK(held_plan == held_start);
+        CHECK(held_pre > held_start);
     }
     // an expert tier's placement (ExpertTier::open and plan_ext): 10 layers of 64 experts of 4 MiB, 8 routed
     {
