@@ -260,7 +260,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (status == cudaSuccess && most > 0) {
         const size_t bytes = 2 * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
         status = cudaMalloc((void**) &staging_, bytes);
-        if (status == cudaSuccess) status = cudaMemset(staging_, 0, bytes);
+        if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, bytes, copy_);
     }
     if (status != cudaSuccess) {
         cudaGetLastError();
