@@ -168,8 +168,9 @@ ExpertRoom Gemma4Model::expert_room() const {
 }
 
 // The homes a layer, h, leave the room of a prompt's staging of the other n_expert - h experts in two layers' buffers:
-// h one_each + 2 (n_expert - h) slot <= what the context leaves. The tier sizes its homes from the same room, so it holds
-// at least h a layer and the staging fits once its copies beside the homes give way (shrink).
+// h one_each + 2 (n_expert - h) slot <= what the context leaves. The tier solves the same sum from its own reading of the
+// free memory (Reserve::per_off), which can come out lower than the plan's (#2120), so the staging holds what its homes
+// leave off the card; it fits once the copies beside the homes give way (shrink).
 bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err) {
     const Geometry& g = pack_.geo;
     const ExpertRoom room = expert_room();
@@ -179,7 +180,6 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     // an exact --expert-cache or the diagnostic's homes cap them as the tier does
     if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / g.n_layers);
     if (req.diag_tier_vram >= 0) h = std::min<int64_t>(h, req.diag_tier_vram);
-    stage_experts_ = (int) (g.n_expert - h);
     stage_slot_ = room.slot;
     core::ExpertTierSpec s;
     s.area = "basalt gemma4";
@@ -222,9 +222,12 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     }
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
-    res.copies = res.homes = need + 2 * (uint64_t) stage_experts_ * room.slot;
-    res.beside_homes = need;
-    return tier_->open(res, tier_rows_, reads, err);
+    res.copies = need + 2 * (uint64_t) (g.n_expert - h) * room.slot;
+    res.homes = res.beside_homes = need;
+    res.per_off = 2 * (uint64_t) room.slot;
+    if (!tier_->open(res, tier_rows_, reads, err)) return false;
+    stage_experts_ = (int) (g.n_expert - tier_->main_card_homes());
+    return true;
 }
 
 Gemma4Model::~Gemma4Model() {

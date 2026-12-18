@@ -162,6 +162,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
     s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = flags_.peer_reserve_mib;
+    s.peer_reserves_mib = flags_.peer_reserves_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
     if (cards() == 1) {

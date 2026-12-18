@@ -9,6 +9,8 @@
 // (`kNativeActF32`) and the kernels do the rest; their rows come in blocks of 128.
 #pragma once
 
+#include "basalt/ggml/ggml.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -61,8 +63,19 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes; zeros past n_ff up to n_ffk).
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 
-/// NVFP4 blobs end in FP32 {s_gate, s_up, s_down, 0}: the scale tail's byte count.
+/// The blob carries one FP32 {gate, up, down, 0} tail. Only NVFP4 projections use their scale.
 inline constexpr size_t kNvfp4Tail = 16;
+
+constexpr size_t native_scale_bytes(int gu, int down) noexcept {
+    return gu == GGML_TYPE_NVFP4 || down == GGML_TYPE_NVFP4 ? kNvfp4Tail : 0;
+}
+
+/// Gate and up share their activation format. A Q8_0 projection can coexist with a scaled NVFP4 projection.
+constexpr bool native_scales_supported(int gu, int up, int down) noexcept {
+    if (!native_scale_bytes(gu, down)) return up != GGML_TYPE_NVFP4;
+    return (up < 0 || up == gu) && (gu == GGML_TYPE_NVFP4 || gu == GGML_TYPE_Q8_0) &&
+           (down == GGML_TYPE_NVFP4 || down == GGML_TYPE_Q8_0);
+}
 
 /// ff[t][r] = swiglu(gate_r . a[t], up_r . a[t]) for rows r in [r0, r1), `nt` tokens, the layer's SwiGLU (swiglu.hpp;
 /// NVFP4: gate and up times s_gate and s_up first).  EXL3: the 128-row blocks that start in [r0, r1), here and in

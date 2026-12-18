@@ -169,14 +169,27 @@ int PrefillFfnImpl::peer_count(int layer, const std::vector<int64_t>& ram_rows, 
                               out_row, lead, -1.0, act_bytes, out_cap);
 }
 
-bool PrefillFfnImpl::share_buffers(std::string& err) {
-    if (hrows_) return true;
-    (void) err;
-    const PromptHost& host = m_.prompt_host();
-    hx_ = host.hx;
-    hrows_ = host.hrows;
-    act_ = host.act;
-    return true;
+void prefill_ffn_detail::CpuRows::add(const Geometry& g, const PromptHost& host, const uint8_t* blob,
+                                     const std::vector<int32_t>& pairs, std::vector<int32_t>& tok_row) {
+    int left = 0;
+    for (int32_t p : pairs) {
+        if (left == 0) {
+            jobs.emplace_back().blob = blob;
+            left = kernels::cpu::MAXT;
+        }
+        --left;
+        auto& j = jobs.back();
+        const int32_t token = p / g.n_used;
+        int32_t& row = tok_row[(size_t) token];
+        if (row < 0) {
+            row = (int32_t) act_tokens.size();
+            act_tokens.push_back(token);
+        }
+        j.nact[j.nt] = host.act + (size_t) row * kernels::cpu::kNativeActBytes;
+        j.out[j.nt] = host.hrows + pair.size() * (size_t) g.n_embd;
+        ++j.nt;
+        pair.push_back(p);
+    }
 }
 
 // Takes out of `used` what the second card and the CPU compute, and starts them; the main card's bus carries the rest.
@@ -185,55 +198,72 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
-    std::vector<int> ram_experts;
-    for (int e : used)
-        if (tier_->locate(tl, e).pinned != nullptr) ram_experts.push_back(e);
-    if (ram_experts.empty() && !tier_->peer()) return true;
-    if (!share_buffers(err)) return false;
+    int pinned = 0;
+    for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
+    if (pinned == 0 && !tier_->peer()) return true;
+    const PromptHost& host = m_.prompt_host();
+    const size_t n = (size_t) g_.n_embd;
     std::vector<uint8_t> stays((size_t) g_.n_expert, 0);
-    std::vector<int> cpu_experts;
-    const bool use_adaptive = m_.cards() == 1 && T >= kAdaptiveCpuMinTokens && !ram_experts.empty() &&
-                              active_share(tl) == nullptr && !m_.tiers().reproducible &&
-                              !core::any_integrated_device() && T <= m_.prompt_host().share_rows;
-    prefillp::CpuPrefillRates cr;
-    if (use_adaptive && ensure_cpu_rates(il, cr)) {
-        const ExpertLayer& el = m_.pack().experts[(size_t) il];
-        std::sort(ram_experts.begin(), ram_experts.end(), [&](int a, int b) {
-            const size_t ra = by[(size_t) a].size(), rb = by[(size_t) b].size();
-            return ra != rb ? ra < rb : a < b;
-        });
-        std::vector<int64_t> ram_rows;
-        ram_rows.reserve(ram_experts.size());
-        for (int e : ram_experts) ram_rows.push_back((int64_t) by[(size_t) e].size());
+    CpuRows& cpu = s.cpu;
+    std::vector<int32_t> tok_row((size_t) T, -1);
+    // Calibration and the next batch both write the rows used by the previous H2D copy.
+    if (!wait_cpu_rows(err)) return false;
+    prefillp::CpuPrefillRates rates;
+    const bool adaptive = T >= 128 && pinned > 0 && host.share_rows == prefillp::kCpuShareRows &&
+                          prefillp::adaptive_cpu_allowed(m_.cards(), tier_->peer() != nullptr, has_stq_,
+                                                        m_.tiers().reproducible, m_.tiers().pool_workers) &&
+                          !active_share(tl) && ensure_cpu_rates(il, rates);
+    if (adaptive) {
+        std::vector<int> ram;
         int64_t main_rows = 0;
-        double main_bytes = 0.0;
+        double main_bytes = 0;
+        const double blob = (double) m_.pack().experts[(size_t) il].blob_bytes;
         for (int e : used) {
-            const core::ExpertTier::Source src = tier_->locate(tl, e);
-            if (src.pinned) continue;
-            main_rows += (int64_t) by[(size_t) e].size();
-            if (!src.dev) main_bytes += (double) el.blob_bytes;
+            const auto src = tier_->locate(tl, e);
+            if (src.pinned) ram.push_back(e);
+            else {
+                main_rows += (int64_t) by[(size_t) e].size();
+                if (!src.dev) main_bytes += blob;
+            }
         }
-        const double row_b = 4.0 * (double) g_.n_embd;
-        const int take = prefillp::cpu_prefill_take(cr, ram_rows, main_rows, main_bytes, (double) el.blob_bytes, T,
-                                                    row_b, row_b, m_.prompt_host().hrows_cap,
-                                                    /*keep_one_gpu=*/ram_experts.size() == used.size());
-        if (take > 0) {
-            cpu_experts.assign(ram_experts.begin(), ram_experts.begin() + take);
-            for (int e : cpu_experts) stays[(size_t) e] = 1;
+        std::sort(ram.begin(), ram.end(), [&](int a, int b) {
+            const size_t na = by[(size_t) a].size(), nb = by[(size_t) b].size();
+            return na != nb ? na < nb : a < b;
+        });
+        std::vector<prefillp::CpuExpertRows> work;
+        work.reserve(ram.size());
+        std::vector<uint8_t> seen((size_t) T);
+        for (int e : ram) {
+            const auto& pairs = by[(size_t) e];
+            int inputs = 0;
+            for (int32_t p : pairs) {
+                auto& hit = seen[(size_t) (p / K)];
+                if (!hit) ++inputs;
+                hit = 1;
+            }
+            work.push_back({(int64_t) pairs.size(), inputs});
         }
-    } else if (tier_->pool() != nullptr && !ram_experts.empty()) {
-        // Short prompts, peer/split/integrated cards, or --reproducible: offload small-row pinned RAM experts
-        // (<= kCpuRows) while the bus carries at least as many, skipping split-mode helpers once T >= 512.
+        const double row_bytes = (double) n * sizeof(float);
+        const int take = prefillp::cpu_prefill_take(rates, work, main_rows, main_bytes, blob, row_bytes, row_bytes,
+                                                    host.share_rows, ram.size() == used.size());
+        for (int i = 0; i < take; ++i) {
+            const int e = ram[(size_t) i];
+            cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row);
+            stays[(size_t) e] = 1;
+        }
+    } else if (tier_->pool()) {
+        // Take the smallest jobs first, keeping at least as many pinned experts on the bus as the CPU has rows.
+        // When a split-mode PeerShare helper GPU is already running in parallel on its own PCIe link, skip the slower CPU
+        // fallback once T >= 512 so neither GPU stalls waiting on cpu_thread.join().
         const bool skip_cpu = split_share_ != nullptr && T >= 512;
-        const int pinned = (int) ram_experts.size();
-        int rows = 0;
         for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
             for (int e : used) {
-                if (!tier_->locate(tl, e).pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
-                if (rows + c > pinned - (int) cpu_experts.size() - 1 || rows + c > prefillp::kShareRows) break;
-                cpu_experts.push_back(e);
+                const core::ExpertTier::Source src = tier_->locate(tl, e);
+                if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
+                const int rows = (int) cpu.pair.size();
+                if (rows + c > pinned - (int) cpu.jobs.size() - 1 || rows + c > host.share_rows) break;
+                cpu.add(g_, host, src.pinned, by[(size_t) e], tok_row);
                 stays[(size_t) e] = 1;
-                rows += c;
             }
         }
     }
@@ -265,7 +295,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         peer.insert(peer.end(), ram.begin(), ram.begin() + take);
         for (int e : peer) stays[(size_t) e] = 1;
     }
-    if (cpu_experts.empty() && peer.empty()) return true;
+    if (cpu.pair.empty() && peer.empty()) return true;
     used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
     int64_t at = 0;
     for (int e : used) at += (int64_t) by[(size_t) e].size();
@@ -276,26 +306,50 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         s.peer_share = active_share(tl);
         s.peer_stream = stream;
     }
-    if (cpu_experts.empty()) return true;
-    return launch_cpu_share(tl, T, x, by, cpu_experts, at, map_h, s, err);
+    s.cpu_at = at;
+    for (size_t i = 0; i < cpu.pair.size(); ++i) map_h[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
+    if (cpu.pair.empty()) return true;
+    if (adaptive) {
+        s.cpu_thread = std::thread([this, tl, x, n, &s, &host] {
+            core::OnDevice here(device_);
+            s.cpu_err = !host.read_cpu_inputs(x, n, s.cpu.act_tokens, ids_st_);
+            if (!s.cpu_err) s.cpu.run(host, tier_->fmt(tl), *tier_->pool(), /*parallel_quant=*/true);
+        });
+        return true;
+    }
+    if (!host.read_cpu_inputs(x, n, cpu.act_tokens, ids_st_)) {
+        err = "deepseek41: reading a short read's activations failed";
+        return false;
+    }
+    s.cpu_thread = std::thread([this, tl, &s, &host] {
+        s.cpu.run(host, tier_->fmt(tl), *tier_->pool());
+    });
+    return true;
 }
 
 // The rows of the CPU and the second card join the others'.
 bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
     s.join();
     if (s.cpu_err) {
-        err = "deepseek41: waiting for CPU prefill activations failed";
+        err = "deepseek41: reading CPU expert inputs failed";
         return false;
     }
     if (s.peer) {
         s.peer = false;
         if (!active_share(s.layer)->join(stream, err)) return false;
     }
-    if (s.cpu_rows <= 0) return true;
-    const size_t rows = (size_t) s.cpu_rows, n = (size_t) g_.n_embd;
-    cudaStream_t st = (cudaStream_t) stream;
-    cudaMemcpyAsync(rows_ + (size_t) s.cpu_at * n, hrows_, rows * n * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(cpu_hrows_done_ev_, st);
+    if (s.cpu.pair.empty()) return true;
+    const size_t rows = s.cpu.pair.size(), n = (size_t) g_.n_embd;
+    if (cudaMemcpyAsync(rows_ + (size_t) s.cpu_at * n, m_.prompt_host().hrows, rows * n * sizeof(float),
+                        cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
+        err = "deepseek41: copying CPU expert outputs to the GPU failed";
+        return false;
+    }
+    if (cudaEventRecord(cpu_hrows_done_ev_, (cudaStream_t) stream) != cudaSuccess) {
+        cudaStreamSynchronize((cudaStream_t) stream);
+        err = "deepseek41: recording CPU expert output completion failed";
+        return false;
+    }
     cpu_hrows_pending_ = true;
     return true;
 }

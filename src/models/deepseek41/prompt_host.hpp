@@ -3,7 +3,6 @@
 
 #include "basalt/vision/preprocess.hpp"
 #include "models/deepseek41/pack.hpp"
-#include "models/deepseek41/prefill_plan.hpp"
 
 #include <cstdint>
 #include <string>
@@ -31,6 +30,8 @@ public:
     bool open(const DsModel& m, int ring_pieces, int slots, bool vision, std::string& err);
     /// The ring at `pieces` experts (its contents are not kept).
     bool set_ring(int pieces, std::string& err);
+    /// Copy the distinct input rows from the device into hrows in CPU job order, ready to quantize on return.
+    bool read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream) const;
     /// Page-locked bytes, which the driver keeps tracking memory for.
     uint64_t pinned_bytes() const { return pinned_; }
     uint64_t bytes() const { return bytes_; }
@@ -39,11 +40,9 @@ public:
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
-    float* hx = nullptr;                ///< [share_rows][n_embd] CPU prefill input activations, pinned
-    float* hrows = nullptr;             ///< [hrows_cap][n_embd] rows the CPU returns, pinned
-    uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized activations
-    int share_rows = 0;                 ///< max tokens the pre-allocated hx/act buffers cover
-    int hrows_cap = 0;                  ///< max output rows the pre-allocated hrows buffer covers
+    int share_rows = 0;                 ///< capacity in distinct inputs and in output pairs
+    float* hrows = nullptr;             ///< [share_rows][n_embd] distinct inputs, then CPU outputs, pinned and mapped
+    uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized inputs
     struct GpuDeviceRates {
         int device = -1;
         double link0 = 0.0;

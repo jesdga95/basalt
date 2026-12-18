@@ -75,6 +75,8 @@ RENAME_SUFFIX = {
 
 CTRL_RE = re.compile(r"^loop_(q|k|v|ffn)_ctrl_(down|gain|forget)\.weight$")
 EXPERT_RE = re.compile(r"^blk\.(\d+)\.(ffn_gate_up_exps|ffn_down_exps)\.weight$")
+# NVFP4 expert tensors carry one FP32 scale per expert in a tensor beside them; the pack folds it into the blob's tail
+EXPERT_SCALE_RE = re.compile(r"^blk\.(\d+)\.(ffn_gate_up_exps|ffn_down_exps)\.scale$")
 
 
 def _f32_to_bf16(x: np.ndarray) -> np.ndarray:
@@ -115,6 +117,11 @@ def _row_bytes(type_name: str, cols: int) -> int:
 def _read_bf16_bytes(path: str, offset: int, nbytes: int, type_name: str) -> bytes:
     if type_name == "BF16":
         return bytes(H.pread(path, offset, nbytes))
+    if type_name == "Q8_0":
+        # unsloth's UD GGUFs store a Q8_0 head and embedding; one row is whole 32-value blocks, so a row-count
+        # trim keeps the blocks aligned
+        raw = np.frombuffer(bytes(H.pread(path, offset, nbytes)), dtype=np.uint8)
+        return _f32_to_bf16(S.q8_0_values(raw)).tobytes()
     # whole blocks at a time (a block dequantizes on its own), so a quantized output head never sits in RAM as F32
     step = BLOCK_GEOMETRY[type_name][1] * ((64 << 20) // BLOCK_GEOMETRY[type_name][1])
     return b"".join(_f32_to_bf16(_read_f32(path, offset + o, min(step, nbytes - o), type_name)).tobytes()
@@ -133,11 +140,14 @@ def _expert_nvfp4_job(args):
         dn = _read_f32(dn_path, dn_off + e * dn_eb, dn_eb, dn_type).reshape(hidden, inter)
         gate, up = gu[:inter], gu[inter:]
         tail = []
-        for mat in (gate, up, dn):
+        for mat, ty in ((gate, gu_type), (up, gu_type), (dn, dn_type)):
             if not np.isfinite(mat).all():
                 return f"expert {e}: a non-finite value"
             gs = H.Q.fp4q_global(float(np.abs(mat).max()))
-            codes, sc = H.Q.fp4q_rows(mat, gs)
+            if ty == "BF16":
+                codes, sc = H.Q.fp4q_bf16((mat.view(np.uint32) >> 16).astype("<u2"), mat, gs)
+            else:
+                codes, sc = H.Q.fp4q_rows(mat, gs)
             out.append(C.nvfp4_rows(codes, sc).tobytes())
             tail.append(gs)
         out.append(np.array(tail + [0.0], dtype="<f4").tobytes())
@@ -151,6 +161,19 @@ def _expert_stored_job(args):
     for e in range(e0, e1):
         out.append(bytes(H.pread(gu_path, gu_off + e * gu_eb, gu_eb)))
         out.append(bytes(H.pread(dn_path, dn_off + e * dn_eb, dn_eb)))
+    return b"".join(out)
+
+
+def _expert_nvfp4_passthrough_job(args):
+    """Copy NVFP4 experts [e0, e1) of one layer as [gate | up | down | FP32 tail] blobs, tail from the scale tensor."""
+    gu_path, gu_off, dn_path, dn_off, gu_scale, dn_scale, inter, hidden, e0, e1 = args
+    gu_eb = 2 * inter * S.nvfp4_row_bytes(hidden)
+    dn_eb = hidden * S.nvfp4_row_bytes(inter)
+    out = []
+    for e in range(e0, e1):
+        out.append(bytes(H.pread(gu_path, gu_off + e * gu_eb, gu_eb)))
+        out.append(bytes(H.pread(dn_path, dn_off + e * dn_eb, dn_eb)))
+        out.append(np.array([gu_scale[e], gu_scale[e], dn_scale[e], 0.0], dtype="<f4").tobytes())
     return b"".join(out)
 
 
@@ -248,9 +271,12 @@ def _dst_name(src_name: str) -> str:
     return prefix + RENAME_SUFFIX.get(suffix, suffix)
 
 
-def _target_form(dst_name: str, src_type: str) -> str:
+def _target_form(dst_name: str, src_type: str, compat_bf16: bool = False) -> str:
     """Target tensor format inside the pack's `gguf` section."""
     if dst_name in ("token_embd.weight", "output.weight"):
+        if src_type == "Q8_0" and not compat_bf16:
+            raise S.ConvertError(f"{dst_name} is Q8_0; inkling2 requires BF16/F16/F32 embeddings/head "
+                                 f"(pass --compat-bf16 to dequantize a Q8_0 head and embedding to BF16)")
         if src_type not in FLOAT_TYPES and src_type not in DEQUANT_TYPES:
             raise S.ConvertError(f"{dst_name} is {src_type}; inkling2 GGUF conversion supports BF16/F16/F32 or "
                                  f"{'/'.join(sorted(DEQUANT_TYPES))} embeddings/head (rounded to BF16)")
@@ -299,12 +325,19 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     # Index all tensors across shards
     experts_gu: dict[int, tuple[str, TensorInfo, int]] = {}
     experts_dn: dict[int, tuple[str, TensorInfo, int]] = {}
+    expert_gu_scale: dict[int, tuple[str, TensorInfo, int]] = {}
+    expert_dn_scale: dict[int, tuple[str, TensorInfo, int]] = {}
     gguf_items: list[tuple[str, str, TensorInfo, int, str]] = []  # (dst_name, path, ti, file_off, dst_form)
 
     for sh in shards:
         pstr = str(sh.path)
         for ti in sh.tensors:
             foff = sh.data_start + ti.offset
+            sm = EXPERT_SCALE_RE.match(ti.name)
+            if sm:
+                layer, kind = int(sm.group(1)), sm.group(2)
+                (expert_gu_scale if kind == "ffn_gate_up_exps" else expert_dn_scale)[layer] = (pstr, ti, foff)
+                continue
             em = EXPERT_RE.match(ti.name)
             if em:
                 layer, kind = int(em.group(1)), em.group(2)
@@ -315,7 +348,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                 continue
             dname = _dst_name(ti.name)
             try:
-                form = _target_form(dname, ti.type_name)
+                form = _target_form(dname, ti.type_name, getattr(a, "compat_bf16", False))
             except S.ConvertError as e:
                 die(str(e))
             gguf_items.append((dname, pstr, ti, foff, form))
@@ -323,42 +356,63 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     # Validate expert layers & determine target expert type
     if len(experts_gu) != n_layers or len(experts_dn) != n_layers:
         die(f"expected {n_layers} expert layers, found {len(experts_gu)} gate_up and {len(experts_dn)} down")
-    sample_type = experts_gu[0][1].type_name
-    nvfp4 = sample_type in ("BF16", "F16")
-    if not nvfp4 and sample_type not in STORED_GATE_UP_TYPES:
-        die(f"blk.0.ffn_gate_up_exps.weight is {sample_type}; inkling2 GGUF conversion supports BF16, F16 "
-            f"(rounded to NVFP4) and {', '.join(sorted(STORED_GATE_UP_TYPES))} (as stored)")
-
-    # per layer: (gate_up type name, down type name, per-expert gate_up bytes, per-expert down bytes)
-    layer_types: list[tuple[str, str, int, int]] = []
+    # The expert type is per layer, not per file: the UD GGUFs upsize a few layers (Q8_0 in UD-Q4_K_XL, BF16 in
+    # UD-Q8_K_XL) and keep NVFP4 for the rest, while ISTA GSQ-RCO files mix stored IQ/Q2_0 layers with K-quant dense
+    # weights. NVFP4 layers are copied whole (their scale tensor becomes the blob's FP32 tail), Q8_0 and the other
+    # stored types are copied as stored, and BF16/F16 layers are quantized to NVFP4.
+    nvfp4_blob = (2 * inter * S.nvfp4_row_bytes(hidden)
+                  + hidden * S.nvfp4_row_bytes(inter)
+                  + S.NVFP4_TAIL)
+    layer_types: list[tuple[str, str, int, int, int, int, str]] = []
     for l in range(n_layers):
-        gt, dt = experts_gu[l][1].type_name, experts_dn[l][1].type_name
-        if nvfp4:
-            for kind, t in (("gate_up", gt), ("down", dt)):
-                if t != sample_type:
-                    die(f"layer {l} {kind} experts are {t}; a {sample_type} source must be {sample_type} throughout")
-            layer_types.append((gt, dt, 0, 0))
-            continue
-        for kind, t, allowed in (("gate_up", gt, STORED_GATE_UP_TYPES), ("down", dt, STORED_DOWN_TYPES)):
-            if t not in allowed:
-                die(f"layer {l} {kind} experts are {t}; quantized inkling2 {kind} experts must be one of "
-                    f"{', '.join(sorted(allowed))}")
-        try:
-            gu_eb, dn_eb = 2 * inter * _row_bytes(gt, hidden), hidden * _row_bytes(dt, inter)
-        except S.ConvertError as e:
-            die(f"layer {l} experts: {e}")
-        for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
-            if ti.expected_bytes() != n_expert * eb:
-                die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
-        layer_types.append((gt, dt, gu_eb, dn_eb))
-
-    if nvfp4:
-        expert_type = NVFP4
-        expert_blob = (2 * inter * S.nvfp4_row_bytes(hidden)
-                       + hidden * S.nvfp4_row_bytes(inter)
-                       + S.NVFP4_TAIL)
-    else:
-        expert_type = experts_gu[0][1].type_id
+        gt = experts_gu[l][1].type_name
+        dt = experts_dn[l][1].type_name
+        if gt in ("BF16", "F16") or dt in ("BF16", "F16"):
+            if gt != dt or gt not in ("BF16", "F16"):
+                die(f"layer {l}: gate_up is {gt} and down is {dt}; a BF16/F16 layer needs one type for its blob")
+            try:
+                gu_eb = 2 * inter * _row_bytes(gt, hidden)
+                dn_eb = hidden * _row_bytes(dt, inter)
+            except S.ConvertError as e:
+                die(f"layer {l} experts: {e}")
+            for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
+                if ti.expected_bytes() != n_expert * eb:
+                    die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
+            layer_types.append((gt, dt, NVFP4, NVFP4, 0, 0, "quant"))
+        elif gt == "NVFP4" or dt == "NVFP4":
+            if gt != "NVFP4" or dt != "NVFP4":
+                die(f"layer {l}: gate_up is {gt} and down is {dt}; an NVFP4 layer needs both in NVFP4")
+            for tbl, kind in ((expert_gu_scale, "ffn_gate_up_exps"), (expert_dn_scale, "ffn_down_exps")):
+                if l not in tbl or tuple(tbl[l][1].shape) != (n_expert,):
+                    die(f"blk.{l}.{kind}.scale is missing: an NVFP4 layer needs one FP32 scale per expert")
+            layer_types.append((gt, dt, NVFP4, NVFP4, 0, 0, "nvfp4"))
+        elif gt == "Q8_0" and dt == "Q8_0":
+            gu_eb = 2 * inter * _row_bytes(gt, hidden)
+            dn_eb = hidden * _row_bytes(dt, inter)
+            for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
+                if ti.expected_bytes() != n_expert * eb:
+                    die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
+            layer_types.append((gt, dt, Q8_0, Q8_0, gu_eb, dn_eb, "stored"))
+        else:
+            for kind, t, allowed in (("gate_up", gt, STORED_GATE_UP_TYPES), ("down", dt, STORED_DOWN_TYPES)):
+                if t not in allowed:
+                    if l == 0 and kind == "gate_up" and t not in STORED_GATE_UP_TYPES:
+                        die(f"blk.0.ffn_gate_up_exps.weight is {t}; inkling2 GGUF conversion supports BF16, F16, "
+                            f"Q8_0 and NVFP4; supports BF16, F16 (rounded to NVFP4) and "
+                            f"{', '.join(sorted(STORED_GATE_UP_TYPES - {'Q8_0'}))} (as stored)")
+                    die(f"layer {l} {kind} experts are {t}; quantized inkling2 {kind} experts must be one of "
+                        f"{', '.join(sorted(allowed))}")
+            try:
+                gu_eb = 2 * inter * _row_bytes(gt, hidden)
+                dn_eb = hidden * _row_bytes(dt, inter)
+            except S.ConvertError as e:
+                die(f"layer {l} experts: {e}")
+            for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
+                if ti.expected_bytes() != n_expert * eb:
+                    die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
+            layer_types.append((gt, dt, experts_gu[l][1].type_id, experts_dn[l][1].type_id, gu_eb, dn_eb, "stored"))
+    # meta wants one number; the layout below is what the engine reads per layer
+    expert_type = NVFP4 if any(out_gt == NVFP4 for _, _, out_gt, _, _, _, _ in layer_types) else experts_gu[0][1].type_id
 
     kv = _map_kv(src_kv, name, expert_type)
     base = ModelFile(a.sections_from, one_file=True) if a.sections_from else None
@@ -383,31 +437,42 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             layout_lines = []
             offset = 0
             for l in range(n_layers):
-                gt, dt, gu_eb, dn_eb = layer_types[l]
-                if nvfp4:
-                    layout_lines.append((l, NVFP4, NVFP4, offset, expert_blob))
-                    offset += n_expert * expert_blob
+                _, _, out_gt, out_dt, gu_eb, dn_eb, mode = layer_types[l]
+                if mode in ("quant", "nvfp4"):
+                    layout_lines.append((l, NVFP4, NVFP4, offset, nvfp4_blob))
+                    offset += n_expert * nvfp4_blob
                 else:
-                    gu_ti, dn_ti = experts_gu[l][1], experts_dn[l][1]
-                    layout_lines.append((l, gu_ti.type_id, dn_ti.type_id, offset, gu_eb + dn_eb))
+                    layout_lines.append((l, out_gt, out_dt, offset, gu_eb + dn_eb))
                     offset += n_expert * (gu_eb + dn_eb)
             total_exp_bytes = offset
+
+            def _scales(tbl, l):
+                path, _, off = tbl[l]
+                return np.frombuffer(bytes(H.pread(path, off, n_expert * 4)), dtype="<f4")
 
             def expert_chunks():
                 with multiprocessing.Pool(workers) as pool:
                     for l in range(n_layers):
+                        src_gt, src_dt, _, _, gu_eb, dn_eb, mode = layer_types[l]
                         gu_p, _, gu_off = experts_gu[l]
                         dn_p, _, dn_off = experts_dn[l]
-                        _, _, gu_eb, dn_eb = layer_types[l]
                         tasks = []
-                        for e0 in range(0, n_expert, EXPERTS_PER_JOB):
-                            e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
-                            if nvfp4:
-                                tasks.append((gu_p, gu_off, sample_type, dn_p, dn_off, sample_type,
-                                              inter, hidden, e0, e1))
-                            else:
+                        if mode == "nvfp4":
+                            gu_sc, dn_sc = _scales(expert_gu_scale, l), _scales(expert_dn_scale, l)
+                            fn = _expert_nvfp4_passthrough_job
+                            for e0 in range(0, n_expert, EXPERTS_PER_JOB):
+                                e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
+                                tasks.append((gu_p, gu_off, dn_p, dn_off, gu_sc, dn_sc, inter, hidden, e0, e1))
+                        elif mode == "quant":
+                            fn = _expert_nvfp4_job
+                            for e0 in range(0, n_expert, EXPERTS_PER_JOB):
+                                e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
+                                tasks.append((gu_p, gu_off, src_gt, dn_p, dn_off, src_dt, inter, hidden, e0, e1))
+                        else:
+                            fn = _expert_stored_job
+                            for e0 in range(0, n_expert, EXPERTS_PER_JOB):
+                                e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
                                 tasks.append((gu_p, gu_off, gu_eb, dn_p, dn_off, dn_eb, e0, e1))
-                        fn = _expert_nvfp4_job if nvfp4 else _expert_stored_job
                         for chunk in pool.imap(fn, tasks):
                             if isinstance(chunk, str):
                                 die(f"layer {l}: {chunk}")
@@ -415,7 +480,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
 
             job.chunks("experts", expert_chunks(), total_exp_bytes)
 
-            if nvfp4:
+            if any(out_gt == NVFP4 for _, _, out_gt, _, _, _, _ in layer_types):
                 layout_txt = S.nvfp4_layout_text(n_expert, total_exp_bytes, layout_lines)
             else:
                 hdr = f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {n_expert}, total {total_exp_bytes})\n"

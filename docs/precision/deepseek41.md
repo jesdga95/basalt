@@ -9,7 +9,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 ## Summary
 
 - **Placement decides rounding.** A GPU expert and a CPU expert differ by about 1% of a layer's routed output, so a different RAM
-  tier size can change the text. A fixed prompt on a fixed memory budget repeats exactly.
+  tier size can change the text. For repeatable prompt routing across restarts, pin placement and use `--reproducible`.
 - **Drafting does not change output.** With placement fixed, every row of a verify window equals plain decode's, bit for bit.
 - **Against BF16:** the published pack scores KLD 0.2779 and top-1 83.88% ([table](#against-the-bf16-reference)).
 
@@ -45,7 +45,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 - **Tiers round differently.** A GPU expert and the same expert on the CPU differ by about 1% of a layer's routed output (q8_1 and Q8_K
   round activations differently). So which experts are resident can change a token.
-- **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly.
+- **Repeatable.** Placement moves only at token boundaries and follows routing. For repeatable prompt routing across restarts, pin placement and use `--reproducible`.
   A different RAM tier size can change the text.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
 - **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, matching single-card prefill within FP16 GEMM rounding.
@@ -86,15 +86,12 @@ noise:
 
 Paired by chunk, the KLD difference is +0.00016 (95% CI -0.00113 to +0.00145) and top-1 -0.05 points (-0.24 to +0.14).
 
-On one discrete card without `--reproducible`, non-read-ahead prompt chunks of at least 128 tokens also split pinned RAM experts
-between the GPU (q8_1 MMQ) and the CPU expert pool (native CPU activation quant, e.g. Q8_K for IQ/K-quants), using the same CPU
-rounding as decode. Per-format CPU rates are calibrated once per model instance (per format and active worker count) and combined
-with card link/SM rates to split each chunk deterministically, so a fixed model instance repeats exactly while `--reproducible`
-keeps the legacy small-row threshold (`<= 8` rows). Read-ahead prompt chunks (`T * k >= 50,000`) and decode do not use this split
-and remain bitwise identical. Paired against GPU-only prefill on 1214 UD-IQ1_M (one card at 600 W, pinned 233 VRAM / 151 RAM
-experts, 64 held-out continuation tokens per prompt, top-256 logits): mean KLD is 0.0020–0.0040 at 1,024 tokens (top-1 64/64, PPL
-ratio 0.9997–1.0024) and 0.0020–0.0029 at 4,096 tokens (top-1 63/64, PPL ratio 0.9826–0.9836); 10,240-token read-ahead prefill
-and 150-token decode score KLD 0.000000 (top-1 64/64 and 150/150, bitwise identical).
+On a single discrete card without peers or STQ/EXL3 layers, prompt chunks of at least 128 tokens with fewer than
+50,000 routed pairs can assign RAM experts to a multi-worker CPU pool using measured costs. GPU MMQ uses q8_1
+activations, while CPU experts use the same native quantization as decode (for example Q8_K for IQ weights).
+Each distinct input is quantized once, even when several experts use it. The split depends on the measured rates,
+cached per model instance, format and active worker count. Recalibration can change the split and hence rounding.
+`--reproducible` skips calibration and retains the fixed limit of eight rows per CPU expert.
 
 ### Prompt skip
 

@@ -71,7 +71,7 @@ both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's `g
 ## Images and video
 
 Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
-VRAM between images. The same mode works on a layer split: the encoder takes its slots from the main card's cache and gives them back before a window reads, and the picture's rows go across both cards. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
+VRAM between images. If too few expert-cache slots are available, the encoder can first reclaim spare KV backing while preserving resident tokens and active decode windows. The encode still needs enough spare memory to fit. The same mode works on a layer split: the encoder takes its slots from the main card's cache and gives them back before a window reads, and the picture's rows go across both cards. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
 469,762,048, about 224k video tokens) is `--video-max-tokens 229376` with a context to hold it.
@@ -135,17 +135,38 @@ On by default (`--spec` default 8; `--spec 0` turns it off): with the pack's DFl
 one (below), else with its MTP drafter. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
-lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
-head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
+lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
+through the list, other heads from a copy of those rows. A pack converted without it drafts over the whole head and is
+slower.
+`--draft-vocab FILE` replaces the pack's list at load, without converting again. FILE holds int32 token ids in the
+converter's `--draft-vocab` form: a base tier in strictly ascending order, then optionally an added tier in strictly
+ascending order, no id twice, and at least 1,024 vocabulary tokens left out. It is read and checked once at start (a
+malformed file is refused even with drafting off). The MTP scores the base tier and its 512 context rows, and the added
+tier too for 32 rounds after a window holds one of its tokens; the block drafters (DFlash 2, DMTP) score the base tier
+and their 1,024 context rows. A drafter whose head scores the whole vocabulary (a block drafter without the int8 head,
+the MTP's whole-head diagnostic modes) refuses the flag. Each draft step reads one head row per listed token, so a
+shorter base tier makes the steps cheaper; tokens it lacks are proposed only from the context rows. Greedy output is
+the same with any list. Exactly sampled output keeps the model's distribution, but a seeded reply can differ, since the
+drafts decide which draws are made. Under `--relaxed-drafting` the list changes which drafts can be kept, so no
+equivalence holds.
 
-`--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). With KV streaming enabled
-(`--kv-resident` above 0), a window shorter than the configured context can keep the draft KV in a GPU ring backed by
-pinned host RAM. If Basalt cannot pin the host copy, it keeps the draft KV in VRAM.
+`--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). A window shorter than the
+configured context can keep the draft KV in a GPU ring backed by pinned host RAM, independent of the target's
+`--kv-resident` setting. The ring also holds the cells written ahead of the current token and, with per-slot stores,
+rollback history. If Basalt cannot pin the host copy, it keeps the draft KV in VRAM.
 
-The working draft KV can grow elastically when the session supports elastic KV and there are no per-slot draft stores.
+A whole working draft KV can grow elastically when the session supports elastic KV and there are no per-slot draft stores.
 With per-slot stores the working KV is backed at startup, even when the stores and the target KV start smaller. When
 the full int8 draft KV is backed, budget about 1.2 kB per configured cell (about 1.16 GiB at 1,048,576 cells). The
 startup line beginning with `load: kv draft` reports the draft bytes backed at load.
+With two or more slots, INT8 draft KV whole in VRAM (no draft window shorter than the context, no KV streaming) and
+virtual memory management, each slot's draft store shares the working draft KV's address ranges: a slot whose store
+holds the cells a draft round reads drafts there in place instead of copying its pages into the working KV and back.
+The working draft KV is fully backed at startup. Each slot's codes and scales grow and shrink with its sequence,
+rounded independently to allocation granules. The startup line beginning with `mtp: draft K/V:` reports the working
+bytes and page tables.
+On one GPU with every target expert resident, eligible slots share a draft pass so its layer weights are read once for
+several slot rows. Other placements continue drafting slot by slot.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter (`--drafter mtp` takes

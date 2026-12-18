@@ -269,6 +269,7 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
 
 constexpr int kStqPeerFusedRows = 24;
 constexpr int64_t kStqPeerMinChunkRows = 512;
+constexpr int64_t kStqPeerChunkCandidates[3] = {2048, 1024, kStqPeerMinChunkRows};
 constexpr uint64_t kStqPeerSlackBytes = 64ull << 20;       // streams, events and driver headroom checked in open()
 constexpr uint64_t kStqPeerTierSlackBytes = 64ull << 20;   // peer slot/scratch allocation granularity between plan and open()
 
@@ -280,31 +281,65 @@ struct StqPeerDims {
     uint64_t fused_plan_bytes = 0;
 };
 
+struct StqPeerConfig {
+    int64_t chunk_rows = 0;
+    bool with_acc = false;
+    bool fp16_x = false;
+};
+
 /// Exact peer-device buffer footprint of StqPeerPrefill for one `chunk_rows` candidate (clamped to `max_rows`).
 /// When `with_acc` is true, adds the optional peer-side weighted-sum reduction buffers (`d_acc_`, `d_w_`, `d_pair_`).
-inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, bool with_acc = false) {
+/// When `fp16_x` is true, allocates `d_x_` in FP16 (half size) and omits the FP32-only fused-kernel scratch/plan.
+inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, bool with_acc = false,
+                                   bool fp16_x = false) {
     if (d.n_embd <= 0 || d.n_ff <= 0 || d.max_tokens <= 0 || d.max_rows <= 0) return 0;
     const int64_t cr = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, d.max_rows));
     const uint64_t n = (uint64_t) d.n_embd, ff = (uint64_t) d.n_ff;
     uint64_t b = 0;
-    b += (uint64_t) d.max_tokens * n * 4;     // d_x_
-    b += (uint64_t) d.max_rows * 4;           // d_tok_
-    b += (uint64_t) cr * 4;                   // d_ident_
-    b += (uint64_t) cr * n * 2;               // d_xq1_
-    b += (uint64_t) cr * ff * 2;              // d_xq2_
-    b += (uint64_t) cr * 2 * ff * 4;          // d_gu_
-    b += 2 * d.max_blob_bytes;                // d_blob_[2]
-    b += 2 * 2 * ff * n * 2;                  // dq_gu_[2]
-    b += 2 * n * ff * 2;                      // dq_dn_[2]
-    b += 2 * (uint64_t) cr * n * 4;           // d_out_[2]
-    b += d.fused_scratch_bytes;               // d_fused_scr_
-    b += d.fused_plan_bytes;                  // d_fused_plan_[2]
+    b += (uint64_t) d.max_tokens * n * (fp16_x ? 2 : 4);   // d_x_
+    b += (uint64_t) d.max_rows * 4;                         // d_tok_
+    b += (uint64_t) cr * 4;                                 // d_ident_
+    b += (uint64_t) cr * n * 2;                             // d_xq1_
+    b += (uint64_t) cr * ff * 2;                            // d_xq2_
+    b += (uint64_t) cr * 2 * ff * 4;                        // d_gu_
+    b += 2 * d.max_blob_bytes;                              // d_blob_[2]
+    b += 2 * 2 * ff * n * 2;                                // dq_gu_[2]
+    b += 2 * n * ff * 2;                                    // dq_dn_[2]
+    b += 2 * (uint64_t) cr * n * 4;                         // d_out_[2]
+    if (!fp16_x) {
+        b += d.fused_scratch_bytes;                         // d_fused_scr_
+        b += d.fused_plan_bytes;                            // d_fused_plan_[2]
+    }
     if (with_acc) {
-        b += (uint64_t) d.max_tokens * n * 4; // d_acc_
-        b += (uint64_t) d.max_rows * 4;       // d_w_
-        b += (uint64_t) d.max_rows * 4;       // d_pair_
+        b += (uint64_t) d.max_tokens * n * 4;               // d_acc_
+        b += (uint64_t) d.max_rows * 4;                     // d_w_
+        b += (uint64_t) d.max_rows * 4;                     // d_pair_
     }
     return b;
+}
+
+/// Picks the best StqPeerPrefill buffer configuration whose footprint + `kStqPeerSlackBytes` fits in `avail`.
+/// Prefers peer-side reduction (when enabled) and full FP32 `d_x_`, falling back to half-size FP16 `d_x_` when
+/// `allow_fp16_x` is true and tight peer VRAM leaves less than the FP32 footprint (e.g. post-plan driver overhead).
+inline StqPeerConfig stq_peer_pick_config(const StqPeerDims& d, uint64_t avail, bool enable_reduce,
+                                          bool allow_fp16_x) {
+    StqPeerConfig cfg;
+    for (const bool try_acc : {true, false}) {
+        if (try_acc && (!enable_reduce || (d.n_embd & 3) != 0)) continue;
+        for (const bool try_fp16 : {false, true}) {
+            if (try_fp16 && !allow_fp16_x) continue;
+            for (const int64_t c : kStqPeerChunkCandidates) {
+                const uint64_t need = stq_peer_footprint(d, c, try_acc, try_fp16);
+                if (need > 0 && need + kStqPeerSlackBytes <= avail) {
+                    cfg.chunk_rows = std::min<int64_t>(c, d.max_rows);
+                    cfg.with_acc = try_acc;
+                    cfg.fp16_x = try_fp16;
+                    return cfg;
+                }
+            }
+        }
+    }
+    return cfg;
 }
 
 /// Peer VRAM ExpertTier must hold back beside peer-reserve-mib so StqPeerPrefill::open() fits at least its smallest
@@ -313,6 +348,17 @@ inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
     const uint64_t fp = stq_peer_footprint(d, kStqPeerMinChunkRows);
     return fp > 0 ? fp + kStqPeerSlackBytes + kStqPeerTierSlackBytes : 0;
 }
+
+// The layer split count alone cannot rule out a peer, even when this layer has no peer share.
+// Zero configured workers selects the startup default. Calibration also checks the live pool size.
+inline bool adaptive_cpu_allowed(int cards, bool peer, bool has_stq, bool reproducible, int workers) {
+    return cards == 1 && !peer && !has_stq && !reproducible && workers != 1;
+}
+
+struct CpuExpertRows {
+    int64_t pairs;
+    int new_inputs;   // distinct tokens not already needed by smaller experts
+};
 
 /// Hardware rates for heterogeneous CPU+GPU prefill of pinned RAM experts.
 struct CpuPrefillRates {
@@ -329,34 +375,35 @@ struct CpuPrefillRates {
 /// `max_cpu_rows`. Mirrors `prefill::peer_plan`: each expert moved to CPU sheds `blob` H2D bytes and `c` GPU rows
 /// while adding `ceil(c/max_t)*batch_base_s + c*batch_row_s` CPU compute and `c*out_row_bytes` serialized H2D return
 /// bytes queued in `finish_share()` after `cpu_thread.join()`. Pure and deterministic for fixed rates and routing.
-inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows,
-                            double main_bytes, double blob, int tokens, double x_row_bytes, double out_row_bytes,
+inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExpertRows>& ram_rows, int64_t main_rows,
+                            double main_bytes, double blob, double x_row_bytes, double out_row_bytes,
                             int max_cpu_rows, bool keep_one_gpu = false) {
     if (r.link0 <= 0.0 || r.rows0 <= 0.0 || (r.batch_base_s <= 0.0 && r.batch_row_s <= 0.0) || r.max_t <= 0 ||
-        tokens <= 0 || max_cpu_rows <= 0 || ram_rows.empty())
+        max_cpu_rows <= 0 || ram_rows.empty())
         return 0;
     const size_t N = ram_rows.size();
-    const size_t max_k = keep_one_gpu ? (N > 0 ? N - 1 : 0) : N;
+    const size_t max_k = keep_one_gpu ? N - 1 : N;
     if (max_k == 0) return 0;
     int64_t all = 0;
-    for (int64_t c : ram_rows) all += c;
-    const double t_x = (double) tokens * (x_row_bytes / r.link0 + r.quant_tok_s);
+    for (const auto& expert : ram_rows) all += expert.pairs;
+    const double input_s = x_row_bytes / r.link0 + r.quant_tok_s;
     int best = 0;
     double best_t = std::max((main_bytes + (double) N * blob) / r.link0, (double) (main_rows + all) / r.rows0);
     int64_t taken = 0;
     double cpu_compute = 0.0;
     for (size_t k = 1; k <= max_k; ++k) {
-        const int64_t c = ram_rows[k - 1];
+        const auto& expert = ram_rows[k - 1];
+        const int64_t c = expert.pairs;
         if (taken + c > max_cpu_rows) break;
         taken += c;
         const int64_t batches = (c + r.max_t - 1) / r.max_t;
+        cpu_compute += expert.new_inputs * input_s;
         cpu_compute += (double) batches * r.batch_base_s + (double) c * r.batch_row_s;
         const int64_t m_rows = main_rows + (all - taken);
         const double m_bytes = main_bytes + (double) (N - k) * blob;
         const double t_gpu = std::max(m_bytes / r.link0, (double) m_rows / r.rows0);
-        const double t_cpu = t_x + cpu_compute;
         const double t_ret = (double) taken * out_row_bytes / r.link0;
-        const double t = std::max(t_gpu, t_cpu) + t_ret;
+        const double t = std::max(t_gpu, cpu_compute) + t_ret;
         if (t < best_t) {
             best_t = t;
             best = (int) k;

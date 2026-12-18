@@ -633,10 +633,10 @@ int main(int argc, char** argv) {
             }
         }
         // Parallel native_quant_act matches serial native_quant_act bit-for-bit across non-zero tokens.
-        if (!formats.empty()) {
-            constexpr int kToks = 160;
+        for (const Format& fm : formats) {
+            constexpr int kToks = 161;
             static constexpr int kChunk = 16;
-            const cpu::NativeFmt& qf = formats[0].f;
+            const cpu::NativeFmt& qf = fm.f;
             std::vector<float> qx((size_t) kToks * (size_t) H);
             for (size_t i = 0; i < qx.size(); ++i) qx[i] = (float) ((int) (i % 257) - 128) * 0.01f + 0.005f;
             std::vector<uint8_t> ref_act((size_t) kToks * cpu::kNativeActBytes, 0);
@@ -665,7 +665,7 @@ int main(int argc, char** argv) {
                 },
                 &qctx);
             if (std::memcmp(ref_act.data(), par_act.data(), ref_act.size()) != 0) {
-                std::printf("FAIL: parallel_for native_quant_act mismatch vs serial\n");
+                std::printf("FAIL: parallel_for native_quant_act mismatch vs serial (%d/%d)\n", fm.gu, fm.d);
                 ++bad;
             }
         }

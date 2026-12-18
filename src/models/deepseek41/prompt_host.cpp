@@ -34,8 +34,29 @@ uint64_t staged_stride(const ExpertLayer& e) {
     return (e.blob_bytes + unit - 1) / unit * unit;
 }
 
+bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream) const {
+    const size_t count = tokens.size();
+    if (count == 0) return true;
+    if (count > (size_t) share_rows) return false;
+    std::vector<void*> dst(count);
+    std::vector<const void*> src(count);
+    std::vector<size_t> bytes(count, n * sizeof(float));
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = hrows + i * n;
+        src[i] = x + (size_t) tokens[i] * n;
+    }
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t first = 0;
+    const auto st = (cudaStream_t) stream;
+    const cudaError_t submitted = cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), count, &attr, &first, 1, st);
+    // Drain even on a failed submission before the caller can reuse the shared pinned rows.
+    const cudaError_t completed = cudaStreamSynchronize(st);
+    return submitted == cudaSuccess && completed == cudaSuccess;
+}
+
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows, (void*) engram_rows})
+    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -43,15 +64,17 @@ PromptHost::~PromptHost() {
 bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std::string& err) {
     const Geometry& g = m.geo();
     const size_t n = (size_t) g.n_embd;
+    bool has_stq = false;
     bool all_stq = !m.pack().experts.empty();
     for (const ExpertLayer& e : m.pack().experts) {
         slot = std::max<size_t>(slot, (size_t) staged_stride(e));
-        all_stq = all_stq && layer_is_exl3(e);
+        const bool stq = layer_is_exl3(e);
+        has_stq |= stq;
+        all_stq &= stq;
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    const int short_rows = (int) ((prefillp::kAheadPairs + g.n_used - 1) / g.n_used);
-    const bool single_card = m.cards() == 1 && m.tiers().gpus.cards.size() <= 1;
-    const bool wide_cpu = !all_stq && single_card && m.tiers().pool_workers != 1 && !m.tiers().reproducible &&
+    const bool wide_cpu = prefillp::adaptive_cpu_allowed(m.cards(), m.tiers().gpus.cards.size() > 1, has_stq,
+                                                        m.tiers().reproducible, m.tiers().pool_workers) &&
                           !core::any_integrated_device();
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
@@ -66,30 +89,23 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
               pin(stage[0], stage_cap * slot, kPortable) &&
               pin(stage[1], stage_cap * slot, kPortable);
-    auto alloc_cpu_bufs = [&](int tok_cap, int row_cap) -> bool {
-        const uint64_t saved_pinned = pinned_;
-        bool lok = pin(hx, (size_t) tok_cap * n * 4, kPortable) && pin(hrows, (size_t) row_cap * n * 4, kPortable);
-        if (lok) act = (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) tok_cap, 64);
-        if (lok && act) {
-            share_rows = tok_cap;
-            hrows_cap = row_cap;
-            return true;
+    // Each distinct input serves at least one pair. Quantize all inputs before overwriting them with outputs.
+    auto cpu_buffers = [&](int rows) {
+        if (pin(hrows, (size_t) rows * n * sizeof(float), kPortable)) {
+            act = (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) rows, 64);
+            if (act) {
+                share_rows = rows;
+                return true;
+            }
+            cudaFreeHost(hrows);
+            hrows = nullptr;
+            pinned_ -= (size_t) rows * n * sizeof(float);
         }
         cudaGetLastError();
-        if (hx) { cudaFreeHost(hx); hx = nullptr; }
-        if (hrows) { cudaFreeHost(hrows); hrows = nullptr; }
-        platform::free_aligned(act);
-        act = nullptr;
-        pinned_ = saved_pinned;
         return false;
     };
-    if (ok) {
-        if (wide_cpu) {
-            ok = alloc_cpu_bufs(short_rows, prefillp::kCpuShareRows) || alloc_cpu_bufs(short_rows, prefillp::kShareRows);
-        } else {
-            ok = alloc_cpu_bufs(short_rows, prefillp::kShareRows);
-        }
-    }
+    if (ok) ok = (wide_cpu && cpu_buffers(prefillp::kCpuShareRows)) ||
+                 cpu_buffers(std::min(g.n_expert, prefillp::kShareRows));
     if (!ok || !act) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";
