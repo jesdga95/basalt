@@ -6,9 +6,10 @@ with --smoke), one conversation per line: {id, source, ids}. Token ids are exact
 generated ids), never re-tokenized. The chat markup follows the checkpoint's family (common.chat_family): the Gemma 4 or
 MiniCPM5 chat template, or Qwen4's own encoder. MiniCPM5 and Qwen4 run with thinking off."""
 import argparse, glob, gzip, importlib, json, os, random, re, sys, time
+from pathlib import Path
 import pandas as pd
 from transformers import AutoTokenizer
-from common import MiniCPM5Chat, chat_family, qwen4_special_ids, special_ids
+from common import MiniCPM5Chat, chatml_next, chat_family, qwen4_special_ids, special_ids
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, help="BF16 checkpoint directory (tokenizer, chat template and weights)")
@@ -37,13 +38,15 @@ def enc(text):
     return tok.encode(text, add_special_tokens=False)
 
 if FAMILY == "minicpm5":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     chat = MiniCPM5Chat(tok)
     prompt_ids, next_turn = chat.prompt_ids, chat.next_turn
-    END, stops, call_open = chat.end, chat.stops, chat.call
+    END, stops, has_call = chat.end, chat.stops, chat.has_call
 elif QWEN4:
     S = qwen4_special_ids(tok)
     END, call_open = S["<|im_end|>"], S["<tool_call>"]
     stops = [END]
+    def has_call(ids, tools): return call_open in ids
     # Qwen4 tokenizes segment by segment (control tokens only in the markup), so prompts come from its encoder as token ids
     encoder = importlib.import_module(type(tok).__module__).Qwen4ChatEncoder(tok)
     def enc(text):
@@ -143,20 +146,6 @@ if QWEN4: _kw["trust_remote_code"] = True
 llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=args.max_seqs, gpu_memory_utilization=0.92,
           max_num_batched_tokens=4096, enable_prefix_caching=False, seed=0, disable_log_stats=False, **_kw)
 
-def chatml_next(c, g):
-    """Continue after a generated turn, using the dataset's tool result at most once."""
-    if g[-1] != END:
-        c["done"] = True
-    elif call_open in g:
-        if c.get("tool_resp") is None: c["done"] = True; return
-        c["ids"] += next_turn("tool", c["tool_resp"])
-        c["tool_resp"] = None; c["max_tokens"] = 400
-    elif c["nuser"] < len(c["users"]):
-        u = c["users"][c["nuser"]]; c["nuser"] += 1
-        c["ids"] += next_turn("user", u)
-    else:
-        c["done"] = True
-
 t0 = time.time()
 for c in convs:
     msgs = [{"role": "user", "content": c["users"][0]}]
@@ -174,7 +163,7 @@ while True:
             g.append(stop if FAMILY == "minicpm5" and stop in stops else END)
         c["ids"] += g; c["ngen"] += len(g)
         if fin != "stop": c["done"] = True; continue
-        if FAMILY in ("qwen4", "minicpm5"): chatml_next(c, g); continue
+        if FAMILY in ("qwen4", "minicpm5"): chatml_next(c, g, stops, has_call, next_turn); continue
         if g[-1] == S["<|tool_response>"]:
             name = re.search(r"call:([\w.-]+)", tok.decode(g[:-0 or None], skip_special_tokens=False))
             try: v = json.loads(c["tool_resp"])
