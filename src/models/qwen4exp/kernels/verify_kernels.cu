@@ -277,10 +277,16 @@ void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int
     check("gdn_step_norm_seg");
 }
 
-void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks) {
+template <int MAXT>
+static void commit_layers_seg_impl(const GdnCommitSeg& a, int conv_blocks, int blocks, void* stream) {
+    gdn_commit_layers_seg_kernel<MAXT><<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(a, conv_blocks);
+}
+
+void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0 || a.n_rows <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_layers_seg_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    if (std::min(max_n, kSegMaxT) <= kGlueMaxT) commit_layers_seg_impl<kGlueMaxT>(a, conv_blocks, blocks, stream);
+    else commit_layers_seg_impl<kSegMaxT>(a, conv_blocks, blocks, stream);
     check("gdn_commit_layers_seg");
 }
 
@@ -356,11 +362,24 @@ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uin
         else if (n_tok <= 6)
             launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        else if (n_tok <= kGlueMaxT)
+            // the default window keeps the 8-row accumulator: the eight-row buckets are the common path
+            launch_pdl(gdn_ab_multi_unrolled_kernel<kGlueMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        else if (n_tok <= kSegMaxT)
+            launch_pdl(gdn_ab_multi_unrolled_kernel<kSegMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
         else
             launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifySegMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     } else if (n_tok <= 4) {
         launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+    } else if (n_tok <= kGlueMaxT) {
+        launch_pdl(gdn_ab_multi_kernel<kGlueMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+    } else if (n_tok <= kSegMaxT) {
+        launch_pdl(gdn_ab_multi_kernel<kSegMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                    x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     } else {
         launch_pdl(gdn_ab_multi_kernel<kVerifySegMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
