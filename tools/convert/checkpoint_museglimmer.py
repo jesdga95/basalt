@@ -177,6 +177,9 @@ class Plan:
             # check of the release, not a need)
             if ck.f32(L + "mlp.gate_proj.weight_scale_2") != ck.f32(L + "mlp.up_proj.weight_scale_2"):
                 raise S.ConvertError(f"layer {l}: the MLP's gate and up projections have different tensor scales")
+            # the prompt path rounds the MLP's input to FP4 once for both products, with gate's static scale
+            if ck.f32(L + "mlp.gate_proj.input_scale") != ck.f32(L + "mlp.up_proj.input_scale"):
+                raise S.ConvertError(f"layer {l}: the MLP's gate and up projections have different input scales")
         used = {s for it in self.items for s in it[5]}
         left = [k for k in ck.t if k.startswith((P, "lm_head")) and k not in used]
         if left:

@@ -38,6 +38,9 @@ struct LayerWeights {
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
+    /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
+    /// (the release gives up the same one) and down's
+    const float *in_gate_up = nullptr, *in_down = nullptr;
 };
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
