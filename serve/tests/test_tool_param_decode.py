@@ -196,14 +196,14 @@ class StringOrObjectUnion(unittest.TestCase):
             {"$ref": "#/$defs/approve"}]}]}},
         "$defs": {"approve": {"type": "object", "properties": {"type": {"const": "approve"}}}}}}
 
-    def check(self, values, expected):
+    def check(self, values, expected, schema=SCHEMA):
         params = "".join(f"<parameter=message>\n{v}\n</parameter>\n" for v in values)
         body = f"<function=Send>\n{params}</function>"
         wanted = {"message": expected}
-        self.assertEqual(parse_tool_call(body, self.SCHEMA).arguments, wanted)
+        self.assertEqual(parse_tool_call(body, schema).arguments, wanted)
         wire = "<tool_call>\n" + body + "\n</tool_call>"
         for step in (1, 7, len(wire)):
-            parser = OutputParser(thinking=False, tools=[self.SCHEMA], stream_tools=True)
+            parser = OutputParser(thinking=False, tools=[schema], stream_tools=True)
             events = []
             for i in range(0, len(wire), step):
                 events += parser.feed(wire[i:i + step])
@@ -222,6 +222,16 @@ class StringOrObjectUnion(unittest.TestCase):
         self.check(['{"type": "approve"}'], {"type": "approve"})
         # Repeated objects close separately, preserving the final object's type.
         self.check(['{"type": "stop"}', '{"type": "approve"}'], {"type": "approve"})
+
+    def test_escaped_ref_resolves_to_decoded_key(self):
+        for ref, name in (("a~1b", "a/b"), ("a~0b", "a~b"), ("a~01b", "a~1b")):
+            schema = {"name": "Send", "parameters": {
+                "type": "object",
+                "$defs": {ref: {"type": "integer"},
+                          name: {"type": "object", "properties": {"ok": {"type": "integer"}}}},
+                "properties": {"message": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/" + ref}]}}}}
+            self.check(["42"], "42", schema)
+            self.check(['{"ok": 1}'], {"ok": 1}, schema)
 
 
 class RepeatedNonStringParameters(unittest.TestCase):
