@@ -103,6 +103,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
+    // serve_poll names the layer only after submission returns. Until then the
+    // recorder can still describe the preceding window, even during a prompt.
+    progress_at("verify window: preparing at position", pos0);
     if (!commit_flush(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
@@ -170,6 +173,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
+    progress_at("verify window: launching graph at position", pos0);
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
@@ -179,6 +183,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
     }
+    progress_at("verify window: post-launch work at position", pos0);
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
     // a sampled or penalized request's head sampling queued behind the window now, not after a sync
     const float phase_t = phase_.active() ? phase_.think_temperature : sampling_.temperature;
