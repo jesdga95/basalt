@@ -775,6 +775,23 @@ class SlotHint(unittest.TestCase):
         e.claim_slot(1, "s")
         self.assertEqual(e.pick_slot([0, 98, 0], 110, "s", prefer=1), 1)
 
+    def test_a_short_match_on_the_preferred_own_slot_does_not_outrank_an_unowned_start(self):
+        e = self.engine(3)
+        e.slot_held = [100, 100, 100]
+        e.slot_used = [0.0, 1.0, 2.0]
+        e.claim_slot(0, "s")
+        meet = [1, 100, 0]                              # the hint matches one token; unowned slot 1 is continued whole
+        self.assertEqual(e.pick_slot(meet, 150, "s"), 1)
+        self.assertEqual(e.pick_slot(meet, 150, "s", prefer=0), 1)
+        e.slot_held = [100, 4000, 100]                  # a long start shared with an unowned slot ranks above it too
+        self.assertEqual(e.pick_slot([1, 1500, 0], 1600, "s", prefer=0), 1)
+        e.slot_held = [117, 117, 100]
+        self.assertEqual(e.pick_slot([98, 98, 0], 110, "s", prefer=0), 0)   # a tie goes to the hint
+        self.assertEqual(e.pick_slot([1, 0, 0], 150, "s", prefer=0), 0)     # no unowned slot holds a start: it stands in
+        self.assertEqual(e.pick_slot([0, 0, 0], 150, "s", prefer=0), 1)     # it covers nothing: the least recently used
+        e.slot_held = [100, 100, 100]
+        self.assertEqual(e.pick_slot([100, 0, 0], 150, "s", prefer=0), 0)   # continued whole: no hint needed
+
     def test_a_pinned_session_keeps_its_own_slot_whatever_the_hint(self):
         e = self.engine(3)
         e.slot_held = [100, 100, 100]

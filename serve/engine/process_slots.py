@@ -392,12 +392,15 @@ class EngineSlots:
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
+        unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if mine:
             top = best(mine)
+            # the hint only stands in for the least recently used slot: an unowned slot holding a start of the prompt
+            # ranks above it, as it ranks above that slot
+            hinted = top == prefer and meet[top] > 0 and not any(held_prefix(b) or shared_head(b) for b in unowned)
             if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0 \
-                    or (top == prefer and meet[top] > 0):
+                    or hinted:
                 return top
-        unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if unowned:
             return best(unowned)
         return best(mine or free)
