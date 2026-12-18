@@ -69,12 +69,11 @@ struct EarlyExperts {
         uint8_t* spare[kSlots];
         int n = 0;
         for (const Slot& s : slots) {
-            if (s.src) {
-                const auto it = std::lower_bound(used.begin(), end, s.expert);
-                if (it != end && *it == s.expert && !ordered[it - used.begin()].src) {
-                    ordered[it - used.begin()] = s;
-                    continue;
-                }
+            // An empty slot has expert -1, which no routed ID equals.
+            const auto it = std::lower_bound(used.begin(), end, s.expert);
+            if (it != end && *it == s.expert && !ordered[it - used.begin()].src) {
+                ordered[it - used.begin()] = s;
+                continue;
             }
             spare[n++] = s.dst;
         }

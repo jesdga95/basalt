@@ -354,10 +354,9 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     early_layer_ = -1;
     if (early) early_.match(used);
     const int tl = il - tier_lo_;
-    if ((size_t) tl < recent_.size()) {
-        auto& ids_here = recent_[(size_t) tl];
-        ids_here.assign(used.begin(), used.begin() + std::min<size_t>(used.size(), prefillp::EarlyExperts::kSlots));
-    }
+    if ((size_t) tl < recent_.size())
+        recent_[(size_t) tl].assign(used.begin(),
+                                    used.begin() + std::min<size_t>(used.size(), prefillp::EarlyExperts::kSlots));
     const uint64_t first = launch_;
     const size_t stride = staged_stride(el);
     if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
@@ -459,12 +458,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             !stage_ok(cudaEventRecord(B.copied, copy_), err) || !stage_ok(cudaStreamWaitEvent(st, B.copied, 0), err))
             return false;
         mmq::gather_q8(xq_tok_, T, B.tok, xq1_, rows, g_.n_embd, st);
-        if (nd) {
-            for (int i = 0; i < nd; ++i)
-                if (!stage_ok(cudaMemcpyAsync(down[i].dst, down[i].src, L.bytes - L.down_off, cudaMemcpyHostToDevice,
-                                              copy_), err)) return false;
-            if (!stage_ok(cudaEventRecord(B.copied, copy_), err)) return false;
-        }
+        for (int i = 0; i < nd; ++i)
+            if (!stage_ok(cudaMemcpyAsync(down[i].dst, down[i].src, L.bytes - L.down_off, cudaMemcpyHostToDevice, copy_),
+                          err)) return false;
+        if (nd && !stage_ok(cudaEventRecord(B.copied, copy_), err)) return false;
         mmq::Product p;
         p.w = zero_copy ? nullptr : B.blobs;
         p.w_ptrs = zero_copy ? B.w_gu : nullptr;
