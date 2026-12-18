@@ -351,6 +351,28 @@ int main() {
         CHECK(split_whole(p, cut, 4));
         for (size_t i = 0; i + 1 < cut.first.size(); ++i) CHECK(cut.first[i + 1] - cut.first[i] >= 14 && cut.first[i + 1] - cut.first[i] <= 18);
     }
+    // An exact two-card boundary still accounts for the final layer's KV and leaves the right weight residual.
+    {
+        std::vector<CardRoom> rooms;
+        GpuCards c = gpu_cards(basalt::program::GpuMode::Split, {1, 1}, rooms);
+        c.diag_cut = 2;
+        SplitSpec s;
+        s.room = {rooms[0].free, rooms[1].free};
+        s.boundaries = {{{110, 90}, {}}, {{200, 100}, {}}};
+        SplitKv kv;
+        kv.layer = {10, 20, 30};
+        kv.layer_full = {20, 40, 60};
+        kv.layer_token = {1, 2, 3};
+        MemoryPlan p;
+        const SplitCut cut = plan_split(c, rooms, s, kv, p);
+        CHECK(cut.first.size() == 2 && cut.first[1] == 2);
+        CHECK(p.cards.size() == 2);
+        if (p.cards.size() == 2) {
+            CHECK(p.cards[0].kv == 30 && p.cards[0].weights == 170);
+            CHECK(p.cards[1].kv == 30 && p.cards[1].weights == 70);
+            CHECK(p.cards[1].kv_full == 60 && p.cards[1].kv_per_token == 3);
+        }
+    }
     // 8 cards of mixed sizes: a bigger card takes more layers, every card some, nothing past a card's room
     {
         std::vector<CardRoom> rooms;

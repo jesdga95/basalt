@@ -122,9 +122,9 @@ struct MemoryPlan {
     bool fits_full() const;
 };
 
-/// gpu-mode split, KV by layer beside SplitSpec's bytes: `layer` is in SplitSpec::layer (at the cells the start backs),
-/// `layer_full` at the whole context, `layer_token` what one more position adds; `fixed` and `fixed_full` per card are in
-/// SplitSpec::fixed (a session's part outside any layer).
+/// KV included in a SplitSpec's totals: `layer` counts the cells the start backs, `layer_full` the whole context,
+/// and `layer_token` one more position. Index all three by model layer for either form of SplitSpec.
+/// `fixed` and `fixed_full` are per-card session bytes outside any layer.
 struct SplitKv {
     std::vector<uint64_t> layer, layer_full, layer_token;
     std::vector<uint64_t> fixed, fixed_full;

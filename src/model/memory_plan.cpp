@@ -225,7 +225,7 @@ SplitCut plan_split(const GpuCards& c, const std::vector<CardRoom>& rooms, const
         p.why = cut.error;
         return cut;
     }
-    const int n_layers = (int) s.layer.size();
+    const int n_layers = s.layers();
     for (size_t i = 0; i < cut.first.size() && i < rooms.size(); ++i) {
         CardMemory m;
         m.device = rooms[i].device;
