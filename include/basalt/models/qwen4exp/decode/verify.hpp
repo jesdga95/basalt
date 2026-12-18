@@ -154,8 +154,12 @@ public:
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
                                 int64_t max_cells, int max_t);
     /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
-    /// rows with `k` routed experts a token.
-    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
+    /// rows with `k` routed experts a token, and with `fold` the GDN fold's (fold_rule).
+    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, bool fold);
+    /// The GDN fold runs on every batch window of a server with two or more slots on one card, a K/V with batch kernels,
+    /// the MTP drafter alone (`mtp_only`), no image input and a width whose batch GDN runs in place.
+    static bool fold_rule(const ModelGeometry& g, bool serve, int batch, bool one_card, bool slot_windows, bool mtp_only,
+                          bool vision);
     /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
     /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
     static void prepare_device();
@@ -369,13 +373,16 @@ public:
     bool commit_slots_begin(const int* n_keep, std::string& err, const FoldKeep* keep = nullptr);
     bool commit_slots_end(std::string& err);
 
-    // ---- the GDN fold (--exp gdn_fold; fold_book.hpp, decode/verify/gdn_fold.hpp) ----
+    // ---- the GDN fold (fold_rule; fold_book.hpp, decode/verify/gdn_fold.hpp) ----
     // A batch commit leaves each multi-row segment's kept rows pending in its slot's rows of P instead of replaying them
     // into the state; the slot's next fold window replays them in its recurrence's prologue (the same bits), or a settle
     // does before anything else reads or writes the state.
-    /// mode 1 on, 2 checked against a shadow.  After init_slots and before any batch graph is captured; one card and
-    /// every layer, a width whose batch GDN runs dec_gdn_rec_seg_split, no GDN head split.
+    /// mode 1 on, 2 checked against a shadow.  After init_slots and before any batch graph is captured, where
+    /// fold_fits.
     bool fold_init(int mode, std::string& err);
+    /// The verifier can take the fold: one card and every layer, a width whose batch GDN runs dec_gdn_rec_seg_split, no
+    /// GDN head split.  False with the reason in `why`.
+    bool fold_fits(std::string& why) const;
     bool fold_on() const { return fold_ != nullptr; }
     /// The last batch window's ticket (0: none) and a slot's generation: a keep names both.
     uint64_t fold_ticket() const;
@@ -585,7 +592,7 @@ private:
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     struct GdnFold;
-    GdnFold* fold_ = nullptr;   // --exp gdn_fold (fold_init)
+    GdnFold* fold_ = nullptr;   // fold_init
     void fold_free();
     /// A slot's GDN state of layer 0, as the segment tables address it (layer l's at + l * gdn_floats).
     float* fold_gdn_base(int slot) const;

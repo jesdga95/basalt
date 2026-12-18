@@ -10,8 +10,8 @@
 namespace basalt::models::qwen4exp::serve {
 
 int Engine::fold_selftest(const std::vector<Session*>& ss) {
-    if (!ver.fold_on() || ss.size() < 2 || basalt::core::exp_flag("gdn_fold", 0) < 2) {
-        basalt::log::error("basalt batch", "the fold self-test needs --exp gdn_fold=2 and two or more slots");
+    if (!ver.fold_on() || ss.size() < 2 || basalt::core::exp_flag("gdn_fold_check", 0) == 0) {
+        basalt::log::error("basalt batch", "the fold self-test needs --exp gdn_fold_check=1 and two or more slots");
         return 1;
     }
     Session* const pair[2] = {ss.front(), ss.back()};   // check mode samples the first and the last slot

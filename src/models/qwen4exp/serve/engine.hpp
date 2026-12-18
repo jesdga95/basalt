@@ -721,7 +721,7 @@ private:
     bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     bool cards_idle(const char* what, std::string& e);
     bool zero_slot(int b, std::string& e);
-    /// The slot's GDN state current before another path reads (`writes` false) or writes it (--exp gdn_fold): its pending
+    /// The slot's GDN state current before another path reads (`writes` false) or writes it (the GDN fold): its pending
     /// rows replayed; refused while the state is indeterminate or being restored.
     bool gdn_current(int b, const char* why, bool writes, std::string& e);
     bool slot_restore_begin(int b, std::string& e);

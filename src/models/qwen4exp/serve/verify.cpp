@@ -260,20 +260,25 @@ int Engine::init_verify() {
             }
         }
     }
-    // --exp gdn_fold (1 on, 2 checked against a shadow): batch rounds drafted by the MTP, on one card
-    if (const int fold = (int) basalt::core::exp_flag("gdn_fold", 0); fold > 0) {
-        const char* need = o.batch < 1 || turns ? "batch rounds"
-                         : n_stages > 1 ? "one card (no layer split)"
-                         : !mtp_on || df_on || dm_on ? "MTP drafting"
-                         : !mrope_host.empty() ? "text prompts (no --vision)" : nullptr;
-        if (need != nullptr) {
-            basalt::log::error("basalt serve", "--exp gdn_fold needs %s", need);
+    // the GDN fold on every batch window where its rule holds (Verifier::fold_rule, which the start's budget counted);
+    // --exp gdn_fold_check=1 checks it against a shadow and refuses to start without it
+    const bool check = basalt::core::exp_flag("gdn_fold_check", 0) != 0;
+    if (basalt::core::Verifier::fold_rule(g, o.serve, o.batch, n_stages == 1, o.batch > 0 && !turns,
+                                          mtp_on && !df_on && !dm_on, !mrope_host.empty())) {
+        std::string why;
+        if (!ver.fold_fits(why) && check) {
+            basalt::log::error("basalt serve", "--exp gdn_fold_check: no GDN fold with %s", why.c_str());
             return 1;
         }
-        if (!ver.fold_init(fold, err)) {
+        if (why.empty() && !ver.fold_init(check ? 2 : 1, err)) {
             basalt::log::error("basalt serve", "%s", err.c_str());
             return 1;
         }
+        if (!why.empty()) basalt::log::info("basalt serve", "gdn fold: off with %s", why.c_str());
+    } else if (check) {
+        basalt::log::error("basalt serve", "--exp gdn_fold_check needs batch rounds of two or more slots on one card, "
+                                           "MTP drafting and text prompts");
+        return 1;
     }
     if (pipe_batch_on && o.batch > 0 && !turns) {   // chain B's slot windows: the same slot sessions on each stage
         for (size_t k = 0; k < 2; ++k) {

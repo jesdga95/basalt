@@ -1,4 +1,4 @@
-// include/basalt/models/qwen4exp/decode/fold_book.hpp - the GDN fold's books (--exp gdn_fold): per physical slot, the
+// include/basalt/models/qwen4exp/decode/fold_book.hpp - the GDN fold's books (Verifier::fold_rule): per physical slot, the
 // pending rows its recurrence state lacks and where they are in their life, and the verifier's one outstanding batch
 // window as a ticket a keep must name.  Host state only, no device calls: the verifier calls it at each step of a
 // window, a commit, a settle, a restore and a zero, and refuses what it refuses.

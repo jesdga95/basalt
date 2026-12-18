@@ -46,10 +46,11 @@ struct SlotsArena {
 
 }  // namespace
 
-uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t) {
+uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, bool fold) {
     if (slots <= 0) return 0;
     const int64_t rows = plan_rows(g, k, max_t);
-    return SlotsArena(g, slots, rows).bytes + fold_bytes(g, slots, (int) rows, (int) exp_flag("gdn_fold", 0));
+    const int fold_mode = !fold ? 0 : exp_flag("gdn_fold_check", 0) != 0 ? 2 : 1;   // check mode keeps a shadow
+    return SlotsArena(g, slots, rows).bytes + fold_bytes(g, slots, (int) rows, fold_mode);
 }
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {

@@ -1,8 +1,8 @@
-// src/models/qwen4exp/decode/verify/gdn_fold.cpp - the GDN fold on the verifier (--exp gdn_fold, gdn_fold.hpp): a batch
+// src/models/qwen4exp/decode/verify/gdn_fold.cpp - the GDN fold on the verifier (gdn_fold.hpp): a batch
 // commit leaves each multi-row segment's kept rows in its slot's rows of P, and the slot's next fold window replays them
 // in its recurrence's prologue, or a settle does first.
 //
-// --exp gdn_fold_fault (check mode only) plants a fault on the first sampled slot, for check mode to catch:
+// --exp gdn_fold_fault (check mode only, --exp gdn_fold_check) plants a fault on the first sampled slot, for check mode to catch:
 //   1 the prologue skipped, 2 a settle skipped, 3 one pending row dropped, 4 the last stashed rows replayed again by a
 //   window after a settle or an abandoned window, 5 the fold table indexed per row instead of per segment.
 //
@@ -81,16 +81,29 @@ uint64_t Verifier::fold_bytes(const ModelGeometry& g, int slots, int max_t, int 
     return b.used;
 }
 
+bool Verifier::fold_rule(const ModelGeometry& g, bool serve, int batch, bool one_card, bool slot_windows, bool mtp_only,
+                         bool vision) {
+    return serve && batch >= 2 && one_card && slot_windows && mtp_only && !vision && batch_gdn_in_place(g.n_embd);
+}
+
+bool Verifier::fold_fits(std::string& why) const {
+    const ModelGeometry& g = *g_;
+    why = slots_.empty() ? "no batch slots"
+        : next_ != nullptr || lb_ != 0 || le_ != g.n_layers ? "a layer split"
+        : !batch_gdn_in_place(g.n_embd) ? "a width whose batch GDN does not run in place"
+        : !gs_layers_.empty() || ss_->gdn_ord0 != 0 ? "a GDN head split" : "";
+    return why.empty();
+}
+
 bool Verifier::fold_init(int mode, std::string& err) {
     if (mode < 1) return true;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     const bool built = std::any_of(exec_bm_.begin(), exec_bm_.end(), [](const auto& e) { return e.second != nullptr; }) ||
                        std::any_of(commit_bm_.begin(), commit_bm_.end(), [](const auto& e) { return e.second != nullptr; });
-    if (slots_.empty() || next_ != nullptr || lb_ != 0 || le_ != g.n_layers || !batch_gdn_in_place(g.n_embd) ||
-        ss_->gdn_ord0 != 0 || !gs_layers_.empty() || fold_ != nullptr || built) {
-        err = "gdn fold: batch windows on one card with every layer, at a width whose batch GDN runs in place, no head "
-              "split, set before any batch graph";
+    std::string why;
+    if (!fold_fits(why) || fold_ != nullptr || built) {
+        err = "gdn fold: " + (why.empty() ? std::string("set before any batch graph, once") : "not with " + why);
         return false;
     }
     const FoldGeom q(g);
@@ -104,7 +117,7 @@ bool Verifier::fold_init(int mode, std::string& err) {
     };
     f->mode = mode;
     f->fault = (int) exp_flag("gdn_fold_fault", 0);
-    if (f->fault != 0 && (mode < 2 || f->fault < 1 || f->fault > 5)) return fail("gdn_fold_fault takes 1 to 5, in check mode (gdn_fold=2)");
+    if (f->fault != 0 && (mode < 2 || f->fault < 1 || f->fault > 5)) return fail("gdn_fold_fault takes 1 to 5, in check mode (gdn_fold_check=1)");
     f->book = FoldBook(n);
     f->n_gdn = q.n_gdn;
     f->gdn_floats = q.gdn_floats;
