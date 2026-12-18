@@ -455,6 +455,10 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             drop_sidecar_vision(cfg)
         shown = [x for x in cfg["items"] if x not in cfg.get("shared_items", ())]
         shown += sampling_items(sampling_defaults) + [x for x in [vision_item(cfg.get("vision"), cfg)] if x]
+        from serve.config import unfiltered_penalty
+        if unfiltered_penalty(sampling_defaults):
+            print(tagged("warning", f"{cfg['model_name']} repetition penalty without a tail filter can degrade "
+                         "sampled text. Try --top-p 0.95 or --top-k 40."), flush=True)
         print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
         for line in cfg["start_lines"]:
             print(line, flush=True)
