@@ -99,7 +99,7 @@ struct GdpShape {
     int v_cols() const { return heads * n * kGdpV; }
     int conv_cols() const { return q_cols() + k_cols() + v_cols(); }
     int out_cols() const { return heads * kGdpV; }
-    int gram_n() const { return n * (n - 1) / 2 + n; }   ///< a head's inner products of a row: k_i . k_j (i < j), then k_j . q
+    int rec_n() const { return 16; }   ///< floats of a head's prompt record of a row: its decay, betas and inner products (gdp_gram), at most 15
 };
 /// The causal depthwise convolution of the projection's first conv_cols() columns (row r at proj + r * ld) and SiLU,
 /// into out [rows][conv_cols]: each channel over its last `conv` inputs, the ones before the call from `state`
@@ -127,9 +127,9 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
 /// ab as gdp_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
               const GdpShape& s, float* out, void* stream);
-/// A prompt slice's inner products, for gdp_scan_prompt: per row and head the k_i . k_j (i < j, pair order (0,1), (0,2) ..
-/// (n-2,n-1)) and then the k_j . q of the rows gdp_prep left in `conv`, into gram [r][heads][gram_n] = ab + r * ld_ab +
-/// heads * (1 + n) (ld_ab at least heads * (1 + n + gram_n)).
+/// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,
+/// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the rows gdp_prep left in `conv`, in 16 floats at
+/// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).
 void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
 /// gdp_scan of a prompt slice from the inner products gdp_gram wrote: the same recurrence, each row's dots with the state
 /// reduced together in one pass and the steps' coupling from the inner products, so a row costs one reduction chain rather

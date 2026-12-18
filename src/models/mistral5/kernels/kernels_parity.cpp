@@ -367,7 +367,7 @@ void test_gdp() {
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan state row by row is bitwise the call");
 
     {   // the prompt scan: the inner products of gdp_gram and one reduction a row, the same recurrence (the sums associate differently)
-        const int LW = ABW + H * s.gram_n();
+        const int LW = ABW + H * s.rec_n();
         float* d_abw = zeros<float>((size_t) R * LW);
         cudaMemcpy2D(d_abw, (size_t) LW * 4, d_ab, (size_t) ABW * 4, (size_t) ABW * 4, R, cudaMemcpyDeviceToDevice);
         gdp_gram(d_conv, d_abw, LW, R, s, nullptr);
@@ -421,7 +421,7 @@ void test_gdp() {
     std::printf("bench gdp_scan 2048 rows x 24 heads: %.0f us\n",
                 time_us([&] { gdp_scan(b_conv, b_ab, AB, b_S, b_S, RB, full, b_o, nullptr); }, 5));
     {
-        const int LW = AB + full.heads * full.gram_n();
+        const int LW = AB + full.heads * full.rec_n();
         float* b_abw = zeros<float>((size_t) RB * LW);
         cudaMemcpy2D(b_abw, (size_t) LW * 4, b_ab, (size_t) AB * 4, (size_t) AB * 4, RB, cudaMemcpyDeviceToDevice);
         gdp_gram(b_conv, b_abw, LW, RB, full, nullptr);

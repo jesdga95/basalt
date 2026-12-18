@@ -116,7 +116,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
     const bool batch = !segs_.empty();
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
-    const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.gram_n();   // a prompt slice's rows keep their inner products after the decays
+    const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
     bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
