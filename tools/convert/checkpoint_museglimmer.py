@@ -1,7 +1,8 @@
 """A museglimmer pack (Meta's Muse Glimmer 1.5: a dense decoder of gated attention layers, three sliding-window layers
 to one global layer without rotary positions, sandwich norms, a SwiGLU MLP) straight from Meta's NVFP4 release
 (meta-models/Muse-Glimmer-1.5-30B-NVFP4: NVIDIA Model Optimizer's MIXED_PRECISION export of the quantization-aware
-trained weights), for tools/convert/convert.py. The text model only; the vision tower is not converted.
+trained weights), for tools/convert/convert.py. The text model only; the vision tower is not converted. With --drafter
+DIR, Meta's DFlash 2 drafter for it (the -assistant release) as dflash.* tensors (checkpoint_museglimmer_drafter.py).
 
   gguf                every text tensor in GGUF names:
                         NVFP4 projections, the token embedding and the output head: NVFP4_PLANES (type 45), the E2M1
@@ -32,6 +33,7 @@ import time
 import numpy as np
 
 import checkpoint as C
+import checkpoint_museglimmer_drafter as D
 import model_sections as S
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -154,7 +156,7 @@ class Geometry:
 class Plan:
     """The pack's `gguf` tensors in order: (name, type, ne [K, rows] or [n], bytes function or chunk generator, how)."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry):
+    def __init__(self, ck: Checkpoint, g: Geometry, dck: Checkpoint | None = None):
         self.ck, self.g = ck, g
         self.items: list[tuple] = []
         h, P = g.h, TEXT
@@ -184,6 +186,9 @@ class Plan:
         left = [k for k in ck.t if k.startswith((P, "lm_head")) and k not in used]
         if left:
             raise S.ConvertError("checkpoint tensors with no pack counterpart: " + ", ".join(left[:8]))
+        self.dg = None
+        if dck is not None:
+            D.add(self, dck)
 
     def add(self, name, type_name, ne, fn, how, srcs):
         self.items.append((name, type_name, ne, fn, how, srcs))
@@ -198,10 +203,11 @@ class Plan:
         self.ck.need(src, "F32", [])
         self.add(name, "F32", [1], lambda: self.ck.raw(src), "as_stored", [src])
 
-    def fp4(self, name, bases, K, rows=None):
+    def fp4(self, name, bases, K, rows=None, ck=None):
         """NVFP4 matrices `bases` (each `<base>.weight` U8 [r][K/2], `.weight_scale` F8_E4M3 [r][K/16], `.weight_scale_2`
-        F32) stacked by rows into one NVFP4_PLANES matrix, padded to whole 128-row tiles, and its shared tensor scale."""
-        ck = self.ck
+        F32) of `ck` (the model's release by default) stacked by rows into one NVFP4_PLANES matrix, padded to whole
+        128-row tiles, and its shared tensor scale."""
+        ck = ck or self.ck
         if rows is None:
             rows = [ck.t[bases[0] + ".weight"][3][0]]
         for b, r in zip(bases, rows):
@@ -232,7 +238,7 @@ class Plan:
             yield scale_tiles(sc).tobytes()
         self.add(name + ".weight", "NVFP4_PLANES", [K, R], chunks, "nvfp4_as_stored",
                  [b + s for b in bases for s in (".weight", ".weight_scale")])
-        self.add(name + ".scale", "F32", [1], lambda b=bases[0]: self.ck.raw(b + ".weight_scale_2"), "weight_scale_2",
+        self.add(name + ".scale", "F32", [1], lambda b=bases[0]: ck.raw(b + ".weight_scale_2"), "weight_scale_2",
                  [b + ".weight_scale_2" for b in bases])
 
     @staticmethod
@@ -253,7 +259,7 @@ class Plan:
         return b
 
 
-def model_kv(ck: Checkpoint, g: Geometry, name: str) -> dict:
+def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None) -> dict:
     """The GGUF metadata the engine reads, from config.json, generation_config.json, the tokenizer and the card."""
     c, d = ck.config, ck.dir
     gen = json.loads((d / "generation_config.json").read_text(encoding="utf-8")) if (d / "generation_config.json").is_file() else {}
@@ -295,6 +301,8 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str) -> dict:
         "general.file_type": 45,
         "general.quantization_version": 2,
     })
+    if dg is not None:
+        kv.update(D.kv(dg))
     kv.update(C.tokenizer_kv(ck, ARCH, SPLIT))
     return kv
 
@@ -307,9 +315,10 @@ def build(a, Job, fingerprint, die) -> None:
     try:
         ck = Checkpoint(a.checkpoint)
         g = Geometry(ck)
-        plan = Plan(ck, g)
+        dck = Checkpoint(a.drafter, single=True) if D.present(a) else None
+        plan = Plan(ck, g, dck)
         name = a.name or "Muse Glimmer 1.5 30B NVFP4"
-        kv = model_kv(ck, g, name)
+        kv = model_kv(ck, g, name, plan.dg)
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -328,7 +337,7 @@ def build(a, Job, fingerprint, die) -> None:
             for (name_, type_name, ne, _, how, _), off in zip(plan.items, offs):
                 tens[name_] = {"type": type_name, "type_id": TYPE_ID[type_name], "shape": [int(x) for x in ne],
                                "bytes": Plan.type_bytes(type_name, ne), "offset": off, "how": how}
-            meta = meta_json(a, ck, kv, tens, name, fingerprint)
+            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -345,8 +354,8 @@ def build(a, Job, fingerprint, die) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
-def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint) -> dict:
-    return {
+def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None) -> dict:
+    meta = {
         "format": "basalt",
         "version": 2,
         "name": name,
@@ -369,3 +378,6 @@ def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint) -
             "vision": "not converted",
         },
     }
+    if dck is not None:
+        meta["drafter"] = D.record(dck, fingerprint)
+    return meta

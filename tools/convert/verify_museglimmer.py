@@ -8,7 +8,9 @@ tools/convert/convert.py --verify PACK --checkpoint DIR.
     the tokenizer sections against theirs;
   * the release's bits, independently of the converter: every pack tensor's moves undone (the stacked matrices split, the
     zero padding rows checked and dropped, the block scales taken back out of their tiles) and compared byte for byte with
-    the release's tensors, and every text tensor of the release found in the pack.
+    the release's tensors, and every text tensor of the release found in the pack;
+  * with --drafter DIR (the pack carries dflash.*), the drafter release likewise: its file and config against the meta,
+    every dflash.* tensor repeated from it, and every drafter tensor byte for byte.
 Writes nothing; returns True when everything agrees. Needs numpy.
 """
 from __future__ import annotations
@@ -27,12 +29,13 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint_museglimmer as M  # noqa: E402
+import checkpoint_museglimmer_drafter as D  # noqa: E402
 import convert_job  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
 
 
-def verify(pack: str, checkpoint: str) -> bool:
+def verify(pack: str, checkpoint: str, drafter: str | None = None) -> bool:
     import tokenizer
     t0 = time.time()
     problems: list[str] = []
@@ -66,11 +69,27 @@ def verify(pack: str, checkpoint: str) -> bool:
     if meta["checkpoint"]["config_sha256"] != hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest():
         bad("config.json: differs from the one the pack was built from")
 
+    dck = None
+    if ("drafter" in meta) != bool(drafter):
+        bad("the pack carries a drafter: give --drafter DIR" if drafter is None else "the pack carries no drafter")
+    elif drafter:
+        dck = M.Checkpoint(drafter, single=True)
+        rec = meta["drafter"]
+        if rec["config_sha256"] != hashlib.sha256((dck.dir / "config.json").read_bytes()).hexdigest():
+            bad("drafter config.json: differs from the one the pack was built from")
+        dh = {s["path"]: s for s in rec.get("sources", [])}
+        for p in dck.shards:
+            s = dh.pop(p.name, None)
+            if s is None or s["size"] != p.stat().st_size or \
+                    s["fingerprint_sha256_first_last_64mib_and_size"] != convert_job.fingerprint(p):
+                bad(f"drafter {p.name}: differs from the source the pack records")
+        for name in dh:
+            bad(f"drafter {name}: a source of the pack the drafter release lacks")
     g = M.Geometry(ck)
-    plan = M.Plan(ck, g)
+    plan = M.Plan(ck, g, dck)
     if [it[0] for it in plan.items] != list(meta["tensors"]):
         bad("the tensor table's names or order differ from the release's plan")
-    kv = M.model_kv(ck, g, meta["name"])
+    kv = M.model_kv(ck, g, meta["name"], plan.dg)
     gpath, goff, _ = m.at("gguf")
     gmap = np.memmap(gpath, dtype=np.uint8, mode="r")
     with tempfile.TemporaryDirectory() as tmp:
@@ -100,7 +119,7 @@ def verify(pack: str, checkpoint: str) -> bool:
             if at - goff - t["offset"] != nbytes:
                 bad(f"{name}: {at - goff - t['offset']} bytes repeated, the table has {nbytes}")
     print(f"  gguf: {len(plan.items)} tensors repeated from the release", flush=True)
-    n_src = release_bits(meta, gmap, goff, ck, bad)
+    n_src = release_bits(meta, gmap, goff, ck, bad, dck)
     print(f"  bits: {n_src} release tensors byte-identical in the pack", flush=True)
     print(f"{'OK' if not problems else 'FAILED: %d problems' % len(problems)} ({time.time() - t0:.0f} s)")
     return not problems
@@ -113,7 +132,7 @@ def untile(planes: np.ndarray, R: int, K: int) -> tuple[np.ndarray, np.ndarray]:
     return codes, np.ascontiguousarray(t.transpose(0, 3, 2, 1, 4)).reshape(R, K // 16)
 
 
-def release_bits(meta: dict, gmap, goff: int, ck, bad) -> int:
+def release_bits(meta: dict, gmap, goff: int, ck, bad, dck=None) -> int:
     """Each release tensor a pack tensor holds, rebuilt from the pack's bytes alone and compared with the release's."""
     covered = set()
 
@@ -129,6 +148,8 @@ def release_bits(meta: dict, gmap, goff: int, ck, bad) -> int:
 
     for name, t in meta["tensors"].items():
         how = t.get("how")
+        if name.startswith("dflash."):
+            continue                                  # the drafter's, below
         if t["type"] == "NVFP4_PLANES":
             continue                                  # with its .scale below
         if how == "as_stored":
@@ -178,16 +199,22 @@ def release_bits(meta: dict, gmap, goff: int, ck, bad) -> int:
     text = {k for k in ck.t if k.startswith((M.TEXT, "lm_head"))}
     for k in sorted(text - covered)[:8]:
         bad(f"{k}: a release text tensor the pack lacks")
-    return len(covered)
+    n = len(covered)
+    if dck is not None:
+        n += len(D.release_bits(meta, tensor, dck, bad, untile))
+    elif any(k.startswith("dflash.") for k in meta["tensors"]):
+        bad("dflash.* tensors without a drafter release to compare them with")
+    return n
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pack")
     ap.add_argument("--checkpoint", required=True, help="the release directory the pack was built from")
+    ap.add_argument("--drafter", help="the drafter release directory the pack's dflash.* tensors were built from")
     a = ap.parse_args()
     try:
-        sys.exit(0 if verify(a.pack, a.checkpoint) else 1)
+        sys.exit(0 if verify(a.pack, a.checkpoint, a.drafter) else 1)
     except S.ConvertError as e:
         print("error:", e, file=sys.stderr)
         sys.exit(1)
