@@ -30,6 +30,9 @@ constexpr int kTypeMxfp4 = 39, kTypeMxfp8 = 46;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
+// A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
+uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
+
 }  // namespace
 
 PromptPath::PromptPath(Mistral5Model& m, Session& s) : m_(m), s_(s), w_(std::make_unique<Work>()) {}
@@ -124,6 +127,14 @@ void PromptPath::free_all() {
     staging_ = nullptr;
     stage_n_ = 0;
     *w_ = Work{};
+    pass_streams_.clear();
+    pass_io_.clear();
+    hold_ = false;
+}
+
+void PromptPath::use(int s) {
+    w_->streams = pass_streams_[(size_t) s];
+    w_->io = pass_io_[(size_t) s];
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
@@ -183,6 +194,34 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         tier->settle();
         most = most_off();
     }
+    // the pass: narrower chunks leave room for more chunks' streams and rows beside the buffers, and the chunks of a pass
+    // share each layer's staging, so the experts off the card are copied in once a pass. The widest chunks whose pass
+    // covers the read (at most kPassGoal rows) are taken, or else those whose pass covers the most of it; with every
+    // expert on the card, or no room for a second chunk, a pass is one chunk at the width found above.
+    int pass = 1;
+    if (most > 0) {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        const uint64_t stage_b = 2 * (uint64_t) most * slot, row_b = pass_row_bytes(g);
+        const int64_t goal = std::min<int64_t>(std::max(rows, 1), kPassGoal);
+        const int top = std::min(kMaxChunk, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+        int best_r = 0, best_s = 1;
+        int64_t best_n = 0;
+        for (int r = top; r >= kMinChunk; r -= kMinChunk) {
+            const uint64_t own_r = work_bytes(r) + kMargin + stage_b;
+            if (own_r > avail) continue;
+            const int64_t s = std::min<int64_t>({(int64_t) kMaxPass, 1 + (int64_t) ((avail - own_r) / ((uint64_t) r * row_b)),
+                                                 (goal + r - 1) / r});
+            const int64_t n = std::min<int64_t>(s * r, goal);
+            if (n > best_n) best_r = r, best_s = (int) s, best_n = n;
+            if (n >= goal) break;
+        }
+        if (best_s > 1) {
+            rows_ = fit_ = best_r;
+            pass = best_s;
+        }
+    }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     if (!alloc_all(err)) return false;
     stage_n_ = most;
@@ -196,6 +235,22 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             return false;
         }
     }
+    pass_streams_.assign(1, w_->streams);
+    pass_io_.assign(1, w_->io);
+    for (int s = 1; s < pass; ++s) {
+        bool ok = true;
+        float* sb = (float*) core::device_take(bufs_, (size_t) rows_ * kStreams * g.n_embd * 4, ok);
+        int32_t* io = ok ? (int32_t*) core::device_take(bufs_, (size_t) 2 * rows_ * 4, ok) : nullptr;
+        if (!ok) {   // fewer chunks a pass: those that fit
+            cudaGetLastError();
+            break;
+        }
+        pass_streams_.push_back(sb);
+        pass_io_.push_back(io);
+    }
+    if (pass_cap() > 1)
+        basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
+                          "pass)", pass_cap(), rows_);
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     ram_.assign((size_t) NL, {});
@@ -334,7 +389,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     dn.dst = out;
     dn.ld_dst = LT;
     prefill::mxfp8::run(dn, st);
-    if (staging_) {   // the buffer is free for the layer after the next
+    if (staging_ && !hold_) {   // the buffer is free for the layer after the next (after a pass's last chunk)
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
     }

@@ -52,10 +52,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 32 rows runs in chunks of up to 2,048 rows. The MXFP8 projections are W8A8 products on
-  the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
-  int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
-  as decode windows.
+- **Prompt:** a read longer than 320 rows (32 with every expert on the card) runs in chunks of up to 16,384 rows, the
+  chunks of a pass block by block. The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores
+  (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the int8 tensor cores against their
+  MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run as decode windows.
 - **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
   rows beside it: drafting gives plain decoding's tokens.
@@ -71,7 +71,9 @@ layer on a 32 GB card), placed by the shared expert tier.
   the card in place of the ones it stopped using.
 - **Prompt:** a chunk reads every expert on the card: each layer's RAM experts are copied to a staging on the card two
   layers ahead of the products. The chunk's buffers and the staging borrow part of the copies while a prompt is read and
-  give them back before the conversation decodes.
+  give them back before the conversation decodes. The room left beside them takes more chunks into a pass (each one's
+  residual streams and rows, 36 KiB a row), with narrower chunks when that lets one pass cover the read (up to 65,536
+  rows): the chunks of a pass share each layer's staging, so the experts off the card are copied in once a pass.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer keeps one FP8 row of 528
   bytes and one indexer row of 132 bytes a position, about 5.3 KB a position in all. 262,144 positions take about 1.4 GB.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8.

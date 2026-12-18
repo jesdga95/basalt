@@ -1,6 +1,7 @@
 // src/models/mistral5/prompt.hpp - a Mistral 5 session's prompt path: a read of more rows than a window runs in chunks of
-// up to kMaxChunk rows (fewer for a shorter read: the buffers are sized to it), each one forward of the session's blocks
-// over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
+// up to kMaxChunk rows (fewer for a shorter read: the buffers are sized to it) over chunk-wide buffers (the DeltaProduct
+// states kept as the rows go), the chunks of a pass block by block, so each layer's experts staged for one chunk serve
+// them all. The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp, through MMQ's Product), the BF16 ones on cuBLAS with the rows rounded to BF16,
 // the routed experts' MXFP4 codes widened to E4M3 against MXFP8 rows on the same tensor cores (prefill/moe_mxfp8.hpp,
 // W4A8), grouped by expert and read in place: the card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The path's
@@ -44,6 +45,14 @@ public:
     bool begin(cudaStream_t st, int rows, std::string& err);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
+    /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
+    /// block, so every chunk of the pass reads each layer's staged experts and those off the card are copied in once a
+    /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
+    int pass_cap() const { return (int) pass_streams_.size(); }
+    /// The work's streams and rows to chunk `s` of the pass.
+    void use(int s);
+    /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
+    void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
@@ -100,6 +109,12 @@ private:
         uint64_t bytes;
     };
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
+    static constexpr int kMaxPass = 64;
+    static constexpr int kPassGoal = 65536;          // the rows a pass reaches for, at most
+    std::vector<float*> pass_streams_;
+    std::vector<int32_t*> pass_io_;
+    bool hold_ = false;
 };
 
 }  // namespace basalt::models::mistral5
