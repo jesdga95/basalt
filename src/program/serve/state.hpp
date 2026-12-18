@@ -6,6 +6,7 @@
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
 #include "idle_expiry.hpp"
+#include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -95,6 +96,25 @@ struct DecodeTiming {
     basalt::core::DecodeHostTiming::AdaptStats adapt0;
     int64_t rows{}, first_tokens{};
     double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
+};
+
+// The stay-awake sync's steps over the Runtime's own state (stay_awake_sync.hpp): the predicate's flag, the asleep
+// flag and the guard itself.
+struct StayAwakeSyncSteps {
+    bool& enabled_flag;
+    bool& asleep_flag;
+    basalt::platform::StayAwake& guard;
+    bool enabled() const { return enabled_flag; }
+    bool asleep() const { return asleep_flag; }
+    void write_asleep(bool next) { asleep_flag = next; }
+    bool held() const { return static_cast<bool>(guard); }
+    void release() { guard.release(); }
+    bool acquire() {
+        guard = basalt::platform::StayAwake::acquire("Basalt serving on integrated GPU");
+        return static_cast<bool>(guard);
+    }
+    void granted() { basalt::log::info("basalt serve", "keeping the system and display awake while serving"); }
+    void refused() { basalt::log::warn("basalt serve", "stay-awake request refused: display sleep may stall serving"); }
 };
 
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
@@ -619,23 +639,14 @@ public:
                              basalt::platform::StayAwake::supported();
         sync_stay_awake();
     }
+    // the decisions live in stay_awake_sync.hpp over the steps above, so they can be tested without an engine
     void set_asleep(bool next) {
-        if (asleep == next) return;
-        asleep = next;
-        sync_stay_awake();
+        StayAwakeSyncSteps steps{stay_awake_enabled, asleep, stay_awake};
+        serve::set_asleep(steps, next);
     }
     void sync_stay_awake() {
-        if (!stay_awake_enabled) return;
-        if (asleep) {
-            stay_awake.release();
-            return;
-        }
-        if (stay_awake) return;
-        stay_awake = basalt::platform::StayAwake::acquire("Basalt serving on integrated GPU");
-        if (stay_awake)
-            basalt::log::info("basalt serve", "keeping the system and display awake while serving");
-        else
-            basalt::log::warn("basalt serve", "stay-awake request refused: display sleep may stall serving");
+        StayAwakeSyncSteps steps{stay_awake_enabled, asleep, stay_awake};
+        serve::sync_stay_awake(steps);
     }
     int admit_slot{};
     int solo_slot{};
