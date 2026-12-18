@@ -4,12 +4,14 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +32,23 @@ extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
     if (result == cudaSuccess && fail_bulk_sync.exchange(false)) return cudaErrorUnknown;
     return result;
 }
+#endif
+
+#if defined(BASALT_TEST_EXT_REOPEN_PRESSURE) && defined(BASALT_TEST_BULK_SYNC_FAILURE)
+// Limit only the reported free VRAM, leaving actual allocation and copies on the card.
+static std::atomic<size_t> reported_free = 0;
+extern "C" cudaError_t __real_cudaMemGetInfo(size_t* free_b, size_t* total_b);
+extern "C" cudaError_t __wrap_cudaMemGetInfo(size_t* free_b, size_t* total_b) {
+    const cudaError_t result = __real_cudaMemGetInfo(free_b, total_b);
+    const size_t cap = reported_free.load();
+    if (result == cudaSuccess && cap) *free_b = std::min(*free_b, cap);
+    return result;
+}
+
+struct ReportedFree {
+    explicit ReportedFree(size_t cap) { reported_free = cap; }
+    ~ReportedFree() { reported_free = 0; }
+};
 #endif
 
 static int g_fail = 0;
@@ -148,7 +167,7 @@ int main() {
         return sp;
     };
 
-    auto open_with_ext = [&](core::ExpertTier& tier, int dev, bool keep_homes) -> bool {
+    auto open_with_ext = [&](core::ExpertTier& tier, int dev, bool keep_homes, uint64_t modules = 0) -> bool {
         CHECK(cudaSetDevice(dev) == cudaSuccess);
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -159,7 +178,7 @@ int main() {
         if (keep_homes) res.homes = free_b - base_room;
         else res.copies = free_b - base_room;
         res.beside_homes = 0;
-        res.modules = 0;
+        res.modules = modules;
         core::LoadPlan plan;
         std::string oerr;
         if (!tier.open(res, h_rows, plan, oerr)) {
@@ -227,6 +246,72 @@ int main() {
             CHECK(lk.dev[0] != nullptr && lk.dev[1] != nullptr);
         }
     }
+
+#if defined(BASALT_TEST_EXT_REOPEN_PRESSURE) && defined(BASALT_TEST_BULK_SYNC_FAILURE)
+    CHECK(cudaSetDevice(0) == cudaSuccess);
+    if (!core::current_device_integrated()) {
+        // Automatic tiers keep a full raw fit, retry the old plan after a failed partial copy, and commit a successful
+        // partial reopen. Exact-cache tiers still refuse the partial count.
+        for (bool exact : {false, true}) {
+            auto spec = make_spec(0, /*keep_homes=*/true, "grow-pressure");
+            if (exact) spec.expert_cache = kLayers * kTotalTarget;
+            core::ExpertTier tier(spec);
+            CHECK(open_with_ext(tier, 0, /*keep_homes=*/true, 2 * one_each));
+            const int64_t full_slots = tier.slots();
+            CHECK(full_slots == kLayers * kTotalTarget);
+            tier.shrink();
+            const int64_t base_slots = tier.slots();
+            const size_t full_bytes = (size_t) ((full_slots - base_slots) / kLayers * one_each + core::ExpertCache::kReadPast);
+            {
+                ReportedFree cap(full_bytes);
+                tier.grow_start();
+                CHECK(tier.grow_finish());
+                CHECK(tier.slots() == full_slots);  // full fit even before module reserve is released
+            }
+            tier.shrink();
+            {
+                ReportedFree cap(full_bytes - 1);
+                tier.grow_start();
+                CHECK(tier.slots() == (exact ? base_slots : full_slots - 3 * kLayers));
+                if (!exact) {
+                    fail_bulk_sync = true;
+                    CHECK(!tier.grow_finish());
+                    CHECK(!fail_bulk_sync);
+                } else {
+                    CHECK(tier.grow_finish());
+                }
+            }
+            CHECK(tier.slots() == base_slots);
+            {
+                ReportedFree cap(full_bytes);
+                tier.grow_start();
+                CHECK(tier.grow_finish());
+                CHECK(tier.slots() == full_slots);
+            }
+            tier.shrink();
+            tier.begin_token(1);  // modules are no longer reserved during decode
+            {
+                ReportedFree cap(full_bytes - 1);
+                tier.grow_start();
+                CHECK(tier.grow_finish());
+            }
+            const int64_t want = exact ? base_slots : full_slots - kLayers;
+            CHECK(tier.slots() == want);
+            int n_res = 0;
+            CHECK(verify_all_resident(tier, 0, data, blob, n_res));
+            CHECK(n_res == want);
+            tier.shrink();
+            {
+                ReportedFree cap(full_bytes);
+                tier.grow_start();
+                CHECK(tier.grow_finish());
+                CHECK(tier.slots() == full_slots);
+            }
+            CHECK(verify_all_resident(tier, 0, data, blob, n_res));
+            CHECK(n_res == full_slots);
+        }
+    }
+#endif
 
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.
     {

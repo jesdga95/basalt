@@ -231,12 +231,12 @@ public:
     /// planned once (an exact --expert-cache that does not fit stops the start here) and opened.
     bool attach(std::string& err);
 
-    /// The tier's size is planned once, at the start (`attach`); nothing reads the free VRAM afterwards. A prompt
-    /// borrows slots inside that total and gives the same number back.
+    /// The tier's size is planned at the start (`attach`); the extension rechecks free VRAM on reopening.
     ///
     /// Gives the VRAM slots that the prompt path's workspaces occupy back to the driver (call before they are
-    /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
-    /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
+    /// allocated); `grow` opens the planned slots beside the base arena, or a smaller automatic extension if the
+    /// planned allocation cannot fit. It restores experts a shrink or lend took off the card (most recently used
+    /// first) and then the profile's ranked ones. The extension plan changes only after successful completion.
     void shrink();
     void grow();
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
@@ -423,6 +423,8 @@ public:
 
 private:
     bool plan_ext(std::string& err);
+    /// The extension slots per layer `free_b` holds above the tier's room (`room`) and the reserve for planning.
+    int64_t ext_fits(uint64_t free_b, uint64_t room) const;
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
     struct Pending {
@@ -578,7 +580,7 @@ private:
     std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
     std::chrono::steady_clock::time_point ram_t0_{};
-    int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
+    int64_t ext_n_ = 0;                     ///< planned extension slots per layer — the start's plan, kept across partial reopens
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)

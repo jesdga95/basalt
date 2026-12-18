@@ -468,6 +468,12 @@ inline int64_t grow_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, ui
     return slots_beside(free_bytes, room + floor, one_each, limit - per_layer);
 }
 
+/// Keep the full extension plan if its raw allocation fits. When it does not, take the partial count above the
+/// planner's room and reserve (or preserve the full request and its refusal if none fit).
+inline int64_t ext_reopen(int64_t planned, bool full_fits, int64_t fits) {
+    return !full_fits && fits >= 1 && fits < planned ? fits : planned;
+}
+
 /// The bytes of a KV floor held before the tier opens that an arrangement counts free: the floor (`floor_bytes`), at most
 /// one whole-context conversation (`one_conv`) and the caches' share of the room the arrangement leaves (`caches`), never
 /// the kernel modules' part of that room (`beside` less `modules`). Prompt workspaces cannot live in a floor's pages, so
