@@ -175,6 +175,12 @@ void exl3_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* 
 }
 
 void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+    if constexpr (platform::kArm64) {
+        if (isa == Exl3Isa::neon) {
+            exl3_detail::prep_exl3_neon(x, suh_f16, n, a);
+            return;
+        }
+    }
     if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
         exl3_detail::prep_avx2(x, suh_f16, n, a);
         return;
@@ -261,6 +267,12 @@ void exl3_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act*
         basalt::log::error("basalt", "exl3_rows: type %d, isa %d, %d tokens, n_in %d, rows [%d, %d) are not supported", type,
                            (int) isa, nt, n_in, r0, r1);
         std::abort();
+    }
+    if constexpr (platform::kArm64) {
+        if (isa == Exl3Isa::neon) {
+            exl3_detail::rows_neon(k2, w, n_in, a, nt, out, r0, r1);
+            return;
+        }
     }
     if (isa == Exl3Isa::avx512) exl3_detail::rows_avx512(k2, w, n_in, a, nt, out, r0, r1);
     else if (isa == Exl3Isa::avx2) exl3_detail::rows_avx2(k2, w, n_in, a, nt, out, r0, r1);
