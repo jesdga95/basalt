@@ -68,6 +68,12 @@ close a call, so the same characters written as ordinary text (prose about tool 
 both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's `generation_config.json` (temperature
 1.0, top-p 0.95, top-k 20); request fields win.
 
+With `reasoning_effort: "none"`, the prompt already closes the thinking block.
+If the model then writes an explanation of its reasoning as ordinary text, it appears
+in `content`. The parser cannot distinguish this from an answer that quotes or explains
+the same words. For clients that need a separate reasoning channel, try `"low"`
+and validate the answer before parsing it. An effort setting cannot guarantee an output format.
+
 ## Images and video
 
 Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no

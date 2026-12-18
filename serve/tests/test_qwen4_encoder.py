@@ -92,15 +92,21 @@ class ReplyIdsTest(unittest.TestCase):
     CALL = [("<tool_call>", True), ("\n<function=f>\n<parameter=a>\nx\n</parameter>\n</function>\n", False),
             ("</tool_call>", True)]
 
-    def read(self, pieces, stream_tools=True):
+    def read(self, pieces, stream_tools=True, *, thinking=True):
         """The reply of `pieces` ((text, as control tokens)) run through the server: (reasoning, content, calls)."""
         svc = service(bpe())
         ids = [t for text, control in pieces for t in svc.tok.encode(text, parse_special=control)]
         svc.engine.script = svc.engine.scripts[0] = ids + svc.tok.encode("<|im_end|>", parse_special=True)
-        evs = [ev for kind, ev in svc.run(svc.tok.encode("x"), True, self.TOOLS, 1024, {}, threading.Event(),
+        evs = [ev for kind, ev in svc.run(svc.tok.encode("x"), thinking, self.TOOLS, 1024, {}, threading.Event(),
                                           stream_tools=stream_tools) if kind == "event"]
         return ("".join(e.text for e in evs if e.kind == "reasoning"), "".join(e.text for e in evs if e.kind == "content"),
                 [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"])
+
+    def test_thinking_off_does_not_guess_from_the_words_of_an_answer(self):
+        text = "The user just said hello."
+        self.assertEqual(self.read([(text, False)], thinking=False), ("", text, []))
+        self.assertEqual(self.read([(text, False), ("</think>", True), ("Hello!", False)]),
+                         (text, "Hello!", []))
 
     def test_tags_written_as_text_are_text(self):
         prose = "To call a tool, write <tool_call>\n<function=f>\n<parameter=a>\nx\n</parameter>\n</function>\n</tool_call>."
