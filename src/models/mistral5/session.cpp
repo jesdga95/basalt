@@ -5,6 +5,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -120,6 +121,7 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
     const int64_t E = g.n_embd;
     d.hin = f(E), d.cat = f(2 * E), d.x = f(E), d.res = f(E), d.logits = f(g.n_vocab);
     d.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab));
+    d.screen = a(bk::mx_screen_scratch_bytes(g.n_vocab));
 }
 // ... and each session's own: its chain's positions and tokens, its picks' log probabilities.
 template <class A>
@@ -328,7 +330,7 @@ bool Session::init(std::string& err) {
     lay_own(o, g_, b);
     if (mtp) {
         const Drafts& d = m_.batch().draft;
-        ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr;
+        ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
         lay_draft_own(ds_, b);
     }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;

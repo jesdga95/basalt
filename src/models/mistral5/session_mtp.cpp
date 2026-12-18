@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -149,9 +150,6 @@ void Session::draft_chain(int n) {
     Work& w = ds_.w;
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
-    bk::SamplerParams greedy;
-    greedy.greedy = true;
-    greedy.temperature = 0.f;
     for (int j = 0; j < n; ++j) {
         const int32_t* pos = ds_.io + j;
         const int32_t* tok = ds_.io + kMaxDrafts + j;
@@ -168,16 +166,13 @@ void Session::draft_chain(int n) {
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
+        // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
+        // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
         const Mx8& head = m_.draft_head();
-        mx8(w, head, w.hn, 1, ds_.logits);
-        int32_t* pick = ds_.io + kMaxDrafts + 1 + j;
         float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
-        // the subset's pick, its probability there and its token in one launch; else the whole head's pick and log probability
-        if (m_.draft_map() && bk::sample_greedy_top_prob(ds_.logits, 1, (int) head.rows, m_.draft_map(), pick, lp, stream_))
-            continue;
-        if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");
-        bk::sample_tokens(ds_.logits, 1, (int) head.rows, nullptr, 0, greedy, pick, stream_);
-        bk::row_logprobs(ds_.logits, 1, (int) head.rows, pick, 0, lp, ds_.lp_scr, stream_);
+        bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
+        bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
+                           m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
     }
 }
 

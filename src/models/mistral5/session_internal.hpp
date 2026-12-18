@@ -72,6 +72,7 @@ struct Drafts {
     float* res = nullptr;       // [E]
     float* logits = nullptr;    // [V]
     float *lp = nullptr, *lp_scr = nullptr;
+    void* screen = nullptr;     // the head screen's scratch
     int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned

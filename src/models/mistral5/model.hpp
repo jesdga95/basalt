@@ -99,6 +99,7 @@ public:
     /// (draft_map null).
     const Mx8& draft_head() const { return dmap_ ? dhead_ : head_; }
     const int32_t* draft_map() const { return dmap_; }
+    const uint8_t* head_screen() const { return head_screen_; }
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
@@ -158,6 +159,7 @@ private:
     Mx8 head_;
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
+    uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
