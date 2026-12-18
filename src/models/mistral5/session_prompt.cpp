@@ -2,6 +2,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -58,6 +59,13 @@ int Session::chunk_from() const {
     return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
 }
 
+// The prompt path found no room on the card even at its narrowest: the read goes on in windows (the decode path's
+// rows, no buffers of their own), slower, with the engine and the conversation intact.
+void Session::read_in_windows(const std::string& why) {
+    basalt::log::warn("basalt mistral5", "%s: the read goes on in windows; fewer experts on the card (--expert-cache) give the "
+                      "prompt path room", why.c_str());
+}
+
 // A prompt piece: chunks of up to PromptPath::kMaxChunk rows (the path's buffers sized to the piece, or narrower when
 // the card is short), a short tail in windows of kRows rows (each window's rows kept before the next one).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -68,13 +76,20 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     int done = 0;
+    bool windows = false;   // the prompt path had no room: the rest of the read in windows
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int left = r.n_tokens - t0;
-        int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
+        int n = left > chunk_from() && !windows ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        const bool ok = n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err) : forward(r.tokens + t0, n, at, 0, nullptr, err);
+        bool ok = n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err) : forward(r.tokens + t0, n, at, 0, nullptr, err);
+        if (!ok && n > kRows && prompt_->short_of_room()) {
+            read_in_windows(err);
+            windows = true;
+            n = std::min(kRows, left);
+            ok = forward(r.tokens + t0, n, at, 0, nullptr, err);
+        }
         if (!ok) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
@@ -129,14 +144,21 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
+    bool windows = false;   // the prompt path had no room: the rest of the picture in windows
     for (int t0 = 0; t0 < n_rows;) {
         const int left = n_rows - t0;
-        int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
+        int n = left > chunk_from() && !windows ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-        bool ok;
+        bool ok = false;
         if (n > kRows) {
             ok = chunk(nullptr, rows + (size_t) t0 * E, n, pos + t0, err);
-        } else {
+            if (!ok && prompt_->short_of_room()) {
+                read_in_windows(err);
+                windows = true;
+                n = std::min(kRows, left);
+            }
+        }
+        if (n <= kRows) {
             ok = cudaMemcpyAsync(w_.hn, rows + (size_t) t0 * E, (size_t) n * E * 4, cudaMemcpyHostToDevice, stream_) == cudaSuccess &&
                  forward(nullptr, n, pos + t0, 0, w_.hn, err);
         }

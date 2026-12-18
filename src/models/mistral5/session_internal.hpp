@@ -135,6 +135,7 @@ private:
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err);
+    void read_in_windows(const std::string& why);
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);

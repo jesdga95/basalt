@@ -47,6 +47,9 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    /// Whether the last begin failed for want of room on the card (its buffers and staging do not fit even at
+    /// kMinChunk rows); the room it borrowed is back with the tier, so the rows can still be read as windows.
+    bool short_of_room() const { return short_; }
     Work& work() { return *w_; }
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
@@ -63,6 +66,7 @@ public:
 
 private:
     void issue(int l);
+    bool give_back_room(cudaStream_t st, std::string& err, std::string why);
     bool alloc_all(std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -77,6 +81,7 @@ private:
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
+    bool short_ = false;                // the last begin found no room on the card
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products

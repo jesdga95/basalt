@@ -71,7 +71,8 @@ layer on a 32 GB card), placed by the shared expert tier.
   the card in place of the ones it stopped using.
 - **Prompt:** a chunk reads every expert on the card: each layer's RAM experts are copied to a staging on the card two
   layers ahead of the products. The chunk's buffers and the staging borrow part of the copies while a prompt is read and
-  give them back before the conversation decodes.
+  give them back before the conversation decodes. Where they do not fit even at 512 rows, the read goes on in decode
+  windows instead (slower; the log says so and names `--expert-cache`).
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer keeps one FP8 row of 528
   bytes and one indexer row of 132 bytes a position, about 5.3 KB a position in all. 262,144 positions take about 1.4 GB.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8.
