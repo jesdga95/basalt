@@ -252,10 +252,20 @@ int main(int argc, char** argv) {
                       state.accept(" name=\"") && state.active() && state.accept("run\"></function>") && state.accepting(),
                   "activate only on the complete trigger across fragments");
         }
+        const auto map = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"run","parameters":{"type":"object","additionalProperties":{"type":["string","null"]}}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        if (map) {
+            gr::GrammarState state(map);
+            check(state.accept(R"(<function name="run"><param name="x">null</param><param name="y"><![CDATA[null]]></param></function>)") &&
+                  state.accepting(), "nullable additional text");
+        } else check(false, "compile nullable additional text");
         const auto typed = gr::Grammar::parse(gr::tool_call_gbnf(
             R"([{"name":"run","parameters":{"type":"object","properties":{"code":{"type":"string"},)"
             R"("opt":{"type":["string","null"]},"alt":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
             R"("fixed":{"type":"string","const":"a&b"},)"
+            R"("upper":{"type":"string","pattern":"^[A-Z]+$"},"short":{"type":"string","minLength":2,"maxLength":3},)"
+            R"("day":{"type":"string","format":"date"},"slug":{"type":"array","items":{"type":"string","pattern":"^[a-z\\-]+$"}},)"
             R"("ids":{"type":"array","items":{"type":"string","pattern":"^[A-Z]+$"}},)"
             R"("tags":{"type":"array","items":{"type":"string","pattern":"^.+$"}},)"
             R"("obj":{"type":"object","properties":{"key":{"type":"string","pattern":"^[^-Z]+$"}}},)"
@@ -269,6 +279,14 @@ int main(int argc, char** argv) {
                                     "</param></function>") && state.accepting();
             };
             check(!accepts("opt", R"(a</param><param name="opt">b)"), "optional argument occurs once");
+            check(accepts("upper", "ABC") && accepts("upper", "<![CDATA[ABC]]>") &&
+                  !accepts("upper", "abc") && !accepts("upper", "<![CDATA[abc]]>"), "text pattern");
+            check(accepts("short", "ab") && accepts("short", "<![CDATA[a&b]]>") &&
+                  !accepts("short", "a") && !accepts("short", "<![CDATA[abcd]]>"), "text length");
+            check(accepts("day", "2026-01-01") && !accepts("day", "today"), "text format");
+            check(accepts("slug", R"(["a-b"])") && !accepts("slug", R"(["a+b"])"), "escaped class member");
+            check(accepts("tags", R"(["a\"b\\c"])") && accepts("tags", R"(<![CDATA[["\\"]]]>)") &&
+                  !accepts("tags", R"(["\n"])") && !accepts("tags", R"(["\u000a"])"), "JSON escapes in dot");
             check(accepts("ids", R"(["ABC"])") && accepts("ids", R"(<![CDATA[["ABC"]]]>)") &&
                       !accepts("ids", R"(["abc"])") && !accepts("ids", R"(<![CDATA[["abc"]]]>)"), "nested pattern");
             check(!accepts("tags", R"(["</param>"])") && !accepts("tags", R"(<![CDATA[["]]>"]]]>)") &&

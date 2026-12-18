@@ -39,12 +39,21 @@ class MiniCPM5Tools(unittest.TestCase):
         events = parser.feed(text) + parser.finish()
         self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"x": "123", "y": "false"}])
 
+    def test_nullable_additional_strings(self):
+        params = {"additionalProperties": {"type": ["string", "null"]}}
+        parser = MiniCPM5().parser(False, [{"name": "run", "parameters": params}])
+        text = '<function name="run"><param name="x">null</param><param name="y"><![CDATA[null]]></param></function>'
+        events = parser.feed(text) + parser.finish()
+        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"x": None, "y": "null"}])
+
     def test_nullable_replay(self):
         template = MiniCPM5().template(
             "{% set param_value = messages[0].x %}{% if param_value is string %}"
             "{%- set val_str=param_value -%}{% else %}{% set val_str = param_value | tojson %}{% endif %}"
             "{%- if '<' in val_str %}<![CDATA[{{ val_str }}]]>{% else %}{{ val_str }}{% endif %}")
         self.assertEqual(template.render([{"x": "null"}]), "<![CDATA[null]]>")
+        for value in ("a&b", "first\nsecond"):
+            self.assertEqual(template.render([{"x": value}]), f"<![CDATA[{value}]]>")
         self.assertEqual(template.render([{"x": None}]), "null")
         self.assertEqual(template.render([{"x": ["]]>"]}]), '<![CDATA[["]]]]><![CDATA[>"]]]>')
         with self.assertRaisesRegex(ValueError, "cannot escape"):

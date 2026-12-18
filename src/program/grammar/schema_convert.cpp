@@ -1,5 +1,6 @@
 // src/program/grammar/schema_convert.cpp - the string and primitive rules and the SchemaConverter members.
 #include "schema_convert_internal.hpp"
+#include "basalt/program/grammar/schema.hpp"
 
 namespace basalt::program::grammar {
 
@@ -240,6 +241,51 @@ std::string SchemaConverter::add_schema(const std::string& name, const SchemaNod
         }
     } scope(*impl_);
     return impl_->visit(schema, name == "root" ? "" : name);
+}
+
+std::string SchemaConverter::add_text_parameter(const std::string& name, const SchemaNode& schema,
+                                                const std::string& free_text) {
+    if (schema.kind == SchemaNode::Ref && schema.target) return add_text_parameter(name, *schema.target, free_text);
+    if (schema.kind == SchemaNode::Null) return "\"null\"";
+    if (schema.kind == SchemaNode::AnyOf || schema.kind == SchemaNode::AllOf) {
+        std::vector<std::string> rules;
+        for (const auto& child : schema.children) {
+            auto rule = add_text_parameter(name, *child, free_text);
+            if (rule == free_text) return rule;
+            rules.push_back(rule);
+        }
+        return add_rule(name, join(rules, " | "));
+    }
+    if (schema.kind != SchemaNode::String) throw std::invalid_argument("expected text or null");
+    const bool bounded = schema.min_length || schema.max_length >= 0;
+    if (bounded + !schema.pattern.empty() + (schema.format != SchemaNode::FormatNone) > 1)
+        throw std::invalid_argument("combined text constraints are unsupported");
+    if (!bounded && schema.pattern.empty() && schema.format == SchemaNode::FormatNone) return free_text;
+
+    const auto& form = tool_form();
+    const std::string end = form.text_end.substr(0, 1);
+    auto branch = [&](const std::string& id, const std::string& forbidden) {
+        if (!schema.pattern.empty()) return impl_->pattern_to_rule(schema.pattern, id, forbidden);
+        if (schema.format == SchemaNode::FormatUuid) return add_rule(id, uuid_body());
+        if (schema.format != SchemaNode::FormatNone) {
+            const std::string fmt = schema.format == SchemaNode::FormatDate ? "date" :
+                                    schema.format == SchemaNode::FormatTime ? "time" : "date-time";
+            return impl_->add_primitive(fmt, string_format_rules().at(fmt));
+        }
+        if (schema.max_length == 0 && !schema.min_length) return std::string("\"\"");
+        std::string excluded;
+        for (unsigned char ch : forbidden) excluded += Impl::class_hex_escape(ch);
+        const int max_len = schema.max_length < 0 ? (std::numeric_limits<int>::max)() : schema.max_length;
+        return add_rule(id, build_repetition("[^" + excluded + "]", schema.min_length, max_len, ""));
+    };
+    const auto wrapped = gbnf_format_literal(form.text_reopen) + " " + branch(name + "-section", end) +
+                         " " + gbnf_format_literal(form.text_end);
+    try {
+        return "(" + branch(name + "-plain", end + "<&\n") + " | " + wrapped + ")";
+    } catch (const unsupported_pattern&) {
+        // A literal markup character may require a section.
+        return "(" + wrapped + ")";
+    }
 }
 
 void SchemaConverter::set_excluded_string_tag(const std::string& tag) {

@@ -87,6 +87,7 @@ std::string sanitize(const std::string& in);
 std::string build_repetition(const std::string& item_rule, int min_items, int max_items,
                              const std::string& separator_rule = "");
 void build_min_max_int(bool has_min, int64_t min_value, bool has_max, int64_t max_value, std::stringstream& out, int decimals_left = 16);
+std::string uuid_body();
 std::string json_char_rule(const std::string& excluded);
 const std::unordered_map<std::string, BuiltinRule>& primitive_rules();
 const std::unordered_map<std::string, BuiltinRule>& string_format_rules();
@@ -126,7 +127,8 @@ struct SchemaConverter::Impl {
     std::string generate_union_rule(const std::string& name, const std::vector<SchemaPtr>& alt_schemas);
     std::string visit_pattern(const std::string& pattern, const std::string& name);
     // schema_convert_pattern.cpp
-    std::string pattern_to_rule(const std::string& pattern, const std::string& name);
+    std::string pattern_to_rule(const std::string& pattern, const std::string& name,
+                                const std::string& forbidden = {});
     std::string not_strings(const std::vector<std::string>& strings);
     std::string resolve_ref(const SchemaNode& schema);
     // schema_convert_visit.cpp
