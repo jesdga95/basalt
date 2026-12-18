@@ -202,6 +202,19 @@ class Vision(Tmp):
         self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # the encoder is the engine process
         self.assertEqual(cfg["vision"]["mode"], "dynamic")
 
+    def test_mistral5_embedded_vision_needs_no_mmproj_section(self):
+        kv = {"general.architecture": "mistral5", "mistral5.vision.block_count": 30}
+        path = self.build(vision=False, meta={"name": "m5", "gguf_kv": kv})
+        cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
+        self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])
+        self.assertIn("--vision", cfg["args"])
+        with self.assertRaisesRegex(ValueError, "--vision dynamic"):
+            modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(self.engine_bin))
+        no_vis = self.build(vision=False, meta={"name": "m5", "gguf_kv": {"general.architecture": "mistral5"}})
+        with self.assertRaisesRegex(ValueError, "projector"):
+            modelfile.model_config(modelfile.ModelSpec(no_vis, vision="dynamic"), str(self.engine_bin))
+
     def test_error_when_the_sidecar_is_missing(self):
         path = self.build(vision=True)
         with self.assertRaisesRegex(ValueError, "basalt-vision"):
