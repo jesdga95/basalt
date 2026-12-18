@@ -244,19 +244,25 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (!prompt_rows(rows) && ring && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
+    else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
+        m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 
 // A window's experts: the card's from the tier's table, those off it rung through the doorbell (merged by moe_finish);
-// without `ring` those off it add nothing (the drafter's: a draft only has to be likely, and the window verifies it).
+// without `ring` (the drafter's: a draft only has to be likely, and the window verifies it) those in RAM add nothing and
+// a second card's still come (its doorbell visit costs no CPU pool).
 void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring) {
     const int LT = g_.n_latent, k = g_.n_used;
     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     if (off) ex.ring(mw.layer, rows, w.lat, w.ids, stream_);
-    else if (ex.off_card()) cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);   // the card's alone
+    else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
+        cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);
+        if (ex.peer()) ex.ring_peer(mw.layer, rows, w.lat, w.ids, stream_);
+    }
     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);

@@ -394,7 +394,7 @@ constexpr int kRingThreads = 256;
 __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
                                                                 const unsigned long long* __restrict__ tab,
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
-                                                                int32_t* ids_m, MoeBell* bell, uint32_t* seq) {
+                                                                int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode) {
     namespace bk = basalt::kernels;
     __shared__ uint32_t off_rows[kBatchCap / 32], any, stopped;
     const int n = rows * k;
@@ -426,7 +426,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     if (threadIdx.x == 0) bk::doorbell_store_relaxed(&bell->ticket, ticket);
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) bk::doorbell_store_release(&bell->ring, 1u | (uint32_t) layer << 8 | (uint32_t) rows << 16);
+    if (threadIdx.x == 0) bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
 }
 
 // Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's pairs stay.
@@ -501,11 +501,12 @@ void mtp_concat(const float* e, const float* h, const float* we, const float* wh
 }
 
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
-              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream) {
+              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only) {
     if (rows <= 0) return;
     if (rows > kBatchCap || rows * k > 16 * kBatchCap || layer < 0 || layer > 0xff)
         throw std::runtime_error("mistral5 moe_ring: rows, pairs or layer");
-    moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq);
+    moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq,
+                                                                   peer_only ? 3u : 1u);
     check("moe_ring");
 }
 

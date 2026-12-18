@@ -44,6 +44,11 @@ public:
     /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the experts' latent input
     /// rows); and the window's choices into the log.
     void ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
+    /// A drafter's layer (no log, no CPU pool): only the pairs of the experts a second card holds go through the doorbell,
+    /// and merge_peer lays their rows in; the rows of the others off the cards are left as they were (zeroed).
+    bool peer() const;
+    void ring_peer(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
+    void merge_peer(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the layer's event.
     void merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
