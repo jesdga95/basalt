@@ -86,8 +86,11 @@ layer on a 32 GB card), placed by the shared expert tier.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
-  of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. The start sizes the copies
+  beside the cells of the first 65,536 positions; the cells past them map as the conversation grows and take copies when the
+  card is short, and the copies come back when the conversation is trimmed. A short conversation keeps nearly all its copies
+  at any `--max-context`; once all the cells of 1,048,576 positions are mapped the card holds 209 of 512 experts a layer
+  where it held 270 at 16,384.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.

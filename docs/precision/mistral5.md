@@ -35,6 +35,11 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
+- **Expert placement:** which experts sit on the card decides which the card computes and which the CPU computes, and the two
+  can round an expert differently. Two placements of one build (a different `--max-context`, which sizes the copies, or a
+  different `--vram-reserve-mib`) differ by a mean KL of 0.002 and agree on the top token for 97.9 to 98.6% of 999 scored rows of
+  a natural-text passage after a 9,000-token prompt, with perplexity within 0.2% either way; one placement run twice is
+  bit-identical.
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
