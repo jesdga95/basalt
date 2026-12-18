@@ -224,6 +224,10 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
                  const uint8_t* const* row_kv = nullptr);
+/// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
+void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                      float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
+                      const uint8_t* const* row_kv = nullptr);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

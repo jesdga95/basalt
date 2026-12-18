@@ -4,6 +4,7 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/memcpy_batch.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -267,7 +268,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (status == cudaSuccess && most > 0) {
         const size_t bytes = 2 * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
         status = cudaMalloc((void**) &staging_, bytes);
-        if (status == cudaSuccess) status = cudaMemset(staging_, 0, bytes);
+        if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, bytes, copy_);
     }
     if (status != cudaSuccess) {
         cudaGetLastError();
@@ -311,6 +312,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
                 Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
                 if (!x.host) {   // a second card's home
                     if (!src.peer || nb >= bounce_.n) {
                         free_all();
@@ -380,22 +382,54 @@ void PromptPath::issue(int l) {
             cudaSetDevice(m_.tier()->peers()[(size_t) card]->device());
             cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0);
         }
-        cudaMemcpyAsync(bounce_slot(b, x.bk), x.peer, x.bytes, cudaMemcpyDeviceToHost, bounce_.st[(size_t) card]);
+        batch_dst_.push_back(bounce_slot(b, x.bk));
+        batch_src_.push_back(x.peer);
+        batch_len_.push_back(x.bytes);
     }
     if (card >= 0) {
+        flush_copies(cudaMemcpyDeviceToHost, bounce_.st[(size_t) card]);
         cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
         cudaSetDevice(m_.device());
     }
-    for (const Staged& x : ram_[(size_t) l])
-        if (x.host) cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+    // the RAM homes: the page-locked ones in one call, any other (a file's memory) a call each
+    for (const Staged& x : ram_[(size_t) l]) {
+        if (!x.host) continue;
+        uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
+        if (x.batch) {
+            batch_dst_.push_back(to);
+            batch_src_.push_back(x.host);
+            batch_len_.push_back(x.bytes);
+        } else {
+            cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+        }
+    }
+    flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
     if (card >= 0) {
         cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0);
-        for (const Staged& x : ram_[(size_t) l])
-            if (!x.host)
-                cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, bounce_slot(b, x.bk), x.bytes,
-                                cudaMemcpyHostToDevice, copy_);
+        for (const Staged& x : ram_[(size_t) l]) {
+            if (x.host) continue;
+            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+            batch_src_.push_back(bounce_slot(b, x.bk));
+            batch_len_.push_back(x.bytes);
+        }
+        flush_copies(cudaMemcpyHostToDevice, copy_);
     }
     cudaEventRecord(copied_[b], copy_);
+}
+
+// The listed copies on `st` as one batched call: one call for a layer's hundreds of experts costs the host far less than a call
+// each, which leaves the launches of the kernels behind it waiting. Where the runtime has no batched copy, or refuses the list,
+// they go one by one, and so from then on in that direction. The bytes and where they land are the same either way.
+void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
+    if (batch_dst_.empty()) return;
+    bool& ok = batch_ok_[kind == cudaMemcpyDeviceToHost ? 0 : 1];
+    if (!(ok && core::memcpy_batch_async(batch_dst_, batch_src_, batch_len_, st))) {
+        ok = false;
+        for (size_t i = 0; i < batch_dst_.size(); ++i) cudaMemcpyAsync(batch_dst_[i], batch_src_[i], batch_len_[i], kind, st);
+    }
+    batch_dst_.clear();
+    batch_src_.clear();
+    batch_len_.clear();
 }
 
 void PromptPath::start(cudaStream_t st) {
