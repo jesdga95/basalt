@@ -74,7 +74,9 @@ layer on a 32 GB card), placed by the shared expert tier.
   give them back before the conversation decodes.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer keeps one FP8 row of 528
   bytes and one indexer row of 132 bytes a position, about 5.3 KB a position in all. 262,144 positions take about 1.4 GB.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8; `--kv nvfp4` stores
+  Hadamard-rotated K/V as E2M1 with per-16 E4M3 scales (288 bytes a layer, keeping the FP8 indexer at 132 bytes, about 3.4 KB
+  a position; also quantizes the MTP layer's cache).
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs.
 
@@ -93,4 +95,4 @@ tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS
 - `--max-context N`: default 32,768, up to 1,048,576.
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
-- `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv fp8|int8|nvfp4`: the attention cache's rows (default fp8).

@@ -2,6 +2,7 @@
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -91,6 +92,26 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
     }
     const float s = f == KvFmt::Fp8 ? fp8_group(x, row + g * 128, lane) : int8_group(x, row + g * 128, lane);
     if (lane == 0) reinterpret_cast<float*>(row + 2 * kSdsaHeadDim)[g] = s;
+}
+
+// Block per row (256 threads = kSdsaHeadDim): Hadamard-rotate K and V, quantize per 16 values to E2M1 + E4M3 scale.
+__global__ void __launch_bounds__(kSdsaHeadDim) kv_store_nvfp4_kernel(const float* __restrict__ k,
+                                                                      const float* __restrict__ v, int64_t ld,
+                                                                      const int32_t* __restrict__ pos,
+                                                                      uint8_t* __restrict__ cache) {
+    const int r = blockIdx.x, d = threadIdx.x;
+    __shared__ float xs[kSdsaHeadDim];
+    uint8_t* row = cache + (size_t) pos[r] * kv_row_bytes(KvFmt::Nvfp4);
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        const float* src = (part == 0 ? k : v) + (size_t) r * ld;
+        const float y = basalt::kernels::kv4_hadamard256(src[d], xs, d);
+        const uint32_t sc = basalt::kernels::kv4_group_scale(basalt::kernels::kv4_amax16(y));
+        const uint32_t c = basalt::kernels::kv4_group_code(y, basalt::kernels::kv4_e4m3_value(sc));
+        const uint32_t next = __shfl_down_sync(0xffffffffu, c, 1);
+        if ((d & 1) == 0) row[part * (kSdsaHeadDim / 2) + (d >> 1)] = (uint8_t) (c | (next << 4));
+        if ((d & 15) == 0) row[kSdsaHeadDim + part * (kSdsaHeadDim / 16) + (d >> 4)] = (uint8_t) sc;
+    }
 }
 
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
@@ -350,9 +371,17 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-// Four elements of a cache row from element i (a multiple of 4) as BF16, exact: codes widen, BF16 rows copy.
+// Four elements of a cache row from element i (a multiple of 4) as BF16: codes widen, BF16 copies, NVFP4 premultiplies its 16-value scale.
 __device__ __forceinline__ uint2 kv_bf16x4(const uint8_t* row, int part, int i, KvFmt f) {
     if (f == KvFmt::Bf16) return *reinterpret_cast<const uint2*>(row + 2 * ((size_t) part * kSdsaHeadDim + i));
+    if (f == KvFmt::Nvfp4) {
+        const uint8_t* cb = row + part * (kSdsaHeadDim / 2) + (i >> 1);
+        const uint8_t b0 = cb[0], b1 = cb[1];
+        const float s = basalt::kernels::kv4_e4m3_value(row[kSdsaHeadDim + part * (kSdsaHeadDim / 16) + (i >> 4)]) * 16384.0f;
+        return make_uint2(
+            pack_bf16(basalt::kernels::kv4_e2m1_value14(b0 & 15u) * s, basalt::kernels::kv4_e2m1_value14(b0 >> 4) * s),
+            pack_bf16(basalt::kernels::kv4_e2m1_value14(b1 & 15u) * s, basalt::kernels::kv4_e2m1_value14(b1 >> 4) * s));
+    }
     const uint32_t c4 = *reinterpret_cast<const uint32_t*>(row + part * kSdsaHeadDim + i);
     float x[4];
 #pragma unroll
@@ -392,7 +421,27 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
     const int grp = warp >> 2, wq = warp & 3;
     // the warp's query fragments over its group's dims, BF16, in registers for the chunk
     uint32_t qa[8][4];
-    {
+    if (f == KvFmt::Nvfp4) {
+        static_assert(kAttnThreads == kSdsaHeadDim, "NVFP4 Hadamard expects 256 threads per block");
+        float* qtmp = reinterpret_cast<float*>(&sm.v[0][0]);
+        const float* qr = q + (size_t) r * ld_q;
+        const int d = threadIdx.x;
+        for (int h = 0; h < heads; ++h) {
+            const float y = basalt::kernels::kv4_hadamard256(qr[(size_t) h * kSdsaHeadDim + d], qtmp, d);
+            sm.k[h][d] = __float2bfloat16_rn(y);
+        }
+        for (int h = heads; h < kSdsaMaxHeads; ++h) sm.k[h][d] = __float2bfloat16_rn(0.f);
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int d0 = grp * 128 + ks * 16 + 2 * t;
+            qa[ks][0] = *reinterpret_cast<const uint32_t*>(&sm.k[g][d0]);
+            qa[ks][1] = *reinterpret_cast<const uint32_t*>(&sm.k[g + 8][d0]);
+            qa[ks][2] = *reinterpret_cast<const uint32_t*>(&sm.k[g][d0 + 8]);
+            qa[ks][3] = *reinterpret_cast<const uint32_t*>(&sm.k[g + 8][d0 + 8]);
+        }
+        __syncthreads();
+    } else {
         const float* qr = q + (size_t) r * ld_q;
         auto at = [&](int h, int d) { return h < heads ? qr[(size_t) h * kSdsaHeadDim + d] : 0.f; };
 #pragma unroll
@@ -426,7 +475,9 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
             float sc = 0.f;
             if (kk < nt) {
                 const int64_t key = n > top_k ? (int64_t) sel[(size_t) r * top_k + t0 + kk] : t0 + kk;
-                sc = f == KvFmt::Bf16 ? 1.f : reinterpret_cast<const float*>(cache + (size_t) key * rb + 2 * kSdsaHeadDim)[j];
+                sc = (f == KvFmt::Bf16 || f == KvFmt::Nvfp4)
+                         ? 1.f
+                         : reinterpret_cast<const float*>(cache + (size_t) key * rb + 2 * kSdsaHeadDim)[j];
             }
             (j < 2 ? sm.ks[j] : sm.vs[j - 2])[kk] = sc;
         }
@@ -509,16 +560,18 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
     if (threadIdx.x < heads) parts[pi + threadIdx.x] = {sm.m[threadIdx.x], sm.l[threadIdx.x]};
 }
 
-// Block per row: each head's chunks merged in order.
+// Block per row: each head's chunks merged in order (and inverse Hadamard-rotated when V was stored in NVFP4).
 __global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __restrict__ pos, int heads, int top_k, int chunks,
                                                              const Part* __restrict__ parts, const float* __restrict__ outs,
-                                                             float* __restrict__ out, int r0) {
-    const int r = r0 + blockIdx.x, rs = blockIdx.x;
+                                                             float* __restrict__ out, int fmt, int r0) {
+    static_assert(kAttnThreads == kSdsaHeadDim, "merge_kernel expects 256 threads per block");
+    const int r = r0 + blockIdx.x, rs = blockIdx.x, d = threadIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
     const int nc = (int) ((nk + kAttnChunk - 1) / kAttnChunk);
-    for (int i = threadIdx.x; i < heads * kSdsaHeadDim; i += kAttnThreads) {
-        const int h = i / kSdsaHeadDim, d = i % kSdsaHeadDim;
+    const KvFmt f = (KvFmt) fmt;
+    __shared__ float xs[kSdsaHeadDim];
+    for (int h = 0; h < heads; ++h) {
         float M = -INFINITY;
         for (int c = 0; c < nc; ++c) M = fmaxf(M, parts[((size_t) rs * chunks + c) * kSdsaMaxHeads + h].m);
         float L = 0.f, O = 0.f;
@@ -528,7 +581,9 @@ __global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __re
             L += parts[pi].l * a;
             O += outs[pi * kSdsaHeadDim + d] * a;
         }
-        out[((size_t) r * heads + h) * kSdsaHeadDim + d] = O / L;
+        float val = O / L;
+        if (f == KvFmt::Nvfp4) val = basalt::kernels::kv4_hadamard256(val, xs, d);
+        out[((size_t) r * heads + h) * kSdsaHeadDim + d] = val;
     }
 }
 
@@ -541,7 +596,11 @@ int attn_chunks(int top_k, int64_t max_keys) {
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
-    kv_store_kernel<<<rows, 128, 0, (cudaStream_t) stream>>>(k, v, ld, pos, c.kv, (int) c.fmt);
+    if (c.fmt == KvFmt::Nvfp4) {
+        kv_store_nvfp4_kernel<<<rows, kSdsaHeadDim, 0, (cudaStream_t) stream>>>(k, v, ld, pos, c.kv);
+    } else {
+        kv_store_kernel<<<rows, 128, 0, (cudaStream_t) stream>>>(k, v, ld, pos, c.kv, (int) c.fmt);
+    }
     check("kv_store");
 }
 
@@ -593,7 +652,7 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
         attend_kernel<<<dim3((unsigned) chunks, (unsigned) n), kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
                                                                                       c.kv, (int) c.fmt, chunks, parts, outs,
                                                                                       r0);
-        merge_kernel<<<(unsigned) n, kAttnThreads, 0, st>>>(pos, heads, top_k, chunks, parts, outs, out, r0);
+        merge_kernel<<<(unsigned) n, kAttnThreads, 0, st>>>(pos, heads, top_k, chunks, parts, outs, out, (int) c.fmt, r0);
     }
     check("sdsa_attend");
 }

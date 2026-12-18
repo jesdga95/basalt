@@ -3,7 +3,7 @@
 // in a window or in a chunk), and one microbench line each for the kernels a prompt chunk spends its time in:
 //   1. the wide residual: read_norm, write_streams; the glue: relu2, latent_combine, mtp_concat
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise), gdp_gate_norm
-//   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
+//   3. the sparse MQA: kv_store (FP8, int8, NVFP4) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
 
@@ -295,8 +295,30 @@ void test_gdp() {
 }
 
 // ---- 3. the sparse MQA ------------------------------------------------------------------------------------------------
-// The value of element i of part (0 key, 1 value) of a host copy of a cache row.
+double e2m1(uint8_t c) {
+    static constexpr double kMag[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    return (c & 8u) ? -kMag[c & 7u] : kMag[c & 7u];
+}
+
+void hadamard256(double* v) {
+    for (int h = 1; h < kSdsaHeadDim; h <<= 1)
+        for (int i = 0; i < kSdsaHeadDim; i += 2 * h)
+            for (int j = 0; j < h; ++j) {
+                const double a = v[i + j], b = v[i + j + h];
+                v[i + j] = a + b;
+                v[i + j + h] = a - b;
+            }
+    for (int i = 0; i < kSdsaHeadDim; ++i) v[i] *= 0.0625;
+}
+
+// The value of element i of part (0 key, 1 value) of a host copy of a cache row (rotated space for NVFP4).
 double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
+    if (f == KvFmt::Nvfp4) {
+        const uint8_t b = row[part * (kSdsaHeadDim / 2) + (i >> 1)];
+        const uint8_t c = (i & 1) ? (uint8_t) (b >> 4) : (uint8_t) (b & 15u);
+        const uint8_t sc = row[kSdsaHeadDim + part * (kSdsaHeadDim / 16) + (i >> 4)];
+        return e2m1(c) * (double) e4m3(sc);
+    }
     float s;
     std::memcpy(&s, row + 2 * kSdsaHeadDim + 4 * (part * 2 + (i >> 7)), 4);
     const uint8_t c = row[part * 256 + i];
@@ -304,7 +326,7 @@ double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
 }
 
 void test_sdsa(KvFmt fmt) {
-    const char* tag = fmt == KvFmt::Fp8 ? "fp8" : "int8";
+    const char* tag = fmt == KvFmt::Nvfp4 ? "nvfp4" : fmt == KvFmt::Fp8 ? "fp8" : "int8";
     const int P = 300, heads = 16, D = kSdsaHeadDim, topk = 64, R = 6;
     const int64_t ld = 2 * D + 32;
     auto kv = rnd((size_t) P * ld, -3, 3, 41);
@@ -320,13 +342,15 @@ void test_sdsa(KvFmt fmt) {
     const auto rows = host(c.kv, (size_t) P * kv_row_bytes(fmt));
     double qerr = 0;
     for (int p = 0; p < P; ++p)
-        for (int part = 0; part < 2; ++part)
-            for (int i = 0; i < D; ++i) {
-                const double ref = kv[(size_t) p * ld + part * D + i];
-                qerr = std::max(qerr, std::fabs(kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt) - ref));
-            }
+        for (int part = 0; part < 2; ++part) {
+            double refv[kSdsaHeadDim];
+            for (int i = 0; i < D; ++i) refv[i] = kv[(size_t) p * ld + part * D + i];
+            if (fmt == KvFmt::Nvfp4) hadamard256(refv);
+            for (int i = 0; i < D; ++i)
+                qerr = std::max(qerr, std::fabs(kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt) - refv[i]));
+        }
     std::printf("kv_store %s: max |stored - value| %.4f\n", tag, qerr);
-    expect(qerr < (fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
+    expect(qerr < (fmt == KvFmt::Nvfp4 ? 1.25 : fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
 
     // rows at the last positions, a selection of every other key for the rows past top_k
     std::vector<int32_t> qpos = {3, 63, 64, 150, 298, 299};
@@ -347,28 +371,36 @@ void test_sdsa(KvFmt fmt) {
         if (qpos[r] + 1 > topk) keys.assign(sel.begin() + (size_t) r * topk, sel.begin() + (size_t) (r + 1) * topk);
         else for (int k = 0; k <= qpos[r]; ++k) keys.push_back(k);
         for (int h = 0; h < heads; ++h) {
+            double qv[kSdsaHeadDim];
+            for (int i = 0; i < D; ++i) qv[i] = q[((size_t) r * heads + h) * D + i];
+            if (fmt == KvFmt::Nvfp4) hadamard256(qv);
+            for (int i = 0; i < D; ++i) qv[i] = bf16_round((float) qv[i]);
             std::vector<double> sc(keys.size());
             double mx = -1e300;
             for (size_t j = 0; j < keys.size(); ++j) {
                 const uint8_t* row = rows.data() + (size_t) keys[j] * kv_row_bytes(fmt);
                 double d = 0;
-                for (int i = 0; i < D; ++i) d += bf16_round(q[((size_t) r * heads + h) * D + i]) * kv_host(row, 0, i, fmt);
+                for (int i = 0; i < D; ++i) d += qv[i] * kv_host(row, 0, i, fmt);
                 sc[j] = d * scale;
                 mx = std::max(mx, sc[j]);
             }
             double sum = 0;
             for (double& v : sc) sum += (v = std::exp(v - mx));
+            double ov[kSdsaHeadDim];
             for (int i = 0; i < D; ++i) {
                 double a = 0;
                 for (size_t j = 0; j < keys.size(); ++j)
                     a += sc[j] * kv_host(rows.data() + (size_t) keys[j] * kv_row_bytes(fmt), 1, i, fmt);
-                oref[((size_t) r * heads + h) * D + i] = a / sum;
+                ov[i] = a / sum;
             }
+            if (fmt == KvFmt::Nvfp4) hadamard256(ov);
+            for (int i = 0; i < D; ++i) oref[((size_t) r * heads + h) * D + i] = ov[i];
         }
     }
     // the query rounds to BF16 and each probability x value scale to BF16: a few parts in a thousand of the values' scale
     const double aerr = rel_err(o, oref, 1.0);
     std::printf("sdsa_attend %s: max rel err %.2e\n", tag, aerr);
+    expect(aerr < 1e-2, "sdsa_attend accuracy");
     // each row alone: the same bits
     bool same = true;
     for (int r = 0; r < R; ++r) {
@@ -552,6 +584,7 @@ int main() {
         test_gdp();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
+        test_sdsa(KvFmt::Nvfp4);
         test_vision();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
