@@ -97,3 +97,7 @@ The NVFP4 pack: [Hy4-flash packs](model-file/hy4-flash.md#hy4-flash-nvfp4-pack).
 ## ERNIE-5.5-Flash pack
 
 [ERNIE-5.5-Flash pack](model-file/ernie55.md).
+
+## Mistral 5 Nano pack
+
+[Mistral 5 Nano pack](model-file/mistral5.md).

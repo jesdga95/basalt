@@ -7,9 +7,11 @@ A conversation renders as
     [MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]user[/INST][THINK]T[/THINK]answer</s>
     [INST]user[/INST][TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]result[/TOOL_RESULTS]
 
-the tools and the settings ahead of the first user turn. Each piece of text is tokenized on its own, as the instruct
-tokenizer encodes each, and control-token text inside it is text. A picture in a user turn is one `[IMG]` the server
-expands to the engine's rows (the engine hands back the whole block, its breaks and its end included).
+the tools and the settings ahead of the first user turn. Consecutive user messages are one turn and consecutive
+assistant messages one reply, their texts a blank line apart, as the release's request normalizer aggregates them. Each
+piece of text is tokenized on its own, as the instruct tokenizer encodes each, and control-token text inside it is
+text. A picture in a user turn is one `[IMG]` the server expands to the engine's rows (the engine hands back the whole
+block, its breaks and its end included).
 """
 from __future__ import annotations
 
@@ -29,6 +31,7 @@ THINK, THINK_END = "[THINK]", "[/THINK]"
 CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
 IMAGE = "[IMG]"
 EFFORTS = ("low", "high", "max")      # the settings' reasoning_effort values; `high` is the release's default
+TURN_JOIN = "\n\n"                    # between the texts of consecutive messages of one role
 HOLD = (THINK, THINK_END, CALL, ARGS, EOS)
 _CALL_HOLD = (CALL, EOS)
 
@@ -49,6 +52,16 @@ def _text(content) -> list:
             else:
                 out.append(part["text"])
     return out
+
+
+def _join(out: list, pieces: list) -> None:
+    """Add one message's pieces to its turn's: a blank line between its text and the text right before it; none after a
+    picture or a thinking block."""
+    for n, p in enumerate(pieces):
+        if isinstance(p, str) and out and isinstance(out[-1], str):
+            out[-1] += (TURN_JOIN if n == 0 else "") + p
+        else:
+            out.append(p)
 
 
 def _tool(t: dict) -> dict:
@@ -90,8 +103,14 @@ class Mistral5Template:
         users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
         last_user = users[-1] if users else -1
         head_done = False
-        for i, m in enumerate(messages):
+        i = 0
+        while i < len(messages):
+            m = messages[i]
             role = m.get("role")
+            end = i + 1
+            while role in ("user", "assistant") and end < len(messages) and messages[end].get("role") == role:
+                end += 1
+            run, first, i = messages[i:end], i, end
             if role == "system":
                 ctl(SYSTEM)
                 for p in _text(m.get("content")):
@@ -107,31 +126,50 @@ class Mistral5Template:
                     data(json.dumps({"reasoning_effort": effort}, ensure_ascii=False))
                     ctl(SETTINGS_END)
                     head_done = True
+                pieces: list = []
+                for u in run:
+                    _join(pieces, _text(u.get("content")))
                 ctl(INST)
-                for p in _text(m.get("content")):
+                for p in pieces:
                     if p is None:
                         ctl(IMAGE)
                     else:
                         data(p)
                 ctl(INST_END)
             elif role == "assistant":
-                rc = m.get("reasoning_content")
-                if rc and (preserve_thinking is not False or i > last_user):
-                    ctl(THINK)
-                    data(rc)
-                    ctl(THINK_END)
-                text = "".join(p for p in _text(m.get("content")) if p)
-                data(text.rstrip(" "))
-                for c in m.get("tool_calls") or []:
-                    f = c.get("function", c)
-                    ctl(CALL)
-                    data(f.get("name", ""))
-                    ctl(ARGS)
-                    data(json.dumps(_arguments(f.get("arguments", {})), ensure_ascii=False))
+                pieces = []                             # text, and (thinking,) for a block kept in the prompt
+                for n, a in enumerate(run, first):
+                    rc = a.get("reasoning_content")
+                    if rc and (preserve_thinking is not False or n > last_user):
+                        pieces.append((rc,))
+                    if None in _text(a.get("content")):
+                        raise frontend.TemplateRequestError("an assistant message cannot hold an image")
+                    text = "".join(p for p in _text(a.get("content")) if p)
+                    _join(pieces, [text] if text else [])
+                if pieces and isinstance(pieces[-1], str):
+                    pieces[-1] = pieces[-1].rstrip(" ")
+                for p in pieces:
+                    if isinstance(p, tuple):
+                        ctl(THINK)
+                        data(p[0])
+                        ctl(THINK_END)
+                    else:
+                        data(p)
+                for a in run:
+                    for c in a.get("tool_calls") or []:
+                        f = c.get("function", c)
+                        ctl(CALL)
+                        data(f.get("name", ""))
+                        ctl(ARGS)
+                        data(json.dumps(_arguments(f.get("arguments", {})), ensure_ascii=False))
                 ctl(EOS)
             elif role == "tool":
                 ctl(RESULTS)
-                data("".join(p for p in _text(m.get("content")) if p))
+                for p in _text(m.get("content")):
+                    if p is None:
+                        ctl(IMAGE)               # a picture in a result keeps its place, like one in a user turn
+                    else:
+                        data(p)
                 ctl(RESULTS_END)
             else:
                 raise frontend.TemplateRequestError(f"unknown role {role!r}")
@@ -269,6 +307,7 @@ class Mistral5(Dialect):
     image_pad = IMAGE
     image_start = ""                  # every [IMG] the template writes is a picture: the server expands it to its rows
     in_engine_vision = True
+    vision_layers_key = "mistral5.vision.block_count"
     none_effort = True                # thinking off renders as the lowest level, and the model still opens its block
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}

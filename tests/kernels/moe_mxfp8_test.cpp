@@ -146,8 +146,66 @@ int mxfp4_section() {
     ck(cudaMemcpy(alone.data(), dout + (size_t) hdst[hb[2]] * R, R * 4, cudaMemcpyDeviceToHost), "copy");
     const bool same = std::memcmp(alone.data(), hout.data() + (size_t) hdst[hb[2]] * R, R * 4) == 0;
     std::printf("moe_mxfp8 MXFP4 weights: max_rel=%.3e, a pair alone %s\n", worst, same ? "the same bits" : "DIFFERS");
-    for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk}) cudaFree(q);
-    return worst < 2e-5 && same ? 0 : 1;
+
+    // The squared-ReLU epilogue (cap 2: the clamp bites) into MXFP8 planes of the scattered rows, against the FP32
+    // product's rows through the same relu2 and quantizer on the host (the host's tanhf may differ from the card's in
+    // the last bit, so a code a step away is allowed at a few elements; the zero blocks and the scales of the rest match).
+    const float cap = 2.0f;
+    ck(cudaMemcpy(db, hb.data(), 16, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(dids, hids.data(), pairs * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(ddst, hdst.data(), pairs * 4, cudaMemcpyHostToDevice), "copy");
+    mx::plan_blocks(db, n, dblk, nullptr);
+    void* dh;
+    ck(cudaMalloc(&dh, mx::act_bytes(pairs, R)), "malloc");
+    ck(cudaMemset(dh, 0xff, mx::act_bytes(pairs, R)), "memset");
+    mx::Product f = p;
+    f.blocks = mx::max_blocks(pairs, n);
+    f.dst = nullptr;
+    f.relu2_act = dh;
+    f.relu2_rows = pairs;
+    f.relu2_cap = cap;
+    mx::run(f, nullptr);
+    ck(cudaDeviceSynchronize(), "relu2 product");
+    std::vector<uint8_t> hh(mx::act_bytes(pairs, R));
+    ck(cudaMemcpy(hh.data(), dh, hh.size(), cudaMemcpyDeviceToHost), "copy");
+    const size_t hsoff = ((size_t) pairs * R + 15) & ~(size_t) 15;
+    int64_t code_off = 0, code_far = 0, scale_off_n = 0;
+    for (int i = 0; i < pairs; ++i)
+        for (int b = 0; b < R / 32; ++b) {
+            float v[32], amax = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                const float c = std::fmax(cap * std::tanh(hout[(size_t) i * R + b * 32 + k] / cap), 0.0f);
+                v[k] = c * c;
+                amax = std::fmax(amax, v[k]);
+            }
+            uint8_t sb = 0;
+            float inv = 0.0f;
+            if (amax > 0.0f) {
+                uint32_t bits;
+                const float ratio = amax * (1.0f / 448.0f);
+                std::memcpy(&bits, &ratio, 4);
+                int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+                e = std::max(-127, std::min(127, e));
+                sb = (uint8_t) (e + 127);
+                const uint32_t ib = sb == 0 ? 0x7F000000u : (uint32_t) (254 - sb) << 23;
+                std::memcpy(&inv, &ib, 4);
+            }
+            if (hh[hsoff + (size_t) i * (R / 32) + b] != sb) {   // amax across a power of two: the block's codes follow it
+                ++scale_off_n;
+                continue;
+            }
+            for (int k = 0; k < 32; ++k) {
+                const uint8_t want = (uint8_t) __nv_cvt_float_to_fp8(v[k] * inv, __NV_SATFINITE, __NV_E4M3);
+                const uint8_t got = hh[(size_t) i * R + b * 32 + k];
+                if (got != want) (std::abs((int) got - (int) want) == 1 ? code_off : code_far)++;
+            }
+        }
+    const int64_t n_codes = (int64_t) pairs * R;
+    std::printf("moe_mxfp8 MXFP4 weights, squared-ReLU planes: %lld of %lld codes a step off, %lld further, %lld scales differ\n",
+                (long long) code_off, (long long) n_codes, (long long) code_far, (long long) scale_off_n);
+    const bool relu2_ok = code_far == 0 && code_off * 10000 <= n_codes && scale_off_n * 1000 <= (int64_t) pairs * (R / 32);
+    for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk, dh}) cudaFree(q);
+    return worst < 2e-5 && same && relu2_ok ? 0 : 1;
 }
 
 // The MXFP4 product at Mistral 5 Nano's shapes: 8,192 tokens x 10 experts over 512 experts, up [4096 x 768] and down

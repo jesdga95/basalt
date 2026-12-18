@@ -1,6 +1,8 @@
 // Mistral 5 adapter: registers the architecture, validates and describes the file from its `mistral5.*` metadata, and
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/kernels/window_segs.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
@@ -26,6 +28,13 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Mistral5Model>(); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "mistral5"}; }
+
+    // the routing of 28 held-out chat, code and prose prompts, 512 greedy tokens each (the 28 MoE layers and the MTP
+    // block's, 512 experts): the hottest experts copied to the card first, the next homed on a second card
+    std::vector<std::string> shipped_profiles(const std::string& key) const override {
+        if (key != "mistral5-72x512") return {};
+        return {key + ".prof"};
+    }
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS].
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
@@ -50,11 +59,21 @@ public:
         p.ignore_merges = true;
         return p;
     }
-    // one card, or the experts' blocks of layers on peer cards
-    program::GpuModes gpu_modes() const override { return {2, 0, 0}; }
-    int max_slots() const override { return 1; }
+    // one card, or the experts' blocks of layers on up to kMaxSecondCards peer cards
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0}; }
+    int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window; a round of more rows runs several windows
+    // every slot's cells and state come from the model's KV pool (session_state.cpp)
+    bool pooled_slots(const program::CommonOptions&) const override { return true; }
+    // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
+    // --draft-vocab: the MTP head's tokens
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+        if (row.id != model::Flag::draft_vocab) return false;
+        draft_vocab_file() = value.text;
+        return true;
+    }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it

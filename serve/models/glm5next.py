@@ -89,7 +89,7 @@ class GlmParser:
         text = "".join(self._raw_parts).strip("\n")
         if frontend._string_object_union(self.schema):
             value = frontend._decode_param(text, self.schema)
-        elif self.schema and self.schema.get("type") != "string":
+        elif isinstance(self.schema, dict) and self.schema and self.schema.get("type") != "string":
             try:
                 value = json.loads(text)
             except ValueError:

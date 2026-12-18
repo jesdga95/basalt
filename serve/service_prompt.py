@@ -71,7 +71,12 @@ class ServicePrompt:
                 levels.setdefault(rendered, tier)
         kwargs, rendered = request(None)
         default = "none" if kwargs.get("enable_thinking") is False else levels.get(rendered)
-        result = ([*levels.values(), "none"], default)
+        # a template whose `none` still thinks (`none_effort`) and renders what a listed tier renders, as Mistral 5's does (it has no
+        # switch: `none` asks for `low`), has no thinking-off level to list
+        none_same = self.dialect.none_effort and request("none")[1] in levels
+        if none_same and default == "none":
+            default = levels[request("none")[1]]
+        result = ([*levels.values(), *([] if none_same else ["none"])], default)
         self._effort_probe = (key, result)
         return result
 
