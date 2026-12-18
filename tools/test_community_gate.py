@@ -59,6 +59,19 @@ class Gate(unittest.TestCase):
         self.assertEqual((g.status, g.reasons), ("pass", []))
         self.assertEqual(len(g.new_rows), 1)
 
+    def test_gpu_clock_fields_accept_only_positive_integers(self):
+        r = good_row()
+        r["gpus"][0].update(sm_mhz=2400, mem_mhz=14001)
+        self.assertEqual(run([r]).status, "pass")
+        for key in ("sm_mhz", "mem_mhz"):
+            for value in (0, 1.5, True, "2400", -1):
+                with self.subTest(key=key, value=value):
+                    invalid = copy.deepcopy(r)
+                    invalid["gpus"][0][key] = value
+                    g = run([invalid])
+                    self.assertEqual(g.status, "fail")
+                    self.assertTrue(any(f"gpus[0].{key} must be an integer > 0" in reason for reason in g.reasons), g.reasons)
+
     def owned(self):
         """An existing run file, its row and its submitter's login."""
         path, r = next((p, x) for p, x in BASE_ROWS.items() if cb.is_pos(x.get("decode_tps")))

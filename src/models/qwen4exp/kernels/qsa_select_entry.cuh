@@ -9,6 +9,7 @@
 #include "qsa_select_topk.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
@@ -18,7 +19,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <mutex>
 
 namespace basalt::kernels {
@@ -33,7 +33,7 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     }
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 || pooled_stride < IDX_DIM) {
         basalt::log::error("basalt", "qsa_block_scores: unsupported indexer geometry or pooled row stride");
-        std::exit(1);
+        core::end_engine(1);
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     if (nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
@@ -61,7 +61,7 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
             go(block_scores_rg_kernel<4, 4>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows));
         }
         const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores rg: %s", cudaGetErrorString(e)); std::exit(1); }
+        if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores rg: %s", cudaGetErrorString(e)); core::end_engine(1); }
         return;
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
@@ -69,7 +69,7 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks,
                                                                               scores);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
 
 void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
@@ -81,12 +81,12 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
     }
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * MQS || t.n_rows < nq) {
         basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry or row count");
-        std::exit(1);
+        core::end_engine(1);
     }
     launch_pdl(block_scores_seg_kernel, dim3(256, (unsigned) ((nq + MQS - 1) / MQS)), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t, q_idx, steps,
                (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
 
 namespace {
@@ -135,7 +135,7 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
                                                                          scores);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_tc: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_tc: %s", cudaGetErrorString(e)); core::end_engine(1); }
     return true;
 }
 
@@ -184,7 +184,13 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
         pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_bf16: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) {
+        const auto& p = core::progress();
+        basalt::log::error("basalt", "qsa_block_scores_bf16: %s at %s (%lld), chunk %lld, queries %lld, blocks %lld/%lld",
+                           cudaGetErrorString(e), p.where.load(), (long long) p.detail.load(), (long long) p.chunk.load(),
+                           (long long) nq, (long long) reach, (long long) max_blocks);
+        core::end_engine(1);
+    }
     return true;
 }
 
@@ -193,11 +199,11 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
     if (nq <= 0) return;
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
-        std::exit(1);
+        core::end_engine(1);
     }
     block_topk_kernel<<<(unsigned) nq, TOPK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
 
 namespace {
@@ -244,7 +250,7 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
         cfg.numAttrs = 2;
     }
     const cudaError_t e = cudaLaunchKernelEx(&cfg, kern, scores, steps, max_blocks, cap, ids);
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk cluster: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk cluster: %s", cudaGetErrorString(e)); core::end_engine(1); }
     return true;
 }
 }  // namespace
@@ -270,7 +276,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     }
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
-        std::exit(1);
+        core::end_engine(1);
     }
     if (reach > fit)   // past the register kernel's reach
         block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
@@ -280,7 +286,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     else
         block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
 
 
