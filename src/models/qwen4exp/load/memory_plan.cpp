@@ -294,6 +294,9 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         // The cut estimates a layer at a time. Size the whole stage now that its range is known.
         // Slot 0 is each stage's own session, as on one card (sessions.cpp): the slots after it have state of their own.
         if (floor == 0) size_sessions(m, g, want, floor, o.serve ? std::max(o.batch - 1, 0) : 0, cut.first[i], end);
+        // Each stage backs its own streamed layers in host RAM, including every extra slot.
+        const int copies = o.serve ? std::max(o.batch, 1) : 1;
+        p.host.pinned += (uint64_t) copies * core::session_host_bytes(g, want, cut.first[i], end);
         const int64_t mine = (int64_t) (end - cut.first[i]) * g.n_expert;
         const int64_t room = (int64_t) spec.room[i] - (int64_t) (m.weights + m.kv);
         const int64_t slots = std::min<int64_t>(std::max<int64_t>(room, 0) / (int64_t) slot, mine);
@@ -576,6 +579,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         pf.prompt_lends = r.prefill_chunk > 0;
         pf.lend_auto = r.prefill_auto;
         pf.kv_tail_bytes = (c.kv_full - c.kv) * (uint64_t) sessions;
+        pf.resident_budget = r.resident_budget;
         pf.ram_known = true;
         pf.pinnable = ask.host_available;
         pf.checkpoints = checkpoints;
