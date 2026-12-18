@@ -357,11 +357,12 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         // Wave-fit warp and row-block selection from SM count and K length:
         // - <= sms/4 blocks with long K (ct==1): 8 rows/block x 32 warps doubles active SM occupancy.
         // - <= sms blocks with long K: 32 warps/block fills a single wave at 1 block/SM.
-        // - (sms, 2*sms] blocks (nb>=64) or multi-wave long rows (nb>=160): 16 warps/block fits 2 blocks/SM in one
-        //   wave and widens contiguous per-row bursts without spilling into a partial 32-warp tail wave.
+        // - <= 2*sms blocks (nb>=48) or multi-wave rows of nb>=96: 16 warps/block fits 2 blocks/SM in one wave and
+        //   widens contiguous per-row bursts without spilling into a partial 32-warp tail wave (a [18432 x 3072] at
+        //   T=1: 41.0 -> 38.9 us; [3072 x 1536]: 8.2 -> 6.1 us; a [262144 x 3072] head: 537 -> 500 us).
         const bool narrow_32w = ct == 1 && nb >= 128 && sms > 0 && blocks <= sms / 4;
         const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
-        const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 64) || nb >= 160);
+        const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
         if (ct == 1) {
             if (narrow_32w) {
                 const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
@@ -426,7 +427,7 @@ void launch_pair(const void* weights0, const void* weights1, const void* x_q8_1,
     const int sms = device_sms(s);
     const int blocks = 2 * row_blocks * y_tiles;
     const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
-    const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 64) || nb >= 160);
+    const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
     const dim3 grid((unsigned) row_blocks, 2u, (unsigned) y_tiles);
     const auto* w0 = static_cast<const uint8_t*>(weights0);
     const auto* w1 = static_cast<const uint8_t*>(weights1);
