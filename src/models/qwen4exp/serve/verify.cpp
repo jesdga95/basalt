@@ -271,13 +271,18 @@ int Engine::init_verify() {
             return 1;
         }
         if (why.empty() && !ver.fold_init(check ? 2 : 1, err)) {
-            basalt::log::error("basalt serve", "%s", err.c_str());
-            return 1;
+            if (check) {
+                basalt::log::error("basalt serve", "%s", err.c_str());
+                return 1;
+            }
+            (void) cudaGetLastError();   // a failed allocation leaves the fold off, nothing else
+            basalt::log::warn("basalt serve", "gdn fold: off: %s", err.c_str());
+            err.clear();
         }
         if (!why.empty()) basalt::log::info("basalt serve", "gdn fold: off with %s", why.c_str());
     } else if (check) {
-        basalt::log::error("basalt serve", "--exp gdn_fold_check needs batch rounds of two or more slots on one card, "
-                                           "MTP drafting and text prompts");
+        basalt::log::error("basalt serve", "--exp gdn_fold_check needs batch rounds of two or more slots on one card, a K/V "
+                                           "with batch kernels, MTP drafting and text prompts");
         return 1;
     }
     if (pipe_batch_on && o.batch > 0 && !turns) {   // chain B's slot windows: the same slot sessions on each stage
