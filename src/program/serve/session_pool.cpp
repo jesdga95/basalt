@@ -41,7 +41,7 @@ bool SessionRuntime::reserve_checkpoints() {
     check_bytes = bytes;
     if (bytes == 0) return true;
     const size_t asked = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
-                                                                       o.prompt_cache, o.batch);
+                                                                       o.prompt_cache, o.batch, o.slot_checkpoints);
     check_pool = asked;
     if (asked == 0) {
         basalt::log::error("basalt serve", "--checkpoint-pool-mib %lld fits fewer than two checkpoints of this model "
