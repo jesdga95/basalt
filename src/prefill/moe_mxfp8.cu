@@ -196,6 +196,23 @@ __global__ void swiglu_clamped_mxfp8_kernel(const float* __restrict__ gate, cons
     store_mxfp8_4(make_float4(h(gv.x, uv.x), h(gv.y, uv.y), h(gv.z, uv.z), h(gv.w, uv.w)), r, n_ff, g, lane, codes, scales);
 }
 
+// The squared ReLU of a soft-capped input, each row quantized as quantize_mxfp8_kernel quantizes a row of FP32.
+__global__ void relu2_mxfp8_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld, float cap,
+                                   uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+    const int gpr = (int) (cols >> 7);
+    const int64_t r = blockIdx.x;
+    const int g = (int) blockIdx.y * (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
+    if (r >= rows || g >= gpr) return;
+    const int lane = threadIdx.x & 31;
+    const int col = (g << 7) + (lane << 2);
+    const float4 v = *reinterpret_cast<const float4*>(x + r * ld + col);
+    const auto act = [cap](float t) {
+        const float c = fmaxf(cap * tanhf(t / cap), 0.0f);
+        return c * c;
+    };
+    store_mxfp8_4(make_float4(act(v.x), act(v.y), act(v.z), act(v.w)), r, cols, g, lane, codes, scales);
+}
+
 // ---------------------------------------------------------------------------------------- GEMM
 
 // Four E2M1 codes (one a byte, low nibble) as four E4M3 codes: the same values.
@@ -542,6 +559,21 @@ void swiglu_clamped_quantize(const float* gate, const float* up, int64_t rows, i
     swiglu_clamped_mxfp8_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, rows, n_ff, limit, codes,
                                                                              codes + scale_off(rows, n_ff));
     ck("swiglu_clamped_quantize");
+}
+
+void relu2_quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, float cap, void* act, void* stream) {
+    if (rows <= 0) return;
+    if (cols % 128 != 0) {
+        basalt::log::error("basalt", "prefill mxfp8: relu2_quantize cols %lld", (long long) cols);
+        std::exit(1);
+    }
+    const int gpr = (int) (cols >> 7);
+    const int threads = gpr <= 32 ? gpr * 32 : 256;
+    const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
+    auto* codes = static_cast<uint8_t*>(act);
+    relu2_mxfp8_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, rows, cols, ld, cap, codes,
+                                                                    codes + scale_off(rows, cols));
+    ck("relu2_quantize");
 }
 
 namespace {

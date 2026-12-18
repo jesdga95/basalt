@@ -6,6 +6,7 @@
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 
 #include <cuda_runtime.h>
 
@@ -142,6 +143,57 @@ void test_residual() {
         r2[i] = v * v;
     }
     expect(rel_err(host(d_y, r2.size()), r2, 1e-3) < 1e-5, "relu2");
+
+    // relu2_quantize: the planes relu2 then quantize_tokens write, bit for bit, and the values they stand for
+    {
+        namespace mx = basalt::prefill::mxfp8;
+        const int64_t rows = 37, cols = 384, n = rows * cols;
+        auto in = rnd((size_t) n, -30, 30, 71);
+        std::fill(in.begin(), in.begin() + cols, -5.f);   // a row of blocks that all quantize to zero
+        float *d_in = dev(in), *d_t = zeros<float>((size_t) n);
+        const size_t bytes = mx::act_bytes(rows, cols);
+        void *a_old = nullptr, *a_new = nullptr;
+        cudaMalloc(&a_old, bytes);
+        cudaMalloc(&a_new, bytes);
+        relu2(d_in, d_t, n, 16.f, nullptr);
+        mx::quantize_tokens(d_t, rows, cols, cols, a_old, nullptr);
+        mx::relu2_quantize(d_in, rows, cols, cols, 16.f, a_new, nullptr);
+        const auto bo = host(static_cast<const uint8_t*>(a_old), bytes), bn = host(static_cast<const uint8_t*>(a_new), bytes);
+        expect(bo == bn, "relu2_quantize is bitwise relu2 then quantize_tokens");
+        const size_t soff = ((size_t) n + 15) & ~(size_t) 15;
+        double worst = 0;
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < cols; ++c) {
+                const double v = std::max(16.0 * std::tanh(in[(size_t) (r * cols + c)] / 16.0), 0.0), ref = v * v;
+                const double scale = std::ldexp(1.0, (int) bn[soff + (size_t) (r * (cols / 32) + c / 32)] - 127);
+                const double got = e4m3(bn[(size_t) (r * cols + c)]) * scale;
+                worst = std::max(worst, std::fabs(got - ref) - (0.07 * std::fabs(ref) + scale * std::ldexp(1.0, -9)));
+            }
+        expect(worst <= 0, "relu2_quantize values within E4M3 rounding of the host");
+
+        const int64_t brows = 16384, bcols = 4096, bn_el = brows * bcols;
+        float *b_in = dev(rnd((size_t) bn_el, -30, 30, 72)), *b_t = zeros<float>((size_t) bn_el);
+        void* b_a = nullptr;
+        cudaMalloc(&b_a, mx::act_bytes(brows, bcols));
+        const double moved = (double) bn_el * (4.0 + 1.0 + 1.0 / 32);
+        const double us_new = time_us([&] { mx::relu2_quantize(b_in, brows, bcols, bcols, 16.f, b_a, nullptr); }, 10);
+        const double us_old = time_us([&] {
+            relu2(b_in, b_t, bn_el, 16.f, nullptr);
+            mx::quantize_tokens(b_t, brows, bcols, bcols, b_a, nullptr);
+        }, 10);
+        // the whole bench input, bit for bit (no padding between the planes: rows * cols is a multiple of 16)
+        void* b_b = nullptr;
+        cudaMalloc(&b_b, mx::act_bytes(brows, bcols));
+        mx::relu2_quantize(b_in, brows, bcols, bcols, 16.f, b_a, nullptr);
+        relu2(b_in, b_t, bn_el, 16.f, nullptr);
+        mx::quantize_tokens(b_t, brows, bcols, bcols, b_b, nullptr);
+        const size_t nb = mx::act_bytes(brows, bcols);
+        expect(host(static_cast<const uint8_t*>(b_a), nb) == host(static_cast<const uint8_t*>(b_b), nb),
+               "relu2_quantize is bitwise relu2 then quantize_tokens over 16384 x 4096");
+        std::printf("bench relu2_quantize 16384 rows x 4096: %.0f us (%.0f GB/s); relu2 then quantize_tokens %.0f us\n", us_new,
+                    moved / us_new / 1e3, us_old);
+        for (void* p : {(void*) d_in, (void*) d_t, a_old, a_new, (void*) b_in, (void*) b_t, b_a, b_b}) cudaFree(p);
+    }
 
     // latent_combine over k = 10 slots of 768
     const int K = 10, L = 768;

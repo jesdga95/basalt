@@ -321,8 +321,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     up.ld_dst = F;
     up.w_mxfp4 = true;
     prefill::mxfp8::run(up, st);
-    relu2(h_, h_, (int64_t) P * F, g.clamp, st);
-    prefill::mxfp8::quantize_tokens(h_, P, F, F, xq_h_, st);
+    prefill::mxfp8::relu2_quantize(h_, P, F, F, g.clamp, xq_h_, st);
     prefill::mxfp8::Product dn = up;
     dn.blobs = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
     dn.w_rows = LT;
