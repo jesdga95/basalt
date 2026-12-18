@@ -34,13 +34,25 @@ bool is_exl3_family(int t) {
     return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
 }
 
-/// Whether the current device runs the tile products for L: the tiles are built for Blackwell (an Ada peer keeps q8_1).
+/// Whether the current device runs the tile products for L: Blackwell always, plus Ada (sm_89) / Ampere (sm_86, sm_80)
+/// when built with PEER_ADA / PEER_AMPERE (moe_tile_peer.cu compiles W4A16/W8A16 mma.sync tiles for those arches).
 bool tile_layer(const basalt::kernels::NativeExpertLayout& L) {
     if (L.gu_type == 40) return false;   // NVFP4 tile products stall in the peer context at batch shapes; the grouped path serves them
     if (!basalt::kernels::moe::tile_layout_ok(L)) return false;
-    int dev = 0, major = 0;
-    return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-           major >= 12;
+    int dev = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        return false;
+    }
+    if (major >= 12) return true;
+#if defined(BASALT_PEER_ADA)
+    if (major == 8 && minor == 9) return true;
+#endif
+#if defined(BASALT_PEER_AMPERE)
+    if (major == 8 && (minor == 6 || minor == 0)) return true;
+#endif
+    return false;
 }
 
 /// A layer's experts for the plan block `dm` (device): the tile products on rows in `xh`, h in `scratch`, rows into `out`.
