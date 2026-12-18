@@ -25,6 +25,21 @@ python3 tools/convert/convert.py --checkpoint Mistral-5-Nano-Preview \
 `--no-vision` leaves the image encoder out; `--name` sets the name the API reports. The conversion reads the release once,
 holds no tensor whole, and takes a few minutes on a machine with enough cores and a fast disk.
 
+## What the file holds
+
+The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 4 dense MLP) and the MTP block.
+
+| Part | Format |
+| --- | --- |
+| Routed experts of the 28 MoE layers and the MTP block (512 a layer, top 10, hidden 3,072, expert width 4,096, latent 768) | MXFP4, the release's bits, packed unchanged |
+| Sparse attention projections, indexer queries | MXFP8 under the release's own block-32 scales |
+| Shared experts, dense MLPs, MTP input projection | MXFP8 under the release's own block-32 scales |
+| DeltaProduct mixer projections | MXFP8, the smallest power-of-two scale per 32 values |
+| Output head | MXFP8, the smallest power-of-two scale per 32 values (the drafter screens with a 2-bit copy of it made at load; the main model verifies) |
+| Token embedding, routers, latent projections, decay and beta projections, indexer keys and head weights | BF16, as stored |
+| Norms, short convolutions, decay terms, residual streams' read, write and retain logits, router biases | F32 |
+| Vision tower, merger and adapter | BF16, as stored |
+
 ## Sections
 
 - `experts`, `experts.layout`: the routed experts of the 28 MoE layers and of the MTP block (last), 512 to a layer, one MXFP4
