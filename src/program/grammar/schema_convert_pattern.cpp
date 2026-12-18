@@ -4,17 +4,15 @@
 namespace basalt::program::grammar {
 
 std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name,
-                                                    const std::string& forbidden) {
+                                                    bool text) {
     if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
         throw unsupported_pattern("not anchored with '^' and '$'");
     }
     std::string sub_pattern = pattern.substr(1, pattern.length() - 2);
     std::unordered_map<std::string, std::string> sub_rule_ids;
 
-    const bool text = !forbidden.empty();
     const bool delimited = !text && excl_tag_pts.size() == 1;
     std::string excluded = delimited ? class_hex_escape(excl_tag_pts.front()) + R"("\\\x00-\x1f)" : "";
-    for (unsigned char ch : forbidden) excluded += class_hex_escape(ch);
     size_t i = 0;
     size_t length = sub_pattern.length();
     int paren_depth = 0;
@@ -138,7 +136,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 if (i >= length) throw invalid_pattern("unterminated character class");
                 square_brackets += ']';
                 i++;
-                if (delimited || text) {
+                if (delimited) {
                     // Positive ranges must be safe throughout. A negated class can exclude the framing
                     // character and JSON metacharacters directly.
                     if (square_brackets[1] == '^') {
@@ -148,7 +146,15 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                     } else {
                         size_t j = 1;
                         auto member = [&]() -> uint32_t {
-                            if (square_brackets[j] != '\\') return (unsigned char) square_brackets[j++];
+                            if (square_brackets[j] != '\\') {
+                                const size_t start = j++;
+                                while (j < square_brackets.size() && (square_brackets[j] & 0xc0) == 0x80) ++j;
+                                const auto bytes = square_brackets.substr(start, j - start);
+                                const auto points = utf8_points(bytes);
+                                if (points.size() != 1 || cpt_to_utf8(points.front()) != bytes)
+                                    throw invalid_pattern("invalid UTF-8 in character class");
+                                return points.front();
+                            }
                             const size_t n = gbnf_escape_length(square_brackets, j);
                             if (!n) throw unsupported_pattern("invalid class escape");
                             j += n;
@@ -164,8 +170,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                                 hi = member();
                             }
                             const auto spans = [&](uint32_t cp) { return lo <= cp && cp <= hi; };
-                            if (hi >= 128 || hi < lo || std::any_of(forbidden.begin(), forbidden.end(), spans) ||
-                                (delimited && (lo < 32 || spans('"') || spans('\\') || spans(excl_tag_pts.front()))))
+                            if (hi < lo || lo < 32 || spans('"') || spans('\\') || spans(excl_tag_pts.front()))
                                 throw unsupported_pattern("unsafe character class");
                         }
                     }
@@ -275,9 +280,6 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                     atom = clen == 1 ? gbnf_escape_ctl(std::string(1, c)) : sub_pattern.substr(i, clen);
                     i += clen;
                 }
-                if (text && (atom.find_first_of(forbidden) != std::string::npos ||
-                             (atom.front() == '\\' && atom != "\\\"" && atom != "\\\\")))
-                    throw unsupported_pattern("unsafe text literal");
                 if (delimited) {
                     if (atom.find('\\') != std::string::npos) throw unsupported_pattern("escaped JSON literal");
                     if (atom == cpt_to_utf8(excl_tag_pts.front()))

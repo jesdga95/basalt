@@ -128,7 +128,7 @@ struct SchemaConverter::Impl {
     std::string visit_pattern(const std::string& pattern, const std::string& name);
     // schema_convert_pattern.cpp
     std::string pattern_to_rule(const std::string& pattern, const std::string& name,
-                                const std::string& forbidden = {});
+                                bool text = false);
     std::string not_strings(const std::vector<std::string>& strings);
     std::string resolve_ref(const SchemaNode& schema);
     // schema_convert_visit.cpp
