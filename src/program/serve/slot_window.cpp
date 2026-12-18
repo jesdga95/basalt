@@ -410,7 +410,6 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             // The reply header can advance the same state on a different stream. Let the snapshot land first.
             if (!sl.pend.empty()) ckd_finish();
         }
-        }
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
     }
