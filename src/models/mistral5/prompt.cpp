@@ -4,6 +4,7 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/memcpy_batch.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -208,7 +209,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             if (!dev) {
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
                 const uint8_t* from = src.peer ? src.peer : tier->host_blob(l, e);
-                ram_[(size_t) l].push_back({k++, from, m_.pack().experts[(size_t) l].blob_bytes});
+                ram_[(size_t) l].push_back({k++, from, m_.pack().experts[(size_t) l].blob_bytes,
+                                            src.peer != nullptr || tier->pinned_blob(l, e) != nullptr});
             }
             up[(size_t) l * NE + e] = dev;
             dn[(size_t) l * NE + e] = dev + L.down_off;
@@ -253,8 +255,23 @@ void PromptPath::issue(int l) {
     const int b = l & 1;
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
-    for (const Staged& x : ram_[(size_t) l])
-        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, x.host, x.bytes, cudaMemcpyDefault, copy_);
+    batch_dst_.clear();
+    batch_src_.clear();
+    batch_len_.clear();
+    for (const Staged& x : ram_[(size_t) l]) {
+        uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
+        if (x.batch && batch_ok_) {
+            batch_dst_.push_back(to);
+            batch_src_.push_back(x.host);
+            batch_len_.push_back(x.bytes);
+        } else {
+            cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyDefault, copy_);
+        }
+    }
+    // the layer's copies in one call; where the runtime has no batched copy, or refuses it, one by one from then on
+    if (!batch_dst_.empty() && !(batch_ok_ = core::memcpy_batch_async(batch_dst_, batch_src_, batch_len_, copy_)))
+        for (size_t i = 0; i < batch_dst_.size(); ++i)
+            cudaMemcpyAsync(batch_dst_[i], batch_src_[i], batch_len_[i], cudaMemcpyDefault, copy_);
     cudaEventRecord(copied_[b], copy_);
 }
 

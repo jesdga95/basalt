@@ -98,7 +98,13 @@ private:
         int k;
         const uint8_t* host;
         uint64_t bytes;
+        bool batch;   // the source is a card's memory or page-locked RAM: copied in one call with the layer's others
     };
+    // a layer's copies queued as one batch (issue)
+    std::vector<void*> batch_dst_;
+    std::vector<const void*> batch_src_;
+    std::vector<size_t> batch_len_;
+    bool batch_ok_ = true;
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
 };
 
