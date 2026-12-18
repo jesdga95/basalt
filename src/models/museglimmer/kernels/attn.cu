@@ -1,0 +1,183 @@
+// src/models/museglimmer/kernels/attn.cu - the attention's preparation, the rotary tables and the decode attention's merge
+// with the output gate (basalt/models/museglimmer/kernels.hpp; the chunks in attn_mma.cu).
+//
+// A warp holds one head row of 128: lane L the dims [4L, 4L + 4), so dim i and its rotary partner i + 64 sit in lanes L and
+// L + 16. A rotation's cos and sin come from the rotary tables (RopeTab).
+#include "basalt/models/museglimmer/kernels.hpp"
+
+#include "attn_split.cuh"
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/pdl.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace basalt::models::museglimmer {
+namespace {
+
+namespace bk = basalt::kernels;
+
+constexpr int D = kHeadDim / 32;   // dims a lane holds
+
+void check(const char* what) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
+    return kv.c[kv.at.n > 0 ? bk::seg_of(kv.at, row) : 0];
+}
+
+// The rotation of a head row held across the warp: lanes 0..15 hold the first half's dims, 16..31 their partners. Dim i
+// (i < rot) becomes x_i cos - x_{i+h} sin, its partner x_{i+h} cos + x_i sin, the angle's cos and sin from the tables.
+__device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos, const RopeTab& t) {
+    constexpr int H = kHeadDim / 2;
+    float other[D];
+#pragma unroll
+    for (int i = 0; i < D; ++i) other[i] = __shfl_xor_sync(0xffffffffu, x[i], 16);
+    const bool hi = lane >= 16;
+    const float2* lo_row = reinterpret_cast<const float2*>(t.lo) + (size_t) (pos & 255) * H;
+    const float2* hi_row = reinterpret_cast<const float2*>(t.hi) + (size_t) (pos >> 8) * H;
+#pragma unroll
+    for (int i = 0; i < D; ++i) {
+        const int d = (lane & 15) * D + i;   // the pair's first dim
+        if (d >= rot) continue;
+        const float2 a = hi_row[d], b = lo_row[d];
+        const float c = a.x * b.x - a.y * b.y, s = a.y * b.x + a.x * b.y;
+        x[i] = hi ? x[i] * c + other[i] * s : x[i] * c - other[i] * s;
+    }
+}
+
+// ---- preparation: one warp per (row, item); items are the q heads, then the k heads, then the v heads
+__global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int lane = threadIdx.x & 31;
+    const int item = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
+    const LayerShape& sh = p.sh;
+    if (item >= sh.n_head + 2 * sh.n_kv || r >= rows) return;
+    const int pos = p.pos[r];
+    const SegKv& c = seg_kv(p.kv, r);
+    const int64_t cell = (int64_t) pos % c.cap;
+    float x[D];
+    const float* src;
+    int kind;   // 0 q, 1 k, 2 v
+    int head;
+    if (item < sh.n_head) {
+        kind = 0, head = item, src = p.q + (size_t) r * p.ldq + (size_t) head * kHeadDim;
+    } else if (item < sh.n_head + sh.n_kv) {
+        kind = 1, head = item - sh.n_head, src = p.k + (size_t) r * p.ldk + (size_t) head * kHeadDim;
+    } else {
+        kind = 2, head = item - sh.n_head - sh.n_kv, src = p.v + (size_t) r * p.ldv + (size_t) head * kHeadDim;
+    }
+    const float4 v4 = *reinterpret_cast<const float4*>(src + lane * D);
+    x[0] = v4.x, x[1] = v4.y, x[2] = v4.z, x[3] = v4.w;
+    if (kind < 2) {   // the weightless norm (eps inside the root, as the reference's pow(mean + eps, -0.5))
+        float ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < D; ++i) ss += x[i] * x[i];
+        const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kHeadDim + p.eps);
+        const float f = kind == 0 ? inv * p.q_scale : inv;
+#pragma unroll
+        for (int i = 0; i < D; ++i) x[i] *= f;
+        rotate(x, lane, sh.rot, pos, p.rope);
+    }
+    if (kind == 0) {
+        float* o = p.q_out + ((size_t) r * sh.n_head + head) * kHeadDim + lane * D;
+        *reinterpret_cast<float4*>(o) = make_float4(x[0], x[1], x[2], x[3]);
+        return;
+    }
+    const int64_t off = kv_elem(kind == 2 ? c.vcs : c.cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D;
+    __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(kind == 2 ? c.v : c.k) + off);
+    o[0] = __floats2half2_rn(x[0], x[1]);
+    o[1] = __floats2half2_rn(x[2], x[3]);
+}
+
+// ---- decode attention: the chunks on the tensor cores (attn_mma.cu), then their merge
+
+// grid (row * n_head): the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed once; the output
+// times sigmoid(gate), as the next product's bf16 rows.
+__global__ void __launch_bounds__(128) attn_merge_kernel(Attn a, int rows) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    __shared__ float wt[kMaxChunks];
+    __shared__ float inv_l;
+    const LayerShape& sh = a.sh;
+    constexpr int hd = kHeadDim;
+    const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head;
+    if (r >= rows) return;
+    const Split sp = split_of(a.pos[r], sh.window);
+    const float* part = a.scratch + ((size_t) r * sh.n_head + head) * kMaxChunks * (hd + 2);
+    if (threadIdx.x == 0) {
+        float M = -INFINITY;
+        for (int c = 0; c < sp.chunks; ++c) M = fmaxf(M, part[(size_t) c * (hd + 2)]);
+        float L = 0.f;
+        for (int c = 0; c < sp.chunks; ++c) {
+            wt[c] = expf(part[(size_t) c * (hd + 2)] - M);
+            L += part[(size_t) c * (hd + 2) + 1] * wt[c];
+        }
+        inv_l = 1.0f / L;
+    }
+    __syncthreads();
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float A = 0.f;
+        for (int c = 0; c < sp.chunks; ++c) A += part[(size_t) c * (hd + 2) + 2 + d] * wt[c];
+        const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
+        const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
+        static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
+    }
+}
+
+void check_shape(const LayerShape& sh) {
+    if (sh.hd != kHeadDim || sh.n_kv < 1 || sh.n_head % sh.n_kv || sh.n_head > kMaxHeads || sh.n_head / sh.n_kv > kMaxGroup ||
+        sh.rot < 0 || sh.rot > sh.hd / 2)
+        throw std::invalid_argument("museglimmer attention: unsupported shape");
+}
+
+}  // namespace
+
+void attn_prep(const Prep& p, int rows, void* stream) {
+    if (rows <= 0) return;
+    check_shape(p.sh);
+    const int items = p.sh.n_head + 2 * p.sh.n_kv;
+    bk::launch_pdl(prep_kernel, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
+    check("attn_prep");
+}
+
+void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, float* hi) {
+    const int h = hd / 2;
+    for (int i = 0; i < h; ++i) {
+        const double f = i < rot ? std::pow(base, -2.0 * i / hd) : 0.0;
+        for (int b = 0; b < 256; ++b) {
+            lo[((size_t) b * h + i) * 2] = (float) std::cos(b * f);
+            lo[((size_t) b * h + i) * 2 + 1] = (float) std::sin(b * f);
+        }
+        for (int64_t a = 0; a < (positions + 255) / 256; ++a) {
+            hi[((size_t) a * h + i) * 2] = (float) std::cos((double) (a * 256) * f);
+            hi[((size_t) a * h + i) * 2 + 1] = (float) std::sin((double) (a * 256) * f);
+        }
+    }
+}
+
+size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * kMaxChunks * (hd + 2); }
+
+void attn_decode(const Attn& a, int rows, void* stream) {
+    if (rows <= 0) return;
+    check_shape(a.sh);
+    cudaStream_t st = (cudaStream_t) stream;
+    attn_chunks(a, rows, st);
+    bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(128), 0, st, a, rows);
+    check("attn_merge");
+}
+
+}  // namespace basalt::models::museglimmer
