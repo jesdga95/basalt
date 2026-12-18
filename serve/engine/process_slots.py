@@ -343,7 +343,7 @@ class EngineSlots:
             return self.waiting + len(self.admission)
 
     def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False,
-                  turns=()) -> int | None:
+                  turns=(), prefer: int | None = None) -> int | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
@@ -353,6 +353,9 @@ class EngineSlots:
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
         A session may also continue its own latest turn checkpoint when the client omits the reply's thinking.
         A shared system prompt alone does not continue a conversation.
+        `prefer` (see `slot_hint`): the slot this request's last pass ended in. Where no free slot holds a start of the
+        prompt, it is taken instead of the least recently used one (that would wipe another conversation), when it covers
+        some of the prompt and is this session's or unowned.
         Read-only: `claim_slot` records the choice."""
         if pin_session and session is not None:
             if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
@@ -384,17 +387,37 @@ class EngineSlots:
             head = max(pool, key=lambda b: (shared_head(b), is_cancelled(b), -self.slot_used[b]))
             if shared_head(head) > 0:
                 return head
+            if prefer in pool and 0 < meet[prefer] and self.slot_owner.get(prefer) in (None, session):
+                return prefer
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         if mine:
             top = best(mine)
-            if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0:
+            if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0 \
+                    or (top == prefer and meet[top] > 0):
                 return top
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if unowned:
             return best(unowned)
         return best(mine or free)
+
+    def stamp_slot(self, stamps, slot: int) -> None:
+        """A request's pass ended in `slot` (which `_hold` just updated): the next pass finds its conversation there.
+        `stamps` is the request's own dict, so no other request reads it."""
+        if stamps is not None:
+            stamps["last_slot"] = (slot, self.gen, self.slot_epoch[slot])
+
+    def slot_hint(self, stamps) -> int | None:
+        """The slot a request's last pass ended in, if nobody has used it since: same engine generation, the epoch the
+        pass left, not busy (caller holds slot_cv).  None otherwise."""
+        h = stamps.get("last_slot") if stamps is not None else None
+        if h is None or h[1] != self.gen:
+            return None
+        b = h[0]
+        if not 0 <= b < min(len(self.slot_epoch), len(self.slot_busy)) or self.slot_epoch[b] != h[2] or self.slot_busy[b]:
+            return None
+        return b
 
     def slot_choice_note(self, slot: int, meet: list[int], size: int, session: str | None = None,
                          turns=()) -> str | None:
