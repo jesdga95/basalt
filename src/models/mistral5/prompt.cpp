@@ -97,7 +97,8 @@ bool PromptPath::open_bounce(std::string& err) {
         return e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
     };
     for (size_t c = 0; c < peers.size(); ++c)
-        direct_[c] = reach(m_.device(), peers[c]->device()) && reach(peers[c]->device(), m_.device());
+        direct_[c] = reach(m_.device(), peers[c]->device()) && reach(peers[c]->device(), m_.device()) &&
+                     core::peer_copy_verified(peers[c]->device(), copy_);
     basalt::log::info("basalt mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
                       (int) std::count(direct_.begin(), direct_.end(), 1), peers.size());
     const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
