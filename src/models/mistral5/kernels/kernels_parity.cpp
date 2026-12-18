@@ -5,6 +5,7 @@
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise), gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
+//   5. the drafter's output head: mx8_to_q4_0 against the Q4_0 reference quantizer, byte for byte
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -539,6 +540,125 @@ void test_vision() {
         cudaFree(x);
 }
 
+uint16_t half_bits(float f) {   // round to nearest even
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int e = (int) ((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t m = x & 0x7FFFFFu;
+    if (e <= 0) {
+        if (e < -10) return (uint16_t) sign;
+        m |= 0x800000u;
+        const int sh = 14 - e;
+        uint32_t r = m >> sh;
+        const uint32_t rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (r & 1))) ++r;
+        return (uint16_t) (sign | r);
+    }
+    if (e >= 31) return (uint16_t) (sign | 0x7C00u);
+    uint32_t r = ((uint32_t) e << 10) | (m >> 13);
+    const uint32_t rem = m & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1))) ++r;
+    return (uint16_t) (sign | r);
+}
+
+// The Q4_0 block of 32 values by the reference quantizer: the signed value of largest magnitude (the first on a tie) sets
+// d = max / -8, and a code is min(15, int(x / d + 8.5)); the low nibbles take values 0..15, the high ones 16..31.
+void q4_0_reference(const float* x, uint8_t* out) {
+    float amax = 0, mx = 0;
+    for (int l = 0; l < 32; ++l)
+        if (amax < std::fabs(x[l])) {
+            amax = std::fabs(x[l]);
+            mx = x[l];
+        }
+    const float d = mx / -8.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+    const uint16_t h = half_bits(d);
+    out[0] = (uint8_t) (h & 255);
+    out[1] = (uint8_t) (h >> 8);
+    for (int l = 0; l < 16; ++l) {
+        const int x0 = std::min(15, (int) (x[l] * id + 8.5f)), x1 = std::min(15, (int) (x[l + 16] * id + 8.5f));
+        out[2 + l] = (uint8_t) (x0 | (x1 << 4));
+    }
+}
+
+// An MXFP8 matrix [rows][K] (blocks of 128: four UE8M0 scales, then 128 E4M3 codes), random except for the cases a
+// quantizer gets wrong: a zero block, a tie between the largest and the smallest value, the largest value in the last
+// lane, the scale bytes 0 and 255 and the NaN codes.
+std::vector<uint8_t> mx8_rows(int rows, int K, unsigned seed) {
+    std::mt19937 g(seed);
+    std::vector<uint8_t> w((size_t) rows * (K / 128) * 132);
+    for (size_t i = 0; i < w.size(); ++i) {
+        const size_t o = i % 132;
+        const uint32_t r = g();
+        w[i] = o < 4 ? (uint8_t) (96 + r % 48) : (uint8_t) (((r >> 8) % 0x7e) | ((r >> 20) & 0x80));
+    }
+    for (int r = 0; r < rows; ++r)
+        for (int b = 0; b < K / 128; ++b) {
+            uint8_t* blk = w.data() + ((size_t) r * (K / 128) + b) * 132;
+            const int c = (r + b) % 7;
+            if (c == 1) std::memset(blk + 4, 0, 32);                       // a zero block
+            if (c == 2 || c == 6) {                                        // a tie of +x and -x, either first
+                std::memset(blk + 4, 0x08, 32);
+                blk[4 + 3] = c == 2 ? 0x48 : 0xc8;
+                blk[4 + 9] = c == 2 ? 0xc8 : 0x48;
+            }
+            if (c == 3) blk[4 + 64 + 31] = 0x7d;                           // the largest value in the last lane
+            if (c == 4) { blk[1] = 0; blk[2] = 255; }                      // the scale bytes 0 and 255
+            if (c == 5) { blk[4 + 40] = 0x7f; blk[4 + 41] = 0xff; }        // the NaN codes
+        }
+    return w;
+}
+
+void test_draft_head() {
+    for (const auto& [rows, K] : {std::pair<int, int>{1, 128}, {5, 256}, {40, 3072}, {3, 1024}}) {
+        const std::vector<uint8_t> w = mx8_rows(rows, K, 11u + (unsigned) rows);
+        std::vector<uint8_t> ref((size_t) rows * (K / 32) * 18);
+        for (int r = 0; r < rows; ++r)
+            for (int j = 0; j < K / 32; ++j) {
+                const uint8_t* blk = w.data() + ((size_t) r * (K / 128) + j / 4) * 132;
+                const uint32_t u = blk[j & 3];
+                const float scale = u == 255 ? 0.0f : (float) std::ldexp(1.0, (int) u - 127);
+                float x[32];
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t code = blk[4 + (j & 3) * 32 + l];
+                    const float v = (code & 0x7f) == 0x7f ? 0.0f : e4m3(code) * scale;   // a NaN code reads as zero
+                    x[l] = std::isfinite(v) ? v : 0.0f;
+                }
+                q4_0_reference(x, ref.data() + ((size_t) r * (K / 32) + j) * 18);
+            }
+        uint8_t* d_w = dev(w);
+        uint8_t* d_q = zeros<uint8_t>(ref.size());
+        mx8_to_q4_0(d_w, d_q, rows, K, nullptr);
+        const std::vector<uint8_t> got = host(d_q, ref.size());
+        size_t bad = 0;
+        for (size_t i = 0; i < ref.size(); ++i) bad += got[i] != ref[i];
+        std::printf("mx8_to_q4_0 %d x %d: %zu of %zu bytes differ from the reference\n", rows, K, bad, ref.size());
+        expect(bad == 0, "mx8_to_q4_0 bytes");
+        cudaFree(d_w);
+        cudaFree(d_q);
+    }
+    // the output head's geometry: a 4096-row slice of real width repeated over the vocabulary, one conversion timed
+    const int V = 262144, K = 3072, slice = 4096;
+    const std::vector<uint8_t> w = mx8_rows(slice, K, 5);
+    const size_t row_bytes = (size_t) (K / 128) * 132, q_row = (size_t) (K / 32) * 18;
+    uint8_t *d_w = nullptr, *d_q = nullptr;
+    if (cudaMalloc(&d_w, (size_t) V * row_bytes) != cudaSuccess || cudaMalloc(&d_q, (size_t) V * q_row) != cudaSuccess) {
+        std::printf("mx8_to_q4_0 head: skipped (no room for the %d-row head)\n", V);
+        cudaGetLastError();
+        cudaFree(d_w);
+        return;
+    }
+    for (int r = 0; r < V; r += slice) cudaMemcpy(d_w + (size_t) r * row_bytes, w.data(), w.size(), cudaMemcpyHostToDevice);
+    const double us = time_us([&] { mx8_to_q4_0(d_w, d_q, V, K, nullptr); }, 5);
+    const std::vector<uint8_t> got = host(d_q + (size_t) (V - slice) * q_row, (size_t) slice * q_row);
+    std::vector<uint8_t> first = host(d_q, (size_t) slice * q_row);
+    expect(got == first, "mx8_to_q4_0 head: the repeated slices convert alike");
+    std::printf("mx8_to_q4_0 head %d x %d: %.0f us, %.0f GB/s over %.0f MB read and %.0f MB written\n", V, K, us,
+                ((double) V * (row_bytes + q_row)) / us * 1e-3, (double) V * row_bytes * 1e-6, (double) V * q_row * 1e-6);
+    cudaFree(d_w);
+    cudaFree(d_q);
+}
+
 }  // namespace
 
 int main() {
@@ -553,6 +673,7 @@ int main() {
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_vision();
+        test_draft_head();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

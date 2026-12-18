@@ -43,6 +43,9 @@ void write_streams(float* streams, const float* update, const float* write, cons
 
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
+/// A Q4_0 copy (blocks of a half scale and 32 4-bit codes, 18 bytes a block, rows in order) of the MXFP8 matrix w
+/// [rows][K] (K a multiple of 128): the drafter's cheaper output head.
+void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);

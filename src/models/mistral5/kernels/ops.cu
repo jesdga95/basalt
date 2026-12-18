@@ -5,6 +5,8 @@
 
 #include "basalt/kernels/doorbell.cuh"
 
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -397,6 +399,48 @@ void write_streams(float* streams, const float* update, const float* write, cons
     if (rows <= 0) return;
     write_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, update, write, retain, max_forget, width);
     check("write_streams");
+}
+
+namespace {
+// One warp a 32-value block: the block's values (E4M3 codes under a UE8M0 scale) as one Q4_0 block, by the Q4_0 reference
+// quantizer (the signed value of largest magnitude, the first on a tie, sets the scale as max / -8).
+__global__ void mx8_to_q4_0_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ q, int64_t blocks, int kb) {
+    const int lane = threadIdx.x & 31;
+    const int64_t b = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (b >= blocks) return;   // whole warps leave together
+    const int64_t row = b / kb;
+    const int j = (int) (b % kb);
+    const uint8_t* blk = w + (row * (kb >> 2) + (j >> 2)) * 132;   // 4 scales, then 128 codes
+    const uint32_t u = blk[j & 3];
+    const float scale = u == 0xFFu ? 0.0f : u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
+    __nv_fp8_e4m3 c;
+    c.__x = blk[4 + (j & 3) * 32 + lane];
+    float v = (float) c * scale;
+    if (!isfinite(v)) v = 0.0f;
+    const float a = fabsf(v);
+    float amax = a;
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+    const unsigned hit = __ballot_sync(0xFFFFFFFFu, a == amax);
+    const float mx = amax > 0.0f ? __shfl_sync(0xFFFFFFFFu, v, __ffs(hit) - 1) : 0.0f;   // a block of zeros keeps +0, as the reference
+    const float d = mx / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    const float hi = __shfl_sync(0xFFFFFFFFu, v, (lane + 16) & 31);
+    uint8_t* out = q + b * 18;
+    if (lane < 16) {
+        const int x0 = min(15, (int) (v * id + 8.5f));
+        const int x1 = min(15, (int) (hi * id + 8.5f));
+        out[2 + lane] = (uint8_t) (x0 | (x1 << 4));
+    }
+    if (lane == 0) *reinterpret_cast<__half*>(out) = __float2half(d);
+}
+}  // namespace
+
+void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) throw std::invalid_argument("mistral5 mx8_to_q4_0: K must be a positive multiple of 128");
+    const int64_t blocks = rows * (K / 32);
+    mx8_to_q4_0_kernel<<<(unsigned) ((blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(w, static_cast<uint8_t*>(q4_0), blocks,
+                                                                                      (int) (K / 32));
+    check("mx8_to_q4_0");
 }
 
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
