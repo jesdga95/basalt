@@ -61,4 +61,69 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
+// ---- [vision] pictures (vision/encoder.hpp): each <|patch|> run's rows are the projector's, read in place of the tokens'
+// embeddings after their norm, at plain sequential positions and under the causal mask, as a prompt's chunks are.
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    vision::ImageEncoder& enc = m_.encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
+    // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
+    Shared* sh = sh_.get();
+    const uint64_t spare = m_.card_spare();
+    enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
+                        sh->prompt.park();
+                        size_t free_b = 0, total_b = 0;
+                        cudaMemGetInfo(&free_b, &total_b);
+                        if (free_b >= want + spare) return true;
+                        std::string ue;
+                        if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
+                        e = "no device memory for the image encoder (" + std::to_string((unsigned long long) (want >> 20)) +
+                            " MiB beside the card's " + std::to_string((unsigned long long) (spare >> 20)) + " MiB spare; " +
+                            std::to_string((unsigned long long) (free_b >> 20)) + " MiB free with the prompt path's buffers lent)";
+                        return false;
+                    },
+                    [sh] {
+                        std::string e;
+                        if (!sh->prompt.unpark(e)) {   // no prompt may run without them: the card is out of memory it just had
+                            basalt::log::error("basalt museglimmer", "the prompt path's buffers lent to the image encoder cannot come back: %s",
+                                       e.c_str());
+                            std::abort();
+                        }
+                    }});
+    std::string err;
+    if (!enc.encode(data, bytes, rows, n_rows, err)) return {model::Status::Error, "museglimmer: " + err};
+    grid = {};
+    return {};
+}
+
+void Session::images_done() { m_.encoder().release(); }
+
+model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+    if (stale_ && pos > 0) return stale();
+    if (n_rows < 1) return {model::Status::Error, "museglimmer: a picture of no rows"};
+    if (pos + n_rows > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
+    if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
+    m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
+    hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
+    stale_ = true;   // until the rows are in
+    std::string err;
+    const int E = g_.n_embd;
+    for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
+        const int64_t at = pos + t0;
+        const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+        try {
+            sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
+        } catch (const std::exception& e) {
+            return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
+        }
+        if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+        hist_.insert(hist_.end(), (size_t) n, g_.image_token);
+        t0 += n;
+    }
+    head_rows_ = 0;   // no logits for these rows
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the picture failed"};
+    stale_ = false;
+    return {};
+}
+
 }  // namespace basalt::models::museglimmer

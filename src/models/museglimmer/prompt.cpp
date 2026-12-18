@@ -93,17 +93,6 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    Carve c;
-    layout(c, m.geo());
-    if (cudaMalloc(&base_, c.at) != cudaSuccess) {
-        cudaGetLastError();
-        base_ = nullptr;
-        err = "out of memory for the prompt path's buffers";
-        return false;
-    }
-    c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m.geo());
-    cudaMemset(zero_, 0, sizeof(float));
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
         err = "cannot open cuBLAS for the prompt path";
@@ -112,7 +101,41 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
+    return unpark(err);
+}
+
+void PromptPath::park() {
+    if (!base_) return;
+    cudaDeviceSynchronize();   // every chunk's stream has finished with them
+    cudaFree(base_);
+    base_ = nullptr;
+}
+
+bool PromptPath::unpark(std::string& err) {
+    if (base_) return true;
+    Carve c;
+    layout(c, m_->geo());
+    if (cudaMalloc(&base_, c.at) != cudaSuccess) {
+        cudaGetLastError();
+        base_ = nullptr;
+        err = "out of memory for the prompt path's buffers";
+        return false;
+    }
+    c = Carve{static_cast<uint8_t*>(base_)};
+    layout(c, m_->geo());
+    cudaMemset(zero_, 0, sizeof(float));
     return true;
+}
+
+void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
+    const int E = m_->geo().n_embd;
+    cudaEventSynchronize(staged_);
+    for (int i = 0; i < n; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) n * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
+    cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
+    forward(n, pos0, io_ + kChunk, caches, st, false);
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
