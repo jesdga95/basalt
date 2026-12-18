@@ -7,7 +7,13 @@ terms): 95B parameters, about 7B active a token, text and images. Runs with the 
 
 ## Pack
 
-Built from Mistral's consolidated release (`consolidated-*.safetensors`, `params.json`, `tekken.json`):
+The pack is [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) on Hugging Face:
+
+```sh
+hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+```
+
+Or build it yourself from Mistral's consolidated release (`consolidated-*.safetensors`, `params.json`, `tekken.json`):
 
 ```sh
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./Mistral-5-Nano-Preview
@@ -121,8 +127,8 @@ rate that falls with the length.
 
 ## Two cards
 
-`--gpu-mode peer` puts a second card's share of the experts on it; a layer split
-(`--gpu-mode split`) is not available, and a start that asks for it or for a third card is refused.
+`--gpu-mode peer` puts the experts' blocks of layers on up to three peer cards beside the main one; the speed tables below
+use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a fifth card is refused.
 
 ## Flags
 
@@ -133,22 +139,26 @@ rate that falls with the length.
 
 ## Speed
 
-`basalt-bench`, `--kv int8`, the default `--max-context`, one request at a time, each row a cold engine (the mean of two runs).
-RTX 5090 at 400 W alone, and with an RTX 5060 Ti at 180 W as a peer (`--gpu 0,1 --gpu-mode peer`).
-Decode, tok/s (`--seed 1`; the fixtures are `conv`, `struct` and `prose`):
+`basalt-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
+two runs). RTX 5090 at 400 W alone, and with an RTX 5060 Ti at 180 W as a peer (`--gpu 0,1 --gpu-mode peer`).
+Decode, tok/s (the fixtures are `conv`, `struct` and `prose`):
 
 | Cards | Drafter | Conversation | Structured output | Prose |
 | --- | --- | ---: | ---: | ---: |
-| 5090 | off (`--spec 0`) | 201 | 200 | 201 |
-| 5090 | MTP (`--spec 4`, the default) | 265 | 459 | 268 |
-| 5090 + 5060 Ti | off (`--spec 0`) | 214 | 206 | 213 |
-| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 290 | 438 | 295 |
+| 5090 | off (`--spec 0`) | 204 | 203 | 203 |
+| 5090 | MTP (`--spec 4`, the default) | 283 | 447 | 268 |
+| 5090 + 5060 Ti | off (`--spec 0`) | 215 | 207 | 215 |
+| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 302 | 435 | 302 |
 
-Prompt read, tok/s (the same tool and flags, `-p 16384,65536`):
+Prompt read, tok/s (the same tool and flags, `-p 16384` and `-p 65536`):
 
 | Cards | 16K tokens | 64K tokens |
 | --- | ---: | ---: |
-| 5090 | 10,711 | 11,102 |
-| 5090 + 5060 Ti | 10,630 | 11,086 |
+| 5090 | 11,620 | 11,956 |
+| 5090 + 5060 Ti | 11,588 | 11,991 |
 
-The second card raises decode; the prompt read is the same within the run-to-run spread.
+The second card raises decode; the prompt read is the same within the run-to-run spread, and the drafted conversation rows move
+about 5% between two runs.
+
+The 5060 Ti alone (`--gpu 1`, same flags) decodes 65 / 67 / 65 tok/s without the drafter and 80 / 143 / 79 with it, and reads a
+16K prompt at 3,899 tok/s.
