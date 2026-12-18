@@ -327,7 +327,7 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_kernel(const float* __re
 // its own query and keys alone, so a row computes the same bits in any window.
 constexpr int kAttnThreads = 256;
 constexpr int kAttnKeys = 32;
-constexpr int kAttnChunk = 128;
+constexpr int kAttnChunk = 64;
 constexpr int kAttnSlice = 128;           // rows a scratch holds
 constexpr int kKvLd = kSdsaHeadDim + 8;   // bf16 a staged row: 528 B, so ldmatrix's 8 rows hit 32 banks
 constexpr int kPLd = kAttnKeys + 8;
@@ -687,28 +687,25 @@ __global__ void __launch_bounds__(kAttnThreads) attend_rows_kernel(const float* 
     }
 }
 
-// Block per row: each head's chunks merged in order.
-__global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __restrict__ pos, int heads, int top_k, int chunks,
+// Grid (head, row), a thread a dim: the head's chunks merged in order.
+__global__ void __launch_bounds__(kSdsaHeadDim) merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunks,
                                                              const Part* __restrict__ parts, const float* __restrict__ outs,
                                                              float* __restrict__ out, int r0) {
     bk::pdl_wait();
-    const int r = r0 + blockIdx.x, rs = blockIdx.x;
+    const int h = blockIdx.x, heads = gridDim.x, rs = blockIdx.y, r = r0 + rs, d = threadIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
     const int nc = (int) ((nk + kAttnChunk - 1) / kAttnChunk);
-    for (int i = threadIdx.x; i < heads * kSdsaHeadDim; i += kAttnThreads) {
-        const int h = i / kSdsaHeadDim, d = i % kSdsaHeadDim;
-        float M = -INFINITY;
-        for (int c = 0; c < nc; ++c) M = fmaxf(M, parts[((size_t) rs * chunks + c) * kSdsaMaxHeads + h].m);
-        float L = 0.f, O = 0.f;
-        for (int c = 0; c < nc; ++c) {
-            const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + h;
-            const float a = expf(parts[pi].m - M);
-            L += parts[pi].l * a;
-            O += outs[pi * kSdsaHeadDim + d] * a;
-        }
-        out[((size_t) r * heads + h) * kSdsaHeadDim + d] = O / L;
+    float M = -INFINITY;
+    for (int c = 0; c < nc; ++c) M = fmaxf(M, parts[((size_t) rs * chunks + c) * kSdsaMaxHeads + h].m);
+    float L = 0.f, O = 0.f;
+    for (int c = 0; c < nc; ++c) {
+        const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads + h;
+        const float a = expf(parts[pi].m - M);
+        L += parts[pi].l * a;
+        O += outs[pi * kSdsaHeadDim + d] * a;
     }
+    out[((size_t) r * heads + h) * kSdsaHeadDim + d] = O / L;
 }
 
 int attn_chunks(int top_k, int64_t max_keys) {
@@ -783,8 +780,8 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
         const int n = std::min(slice, rows - r0);
         bk::launch_pdl(attend_kernel, dim3((unsigned) chunks, (unsigned) n), dim3(kAttnThreads), 0, st, q, ld_q, pos,
             sel, heads, top_k, scale, c.kv, row_kv, kv_stride(c), (int) c.fmt, chunks, parts, outs, r0);
-        bk::launch_pdl(merge_kernel, dim3((unsigned) n), dim3(kAttnThreads), 0, st, pos, heads, top_k, chunks, parts,
-            outs, out, r0);
+        bk::launch_pdl(merge_kernel, dim3((unsigned) heads, (unsigned) n), dim3(kSdsaHeadDim), 0, st, pos, top_k, chunks,
+            parts, outs, out, r0);
     }
     check("sdsa_attend");
 }
