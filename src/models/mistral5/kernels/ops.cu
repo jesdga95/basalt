@@ -160,15 +160,30 @@ __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __res
 
 // ---- the DeltaProduct
 
+// The segment of a call's row, by the last whose first row is at or before it: its first row, its rows.
+__device__ __forceinline__ int seg_of(const Seg* segs, int nseg, int row) {
+    int lo = 0, hi = nseg - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (segs[mid].row0 <= row) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
 __global__ void gdp_conv_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
-                                const float* __restrict__ state, int rows, int cols, int taps, float* __restrict__ out) {
+                                const float* __restrict__ state1, const __grid_constant__ GdpSlots slots, int cols, int taps,
+                                float* __restrict__ out) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
     if (c >= cols) return;
+    const int sg = slots.segs ? seg_of(slots.segs, slots.nseg, r) : 0;
+    const int row0 = slots.segs ? slots.segs[sg].row0 : 0;
+    const float* state = slots.segs ? slots.conv_state[sg] : state1;
     float acc = 0.f;
     for (int j = 0; j < taps; ++j) {
-        const int t = r - (taps - 1) + j;   // the input j taps back
-        const float x = t >= 0 ? proj[(size_t) t * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
+        const int t = r - row0 - (taps - 1) + j;   // the input j taps back, from the slot's first row
+        const float x = t >= 0 ? proj[(size_t) (row0 + t) * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
         acc += w[(size_t) c * taps + j] * x;
     }
     out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
@@ -186,6 +201,22 @@ __global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld,
     for (int i = 0; i < n; ++i) {   // the inputs at rows - n + i (before the call: the state's)
         const int t = rows - n + i;
         keep[i] = t >= 0 ? src[(size_t) t * ld + c] : st[(size_t) (n + t) * cols + c];
+    }
+    for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
+}
+
+// Thread per (channel, slot): the slot's last taps - 1 inputs after its rows (before the call: the state's).
+__global__ void gdp_conv_commit_seg_kernel(const float* __restrict__ in, int64_t ld, const __grid_constant__ GdpSlots slots,
+                                           int cols, int taps) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cols) return;
+    const Seg sg = slots.segs[blockIdx.y];
+    float* st = slots.conv_state[blockIdx.y];
+    float keep[8];
+    const int n = taps - 1;
+    for (int i = 0; i < n; ++i) {
+        const int t = sg.rows - n + i;
+        keep[i] = t >= 0 ? in[(size_t) (sg.row0 + t) * ld + c] : st[(size_t) (n + t) * cols + c];
     }
     for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
 }
@@ -245,10 +276,19 @@ __device__ __forceinline__ void scan_load(ScanRow<N>& x, const float* __restrict
 // next row's inputs loaded while this one runs.
 constexpr int kScanWarps = 8;
 template <int N>
-__global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
-                                                                   int64_t ld_ab, const float* __restrict__ state,
-                                                                   float* __restrict__ state_out, int rows, int heads,
-                                                                   float* __restrict__ out) {
+__global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv_all, const float* __restrict__ ab_all,
+                                                                   int64_t ld_ab, const float* __restrict__ state1,
+                                                                   float* __restrict__ state_out1,
+                                                                   const __grid_constant__ GdpSlots slots, int rows, int heads,
+                                                                   float* __restrict__ out_all) {
+    // the segment of the block (grid.y), its rows and its slot's state; one slot without a table
+    const Seg sg = slots.segs ? slots.segs[blockIdx.y] : Seg{0, rows};
+    rows = sg.rows;
+    const float* state = slots.segs ? slots.state[blockIdx.y] : state1;
+    float* state_out = slots.segs ? slots.state_out[blockIdx.y] : state_out1;
+    const float* conv = conv_all + (size_t) sg.row0 * (heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV);
+    const float* ab = ab_all + (size_t) sg.row0 * ld_ab;
+    float* out = out_all ? out_all + (size_t) sg.row0 * heads * kGdpV : nullptr;
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
@@ -317,16 +357,17 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
                                                                 int32_t* ids_m, MoeBell* bell, uint32_t* seq) {
     namespace bk = basalt::kernels;
-    __shared__ uint32_t off_rows, stopped;
+    __shared__ unsigned long long off_rows;
+    __shared__ uint32_t stopped;
     const int n = rows * k;
     if (threadIdx.x == 0) off_rows = 0;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
-        if (e >= 0 && !tab[e]) atomicOr(&off_rows, 1u << (i / k));
+        if (e >= 0 && !tab[e]) atomicOr(&off_rows, 1ull << (i / k));
     }
     __syncthreads();
-    const uint32_t m = off_rows;
+    const unsigned long long m = off_rows;
     if (!m) return;
     uint32_t ticket = 0;
     if (threadIdx.x == 0) {
@@ -339,7 +380,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     if (stopped) return;
     for (int i = threadIdx.x; i < n; i += kRingThreads) ids_m[i] = ids[i];
     for (int r = 0; r < rows; ++r)
-        if (m >> r & 1)
+        if (m >> r & 1ull)
             for (int c = threadIdx.x; c < width; c += kRingThreads) x_m[(size_t) r * width + c] = x[(size_t) r * width + c];
     if (threadIdx.x == 0) bk::doorbell_store_relaxed(&bell->ticket, ticket);
     __threadfence_system();
@@ -428,7 +469,7 @@ void mtp_concat(const float* e, const float* h, const float* we, const float* wh
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream) {
     if (rows <= 0) return;
-    if (rows > kRows || rows * k > kMoePairs || layer < 0 || layer > 0xff)
+    if (rows > kBatchRows || rows * k > kMoePairs || layer < 0 || layer > 0xff)
         throw std::runtime_error("mistral5 moe_ring: rows, pairs or layer");
     moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq);
     check("moe_ring");
@@ -448,7 +489,17 @@ void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state,
     if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv: 2 to 9 taps");
     const int cols = s.conv_cols();
     gdp_conv_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
-        proj, ld, w, state, rows, cols, s.conv, out);
+        proj, ld, w, state, GdpSlots{}, cols, s.conv, out);
+    check("gdp_conv");
+}
+
+void gdp_conv(const float* proj, int64_t ld, const float* w, const GdpSlots& slots, int rows, const GdpShape& s, float* out,
+              void* stream) {
+    if (rows <= 0) return;
+    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv: 2 to 9 taps");
+    const int cols = s.conv_cols();
+    gdp_conv_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+        proj, ld, w, nullptr, slots, cols, s.conv, out);
     check("gdp_conv");
 }
 
@@ -461,6 +512,14 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
     check("gdp_conv_commit");
 }
 
+void gdp_conv_commit(const float* in, int64_t ld, const GdpSlots& slots, int rows, const GdpShape& s, void* stream) {
+    if (rows <= 0 || slots.nseg <= 0) return;
+    const int cols = s.conv_cols();
+    gdp_conv_commit_seg_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) slots.nseg), 256, 0, (cudaStream_t) stream>>>(
+        in, ld, slots, cols, s.conv);
+    check("gdp_conv_commit");
+}
+
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream) {
     if (rows <= 0) return;
@@ -468,20 +527,31 @@ void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const f
     check("gdp_prep");
 }
 
-void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
-              const GdpShape& s, float* out, void* stream) {
-    if (rows <= 0) return;
+static void scan_launch(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
+                        const GdpSlots& slots, int rows, const GdpShape& s, float* out, void* stream) {
     const int warps = s.heads * kGdpV;
-    const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps));
+    const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps), (unsigned) (slots.segs ? slots.nseg : 1));
     const cudaStream_t st = (cudaStream_t) stream;
     switch (s.n) {
-    case 1: gdp_scan_kernel<1><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
-    case 2: gdp_scan_kernel<2><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
-    case 3: gdp_scan_kernel<3><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
-    case 4: gdp_scan_kernel<4><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+    case 1: gdp_scan_kernel<1><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, slots, rows, s.heads, out); break;
+    case 2: gdp_scan_kernel<2><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, slots, rows, s.heads, out); break;
+    case 3: gdp_scan_kernel<3><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, slots, rows, s.heads, out); break;
+    case 4: gdp_scan_kernel<4><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, slots, rows, s.heads, out); break;
     default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
     }
     check("gdp_scan");
+}
+
+void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+              const GdpShape& s, float* out, void* stream) {
+    if (rows <= 0) return;
+    scan_launch(conv, ab, ld_ab, state, state_out, GdpSlots{}, rows, s, out, stream);
+}
+
+void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const GdpSlots& slots, int rows, const GdpShape& s, float* out,
+              void* stream) {
+    if (rows <= 0 || slots.nseg <= 0) return;
+    scan_launch(conv, ab, ld_ab, nullptr, nullptr, slots, rows, s, out, stream);
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,

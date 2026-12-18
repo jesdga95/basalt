@@ -531,6 +531,184 @@ void test_topk_split() {
     }
 }
 
+// Several slots in one call: the rows of each segment write and read their own cache, and every result is bitwise what the
+// one-cache calls give that segment alone.
+void test_segments() {
+    const int heads = 16, D = kSdsaHeadDim, ih = 4, top_k = 64, ns = 3, R = 6;
+    const int lens[ns] = {3000, 5000, 9000};   // keys a slot holds; the call's rows are its last ones
+    const int nr[ns] = {1, 3, 2};
+    const int64_t kld = 2 * D + 32, MK = 9000, kwld = kIdxDim + ih;
+    const size_t kvb = kv_row_bytes(KvFmt::Fp8);
+    SdsaCache one[ns], tab[ns];
+    std::vector<Seg> segs(ns);
+    std::vector<int32_t> cpos;
+    std::vector<float> ckv, ckw, ciq, cqf, cqw;   // the call's rows: inputs, and the one-cache calls' indexer outputs
+    int row0 = 0;
+    for (int sg = 0; sg < ns; ++sg) {
+        const int N = lens[sg];
+        auto kv = rnd((size_t) N * kld, -3, 3, 100 + sg), kw = rnd((size_t) N * kwld, -2, 2, 110 + sg);
+        auto iq = rnd((size_t) N * ih * kIdxDim, -2, 2, 120 + sg), kn = rnd(kIdxDim, 0.5f, 1.5f, 130), kb = rnd(kIdxDim, -0.1f, 0.1f, 131);
+        std::vector<int32_t> pos(N);
+        std::iota(pos.begin(), pos.end(), 0);
+        float *d_kv = dev(kv), *d_kw = dev(kw), *d_iq = dev(iq), *d_kn = dev(kn), *d_kb = dev(kb);
+        int32_t* d_pos = dev(pos);
+        float *d_qf = zeros<float>((size_t) N * ih * kIdxDim), *d_qw = zeros<float>((size_t) N * ih);
+        one[sg].kv = zeros<uint8_t>((size_t) N * kvb);
+        one[sg].idx = zeros<uint8_t>((size_t) N * kIdxRowBytes);
+        kv_store(d_kv, d_kv + D, kld, d_pos, N, one[sg], nullptr);
+        idx_prepare(d_iq, d_kw, kwld, d_kn, d_kb, 1e-6f, d_pos, N, ih, 0.125f, one[sg], d_qf, d_qw, nullptr);
+        cudaDeviceSynchronize();
+        const auto qf = host(d_qf, (size_t) N * ih * kIdxDim), qw = host(d_qw, (size_t) N * ih);
+        for (int j = N - nr[sg]; j < N; ++j) {
+            cpos.push_back(j);
+            ckv.insert(ckv.end(), kv.begin() + (size_t) j * kld, kv.begin() + (size_t) (j + 1) * kld);
+            ckw.insert(ckw.end(), kw.begin() + (size_t) j * kwld, kw.begin() + (size_t) (j + 1) * kwld);
+            ciq.insert(ciq.end(), iq.begin() + (size_t) j * ih * kIdxDim, iq.begin() + (size_t) (j + 1) * ih * kIdxDim);
+            cqf.insert(cqf.end(), qf.begin() + (size_t) j * ih * kIdxDim, qf.begin() + (size_t) (j + 1) * ih * kIdxDim);
+            cqw.insert(cqw.end(), qw.begin() + (size_t) j * ih, qw.begin() + (size_t) (j + 1) * ih);
+        }
+        segs[sg] = {row0, nr[sg]};
+        row0 += nr[sg];
+        // the segment's own cache for the table call: the slot's keys but for the call's rows
+        tab[sg].kv = zeros<uint8_t>((size_t) N * kvb);
+        tab[sg].idx = zeros<uint8_t>((size_t) N * kIdxRowBytes);
+        cudaMemcpy(tab[sg].kv, one[sg].kv, (size_t) (N - nr[sg]) * kvb, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(tab[sg].idx, one[sg].idx, (size_t) (N - nr[sg]) * kIdxRowBytes, cudaMemcpyDeviceToDevice);
+        for (void* q : {(void*) d_kv, (void*) d_kw, (void*) d_iq, (void*) d_kn, (void*) d_kb, (void*) d_pos, (void*) d_qf, (void*) d_qw})
+            cudaFree(q);
+    }
+    auto same = [](const void* a, const void* b, size_t n) {
+        std::vector<uint8_t> x(n), y(n);
+        cudaMemcpy(x.data(), a, n, cudaMemcpyDeviceToHost);
+        cudaMemcpy(y.data(), b, n, cudaMemcpyDeviceToHost);
+        return x == y;
+    };
+    std::vector<SdsaCache> tabs(tab, tab + ns);
+    SdsaRows rows;
+    rows.segs = dev(segs);
+    rows.caches = dev(tabs);
+    rows.nseg = ns;
+    rows.max_rows = 3;
+    auto kn = rnd(kIdxDim, 0.5f, 1.5f, 130), kb = rnd(kIdxDim, -0.1f, 0.1f, 131);
+    float *d_kn = dev(kn), *d_kb = dev(kb), *d_ckv = dev(ckv), *d_ckw = dev(ckw), *d_ciq = dev(ciq);
+    int32_t* d_cpos = dev(cpos);
+    float *d_qf = zeros<float>((size_t) R * ih * kIdxDim), *d_qw = zeros<float>((size_t) R * ih);
+    kv_store(d_ckv, d_ckv + D, kld, d_cpos, R, rows, nullptr);
+    idx_prepare(d_ciq, d_ckw, kwld, d_kn, d_kb, 1e-6f, d_cpos, R, ih, 0.125f, rows, d_qf, d_qw, nullptr);
+    cudaDeviceSynchronize();
+    bool caches = true;
+    for (int sg = 0; sg < ns; ++sg)
+        caches = caches && same(tab[sg].kv, one[sg].kv, (size_t) lens[sg] * kvb) && same(tab[sg].idx, one[sg].idx, (size_t) lens[sg] * kIdxRowBytes);
+    expect(caches, "segments: kv_store and idx_prepare write each slot's cache as the one-cache calls");
+    expect(host(d_qf, cqf.size()) == cqf && host(d_qw, cqw.size()) == cqw, "segments: idx_prepare's query codes and weights");
+    // the scores of the rows, whole and per segment
+    float *d_st = zeros<float>((size_t) R * MK), *d_so = zeros<float>((size_t) R * MK);
+    idx_scores(d_qf, d_qw, d_cpos, R, ih, top_k, rows, MK, d_st, MK, nullptr);
+    for (int sg = 0; sg < ns; ++sg) {
+        const int r0 = segs[sg].row0;
+        idx_scores(d_qf + (size_t) r0 * ih * kIdxDim, d_qw + (size_t) r0 * ih, d_cpos + r0, nr[sg], ih, top_k, one[sg], MK,
+                   d_so + (size_t) r0 * MK, MK, nullptr);
+    }
+    cudaDeviceSynchronize();
+    expect(same(d_st, d_so, (size_t) R * MK * 4), "segments: idx_scores");
+    // the attention over the chosen keys
+    int32_t* d_sel = zeros<int32_t>((size_t) R * top_k);
+    idx_topk(d_st, MK, d_cpos, R, top_k, MK, d_sel, nullptr, nullptr);
+    float* d_q = dev(rnd((size_t) R * heads * D, -1, 1, 140));
+    float *d_ot = zeros<float>((size_t) R * heads * D), *d_oo = zeros<float>((size_t) R * heads * D);
+    void* scr = zeros<uint8_t>(attn_scratch_bytes(R, heads, top_k, MK));
+    const float scale = 1.0f / 16.0f;
+    sdsa_attend(d_q, (int64_t) heads * D, d_cpos, d_sel, R, heads, top_k, scale, rows, MK, scr, d_ot, nullptr);
+    for (int sg = 0; sg < ns; ++sg) {
+        const int r0 = segs[sg].row0;
+        sdsa_attend(d_q + (size_t) r0 * heads * D, (int64_t) heads * D, d_cpos + r0, d_sel + (size_t) r0 * top_k, nr[sg], heads, top_k,
+                    scale, one[sg], MK, scr, d_oo + (size_t) r0 * heads * D, nullptr);
+    }
+    cudaDeviceSynchronize();
+    expect(same(d_ot, d_oo, (size_t) R * heads * D * 4), "segments: sdsa_attend");
+    for (int sg = 0; sg < ns; ++sg)
+        for (void* q : {(void*) one[sg].kv, (void*) one[sg].idx, (void*) tab[sg].kv, (void*) tab[sg].idx}) cudaFree(q);
+    for (void* q : {(void*) rows.segs, (void*) rows.caches, (void*) d_kn, (void*) d_kb, (void*) d_ckv, (void*) d_ckw, (void*) d_ciq,
+                    (void*) d_cpos, (void*) d_qf, (void*) d_qw, (void*) d_st, (void*) d_so, (void*) d_sel, (void*) d_q, (void*) d_ot,
+                    (void*) d_oo, scr})
+        cudaFree(q);
+}
+
+// Several slots in one DeltaProduct call: every result is bitwise what the one-slot calls give each slot alone.
+void test_gdp_segments() {
+    const GdpShape s;
+    const int ns = 3, R = 6, nr[ns] = {1, 3, 2};
+    const int64_t cols = s.conv_cols(), ld = cols + 96, abw = (int64_t) s.heads * (1 + s.n), sf = (int64_t) s.heads * kGdpV * kGdpK;
+    const int64_t cs = (int64_t) (s.conv - 1) * cols, ov = (int64_t) s.heads * kGdpV;
+    auto proj = rnd((size_t) R * ld, -1, 1, 150), ab = rnd((size_t) R * abw, -1, 1, 151);
+    auto w = rnd((size_t) cols * s.conv, -0.5f, 0.5f, 152), a_log = rnd(s.heads, -1, 0.5f, 153), dt = rnd(s.heads, -0.5f, 0.5f, 154);
+    float *d_proj = dev(proj), *d_w = dev(w), *d_alog = dev(a_log), *d_dt = dev(dt);
+    std::vector<Seg> segs(ns);
+    std::vector<float*> t_conv(ns), t_state(ns), t_out(ns), o_conv(ns), o_state(ns), o_out(ns), o_conv2(ns);
+    int row0 = 0;
+    for (int i = 0; i < ns; ++i) {
+        segs[i] = {row0, nr[i]};
+        row0 += nr[i];
+        const auto cst = rnd((size_t) cs, -1, 1, 160 + i), st = rnd((size_t) sf, -0.3f, 0.3f, 170 + i);
+        t_conv[i] = dev(cst);
+        o_conv[i] = dev(cst);
+        o_conv2[i] = dev(cst);
+        t_state[i] = dev(st);
+        o_state[i] = dev(st);
+        t_out[i] = zeros<float>((size_t) sf);
+        o_out[i] = zeros<float>((size_t) sf);
+    }
+    GdpSlots slots;
+    slots.segs = dev(segs);
+    slots.conv_state = dev(t_conv);
+    slots.state = dev(t_state);
+    slots.state_out = dev(t_out);
+    slots.nseg = ns;
+    slots.max_rows = 3;
+    float *c_t = zeros<float>((size_t) R * cols), *c_o = zeros<float>((size_t) R * cols);
+    float *ab_t = dev(ab), *ab_o = dev(ab);
+    float *y_t = zeros<float>((size_t) R * ov), *y_o = zeros<float>((size_t) R * ov);
+    gdp_conv(d_proj, ld, d_w, slots, R, s, c_t, nullptr);
+    gdp_prep(c_t, ab_t, abw, d_alog, d_dt, R, s, nullptr);
+    gdp_scan(c_t, ab_t, abw, slots, R, s, y_t, nullptr);
+    GdpSlots keep = slots;
+    keep.conv_state = dev(o_conv2);   // a second copy of the convolution states to commit on
+    gdp_conv_commit(d_proj, ld, keep, R, s, nullptr);
+    for (int i = 0; i < ns; ++i) {
+        const int r0 = segs[i].row0;
+        gdp_conv(d_proj + (size_t) r0 * ld, ld, d_w, o_conv[i], nr[i], s, c_o + (size_t) r0 * cols, nullptr);
+        gdp_prep(c_o + (size_t) r0 * cols, ab_o + (size_t) r0 * abw, abw, d_alog, d_dt, nr[i], s, nullptr);
+        gdp_scan(c_o + (size_t) r0 * cols, ab_o + (size_t) r0 * abw, abw, o_state[i], o_out[i], nr[i], s, y_o + (size_t) r0 * ov, nullptr);
+    }
+    // the one-slot commit of each slot, on a copy of its convolution state
+    std::vector<float*> one_conv(ns);
+    for (int i = 0; i < ns; ++i) {
+        const auto cst = rnd((size_t) cs, -1, 1, 160 + i);
+        one_conv[i] = dev(cst);
+        gdp_conv_commit(d_proj + (size_t) segs[i].row0 * ld, ld, 0, one_conv[i], 1, nr[i], s, nullptr);
+    }
+    cudaDeviceSynchronize();
+    auto same = [](const float* a, const float* b, size_t n) { return host(a, n) == host(b, n); };
+    expect(same(c_t, c_o, (size_t) R * cols), "gdp segments: gdp_conv");
+    expect(same(ab_t, ab_o, (size_t) R * abw), "gdp segments: gdp_prep");
+    expect(same(y_t, y_o, (size_t) R * ov), "gdp segments: gdp_scan outputs");
+    bool st = true, cm = true;
+    for (int i = 0; i < ns; ++i) {
+        st = st && same(t_out[i], o_out[i], (size_t) sf);
+        cm = cm && same(o_conv2[i], one_conv[i], (size_t) cs);
+    }
+    expect(st, "gdp segments: gdp_scan states");
+    expect(cm, "gdp segments: gdp_conv_commit");
+    for (int i = 0; i < ns; ++i)
+        for (void* q : {(void*) t_conv[i], (void*) t_state[i], (void*) t_out[i], (void*) o_conv[i], (void*) o_state[i], (void*) o_out[i],
+                        (void*) o_conv2[i], (void*) one_conv[i]})
+            cudaFree(q);
+    for (void* q : {(void*) d_proj, (void*) d_w, (void*) d_alog, (void*) d_dt, (void*) slots.segs, (void*) slots.conv_state,
+                    (void*) slots.state, (void*) slots.state_out, (void*) keep.conv_state, (void*) c_t, (void*) c_o, (void*) ab_t,
+                    (void*) ab_o, (void*) y_t, (void*) y_o})
+        cudaFree(q);
+}
+
 // ---- 4. the vision glue ---------------------------------------------------------------------------------------------
 void test_vision() {
     const int gx = 6, gy = 4, rows = gx * gy, heads = 2, hd = 64;
@@ -621,6 +799,8 @@ int main() {
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_topk_split();
+        test_segments();
+        test_gdp_segments();
         test_vision();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
