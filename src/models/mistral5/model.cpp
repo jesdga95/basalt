@@ -368,10 +368,12 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         return false;
     }
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
+    const int n_sessions = std::max(req.sessions, 1);
     core::ExpertTier::Reserve res;
     res.copies = need;
     res.homes = need + PromptPath::min_reserve_bytes(g, ctx_);
-    res.beside_homes = need;
+    res.beside_homes = 0;   // sessions are already allocated before plan_ext() / reclaim() / replan()
+    res.modules = (uint64_t) n_sessions * (128 * kMiB);   // CUDA module + per-session graph headroom before first decode
     res.per_off = 2 * slot;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
@@ -380,14 +382,14 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
-    if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
-        return {model::Status::Error, "mistral5: " + err};
     const int n_sessions = std::max(req.sessions, 1);
     for (int i = 0; i < n_sessions; ++i) {
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};
         sessions.push_back(std::move(s));
     }
+    if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
+        return {model::Status::Error, "mistral5: " + err};
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
     return {};
