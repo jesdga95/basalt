@@ -130,6 +130,40 @@ static int check_gateless_groups(cudaStream_t s) {
             }
         }
         const double r = rel(got, ref);
+        // the plain CPU reference: ggml's dequantized rows and doubles throughout, on the float activations (so it differs from the
+        // kernels by their activation rounding only)
+        std::vector<double> ref64(got.size());
+        {
+            std::vector<float> U((size_t) GF * GH), D((size_t) GH * GF);
+            std::vector<double> h((size_t) GF);
+            for (int e : expert) {
+                for (int64_t q = 0; q < GF; ++q) tf->to_float(blobs[e].data() + q * f.up_row, U.data() + q * GH, GH);
+                for (int64_t q = 0; q < GH; ++q) tf->to_float(blobs[e].data() + f.down_off + q * f.d_row, D.data() + q * GF, GF);
+                for (int p : by[e]) {
+                    const float* xt = x.data() + (size_t) (p / K) * GH;
+                    for (int64_t q = 0; q < GF; ++q) {
+                        double u = 0;
+                        for (int64_t i = 0; i < GH; ++i) u += (double) U[q * GH + i] * xt[i];
+                        const double v = std::max((double) cap * std::tanh(u / cap), 0.0);
+                        h[q] = v * v;
+                    }
+                    for (int64_t q = 0; q < GH; ++q) {
+                        double o = 0;
+                        for (int64_t i = 0; i < GF; ++i) o += (double) D[q * GF + i] * h[i];
+                        ref64[(size_t) p * GH + q] = o;
+                    }
+                }
+            }
+        }
+        double abs64 = 0, sum_d = 0, sum_r = 0, mag64 = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double d = std::fabs((double) got[i] - ref64[i]);
+            abs64 = std::max(abs64, d);
+            mag64 = std::max(mag64, std::fabs(ref64[i]));
+            sum_d += d;
+            sum_r += std::fabs(ref64[i]);
+        }
+        const double r64 = sum_d / (sum_r + 1e-30);
         // microbench: the plan on the generic kernels (G) and on the build's (N), in the order G N N G
         float us[4];
         for (int i = 0; i < 4; ++i) {
@@ -155,7 +189,87 @@ static int check_gateless_groups(cudaStream_t s) {
                     " bench G N N G %.1f %.1f %.1f %.1f us, %+.1f%% (%.0f GB/s)\n",
                     n, (int) ng, pairs, same ? "bitwise equal to" : "MISMATCH against", r, us[0], us[1], us[2], us[3],
                     100.0 * (n_us / g_us - 1.0), ng * (double) L.bytes / n_us / 1e3);
-        if (!same || r > 2e-2 || cudaGetLastError() != cudaSuccess) ++failures;
+        std::printf("    max abs / rel (rel = sum |diff| / sum |reference|): vs the generic kernels %.2e / %.2e; vs the CPU tier %.2e / %.2e;"
+                    " vs the double CPU reference %.2e / %.2e (max abs over the largest value %.2e)\n",
+                    maxabs(got, gen), rel(got, gen), maxabs(got, ref), r, abs64, r64, abs64 / (mag64 + 1e-30));
+        if (!same || r > 2e-2 || r64 > 2e-2 || cudaGetLastError() != cudaSuccess) ++failures;
+        for (void* q : {dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok}) cudaFree(q);
+    }
+    // The same token at other places and in other widths: one expert's group of W entries holds a probe token (the first row of
+    // xp) at the places `probes` and other tokens elsewhere. The probe's rows must be the bits it has alone, on the build's kernels
+    // and on the generic ones, wherever it sits and however wide the group is (the staged kernel works a group in tiles of entries,
+    // so the edges of a tile and a tile that is not full are where a token's rows could change). A token twice in a group too.
+    {
+        constexpr int MAXW = 64;
+        std::vector<float> xp((size_t) (MAXW + 1) * GH);
+        for (auto& v : xp) v = xd(rng);
+        void *dx, *dxq, *dscr;
+        float* dout;
+        unsigned long long* dptr;
+        int32_t *dstart, *dn, *ddst, *dtok;
+        cudaMalloc(&dx, xp.size() * 4);
+        cudaMalloc(&dxq, (size_t) (MAXW + 1) * GH / 32 * 36);
+        cudaMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(L, MAXW));
+        cudaMalloc((void**) &dout, (size_t) MAXW * GH * 4);
+        cudaMalloc((void**) &dptr, 8);
+        cudaMalloc((void**) &dstart, 8);
+        cudaMalloc((void**) &dn, 4);
+        cudaMalloc((void**) &ddst, MAXW * 4);
+        cudaMalloc((void**) &dtok, MAXW * 4);
+        cudaMemcpy(dx, xp.data(), xp.size() * 4, cudaMemcpyHostToDevice);
+        basalt::kernels::quantize_q8_1_rows((const float*) dx, MAXW + 1, GH, dxq, s);
+        const unsigned long long p0 = (unsigned long long) (dblob + stride * 3);
+        const int32_t one = 1;
+        cudaMemcpy(dptr, &p0, 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
+        const auto run = [&](int W, const std::vector<int>& probes, bool generic, std::vector<float>& out) {
+            std::vector<int32_t> tk(W), ds(W);
+            for (int i = 0; i < W; ++i) {
+                tk[i] = 1 + i;
+                ds[i] = i;
+            }
+            for (int p : probes) tk[p] = 0;
+            const int32_t st[2] = {0, W};
+            cudaMemcpy(dstart, st, 8, cudaMemcpyHostToDevice);
+            cudaMemcpy(dtok, tk.data(), W * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddst, ds.data(), W * 4, cudaMemcpyHostToDevice);
+            basalt::kernels::iq_set_old_kernels(generic);
+            basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, W, dxq, dscr, dout, s);
+            cudaStreamSynchronize(s);
+            basalt::kernels::iq_set_old_kernels(false);
+            out.resize((size_t) W * GH);
+            cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost);
+        };
+        std::vector<float> alone, o;
+        run(1, {0}, false, alone);
+        alone.resize((size_t) GH);
+        int rows = 0, bad = 0, groups = 0;
+        double worst = 0;
+        for (int W : {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 63, 64}) {
+            std::vector<std::vector<int>> sets;
+            for (int p : {0, 1, W / 2, W - 1}) {   // the first, second, middle and last place
+                bool seen = p >= W;
+                for (const auto& v : sets) seen = seen || v[0] == p;
+                if (!seen) sets.push_back({p});
+            }
+            if (W >= 2) sets.push_back({0, W - 1});   // the same token twice in the group
+            for (const auto& pr : sets) {
+                for (bool generic : {false, true}) {
+                    run(W, pr, generic, o);
+                    ++groups;
+                    for (int p : pr) {
+                        ++rows;
+                        if (std::memcmp(o.data() + (size_t) p * GH, alone.data(), GH * 4) == 0) continue;
+                        ++bad;
+                        for (int64_t i = 0; i < GH; ++i) worst = std::max(worst, std::fabs((double) o[(size_t) p * GH + i] - alone[i]));
+                    }
+                }
+            }
+        }
+        std::printf("gateless mxfp4 same token at other places and widths: %d of %d probe rows (%d groups of 1 to %d entries, on the build's and the generic"
+                    " kernels) are not the bits it has alone, max abs difference %.2e: %s\n",
+                    bad, rows, groups, MAXW, worst, bad ? "MISMATCH" : "bitwise equal");
+        if (bad || cudaGetLastError() != cudaSuccess) ++failures;
         for (void* q : {dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok}) cudaFree(q);
     }
     cudaFree(dblob);
