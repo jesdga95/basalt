@@ -275,8 +275,10 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
 
 // The sessions' one stream, the prompt path and the batch window's scratch.
 bool Mistral5Model::shared_init(std::string& err) {
+    int prio_least = 0, prio_greatest = 0;
+    cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
     if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess) {
+        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_greatest) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
