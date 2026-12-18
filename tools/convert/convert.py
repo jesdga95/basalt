@@ -34,7 +34,7 @@ Inputs
   --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
                      to NVFP4, projections to Q8_0 (--dense-q6k: Q6_K where rows are whole blocks), the Engram table to
                      E4M3; needs --hf-dir (its tokenizer files must equal the GGUF's); --dfly FILE adds the drafter
-  --verify PACK      read PACK back against its source --gguf: every section's SHA-256, and every source tensor's
+  --verify PACK      read PACK back against its source --gguf (a mistral5 pack: its release, --checkpoint DIR): every section's SHA-256, and every source tensor's
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
                      A pack made with --nvfp4 is checked by repeating its roundings
   --dspark FILE|DIR  deepseek41 only: the drafter GGUF or the matching release directory with its mtp.* shards
@@ -772,6 +772,15 @@ def main():
         ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
+    if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's release: repeat its conversion
+        if a.out or a.sections_from or a.dspark or a.dflash2:
+            ap.error("--verify with --checkpoint takes nothing else but --workers")
+        import verify_mistral5
+        try:
+            ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers)
+        except S.ConvertError as e:
+            die(str(e))
+        sys.exit(0 if ok else 1)
     if a.verify:
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
             ap.error("--verify takes --gguf and nothing else")

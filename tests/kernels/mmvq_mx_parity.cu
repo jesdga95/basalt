@@ -782,6 +782,13 @@ int main(int argc, char** argv) {
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);
         native_case(make_matrix(46, 25600, 6144, 13), 1, true);  // multi-wave long-K (engram_kv shape)
         native_case(make_matrix(30, 129280, 5120, 7), 1, true);   // the output head
+        // Mistral 5 Nano's decode projections: gdp_in, gdp_out, shared up, shared down, sdsa qkv, dense up
+        native_case(make_matrix(46, 18432, 3072, 14), 1, true);
+        native_case(make_matrix(46, 3072, 1536, 15), 1, true);
+        native_case(make_matrix(46, 4096, 3072, 16), 1, true);
+        native_case(make_matrix(46, 3072, 4096, 17), 1, true);
+        native_case(make_matrix(46, 4608, 3072, 18), 1, true);
+        native_case(make_matrix(46, 12288, 3072, 19), 1, true);
     }
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
     mmq_case(1280, 5120, 300, false);

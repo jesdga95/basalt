@@ -27,7 +27,7 @@ import threading
 import time
 
 from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, QueueFull,
-                                 QueueTimeout, ServerStarting)
+                                 QueueTimeout, ServerPaused, ServerStarting)
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.prometheus import Peaks, note_peaks
@@ -121,6 +121,8 @@ class Router(RouterStatus):
         self.swap = None                                # the swap under way: {"svc", "from", "victims", "phase", "since"}
         self._unloading = None                          # active service being unloaded; holds its new turns and swaps
         self._sleep_control = False                     # reject arrivals during an external ownership transition
+        self.paused = False                             # POST /pause: new requests are refused until POST /wake
+        self._pause_generation = 0
         self.swaps = 0                                  # swaps done since start
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
         self.stopping = False
@@ -296,7 +298,8 @@ class Router(RouterStatus):
 
     def extra_fields(self) -> dict:
         """What the status routes add for the settings that change the router: the loaded models, least recently used
-        first, with several allowed at once; the queue limits and the requests they answered, with a limit set."""
+        first, with several allowed at once; the queue limits and the requests they answered, with a limit set; the
+        paused state, while the server is paused."""
         out = {}
         if self.max_loaded > 1:
             out["loaded_models"] = [s.model for s in self.loaded_models()]
@@ -304,6 +307,8 @@ class Router(RouterStatus):
             with self.cv:
                 out["queue_limits"] = {"max": self.max_queue or None, "timeout_s": self.queue_timeout or None,
                                        "waiting": sum(t.holds for t in self.queue), "refused": dict(self.refused)}
+        if self.paused:
+            out["paused"] = True
         return out
 
     def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "") -> Turn:
@@ -314,6 +319,8 @@ class Router(RouterStatus):
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
+            elif self.paused:
+                turn.state, turn.error = FAILED, ServerPaused("the server is paused; POST /wake to serve requests again")
             elif self.slept or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
             elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue):
@@ -332,6 +339,8 @@ class Router(RouterStatus):
     def preload(self, svc) -> None:
         """Load `svc` through the queue, with no request behind it."""
         with self.cv:
+            if self.paused:
+                raise ServerPaused("the server is paused; POST /wake before loading a model")
             if self.slept or self._sleep_control:
                 raise GpuBusy("GPU control is held; POST /wake before loading a model")
             self.queue.append(Turn(svc, holds=False))
@@ -414,7 +423,12 @@ class Router(RouterStatus):
         with self.cv:
             if self.stopping or self.swap or self._unloading or self.running or self.queue:
                 return Outcome("busy", "another model is swapping, unloading or serving a request")
+            generation = self._pause_generation
             if (self.multi or self.pools) and not self.slept and not self.active:
+                if wake and self.paused:    # a pause unloaded everything, the next request can load its model
+                    self.paused = False
+                    self.cv.notify_all()
+                    return "awake"
                 return "not loaded"
             svcs = list(self.slept or self.active or [self.front])
             self._sleep_control = True
@@ -444,6 +458,10 @@ class Router(RouterStatus):
                 if result == "awake":
                     for svc in svcs:
                         self.active[svc] = None
+                # A failed wake leaves admission paused. A newer pause during the device call also wins.
+                if wake and self.paused and generation == self._pause_generation and result in ("awake", "not loaded"):
+                    self.paused = False
+                    return "awake"
             return result
         finally:
             with self.cv:
@@ -451,6 +469,28 @@ class Router(RouterStatus):
                 self._sleep_control = False
                 self._unloading = None
                 self.cv.notify_all()
+
+    def pause(self, unload: bool = False) -> str:
+        """POST /pause: new requests are refused from now on until POST /wake; `unload` also unloads every loaded
+        model through the regular unload path, which defers ("busy") while a request runs or waits."""
+        with self.cv:
+            self.paused = True
+            self._pause_generation += 1
+            self.cv.notify_all()
+            # Already admitted turns can load a model after the active set is sampled, even when it is empty.
+            if unload and (self.queue or self.swap or self._unloading or self._sleep_control or any(self.busy.values())):
+                return "busy"
+        if not unload:
+            return "paused"
+        results = []
+        for svc in self.loaded_models():
+            try:
+                results.append(self.unload(svc))
+            except (EngineDied, EngineStuck):        # the unload failed: the pause stands, a later one retries it
+                results.append("busy")
+        if "busy" in results:
+            return "busy"
+        return "unloaded" if "unloaded" in results else "not loaded"
 
     def sleep_model(self, svc, wake: bool = False) -> str:
         """One model sleeps as idle-sleep does (its VRAM freed, its next request wakes it) or wakes, every loaded replica

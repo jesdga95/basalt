@@ -1,10 +1,11 @@
 // include/basalt/platform/direct_file.hpp - unbuffered asynchronous file reads.
 //
 // The n-gram table (26.8 GiB) stays on the SSD and out of the process's memory. A memory map cannot promise that;
-// a positional read can. Linux reads it with O_DIRECT preads issued from a thread pool (submit only queues), so
-// many reads are in flight and the OS file cache never holds it. Windows reads the same file with overlapped reads
-// completed through an I/O completion port, with FILE_FLAG_NO_BUFFERING unless `open` is told the file is mapped
-// elsewhere; the queue of reads is the same either way.
+// a positional read can. Linux reads it with O_DIRECT via io_uring when available (falling back to a pread thread
+// pool if io_uring is unavailable), so many reads stay in flight in a single submission without holding pages in
+// the OS file cache. Windows reads the same file with overlapped reads completed through an I/O completion port,
+// with FILE_FLAG_NO_BUFFERING unless `open` is told the file is mapped elsewhere; the queue of reads is the same
+// either way.
 //
 // Contract of every read: offset, length and buffer address are multiples of `alignment()` (4096 here).
 // Reads past end of file return the bytes that exist; `Completion::bytes` says how many.
@@ -14,6 +15,13 @@
 #include <string>
 
 namespace basalt::platform {
+
+struct ReadRequest {
+    uint64_t offset = 0;
+    void* buffer = nullptr;
+    uint32_t length = 0;
+    uint64_t tag = 0;
+};
 
 struct Completion {
     uint64_t tag = 0;      ///< the caller's tag from `submit`
@@ -51,6 +59,11 @@ public:
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
+
+    /// Queue a batch of reads in one submission; returns how many leading requests were accepted (all `count` on
+    /// success; on failure sets `err` and leaves the remaining requests unqueued). Every accepted request produces
+    /// exactly one completion.
+    size_t submit_batch(const ReadRequest* reqs, size_t count, std::string& err);
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.

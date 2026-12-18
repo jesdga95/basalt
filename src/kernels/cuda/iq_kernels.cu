@@ -41,6 +41,7 @@
 #include "iq_kernels_mma.cuh"
 #include "iq_kernels_down.cuh"
 #include "mxfp4_cpasync.cuh"
+#include "mxfp4_expert_staged.cuh"
 #include "iq_kernels_quant.cuh"
 #include "iq_kernels_launch.cuh"
 

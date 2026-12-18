@@ -24,6 +24,12 @@
 //
 // and the window is the t with the most E(t) per millisecond. A row costs what it costs on this machine (more distinct
 // experts on the CPU with every row where RAM holds many), so a window grows only where its drafts pay.
+//
+// The drafter's own time is a round's too, so a window of one row after drafting still costs more than a round with no
+// drafter at all. Whether to draft at all is weighed on whole rounds: tokens committed per ms over rounds that verified
+// the drafter's drafts and drafted again, against one token per ms of a plain round. Drafting is the default; plain
+// rounds are measured in a short probe; when drafting loses it pauses for a stretch (doubling while it keeps losing),
+// then drafts a short probe to measure itself again. Untimed policies always draft.
 #pragma once
 
 #include <array>
@@ -65,6 +71,14 @@ public:
     /// Only the round's time for window size `t` (e.g. a grammar-modified window whose drafts were not all the drafter's).
     void observe_cost(int t, double round_ms);
 
+    /// Whether the drafter runs after this window (a decode loop asks once a round, before it would launch it).
+    bool draft_next();
+    /// After a timed round: whether its window verified the drafter's drafts (`verified`), whether the drafter ran after it
+    /// (`drafted`), its rows, the tokens it committed and its time. Rounds that change regime are not counted.
+    void observe_round(bool verified, bool drafted, int t, int tokens, double round_ms);
+    double drafting_rate() const { return d_ms_ > 0 ? d_tok_ / d_ms_ : 0.0; }   // tokens per ms of drafted rounds
+    double plain_rate() const { return p_ms_ > 0 ? 1.0 / p_ms_ : 0.0; }        // tokens per ms of plain rounds
+
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
@@ -93,6 +107,14 @@ private:
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
+    // drafting against plain rounds
+    double d_tok_ = 0.0, d_ms_ = 0.0, p_ms_ = 0.0;         // EMAs: drafted rounds' tokens and ms, plain rounds' ms
+    int d_n_ = 0, p_n_ = 0;                                // rounds behind them (since the last reset of their phase)
+    long p_at_ = -1;                                       // the regime round plain rounds were last measured
+    long regime_round_ = 0;
+    bool drafting_ = true, probing_plain_ = false;
+    int left_ = 0;                                         // rounds left in the current phase
+    int pause_ = 0;                                        // the next plain stretch's length
 };
 
 }  // namespace basalt::spec

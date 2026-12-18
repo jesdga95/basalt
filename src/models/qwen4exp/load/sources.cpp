@@ -59,7 +59,8 @@ int sources(Context& context) {
         if (!src.open(expert_files.experts, g.n_layers, g.n_expert, err)) {
             return fatal_start_error(err);
         }
-        basalt::log::info("basalt generate", "experts via mmap (--mmap-experts)");
+        basalt::log::info("basalt generate", "experts via mmap%s",
+                          o.resident_cpu_experts ? " (resident mode)" : " (--mmap-experts)");
         srcp = &src;
     } else {
         if (!arena_src.open(expert_files, g.n_layers, g.n_expert, /*threads=*/6, err, o.shared_expert_arena)) {
