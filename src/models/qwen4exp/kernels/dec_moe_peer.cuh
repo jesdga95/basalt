@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPee
                 dm_experts_any<Q2>(sm, (const block_q8_1*) xq, a.lay[layer], gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
         }
         stamp(s, 3);
-        __threadfence_system();
+        // dm_arrive fences every block at gpu scope; the last arriving block then fences system scope before done_m
         ++served;
         if (dm_arrive(a.arrive, served * (unsigned int) nb, done, TILE ? sm.ntile : sm.ng)) {
             __threadfence_system();
