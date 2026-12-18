@@ -92,6 +92,16 @@ int main() {
         std::printf("expert_tier_test: no GPU, skipped\n");
         return 77;
     }
+    {
+        core::ExpertTierSpec spec;
+        spec.peer_reserve_mib = 450;
+        CHECK(core::ExpertTier(spec).peer_reserve_bytes(1) == (450ULL << 20));
+        spec.peer_reserves_mib = {450, 2600, 0};
+        core::ExpertTier tier(spec);
+        CHECK(tier.peer_reserve_bytes(0) == (450ULL << 20));
+        CHECK(tier.peer_reserve_bytes(1) == (2600ULL << 20));
+        CHECK(tier.peer_reserve_bytes(2) == 0);
+    }
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
     const uint64_t blob = L.bytes;
     const std::string path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_test.bin";
