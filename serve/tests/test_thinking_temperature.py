@@ -78,6 +78,17 @@ class ThinkingTemperatureKeys(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "engine sampling keys"):
                     ProcessEngine.sampling_keys({})
 
+    def test_engine_without_soft_stop_resumes_at_answer_temperature(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, ["plan</think>wrong", "answer"])
+        svc = Service(engine, tok, ChatTemplate.from_file(Path(__file__).resolve().parents[1] /
+                      "chat_template.jinja"))
+        request = {"temperature": 0.2, "thinking_temperature": 0.9}
+        events = list(svc.run(tok.encode("prompt"), True, None, 64, request, threading.Event()))
+        self.assertEqual([s["temperature"] for _, s in engine.requests], [0.9, 0.2])
+        self.assertNotIn("thinking_temperature", engine.requests[1][1])
+        self.assertEqual("".join(e.text for k, e in events if k == "event" and e.kind == "content"), "answer")
+
     def test_request_and_default_temperature_get_closing_ids(self):
         for defaults, request, expected in (
             ({}, {"thinking_temperature": 0.9}, (0.9, 37, "12,34")),
