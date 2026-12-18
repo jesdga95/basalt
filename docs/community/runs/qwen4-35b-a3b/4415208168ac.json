@@ -1,0 +1,36 @@
+{
+  "submitter": "Ryan",
+  "date": "2026-12-17",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x4"
+    }
+  ],
+  "ram_gib": 47,
+  "cpu": "AMD Ryzen AI 9 HX 470 w/ Radeon 890M, 12 cores",
+  "ram_gbps": 34.3,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6593.9,
+  "prefill_64k_tps": 8371.1,
+  "decode_tps": 305.5,
+  "decode_conv_tps": 183.1,
+  "decode_struct_tps": 412.0,
+  "decode_prose_tps": 147.7,
+  "accept_conv_pct": 58.8,
+  "accept_struct_pct": 93.2,
+  "accept_prose_pct": 53.0,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Single-card run on the NVMe-docked card (PCIe 4.0 x4; fan-confirmed). TB4-docked card solo: decode 264, pp16k 3102 - the Gen3 x4 tunnel starves expert refills."
+}
