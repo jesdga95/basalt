@@ -38,7 +38,7 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert ind
 
 Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), host RAM stays around 11.5–13.6 GiB; `--ple-io ram` locks an additional 10.73 GiB for the n-gram table.
 
-EXL3/STQ packs run on one GPU or with `--gpu-mode peer`: a peer holds experts and computes their rows in every decode window; during prompts the peer's experts are computed on the main card from their blobs (no peer prompt share yet). `split` is refused at start. On one GPU:
+EXL3/STQ packs run on one GPU or with `--gpu-mode peer`: a peer holds experts and computes their rows in every decode window (windows wider than the peer's 640 entries run that share on the CPU); during prompts the peer's experts are computed on the main card from their blobs (no peer prompt share yet). `split` is refused at start. On one GPU:
 
 ```sh
 bin/basalt serve Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --kv nvfp4 --max-context 262144 --ple-io direct --vision dynamic
