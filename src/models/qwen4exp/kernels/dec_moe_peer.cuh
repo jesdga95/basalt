@@ -232,10 +232,10 @@ __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || E
         w.layer = layer; w.n_tok = n_tok; w.n = n;
         // EXL3: the ring's float activation rows, each block's first 16-byte piece issued now and stored after the
         // grouping, so the link's latency hides behind the plan's local work
+#ifdef DM_PEER_EXL3
         bool xf_do = false;
         int xf_i = 0, xf_n = 0;
         uint4 xf_v{};
-#ifdef DM_PEER_EXL3
         if constexpr (EXL) {
             if (dm_exl3_layer(a.lay[layer])) {
                 xf_do = true;
