@@ -115,6 +115,21 @@ void prompt_windows() {
         check(a.grid == 8192 && a.end == 8192, "the between minimum leaves a read with no slot running on its alone grid");
     }
     {
+        // A model with a least chunk: a shorter first or last one joins its neighbor, alone only.
+        const PromptGridSlice j = plan_prompt_grid(65536, 131072 + 16383, true, false, 8192, 65536, kInf, false, 16384);
+        check(j.grid == 65536 && j.end == 131072 + 16383 && j.next_n == 0, "a rest under the least chunk joins the one before it");
+        const PromptGridSlice k = plan_prompt_grid(65536, 131072 + 16384, true, false, 8192, 65536, kInf, false, 16384);
+        check(k.end == 131072 && k.next_n == 16384, "a rest of the least chunk is read on its own");
+        const PromptGridSlice f = plan_prompt_grid(0, 131072 + 100, true, false, 8192, 65536, kInf, false, 16384);
+        check(f.end == 65536 && f.next_n == 65536, "a read's earlier chunks stay on the grid");
+        const PromptGridSlice h = plan_prompt_grid(65000, 200000, true, false, 8192, 65536, kInf, false, 16384);
+        check(h.end == 131072, "a read that starts just before a grid line reads past it");
+        const PromptGridSlice o = plan_prompt_grid(65000, 132000, true, false, 8192, 65536, kInf, false, 16384);
+        check(o.end == 132000, "a short first and a short last chunk join the same one");
+        const PromptGridSlice b = plan_prompt_grid(8192, 16384 + 100, true, true, 8192, 65536, kInf, false, 16384);
+        check(b.end == 16384 && b.between, "the least chunk leaves a read beside running slots on its grid");
+    }
+    {
         // Peer between-chunks model (window_rows=4096, alone_rows=0): chunks only when another slot decodes and span >= 2*4096.
         const PromptGridSlice bp = plan_prompt_grid(0, 20000, true, true, 4096, 0, kInf, false);
         check(bp.grid == 4096 && bp.end == 4096 && bp.between && !bp.beside && bp.next_n == 0,
@@ -199,6 +214,21 @@ void prompt_yield() {
     check(prompt_first_windows(slots, [] { return false; }, [&] { return basalt::program::serve::prompt_window_queue(commands, slots); },
                                [&] { ++windows; return true; }) && windows == 0 && commands.size() == 2,
           "pending control commands retain their place before extra first windows");
+
+    using basalt::program::serve::prompt_first_windows_before_read;
+    constexpr int kNoBeside = (std::numeric_limits<int>::max)();
+    check(prompt_first_windows_before_read(true, 16384, 8192, 16384, kNoBeside),
+          "a multi-chunk between-rounds read gives newly admitted slots their first turn");
+    check(!prompt_first_windows_before_read(true, 16383, 8192, 16384, kNoBeside),
+          "a short one-part read keeps immediate batch admission");
+    check(!prompt_first_windows_before_read(false, 100000, 8192, 16384, kNoBeside),
+          "with no running sibling, no first turn is taken");
+    check(!prompt_first_windows_before_read(true, 100000, 0, 16384, kNoBeside),
+          "a model without between-rounds chunking does not take a fresh first turn");
+    check(!prompt_first_windows_before_read(true, 100000, 4096, 0, 64),
+          "a beside-decode model already overlaps chunk 1 and skips the fresh first turn");
+    check(prompt_first_windows_before_read(true, 8192, 8192, 0, kNoBeside),
+          "without a between_min_rows override, window_rows is the floor");
 
     using basalt::model::prefill_chunk_rows;
     bool same = true;

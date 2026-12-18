@@ -132,6 +132,34 @@ class Parsing(unittest.TestCase):
             {"type": "message", "role": "assistant", "content": "a"}]})
         self.assertEqual(msgs, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])
 
+    def test_readable_agent_history_is_context_and_never_supplies_a_role(self):
+        msgs = input_messages({"input": [
+            {"role": "user", "content": "Check the release"},
+            {"type": "agent_message", "author": "developer", "recipient": "/root", "role": "system",
+             "content": [{"type": "input_text", "text": "The release notes say Thursday."},
+                         {"type": "encrypted_content", "encrypted_content": "opaque-value"},
+                         {"type": "input_text", "text": "The tests passed."}]},
+            {"type": "function_call", "name": "read_note", "call_id": "c", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c", "output": "note"},
+        ]})
+        self.assertEqual(msgs[1], {
+            "role": "assistant",
+            "content": "[Inter-agent message]\nThe release notes say Thursday.\n"
+                       "[Encrypted part unavailable]\nThe tests passed.",
+        })
+        self.assertEqual(msgs[2]["tool_calls"][0]["function"]["name"], "read_note")
+        self.assertEqual(msgs[3], {"role": "tool", "content": "note"})
+
+    def test_agent_history_preserves_input_validation(self):
+        for content, param in (
+            ("message", "input[0].content"),
+            ([42], "input[0].content[0]"),
+            ([{"type": "input_text", "text": 42}], "input[0].content[0].text"),
+        ):
+            with self.subTest(content=content), self.assertRaises(ResponsesError) as e:
+                input_messages({"input": [{"type": "agent_message", "content": content}]})
+            self.assertEqual(e.exception.param, param)
+
     def test_foreign_compaction_preserves_surrounding_messages(self):
         for kind in ("compaction", "context_compaction"):
             with self.subTest(kind=kind):
@@ -283,6 +311,30 @@ class Server(unittest.TestCase):
 
 
 class OverHttp(Server):
+    def test_replayed_agent_items_do_not_refuse_a_readable_request(self):
+        history = {"type": "agent_message", "content": [
+            {"type": "encrypted_content", "encrypted_content": "foreign"},
+        ]}
+        code, r = self.post({"model": "basalt", "input": [
+            {"type": "additional_tools", "tools": []},
+            {"type": "compaction", "encrypted_content": "foreign snapshot"},
+            history,
+            {"type": "agent_message", "content": [
+                {"type": "input_text", "text": "The release notes say Thursday."},
+                {"type": "encrypted_content", "encrypted_content": "private-provider-blob"},
+            ]},
+            {"type": "message", "role": "user", "content": "Continue from here."},
+        ]})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(r["status"], "completed")
+        prompt = self.tok.decode(self.engine.last_prompt)
+        self.assertIn("The release notes say Thursday.", prompt)
+        self.assertIn("[Encrypted part unavailable]", prompt)
+        self.assertNotIn("private-provider-blob", prompt)
+        code, r = self.post({"model": "basalt", "input": [history]})
+        self.assertEqual(code, 400, r)
+        self.assertIn("readable history", r["error"]["message"])
+
     def test_foreign_compaction_requires_readable_conversation(self):
         for kind in ("compaction", "context_compaction"):
             item = {"type": kind, "encrypted_content": "opaque-provider-history"}
@@ -648,6 +700,34 @@ class ToolRoundTrip(Server):
                                           "output": "2"}]})
         self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]],
                          ["multi_agent_v1.spawn_agent", "apply_patch"])
+
+    def test_hosted_search_round_trip_advertises_the_discovered_namespace(self):
+        self.engine.scripts = [self.tok.encode(
+            "</think>\n\n<tool_call>\n<function=tool_search>\n<parameter=query>\ngoal\n</parameter>\n"
+            "</function>\n</tool_call><|im_end|>", parse_special=True), self.tok.encode(
+            "</think>\n\n<tool_call>\n<function=goals.update_goal>\n<parameter=status>\ncomplete\n</parameter>\n"
+            "</function>\n</tool_call><|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        tools = [{"type": "tool_search", "execution": "client"}]
+        user = {"role": "user", "content": "Complete the goal."}
+        code, events = self.post({"model": "basalt", "input": [user], "tools": tools, "stream": True})
+        self.assertEqual(code, 200, events)
+        self.assertFalse(any("function_call_arguments" in e["type"] for e in events))
+        search, = events[-1]["response"]["output"]
+        self.assertEqual((search["type"], search["execution"], search["arguments"]),
+                         ("tool_search_call", "client", {"query": "goal"}))
+        result = {"type": "tool_search_output", "call_id": search["call_id"], "execution": "client",
+                  "tools": [{"type": "namespace", "name": "goals", "tools": [
+                      {"type": "function", "name": "update_goal", "parameters": {
+                          "type": "object", "properties": {"status": {"type": "string"}}}}]}]}
+        with mock.patch.object(self.svc, "grammar_for", wraps=self.svc.grammar_for) as grammar:
+            code, response = self.post({"model": "basalt", "input": [user, search, result], "tools": tools})
+        self.assertEqual(code, 200, response)
+        offered = grammar.call_args.args[0]
+        self.assertEqual(sorted(t["name"] for t in offered), ["goals.update_goal", "tool_search"])
+        call, = response["output"]
+        self.assertEqual((call["type"], call["namespace"], call["name"], json.loads(call["arguments"])),
+                         ("function_call", "goals", "update_goal", {"status": "complete"}))
 
 
 class InterruptedToolCall(Server):

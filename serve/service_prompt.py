@@ -147,17 +147,22 @@ class ServicePrompt:
             return kwargs
         return {**kwargs, **effort_kwargs(self.reasoning_effort)}
 
-    def encode_prompt(self, messages, tools, kwargs, videos=None) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, videos=None, force=None) -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
-        text around them as the reference processor's are."""
+        text around them as the reference processor's are. `force` (frontend.forced_call): with thinking off, the
+        forced call's opening ends the prompt, as a generation reads it."""
         kwargs = self.thinking_kwargs(kwargs)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
         if not plain and not cuts:
-            return self.tok.encode(prompt, parse_special=True)
-        return self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
+            ids = self.tok.encode(prompt, parse_special=True)
+        else:
+            ids = self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
+        if force and kwargs.get("enable_thinking", True) is False:
+            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+        return ids
 
     def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
         """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
@@ -257,27 +262,39 @@ class ServicePrompt:
         if not all(images):
             _refuse_images(IMAGE_USAGE)
 
+    def count_media_tokens(self, messages, tools, kwargs, force, image_access, media):
+        """Count even an over-context prompt. No generation will consume the embeddings."""
+        self.embeddings.path = None
+        try:
+            return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media))
+        finally:
+            if self.embeddings.path:
+                Path(self.embeddings.path).unlink(missing_ok=True)
+                self.embeddings.path = None
+
     def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
         media = media_of(messages)
+        if not media and getattr(self.engine, "takes_text", False):
+            return self._prepare_text(messages, tools, kwargs, max_new, force)
+        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
+        return self._fit(ids, kwargs, max_new)
+
+    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
         if images:
             self._check_images(messages, images)
         if videos:
             self._check_videos(videos)
-        if not media and getattr(self.engine, "takes_text", False):
-            return self._prepare_text(messages, tools, kwargs, max_new, force)
         results, spliced = [], None
         if media:
             results = self._encode_media(media, images, videos, image_access)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
-        ids = self.encode_prompt(messages, tools, kwargs, spliced)
-        if force and kwargs.get("enable_thinking", True) is False:
-            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+        ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
-        return self._fit(ids, kwargs, max_new)
+        return ids
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""

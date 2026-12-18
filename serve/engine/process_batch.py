@@ -6,6 +6,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
+from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
 from serve.prompt import PromptText, room_error
 
 
@@ -121,6 +122,7 @@ class EngineBatch:
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
+        self.net_read = None           # ... and the time and tokens of the runs that report a net read
         try:
             attach()
             while True:   # loops when a request alone in a slot returns to solo
@@ -394,6 +396,8 @@ class EngineBatch:
                             yield t
                         if yielded_here:
                             continue                            # gave way: retry after the shorter request
+                        if not cont and self._yielded is not None and self._yielded[0] == slot:
+                            self._yielded = None                # gave way, then cancelled: not the next admission's
                         break
                 finally:
                     with self.slot_cv:
@@ -412,20 +416,19 @@ class EngineBatch:
                 going_solo = False
                 slot_lp: list = []                       # BP lines waiting for their BT line
                 proc, q = self.proc, self.slot_q[slot]
-                silence = float(self.silence_s or 0)
-                heard = beat = time.monotonic()
+                clock = ProgressDeadline(self.silence_s)
+                pump = ProgressPump(q, clock, lambda: getattr(self, "batch_progress", 0.0))
+                beat = time.monotonic()
                 while True:
                     if not stop_sent and not going_solo and stop_soon is not None and stop_soon.is_set():
                         self._send(f"BSTOP {slot}")             # the windows under way still come, then BDONE
                         stop_sent = True
                     try:
-                        last = max(heard, getattr(self, "batch_progress", 0.0))
-                        wait = 0.5 if not silence else max(0.0, min(0.5, last + silence - time.monotonic()))
-                        line = q.get(timeout=wait)
-                    except queue.Empty:
-                        if silence and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + silence:
-                            phase = "none"
-                            raise self._batch_timeout(proc, f"the engine stopped answering batch slot {slot}")
+                        line = pump.next()
+                    except DeadlinePassed:
+                        phase = "none"
+                        raise self._batch_timeout(proc, f"the engine stopped answering batch slot {slot}")
+                    if line is _NO_LINE:               # no line within the wait: heartbeat/cancel only
                         if cancel.is_set() and not stop_sent:
                             self._send(f"BSTOP {slot}")
                             stop_sent = True
@@ -433,7 +436,8 @@ class EngineBatch:
                             beat = time.monotonic()
                             yield None
                         continue
-                    heard = beat = time.monotonic()
+                    beat = time.monotonic()
+                    pump.note_line()
                     if line is None:
                         phase = "none"
                         raise self._died()
@@ -441,9 +445,12 @@ class EngineBatch:
                         slot_lp.append(logprob_line(line.split()[2:]))
                         continue
                     if line.startswith("BT "):
-                        self._count_window(len(line.split()) - 2)
+                        f = line.split()
+                        tokens = f[2:]
+                        clock.window(len(tokens))           # a window with tokens: genuine progress
+                        self._count_window(len(tokens))
                         lps, slot_lp[:] = list(slot_lp), []
-                        for k, t in enumerate(int(x) for x in line.split()[2:]):   # a window's tokens for this slot, in order
+                        for k, t in enumerate(int(x) for x in tokens):   # a window's tokens for this slot, in order
                             t = logprob_token(t, lps[k] if k < len(lps) else None)
                             out.append(t)
                             if cancel.is_set():

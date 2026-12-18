@@ -225,19 +225,6 @@ void kv_left_in_files(const std::string& dir, uint64_t id) {
 
 }  // namespace conversation_store_test
 
-namespace basalt::core {
-struct ConversationStoreFixture {
-    // the read buffers as an allocation that failed leaves them; how many there were
-    static size_t lose_read_buffers(ConversationStore& st) {
-        for (auto& b : st.read_bufs_) {
-            basalt::platform::DirectFile::free_aligned(b->p);
-            b->p = nullptr;
-        }
-        return st.read_bufs_.size();
-    }
-};
-}  // namespace basalt::core
-
 namespace conversation_store_test {
 
 // A read buffer that could not be allocated is allocated again by the next read, whole or with the K/V left in its

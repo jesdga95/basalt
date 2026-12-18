@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include <utility>
+#include <vector>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -23,6 +24,19 @@ void sort_small(int* v, int n, Less less) {
     }
 }
 }  // namespace
+
+Session::Session(Engine& e, int b) : e_(e), b_(b) {
+    draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
+        return cudaMalloc(&bias_buffer_, bytes) == cudaSuccess ? bias_buffer_ : nullptr;
+    });
+}
+
+Session::~Session() {
+    if (bias_buffer_ != nullptr) {
+        const basalt::core::OnDevice head(e_.hist_dev);
+        cudaFree(bias_buffer_);
+    }
+}
 
 void Session::reset() {
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
@@ -179,7 +193,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_ || r.pos == 0) clear_drawn();
-    if (solo_win_) return e_.solo_window(b_, r);
+    if (solo_win_) return e_.solo_window(*this, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
@@ -417,7 +431,48 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
-    for (int ci = 0; ci < count; ++ci) {
+    // the drafting slots' first drafts in one pass and their chains in passes over the slots still drafting, each in
+    // its own store (MtpDrafter::draft_slots); slot by slot otherwise.
+    // The current end-to-end gain is verified on a single card with every target expert resident. Keep the
+    // slot-by-slot draft path when the verifier has host or peer expert work, including during a cache loan.
+    const int64_t experts = rt.g.n_layers * rt.g.n_expert;
+    bool one_pass = nfull >= 2 && rt.stages.empty() && !rt.peer.valid() && rt.xpeers.empty() &&
+                    rt.ver.zero_doorbell() && experts > 0 && (int64_t) rt.host_res.size() == experts &&
+                    experts_home(rt.host_res, 0, experts);
+    int pass_check = 0;
+#ifdef BASALT_MTP_SLOT_CHECKS
+    // Test engine only: --exp mtp_slot_pass: 0 slot by slot; 2 the
+    // passes checked against slot by slot, 3 with rounds on tier 1, 4-6 with a planted fault the check must count (a
+    // slot's K/V appends; a slot's context limit; a chain step's input), 7 with a planted failure after a chain depth
+    static const int pass_mode = (int) basalt::core::exp_flag("mtp_slot_pass", 1);
+    one_pass = pass_mode >= 2 ? nfull >= 2 : pass_mode != 0 && one_pass;
+    pass_check = pass_mode >= 2 ? pass_mode - 1 : 0;
+#endif
+    std::vector<basalt::core::MtpDrafter::SlotDraft> sd;
+    std::vector<int32_t> pk;
+    if (one_pass) {
+        sd.resize((size_t) nfull);
+        pk.assign((size_t) nfull * MR, 0);
+        for (int ci = 0; ci < nfull; ++ci) {
+            Session& s = *ss[ord[ci]];
+            int32_t* picks = pk.data() + (size_t) ci * MR;
+            for (int r = 0; r < s.rows_; ++r) picks[r] = ch.out[s.r0_ + r];
+            if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
+            basalt::core::MtpDrafter::SlotDraft& d = sd[(size_t) ci];
+            d.id = s.b_; d.R_rows = Rw + (size_t) s.r0_ * HCN; d.T = s.rows_; d.tokens = picks; d.p = s.pos0_;
+            d.a = s.kept_ - 1; d.cap = want != nullptr ? want[ord[ci]] : 0; d.cum_th = s.cum_.th();
+            d.ple = rt.bslot_ss[0][(size_t) s.b_].get();
+            d.drafts = s.dr_; d.probs = s.dp_; d.n_drafts = &s.n_dr_;
+        }
+        one_pass = rt.mtp.slots_ok(sd.data(), nfull);
+    }
+    if (one_pass) {
+        if (!rt.mtp.draft_slots(sd.data(), nfull, err, pass_check)) return {Status::Error, err};
+        rt.mtp.set_cum_th(sd.back().cum_th);   // the setters as the loop below leaves them
+        rt.mtp.set_draft_cap(0);
+        for (int ci = 0; ci < nfull; ++ci) ss[ord[ci]]->since_draft_ = 0;
+    }
+    for (int ci = one_pass ? nfull : 0; ci < count; ++ci) {
         Session& s = *ss[ord[ci]];
         const float* rows = Rw + (size_t) s.r0_ * HCN;
         int32_t picks[MR] = {};
@@ -518,10 +573,14 @@ Result Session::resample_row(int row, const uint32_t* allow_mask, const float* b
 
 
 Result Session::set_logit_bias(const float* bias) {
-    if (e_.turns) return e_.slot_bias(b_, bias);   // each slot's own bias, set before its window
-    if (solo_now()) return e_.solo_bias(bias);
-    // the verifier's bias is one for every row of a window, so a slot cannot take its own beside the others
-    if (bias != nullptr) return {Status::NotImplemented, "this model takes no logit_bias"};
+    if (bias == nullptr && !draws_.bias_on()) return {};
+    const basalt::core::OnDevice head(e_.hist_dev);
+    const cudaStream_t stream = e_.stage_ver(e_.n_stages - 1).stream();
+    std::string err;
+    if (!draws_.set_bias(bias, stream, err)) return {Status::Error, err};
+    // A pipelined slot can draw on either chain's head stream after admission.
+    if (bias != nullptr && e_.pipe_batch_on && cudaStreamSynchronize(stream) != cudaSuccess)
+        return {Status::Error, "qwen4exp: the logit bias upload failed"};
     return {};
 }
 
@@ -647,6 +706,40 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
     return {};
 }
 
+int64_t Session::idle_copy_limit() const {
+    if (!copies_cells() || e_.multi_gpu || !e_.stages.empty() || e_.df_on || e_.dm_on || e_.peer.valid() ||
+        !e_.xpeers.empty() || !e_.batch_spec || !e_.mtp_on || e_.o.kv != "int8") return 0;
+    return e_.o.short_read;
+}
+
+Result Session::copy_idle_end(basalt::model::ModelSession& from, int64_t positions) {
+    if (idle_copy_limit() <= 0 || !can_copy_cells_from(from, positions))
+        return {Status::Error, "cannot copy this idle slot"};
+    if (auto r = copy_cells_from(from, positions); !r.ok()) return r;
+    // Reuse the checkpoint layout on both sides. Only the small state header passes through host memory.
+    basalt::core::RunningState src, dst;
+    if (auto r = from.running_state(positions, true, src); !r.ok()) return r;
+    if (auto r = running_state(positions, false, dst); !r.ok()) return r;
+    if (src.head.size() != dst.head.size() || src.regions.size() != dst.regions.size())
+        return {Status::Error, "idle slot state layout mismatch"};
+    for (size_t i = 0; i < src.regions.size(); ++i) {
+        const auto& a = src.regions[i];
+        const auto& b = dst.regions[i];
+        if (a.bytes != b.bytes || (a.bytes && (!a.dev || !b.dev))) return {Status::Error, "idle slot region mismatch"};
+    }
+    for (size_t i = 0; i < src.regions.size(); ++i) {
+        const auto& a = src.regions[i];
+        if (a.bytes && cudaMemcpyAsync(dst.regions[i].dev, a.dev, a.bytes, cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
+            (void) cudaStreamSynchronize(nullptr);
+            return {Status::Error, "copying idle slot state failed"};
+        }
+    }
+    const auto r = running_restored(positions, src.head.data());
+    // A failed restore can fall back to reading the prompt while the copies are still queued.
+    if (!r.ok()) (void) cudaStreamSynchronize(nullptr);
+    return r;
+}
+
 // a layer split's later stages hold cells these do not reach
 bool Session::streams_cells() const { return e_.n_stages <= 1; }
 
@@ -676,16 +769,30 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 // While other slots decode, a prompt reads in chunks on the serving thread and their windows run between the chunks (as
 // deepseek41's past its grid), each chunk's loan going back before them (read_pause). The prompt path lends the expert
-// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. With a layer split
-// or a K/V format whose windows run solo, a read stays one part, and so does one of two chunks or less
-// (prefill_between_min_rows): its stall is about a split read's longest anyway (measured: 1.3 s against ~1.8 s for 16K).
+// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. A read of two
+// chunks or less stays one part (prefill_between_min_rows): its stall is about a split read's longest anyway (measured:
+// 1.3 s against ~1.8 s for 16K). With a layer split or a K/V format whose windows run solo (turns), read_pause returns
+// every stage's loan and commit_settle/solo_leave settle the windows between chunks.
 // With one non-exclusive peer card whose start left the prompt split off, chunks of kBetweenRowsPeer read on CUDA0 (as
 // every read there does) and the windows run between them. With the split on, a read stays one part across the cards:
 // chunks on CUDA0 alone would read the queued prompts of a burst about three times slower than the split does.
 int Session::prefill_window_rows() const {
-    if (e_.o.batch <= 1 || !e_.stages.empty() || e_.turns) return 0;
+    if (e_.o.batch <= 1) return 0;
     if (!e_.peer.valid()) return kBetweenRows;
     return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
+}
+
+int Session::prefill_alone_rows() const {
+    if (prefill_window_rows() <= 0 || !e_.stages.empty() || e_.turns || e_.peer.valid() || !e_.xpeers.empty() ||
+        !e_.ver.zero_doorbell())
+        return 0;
+    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
+    // A forced zero-doorbell verifier or a transient loan is not a guarantee that every expert is resident.
+    if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
+    // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
+    const int64_t chunk = e_.read_cap();
+    if (chunk <= 0 || e_.own_chunk_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
+    return kAloneRows;
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are

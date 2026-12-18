@@ -271,6 +271,30 @@ int32_t Vocab::longest_match(std::string_view text, size_t& len) const {
     return best;
 }
 
+void Vocab::prefix_matches(std::string_view text, std::vector<int32_t>& out) const {
+    out.clear();
+    if (nodes_.size() <= 2 || text.empty()) return;
+    uint32_t cur = 0;
+    for (size_t pos = 0; pos < text.size(); ++pos) {
+        const uint8_t target = (uint8_t) text[pos];
+        const uint32_t end = nodes_[cur].skip;
+        uint32_t child = 0;
+        for (uint32_t c = cur + 1; c < end; c = nodes_[c].skip) {
+            const uint8_t b = (uint8_t) (nodes_[c].depth_byte & 0xFFu);
+            if (b == target) {
+                child = c;
+                break;
+            }
+            if (b > target) break;
+        }
+        if (child == 0) break;
+        cur = child;
+        for (uint32_t k = nodes_[cur].tok_begin; k < nodes_[cur + 1].tok_begin; ++k) {
+            out.push_back((int32_t) trie_tokens_[k]);
+        }
+    }
+}
+
 // --------------------------------------------------------------------------------------------- state
 
 // Static upper bound on the byte length of any match of an unanchored ECMAScript regex.

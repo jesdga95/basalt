@@ -13,10 +13,15 @@ Flow SessionRequest::admit_room() {
     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
     basalt::model::Result r;
+    mark_first_phase(FirstTokenTiming::Other);
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
     else r = rt_.pool_back(b, want, b != 0);
     if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
-    if (r.ok()) return Flow::proceed;
+    mark_first_phase(FirstTokenTiming::Kv);
+    if (r.ok()) {
+        runtime_.admit_backed = want;
+        return Flow::proceed;
+    }
     if (r.status != basalt::model::Status::Refused) {
         std::printf("ERR %s\n", r.message.c_str());
         return Flow::error;
@@ -104,26 +109,38 @@ Flow SessionRequest::prepare_image() {
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
-    // A shorter admitted request can still owe its first windows. Give it a bounded turn before the parked read.
-    if (at == read_from && resumed_partial && rt_.session().prefill_yieldable()) {
+    // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
+    // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
+    const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
+    const bool first_turn_fresh =
+        at == read_from && !resumed_partial &&
+        prompt_first_windows_before_read(rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
+                                         rt_.session().prefill_between_min_rows(), rt_.session().prefill_beside_rows());
+    if (first_turn_resumed || first_turn_fresh) {
+        mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
-                                  [&] { return rt_.prompt_window_ready(); },
+                                  [&] { return first_turn_fresh ? rt_.read_window_ready() : rt_.prompt_window_ready(); },
                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
+        if (!rt_.drain_split_pipeline()) return Flow::error;
+        mark_first_phase(FirstTokenTiming::Slots);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
     }
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
     const int fw = rt_.session().prompt_fold_window();
-    if (fw > 1 && to == n - 1 && to > at && to - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
-        // the slot reads it in the batch windows, its turn checkpoint after them; slot 0 too, being the solo session
-        if (batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0)) {
+    if (fw > 1 && to > at && n - 1 - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
+        // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
+        const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
+        if (batch && (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
+                                                      runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
             batch_first = true;
             defer_read = at;
             fold_p0 = at;
-            at = to;
+            at = n - 1;
             return Flow::proceed;
         }
-        if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
+        if (to == n - 1)
+            if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
@@ -159,7 +176,9 @@ Flow SessionRequest::read_to(int64_t to) {
         return Flow::quit;
     };
     // the read's buffers in memory of its own: idle conversations leave VRAM for them first
+    mark_first_phase(FirstTokenTiming::Other);
     if (at < to && !rt_.pool_yield_read(rt_.active_slot(), n - at)) return Flow::error;
+    mark_first_phase(FirstTokenTiming::Park);
     bool after_image = false;
     const bool mixed_capable = rt_.session().prefill_mixed_images();
     const int64_t mixed_target = rt_.session().prefill_mixed_chunk_rows() > 0
@@ -226,12 +245,16 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.stop = [this] { return runtime_.halted(); };
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                mark_first_phase(FirstTokenTiming::Other);
                 r = rt_.session().prefill_chunk(pr);
+                mark_first_phase(FirstTokenTiming::Read);
             }
             if (!runtime_.halted()) at = end;
         } else if (image) {
             const Block& b = blocks_[next_block_++];
+            mark_first_phase(FirstTokenTiming::Other);
             r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
+            mark_first_phase(FirstTokenTiming::Read);
             at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
@@ -240,11 +263,13 @@ Flow SessionRequest::read_to(int64_t to) {
             // may still have it give way (BYIELD)
             const int cur = rt_.active_slot();
             const bool slot_idle = cur >= 0 && (size_t) cur < rt_.bs.size() && !rt_.bs[(size_t) cur].active;
+            const bool gridded = admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle,
+                                                    runtime_.o.prompt_cache);
+            const bool batch_running = rt_.batch_running();
+            const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
             const PromptGridSlice gs = plan_prompt_grid(
-                at, text_end,
-                admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle, runtime_.o.prompt_cache),
-                rt_.batch_running(), rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
-                rt_.session().prefill_beside_rows(), one_part);
+                at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
+                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
             basalt::model::PrefillRequest pr;
@@ -289,7 +314,9 @@ Flow SessionRequest::read_to(int64_t to) {
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                mark_first_phase(FirstTokenTiming::Other);
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
+                mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
@@ -301,11 +328,16 @@ Flow SessionRequest::read_to(int64_t to) {
                 at = end;
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
-                if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
+                // A lone grid can be withdrawn after its part (for example, if a room check succeeded but the
+                // prompt had to borrow expert slots). In that case finish the read without giving way.
+                if (r.ok() && grid > 0 && at < text_end &&
+                    (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
+                    mark_first_phase(FirstTokenTiming::Other);
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
+                    mark_first_phase(FirstTokenTiming::Slots);
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
                     continue;   // the synchronized chunk already reported its progress
                 }
@@ -333,7 +365,7 @@ Flow SessionRequest::read_to(int64_t to) {
         if (runtime_.halted()) {
             // STOP, EOF and critical RAM are otherwise silent: say which one ended the read
             basalt::log::info("basalt serve", "a prompt read was halted: stop %d, stdin lost %d, ram %d",
-                              (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stop.load());
+                              (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stopped());
             cancelled = true;
             return Flow::quit;
         }
@@ -342,12 +374,14 @@ Flow SessionRequest::read_to(int64_t to) {
         // The full projected block has landed. Keep the image and its state together.
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
+    mark_first_phase(FirstTokenTiming::Other);
     if (part_checkpoint(to) &&
         !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
     if (part_checkpoint(to) && to == turn_at && to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, to);
+    mark_first_phase(FirstTokenTiming::Checkpoint);
     if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;
 }
@@ -430,6 +464,7 @@ bool SessionRequest::yield_admission() {
     sb.partial_imgs = runtime_.req_imgs;
     sb.checks = runtime_.checks;
     sb.idle_busy = runtime_.busy_now();
+    sb.idle_wall = Clock::now();
     if (b == 0 && runtime_.slot0_solo()) {
         runtime_.live = sb.ids;
         runtime_.live_imgs = sb.imgs;
@@ -475,7 +510,9 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
     basalt::model::ModelSession* s = &rt_.session();
     // Return any open prompt-path cache loan before running verifier windows (mirrors slot_read's read_window path),
     // so folded prompt tail tokens run with the full resident expert cache instead of spilling to the doorbell graph.
+    mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
+    mark_first_phase(FirstTokenTiming::PromptEnd);
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);
         basalt::model::DecodeRequest d;
@@ -483,8 +520,12 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         d.n_tokens = keep;
         d.pos = at;
         d.next_token = &pick;
+        mark_first_phase(FirstTokenTiming::Other);
         basalt::model::Result r = s->decode_window(d);
+        mark_first_phase(FirstTokenTiming::Windows);
+        if (first_token_timing) ++first_token_timing->windows;
         if (r.ok()) r = s->decode_kept(&s, &keep, 1);
+        mark_first_phase(FirstTokenTiming::Commit);
         if (!r.ok()) {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());

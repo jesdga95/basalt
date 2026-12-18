@@ -7,6 +7,7 @@ reports what is in effect. An out-of-range value is a 400 that names the field.
 | Field | Type, values | What it does |
 | --- | --- | --- |
 | `temperature` | number >= 0 | `0` is greedy. Greedy requests stay exact under every other setting. |
+| `logit_bias` | token IDs mapped to numbers from -100 to 100 | Add a bias before penalties and sampling. `{"123": -100}` bans token 123. On Qwen4 and Flash-Next each request keeps its own map, including when several requests decode together. |
 | `top_p` | (0, 1] | Keep the smallest set reaching this probability. `1` is off. |
 | `top_k` | integer >= -1 | Keep the K likeliest tokens. `0` or `-1` is off. |
 | `min_p` | [0, 1] | Drop tokens below `min_p` times the top token's probability. |
@@ -25,7 +26,7 @@ reports what is in effect. An out-of-range value is a 400 that names the field.
 | `mirostat` | 0 | Not supported: mirostat's state spans the reply, which the speculative decode windows cannot follow. A request with `mirostat` > 0 is a 400. |
 | `samplers_order` | list | Only the default `rep_pen, top_k, top_a, tfs, typical, top_p, temp` is accepted (the engine's chain is fixed); anything else is a 400. |
 
-Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `logit_bias`, `reasoning_effort`,
+Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `reasoning_effort`,
 `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.
 
 llama.cpp clients also work: `POST /tokenize` (`content`, `parse_special`) and `/detokenize` (`tokens`) use the model's tokenizer, `/props` reports `chat_template_caps` for the model (tool calls, parallel calls, reasoning effort,
@@ -87,6 +88,9 @@ them, and decode speed stays within a few percent.
     `--answer-room 100`. A negative number, `true`, `false` or any other text is refused at start.
   Examples: `"answer-room": "auto"`, `"answer-room": 2048` (think longer at large caps), `"answer-room": 0` (no reserve).
   - A request's explicit budget of 0 or less opts out in every mode.
+- **Budget close:** `--reasoning-wrap-up bare` closes thinking with the model's closing marker when a budget is reached.
+  The default, `model`, uses the model's wrap-up sentence when it defines one and there is room for it. In a config file use
+  `"reasoning-wrap-up": "bare"` under `engine` or in a model entry.
 
 ## Answer now
 
@@ -130,6 +134,15 @@ With `--gbnf-grammar on` a request on any generation API may hold its text to a 
 GBNF (llama.cpp's syntax), `grammar_schema` a JSON schema. It takes the place of what the request's response format
 asks for, and a request cannot hold both tools and a grammar. Without the flag such a request gets a 400. The grammar
 of tool calls and of `response_format` on the chat APIs is `--grammar`'s.
+
+For tag-delimited tool parameters with one shared value opener, a union of plain text and structured objects accepts
+unquoted text or a schema-checked JSON object. A leading `{` selects the object grammar, even after whitespace;
+a string that starts with a brace can use a quoted JSON string. Other constrained value unions keep their existing
+grammar.
+
+Qwen raw parameter values can contain a literal `</parameter>`. A following parameter or function close makes the tag
+structural even across ASCII whitespace. Unicode spaces such as a nonbreaking space remain part of the value.
+While required parameters remain, the grammar also restricts closing tags on their own lines.
 
 `POST /v1/completions` and the KoboldCpp API (`POST /api/v1/generate`, `POST /api/extra/generate/stream`) continue the
 prompt as plain text: no chat template, no thinking, no tool parsing, so a grammar there is held from the first
