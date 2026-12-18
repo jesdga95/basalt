@@ -148,8 +148,8 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    m_.clear_active_prompt(prompt_);
     delete prompt_;
-    m_.set_prompt(nullptr);
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -232,7 +232,6 @@ bool Session::init(std::string& err) {
     });
     prompt_ = new PromptPath(m_, *this);
     if (!prompt_->init(err)) return false;
-    m_.set_prompt(prompt_);
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session's setup failed";
         return false;

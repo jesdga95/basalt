@@ -49,7 +49,9 @@ bool Session::chunk(const int32_t* tokens, const float* embeds, int& rows, int64
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err) {
+    return prompt_->end(stream_, err) && m_.end_active_prompt(nullptr, err);
+}
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
@@ -114,7 +116,20 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         }
     }
     std::string err;
-    if (!enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err)) return {model::Status::Error, "mistral5: " + err};
+    core::ExpertTier* tier = m_.tier();
+    if (tier) {
+        cudaStreamSynchronize(stream_);
+        tier->shrink();
+        tier->settle();
+    }
+    const bool ok = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
+    if (tier) {
+        tier->grow();
+        std::string pe;
+        m_.experts()->prompt_begin(stream_, pe);
+        cudaStreamSynchronize(stream_);
+    }
+    if (!ok) return {model::Status::Error, "mistral5: " + err};
     grid = {};
     return {};
 }

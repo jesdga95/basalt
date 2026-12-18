@@ -4,6 +4,7 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -48,6 +49,13 @@ Mistral5Model::~Mistral5Model() {
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
 
 bool Mistral5Model::experts_off() const { return experts_ && experts_->off_card(); }
+
+bool Mistral5Model::end_active_prompt(PromptPath* except, std::string& err) const {
+    if (!active_prompt_ || active_prompt_ == except) return true;
+    PromptPath* p = active_prompt_;
+    cudaStream_t st = active_prompt_stream_;
+    return p->end(st, err);
+}
 
 void* Mistral5Model::device_buf(uint64_t bytes) {
     void* p = nullptr;
@@ -258,6 +266,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail(err);
         mtp_ = true;
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+    } else if ((int) pack_.experts.size() > g.n_moe) {
+        pack_.experts.resize((size_t) g.n_moe);
+        desc_.expert_gate_up_type.resize((size_t) g.n_moe);
+        desc_.expert_down_type.resize((size_t) g.n_moe);
     }
     for (const ExpertLayer& el : pack_.experts)
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
@@ -283,7 +295,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
-    const uint64_t need = session_bytes(g, want, kv_, mtp_) + vision_room;
+    const int n_sessions = std::max(req.sessions, 1);
+    const uint64_t need = (uint64_t) n_sessions * session_bytes(g, want, kv_, mtp_) + vision_room;
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
@@ -356,7 +369,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     }
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
-    res.copies = res.homes = res.beside_homes = need;
+    res.copies = need;
+    res.homes = need + PromptPath::min_reserve_bytes(g, ctx_);
+    res.beside_homes = need;
+    res.per_off = 2 * slot;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
@@ -366,10 +382,12 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
-    (void) req;
-    auto s = make_session(*this, err);
-    if (!s) return {model::Status::Error, "mistral5: " + err};
-    sessions.push_back(std::move(s));
+    const int n_sessions = std::max(req.sessions, 1);
+    for (int i = 0; i < n_sessions; ++i) {
+        auto s = make_session(*this, err);
+        if (!s) return {model::Status::Error, "mistral5: " + err};
+        sessions.push_back(std::move(s));
+    }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
     return {};

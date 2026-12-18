@@ -32,12 +32,15 @@ class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
+    static constexpr int kExpSubRows = 2048;
 
     PromptPath(Mistral5Model& m, Session& s);
     ~PromptPath();
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
+    /// The minimum free device bytes needed for a prompt chunk (excluding off-card expert staging) when the tier holds homes.
+    static uint64_t min_reserve_bytes(const Geometry& g, int64_t context);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.

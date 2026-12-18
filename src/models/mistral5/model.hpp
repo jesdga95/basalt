@@ -9,6 +9,7 @@
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
 
+#include <cuda_runtime.h>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -105,7 +106,9 @@ public:
     bool experts_off() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
-    void set_prompt(PromptPath* p) const { prompt_ = p; }
+    void set_active_prompt(PromptPath* p, cudaStream_t st) const { active_prompt_ = p; active_prompt_stream_ = st; }
+    void clear_active_prompt(PromptPath* p) const { if (active_prompt_ == p) { active_prompt_ = nullptr; active_prompt_stream_ = nullptr; } }
+    bool end_active_prompt(PromptPath* except, std::string& err) const;
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -140,7 +143,8 @@ private:
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
-    mutable PromptPath* prompt_ = nullptr;
+    mutable PromptPath* active_prompt_ = nullptr;
+    mutable cudaStream_t active_prompt_stream_ = nullptr;
 };
 
 /// A session over `model`; null with `err` set.
