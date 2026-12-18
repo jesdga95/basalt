@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
 #include "park_route.hpp"
 #include "stay_awake_sync.hpp"
@@ -371,6 +372,7 @@ public:
     void set_park_prefault_target(int64_t positions, bool exact, int slot = 0);
     void wake_park_prefault();
     void run_park_prefault();
+    void release_park_heap();
     basalt::core::RefusalEpisodes parking_refusals;
     // park refusals grouped by the check that decided them, plus the two paths that never asked admission:
     // refused= stays the total; these name which gate turned the capture away
@@ -485,6 +487,7 @@ public:
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
         std::optional<DecodeTiming> decode_timing;
+        std::optional<FirstTokenTiming> first_token_timing;   ///< a request's, when this slot writes its first token
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
         // instead of reading its history again (see `slot_source` in the request path).
