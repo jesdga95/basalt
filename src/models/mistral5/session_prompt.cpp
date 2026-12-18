@@ -59,7 +59,8 @@ int Session::chunk_from() const {
 }
 
 // A prompt piece: chunks of up to PromptPath::kMaxChunk rows (the path's buffers sized to the piece, or narrower when
-// the card is short), a short tail in windows of kRows rows (each window's rows kept before the next one).
+// the card is short), a short tail in windows of kRows rows (each window's rows kept before the next one); with several
+// slots and no drafter a short tail goes in batch windows of up to kPromptWindow rows.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
@@ -72,9 +73,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int left = r.n_tokens - t0;
-        int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
+        const bool windows = left <= chunk_from();
+        // several slots and no drafter, whose windows are kept whole: a short prompt's rows go as batch windows of up to kPromptWindow rows
+        const bool batched = windows && lean_ && !m_.mtp();
+        int n = !windows ? std::min(PromptPath::kMaxChunk, left) : std::min(batched ? kPromptWindow : kRows, left);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        const bool ok = n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err) : forward(r.tokens + t0, n, at, 0, nullptr, err);
+        const bool ok = batched ? prompt_window(r.tokens + t0, n, at, err)
+                        : n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err)
+                                    : forward(r.tokens + t0, n, at, 0, nullptr, err);
         if (!ok) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;

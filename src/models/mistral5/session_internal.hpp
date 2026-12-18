@@ -138,7 +138,8 @@ private:
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     /// One row a slot: the tokens and positions of a batch window to the card.
-    void stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int rows, Session* const* slots);
+    void stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int rows, Session* const* slots, int nseg = 0);
+    bool prompt_window(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
     /// The slot tables of the batch window being run, as a launch's arguments: row i is one segment, its slot's states and caches.
     GdpSlots batch_gdp(int state, int rows) const;
     SdsaRows batch_sdsa(int layer, int rows) const;
@@ -201,6 +202,7 @@ private:
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     bool in_batch_ = false;                  // a batch window's body is running (or being captured)
+    int seg_n_ = 0, seg_max_ = 0;            // a batch window of one multi-row segment (a prompt's rows): its segments and their most rows
     // A batch window's slot tables on the card (rewritten with its staging, so a graph holds for any set of slots): a segment a
     // row, each DeltaProduct layer's convolution state and state of each row, each sparse layer's cache of each row.
     struct BatchTabs {

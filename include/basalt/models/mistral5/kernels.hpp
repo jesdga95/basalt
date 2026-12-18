@@ -16,6 +16,7 @@ namespace basalt::models::mistral5 {
 
 constexpr int kRows = 16;            ///< rows of a session's own decode window
 constexpr int kBatchRows = 64;       ///< rows of a batch window (a row a slot)
+constexpr int kPromptWindow = 32;     ///< most rows of a short prompt's batch window (one segment)
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
 constexpr int kSdsaMaxHeads = 16;    ///< its query heads

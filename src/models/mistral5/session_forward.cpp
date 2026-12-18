@@ -32,7 +32,8 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
 }
 
 // A batch window's tokens and positions (one row a slot) and its slot tables to the card.
-void Session::stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int rows, Session* const* slots) {
+// With `nseg` segments (a prompt's rows: one segment of all `rows`), the tables hold one entry a segment and not one a row.
+void Session::stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int rows, Session* const* slots, int nseg) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
@@ -50,8 +51,8 @@ void Session::stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int
     SdsaCache* hk = (SdsaCache*) at(btab_.caches);
     const GdpShape& gs = g_.gdp;
     const size_t cc = (size_t) gs.conv_cols(), sf = (size_t) gs.heads * kGdpV * kGdpK;
-    for (int i = 0; i < rows; ++i) {
-        hs[i] = {i, 1};
+    for (int i = 0; i < (nseg ? nseg : rows); ++i) {
+        hs[i] = nseg ? Seg{0, rows} : Seg{i, 1};
         for (int l = 0; l < g_.gdp_layers(); ++l) {
             hc[(size_t) l * kBatchRows + i] = slots[i]->gconv_ + (size_t) l * (gs.conv - 1) * cc;
             hg[(size_t) l * kBatchRows + i] = slots[i]->gs_ + (size_t) l * sf;
@@ -62,13 +63,47 @@ void Session::stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
+// A prompt's rows (up to kPromptWindow) at pos0 as one batch window of one segment: the products and the experts read their
+// weights once for all the rows, which windows of kRows rows do once for each sixteen. The rows are kept as they go, as
+// those of a window that gives no picks are with several slots and no drafter.
+bool Session::prompt_window(const int32_t* tokens, int rows, int64_t pos0, std::string& err) {
+    Work& bw = m_.batch()->w;
+    TierExperts* ex = m_.experts();
+    if (!ex->begin_window(stream_, err)) return false;
+    int64_t pos[kBatchRows];
+    for (int i = 0; i < rows; ++i) pos[i] = pos0 + i;
+    Session* self = this;
+    stage_rows(bw, tokens, pos, rows, &self, 1);
+    lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
+    bool ok = true;
+    seg_n_ = 1;
+    seg_max_ = rows;
+    in_batch_ = true;
+    try {
+        embed_streams(m_.embedding(), bw.io, rows, g_.n_embd, bw.streams, stream_);
+        body(bw, rows, 0, keys_of(pos0 + rows - 1), false, &self);
+    } catch (const std::exception& e) {
+        err = e.what();
+        ok = false;
+    }
+    in_batch_ = false;
+    seg_n_ = seg_max_ = 0;
+    ex->issue_copies();
+    ex->end_window(rows, stream_);
+    win_pos_ = pos0;
+    win_rows_ = rows;
+    win_in_place_ = true;
+    win_tok_.assign(tokens, tokens + rows);
+    return ok && check(err) && !ex->failed(err);
+}
+
 GdpSlots Session::batch_gdp(int state, int rows) const {
     GdpSlots g;
     g.segs = btab_.segs;
     g.conv_state = btab_.gconv + (size_t) state * kBatchRows;
     g.state = g.state_out = btab_.gstate + (size_t) state * kBatchRows;
-    g.nseg = rows;
-    g.max_rows = 1;
+    g.nseg = seg_n_ ? seg_n_ : rows;
+    g.max_rows = seg_n_ ? seg_max_ : 1;
     return g;
 }
 
@@ -76,8 +111,8 @@ SdsaRows Session::batch_sdsa(int layer, int rows) const {
     SdsaRows r;
     r.segs = btab_.segs;
     r.caches = btab_.caches + (size_t) layer * kBatchRows;
-    r.nseg = rows;
-    r.max_rows = 1;
+    r.nseg = seg_n_ ? seg_n_ : rows;
+    r.max_rows = seg_n_ ? seg_max_ : 1;
     return r;
 }
 
