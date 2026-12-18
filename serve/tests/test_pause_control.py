@@ -125,6 +125,31 @@ class PauseControl(unittest.TestCase):
         self.assertEqual(self.post("/wake")[:2], (200, {"status": "awake"}))
         self.assertEqual(self.chat()[0], 200)
 
+    def test_busy_wake_preserves_pause(self):
+        self.post("/pause")
+        with mock.patch.object(self.svc, "wake", return_value="busy"):
+            self.assertEqual(self.post("/wake")[0], 409)
+        self.assertEqual(self.chat()[0], 503)
+
+    def test_pause_during_wake_wins(self):
+        self.post("/pause")
+
+        def wake():
+            self.router.pause()
+            return "awake"
+
+        with mock.patch.object(self.svc, "wake", side_effect=wake):
+            self.post("/wake")
+        self.assertEqual(self.chat()[0], 503)
+
+    def test_pause_refuses_load_routes(self):
+        self.post("/pause")
+        for path in ("/load", "/v1/load", "/models/load"):
+            with self.subTest(path=path):
+                code, _, headers = self.post(path)
+                self.assertEqual(code, 503)
+                self.assertEqual(headers.get("Retry-After"), str(RETRY_AFTER_S))
+
     def test_repeated_pause_is_idempotent(self):
         for _ in range(2):
             self.assertEqual(self.post("/pause")[:2], (200, {"status": "paused"}))

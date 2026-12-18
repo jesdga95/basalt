@@ -122,6 +122,7 @@ class Router(RouterStatus):
         self._unloading = None                          # active service being unloaded; holds its new turns and swaps
         self._sleep_control = False                     # reject arrivals during an external ownership transition
         self.paused = False                             # POST /pause: new requests are refused until POST /wake
+        self._pause_generation = 0
         self.swaps = 0                                  # swaps done since start
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
         self.stopping = False
@@ -422,7 +423,12 @@ class Router(RouterStatus):
         with self.cv:
             if self.stopping or self.swap or self._unloading or self.running or self.queue:
                 return Outcome("busy", "another model is swapping, unloading or serving a request")
+            generation = self._pause_generation
             if (self.multi or self.pools) and not self.slept and not self.active:
+                if wake and self.paused:    # a pause unloaded everything, the next request can load its model
+                    self.paused = False
+                    self.cv.notify_all()
+                    return "awake"
                 return "not loaded"
             svcs = list(self.slept or self.active or [self.front])
             self._sleep_control = True
@@ -452,6 +458,10 @@ class Router(RouterStatus):
                 if result == "awake":
                     for svc in svcs:
                         self.active[svc] = None
+                # A failed wake leaves admission paused. A newer pause during the device call also wins.
+                if wake and self.paused and generation == self._pause_generation and result in ("awake", "not loaded"):
+                    self.paused = False
+                    return "awake"
             return result
         finally:
             with self.cv:
@@ -465,6 +475,7 @@ class Router(RouterStatus):
         model through the regular unload path, which defers ("busy") while a request runs or waits."""
         with self.cv:
             self.paused = True
+            self._pause_generation += 1
             self.cv.notify_all()
         if not unload:
             return "paused"
@@ -477,12 +488,6 @@ class Router(RouterStatus):
         if "busy" in results:
             return "busy"
         return "unloaded" if "unloaded" in results else "not loaded"
-
-    def wake(self) -> None:
-        """POST /wake, server-wide: the pause ends and new requests are admitted again."""
-        with self.cv:
-            self.paused = False
-            self.cv.notify_all()
 
     def sleep_model(self, svc, wake: bool = False) -> str:
         """One model sleeps as idle-sleep does (its VRAM freed, its next request wakes it) or wakes, every loaded replica

@@ -632,8 +632,6 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             return
                         result = router.sleep_model(target, wake=path == "/wake")
                     else:                                       # every loaded model, held until POST /wake
-                        if path == "/wake":
-                            router.wake()                        # the server-wide wake ends a pause too
                         result = router.sleep_control(wake=path == "/wake")
                     code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
                             else 501 if result == "unsupported" else 503)

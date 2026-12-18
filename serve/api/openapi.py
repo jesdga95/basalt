@@ -250,7 +250,7 @@ def _schemas() -> dict:
             "additionalProperties": True},
         "PauseRequest": {"type": "object", "properties": {
             "unload": {"type": "boolean",
-                       "description": "also unload the loaded models; deferred while a request runs or waits"}},
+                       "description": "unload loaded models too. Retry if busy while a request runs or waits"}},
             "additionalProperties": False},
         "Health": {"type": "object", "properties": {
             "status": {"type": "string"}, "model": {"type": "string"}, "max_context": {"type": "integer"},

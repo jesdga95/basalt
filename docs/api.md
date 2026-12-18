@@ -14,8 +14,9 @@ then have no UI to draw).
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
-- `/pause` stops the server at once: new requests are answered 503 with `Retry-After` until `POST /wake`;
-  `{"unload": true}` also unloads the loaded models, deferred while a request runs.
+- `POST /pause` refuses new inference and load requests with 503 and `Retry-After`. Existing requests finish, and health
+  and status remain available. Send `{"unload": true}` to release loaded models too. If the response says `"unload": "busy"`,
+  retry after requests drain. A successful server-wide `POST /wake` resumes admission.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
