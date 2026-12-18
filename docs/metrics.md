@@ -44,6 +44,17 @@ Expert RAM:
 
 In a replica pool, both gauges sum the values reported by the replicas. Pageable bytes can overlap across replicas.
 
+## Energy
+
+Two figures, both in joules, and they answer different questions:
+
+| Metric | Type | What it is |
+| --- | --- | --- |
+| `basalt_energy_joule_total{model_name}` | counter | The GPU energy of this model's finished requests. Each second of measured card draw is split across the requests running in it (one card answers several at once when the batch is full), so a request is charged for the seconds it ran and never for the time it waited for a slot, and a second with nothing running belongs to no request. Idle seconds are excluded, so this is the energy of the work, not of the machine. |
+| `basalt_gpu_energy_joule_total{gpu,name}` | counter | What that card drew since the server started, its NVML draw integrated over the sampler's seconds (idle included). It is always at or above the attributed figure; a card whose draw NVML will not say (an integrated GPU) reports neither metric. |
+
+Neither is the wall socket: a card's own draw excludes its VRAM's share of the board, the CPU, RAM, drives, fans and the power supply's losses. Divide by 3.6e6 for kWh. Each request's own figure is the `energy_j` of its row in `GET /metrics`' `requests`, and the attributed total is `totals.energy_j`, which the totals file keeps across restarts.
+
 ## High-water marks
 
 These gauges hold the most each figure has been since the server started. They read without any Prometheus history, so

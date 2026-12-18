@@ -99,6 +99,7 @@ class ServiceRaw:
                         self.ensure_loaded()
                     with self.status_lock:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
+                                  energy_j=0.0,
                                   started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
                                   model=self.model)

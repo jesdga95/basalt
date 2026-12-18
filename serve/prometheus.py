@@ -321,6 +321,9 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
               ml, float(totals.get("prompt_ms") or 0.0) / 1000.0)
         b.add("basalt_decode_seconds_total", "counter", "Total time spent in token generation in seconds.",
               ml, float(totals.get("decode_ms") or 0.0) / 1000.0)
+        b.add("basalt_energy_joule_total", "counter", "GPU energy of this model's finished requests in joules: each "
+              "second of measured card draw split across the requests running in it; idle seconds are no request's.",
+              ml, float(totals.get("energy_j") or 0.0))
         spill = engine.get("spill")
         spill_bytes = spill.get("bytes") if isinstance(spill, dict) else None
         if isinstance(spill, dict):
@@ -516,6 +519,10 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                     b.add("basalt_gpu_temperature_celsius", "gauge", "GPU temperature in Celsius.", gl, float(g["temp"]))
                 if g.get("power") is not None:
                     b.add("basalt_gpu_power_watts", "gauge", "GPU power draw in Watts.", gl, float(g["power"]))
+                if g.get("energy_j") is not None:
+                    b.add("basalt_gpu_energy_joule_total", "counter", "Energy this card drew since the server started, "
+                          "in joules, integrated from its measured draw; idle included, so it exceeds what any "
+                          "request was charged for.", gl, float(g["energy_j"]))
             if hw.get("ram_used") is not None:
                 b.add("basalt_ram_used_bytes", "gauge", "Host RAM used in bytes.", [], int(hw["ram_used"]))
             if hw.get("ram_total") is not None:

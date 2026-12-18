@@ -15,7 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
-TOTALS_KEYS = ("requests", "prompt", "reused", "written", "prompt_ms", "decode_ms")
+TOTALS_KEYS = ("requests", "prompt", "reused", "written", "prompt_ms", "decode_ms", "energy_j")
 
 
 def totals_path_of(given: str, config: str | None) -> str | None:

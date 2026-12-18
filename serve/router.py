@@ -41,6 +41,7 @@ from serve.service_core import Outcome
 from serve.service_sleep import available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
+from serve.util.energy import EnergyMeter
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 PARK_BUSY_WAIT_S = 3.0      # a model's last request may still be closing its books when its turn ends
@@ -129,6 +130,7 @@ class Router(RouterStatus):
         self.queue: collections.deque[Turn] = collections.deque()
         self.running = 0                                # granted requests that have not left
         self.swap = None                                # the swap under way: {"svc", "from", "victims", "phase", "since"}
+        self.energy = EnergyMeter(self)                 # each sample's GPU joules, split across the running requests
         self._unloading = None                          # active service being unloaded; holds its new turns and swaps
         self._sleep_control = False                     # reject arrivals during an external ownership transition
         self.paused = False                             # POST /pause: new requests are refused until POST /wake
@@ -664,9 +666,14 @@ class Router(RouterStatus):
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=lambda: note_peaks(self))
+            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=self.telemetry_tick)
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
+
+    def telemetry_tick(self) -> None:
+        """What every hardware sample leaves behind: the high-water marks and the GPU energy the sample measured."""
+        note_peaks(self)
+        self.energy.tick()
 
     def telemetry_extra(self) -> dict:
         """The speeds the hardware history records: the shown model's, summed with every other loaded model's."""

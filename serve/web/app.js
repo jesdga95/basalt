@@ -3,7 +3,7 @@
    stop() when it is hidden; everything that runs on its own (the log stream, the animation frames, the saver) lives between the two. */
 (globalThis.BTViews ??= {}).console = (() => {
 const { $, clamp, num, fmt, clock, gib, esc, html, text, storeGet, storeSet, tail, stats, nice, lines, poly, area, baseLine, spark, miniChart, hoverChart, big, dur, cached, usd, heatAt, heatTop } = BTConsoleKit;
-const { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq } = BTConsolePanes;
+const { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq, kwh } = BTConsolePanes;
 const apiKey = () => BTLock.key();
 let M = null;          // the last combined state snapshot
 let active = false;    // shown: the only time anything here draws or runs
@@ -409,6 +409,7 @@ function sessionList(t) {
       + kv(esc(BTI18N.t('requests.timeReading')), esc(dur(n.prompt_ms))) + kv(esc(BTI18N.t('requests.timeGenerating')), esc(dur(n.decode_ms)))
       + kv(esc(BTI18N.t('requests.averageDecode')), n.decode_ms > 0 ? `${(n.written / (n.decode_ms / 1000)).toFixed(1)} <span class="u">tok/s</span>` : "-")
       + kv(esc(BTI18N.t('requests.averageRead')), n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
+      + kv(esc(BTI18N.t('requests.energy')), num(n.energy_j) ? `${kwh(n.energy_j)} <span class="u">kWh</span>` : "-")
       + kv(esc(BTI18N.t('requests.countingSince')), esc(since)) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
 }
 // Stats: the tokens of the recent requests, the last request with the best since the server started, and the totals

@@ -14,6 +14,7 @@ import threading
 import time
 
 HISTORY = 60
+ENERGY_MAX_GAP_S = 5.0          # a longer gap between samples is a paused sampler: its watts belong to no second
 
 
 # ------------------------------------------------------------------------------------------------ NVML
@@ -272,6 +273,9 @@ class Telemetry:
         driver_version(), cuda_version(). `tick()` runs after each sample (the server's high-water marks)."""
         self.extra, self.tick = extra, tick
         self.mem_peak: dict[int, int] = {}              # each card's most memory used since the sampler started
+        self.energy: dict[int, float] = {}              # each card's GPU energy in joules since the sampler started
+        self._power_at: dict[int, tuple[float, float]] = {}    # card -> (monotonic time, watts) of its last reading
+        self._sample_at = time.monotonic()
         self.lock = threading.Lock()
         self.now: dict = {"gpus": [], "cpu": None, "cpu_cores": None, "ram_used": None, "ram_total": None, "ram_cached": None,
                           "disk_read_mb": None}       # a sample's keys, before the first sample
@@ -352,14 +356,30 @@ class Telemetry:
                 pass
         return s
 
+    def _energy(self, g: dict) -> None:
+        """Add the joules this card drew since its previous reading to its running total, and carry the total on the
+        reading. Trapezoid over the real sample gap, so a slow or skipped sample scales instead of lying; a card whose
+        draw NVML will not say (an integrated GPU) has no total at all, rather than a zero one."""
+        i, watts = g["index"], g.get("power")
+        if watts is None:
+            return
+        prev = self._power_at.get(i)
+        if prev is not None and 0.0 < self._sample_at - prev[0] <= ENERGY_MAX_GAP_S:
+            self.energy[i] = self.energy.get(i, 0.0) + (prev[1] + watts) / 2.0 * (self._sample_at - prev[0])
+        self._power_at[i] = (self._sample_at, watts)
+        if i in self.energy:
+            g["energy_j"] = round(self.energy[i], 1)
+
     def record(self, s: dict) -> None:
         """Make sample `s` the current reading and add it to the history."""
         with self.lock:
+            self._sample_at = time.monotonic()
             for g in s["gpus"]:                         # each reading carries its card's high-water mark
                 if isinstance(g.get("mem_used"), int):
                     self.mem_peak[g["index"]] = max(self.mem_peak.get(g["index"], 0), g["mem_used"])
                 if g["index"] in self.mem_peak:
                     g["mem_used_peak"] = self.mem_peak[g["index"]]
+                self._energy(g)
             self.now = s
             for k in SERIES:
                 self.hist[k].append(_r2(s.get(k)))

@@ -1,0 +1,204 @@
+"""GPU energy: what a card drew, how a second of it is shared, and where a request's figure settles.
+
+    python -m unittest serve.tests.test_energy -v
+"""
+from __future__ import annotations
+
+import collections
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve.engine.mock import MockEngine  # noqa: E402
+from serve.service import Service  # noqa: E402
+from serve.frontend import ChatTemplate  # noqa: E402
+from serve.totals import TOTALS_KEYS, totals_load_file, totals_write_file  # noqa: E402
+from serve.util import telemetry as telemetry_mod  # noqa: E402
+from serve.util.energy import EnergyMeter  # noqa: E402
+from serve.util.telemetry import ENERGY_MAX_GAP_S, Telemetry  # noqa: E402
+from serve.util.text import ByteTokenizer  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+NO_CARDS = SimpleNamespace(ok=lambda: False, read=lambda: {}, name=lambda: "none")   # gpu_factory: a machine with no card
+
+
+def bare_sampler() -> Telemetry:
+    """A sampler over no cards, already told to end; its reading thread may still take one sample, so the tests drive
+    the integration under the sampler's own lock."""
+    tel = Telemetry(gpu_indices=[7], gpu_factory=lambda i: NO_CARDS)
+    tel.stop()
+    return tel
+
+
+class CardEnergy(unittest.TestCase):
+    """Each card's cumulative draw: the trapezoid over the real sample gap, and nothing for a card that cannot say."""
+
+    def sampler(self):
+        tel = bare_sampler()
+        self.addCleanup(tel.stop)
+        return tel
+
+    def joules(self, tel, watts, at):
+        g = {"index": 0, "power": watts}
+        with tel.lock:                                  # the same lock record() takes around the stamp
+            tel._sample_at = at
+            tel._energy(g)
+        return g.get("energy_j")
+
+    def test_first_reading_measures_nothing_and_says_nothing(self):
+        tel = self.sampler()
+        self.assertIsNone(self.joules(tel, 100.0, 1000.0))
+        self.assertEqual(tel.energy, {})
+
+    def test_a_steady_card_adds_watts_times_seconds(self):
+        tel = self.sampler()
+        self.joules(tel, 100.0, 1000.0)
+        self.assertEqual(self.joules(tel, 100.0, 1001.0), 100.0)
+        self.assertEqual(self.joules(tel, 100.0, 1003.0), 300.0)      # the gap scales, not one second
+
+    def test_a_moving_draw_is_integrated_between_its_readings(self):
+        tel = self.sampler()
+        self.joules(tel, 100.0, 1000.0)
+        self.assertEqual(self.joules(tel, 200.0, 1001.0), 150.0)      # (100 + 200) / 2 over 1 s
+
+    def test_a_stalled_sampler_loses_the_gap_rather_than_inventing_it(self):
+        tel = self.sampler()
+        self.joules(tel, 100.0, 1000.0)
+        self.assertIsNone(self.joules(tel, 100.0, 1000.0 + ENERGY_MAX_GAP_S + 1))         # the lost seconds are lost
+        self.assertEqual(self.joules(tel, 100.0, 1001.0 + ENERGY_MAX_GAP_S + 1), 100.0)   # the next second is its own
+
+    def test_a_card_that_reports_no_draw_has_no_total(self):
+        tel = self.sampler()
+        with tel.lock:
+            tel._sample_at = 1000.0
+            tel._energy({"index": 0, "power": None})                  # an integrated GPU: NVML says nothing
+        self.assertEqual(tel.energy, {})
+
+
+class FakeSampler:
+    """The readings the meter sees: one card whose cumulative joules the test moves."""
+
+    def __init__(self, energy=0.0):
+        self.lock = threading.Lock()
+        self.now = {"gpus": [{"index": 0, "energy_j": energy}]}
+
+
+class FakeRouter:
+    def __init__(self, service, sampler):
+        self.services = [service]
+        self.shared = SimpleNamespace(telemetry=sampler)
+
+    def replicas_for(self, service):
+        return [service]
+
+
+class Split(unittest.TestCase):
+    """A second of GPU energy goes to the requests the engine was working on, and nowhere else."""
+
+    def service(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x" * 20), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.addCleanup(lambda: svc.telemetry.stop() if getattr(svc, "telemetry", None) else None)
+        return svc
+
+    def meter(self, svc, energy=0.0):
+        sampler = FakeSampler(energy)
+        m = EnergyMeter(FakeRouter(svc, sampler))
+        return m, sampler
+
+    def start(self, svc, par=True):
+        """One request the engine is working on; _start_request takes the status lock itself."""
+        st, rate = {}, collections.deque()
+        svc._start_request(st, rate, par, None, "/v1/chat/completions", [1, 2, 3], 10)
+        return st
+
+    def test_the_first_sample_only_learns_where_the_card_started(self):
+        svc = self.service()
+        m, sampler = self.meter(svc)
+        st = self.start(svc)
+        m.tick()                                        # nothing to compare the card's total with yet
+        self.assertEqual(st["energy_j"], 0.0)
+
+    def test_running_requests_share_one_card_evenly(self):
+        svc = self.service()
+        m, sampler = self.meter(svc)
+        a, b = self.start(svc), self.start(svc)
+        m.tick()                                        # baseline
+        with sampler.lock:
+            sampler.now["gpus"][0]["energy_j"] = 100.0
+        m.tick()
+        self.assertEqual(a["energy_j"], 50.0)
+        self.assertEqual(b["energy_j"], 50.0)
+
+    def test_a_second_with_nothing_running_is_no_request_s_energy(self):
+        svc = self.service()
+        m, sampler = self.meter(svc)
+        m.tick()                                        # baseline with nothing running
+        with sampler.lock:
+            sampler.now["gpus"][0]["energy_j"] = 100.0
+        m.tick()
+        self.assertEqual(svc.totals["energy_j"], 0.0)   # and the meter took the joules either way
+        self.assertEqual(m.seen, {0: 100.0})
+        st = self.start(svc)
+        with sampler.lock:
+            sampler.now["gpus"][0]["energy_j"] = 130.0
+        m.tick()
+        self.assertEqual(st["energy_j"], 30.0)          # the next running second is the request's alone
+
+    def test_a_card_silent_about_its_draw_charges_nothing(self):
+        svc = self.service()
+        m, sampler = self.meter(svc)
+        st = self.start(svc)
+        with sampler.lock:
+            sampler.now["gpus"] = [{"index": 0}]        # no energy_j: the reading said nothing
+        m.tick()
+        m.tick()
+        self.assertEqual(st["energy_j"], 0.0)
+
+
+class Settlement(unittest.TestCase):
+    """A finished request carries its energy in its row and adds it to the totals, and the key is saved."""
+
+    def settled(self, joules):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x" * 20), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.addCleanup(lambda: svc.telemetry.stop() if getattr(svc, "telemetry", None) else None)
+        st, rate = {}, collections.deque()
+        svc._start_request(st, rate, True, None, "/v1/chat/completions", [1, 2, 3], 10)
+        st["energy_j"] = joules                                 # what the meter would have charged it
+        with svc.status_lock, contextlib.redirect_stdout(io.StringIO()):        # _finish_request wants the lock held
+            svc._finish_request(st, "/v1/chat/completions", ids=[1, 2, 3], n=4, finish="stop",
+                                cancel=threading.Event(), last={}, before=getattr(svc.engine, "last", None),
+                                reused0=None, prompt_ms0=None, arrived=st["started"])
+        return svc, st
+
+    def test_the_row_and_the_totals_take_the_request_s_share(self):
+        svc, st = self.settled(41.27)
+        self.assertEqual(svc.history[-1]["energy_j"], 41.3)           # the row rounds to a tenth of a joule
+        self.assertEqual(round(svc.totals["energy_j"], 6), 41.27)     # the total does not
+        self.assertNotIn("energy_j", st)                # spent: it cannot be charged to a later request
+
+    def test_a_request_the_meter_never_touched_reports_zero(self):
+        svc, _ = self.settled(None)
+        self.assertEqual(svc.history[-1]["energy_j"], 0.0)
+        self.assertEqual(svc.totals["energy_j"], 0.0)
+
+    def test_the_totals_file_carries_energy_across_a_restart(self):
+        self.assertIn("energy_j", TOTALS_KEYS)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "totals.json"
+            totals_write_file(path, {"since": 1.0, "requests": 2, "prompt": 10, "reused": 4, "written": 8,
+                                     "prompt_ms": 1.0, "decode_ms": 2.0, "energy_j": 41.25})
+            self.assertEqual(json.loads(path.read_text())["energy_j"], 41.25)
+            self.assertEqual(totals_load_file(path)["energy_j"], 41.25)
+
+
+if __name__ == "__main__":
+    unittest.main()

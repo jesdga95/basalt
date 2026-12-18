@@ -414,6 +414,11 @@ class ServicePrompt:
             st["slot"] = next((i for i in range(total) if i not in taken), None)
         return st["slot"]
 
+    def running_states(self) -> list[dict]:
+        """Each request the engine is working on now, as its own status dict (the one status of a model that never
+        batches).  Call with status_lock held."""
+        return [st for st, _ in self.live_reqs.values()] or ([self.status] if self.status.get("busy") else [])
+
     def live_line(self, now: float) -> str | None:
         """One line for every request that is generating; None when none is."""
         with self.status_lock:
