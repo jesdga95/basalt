@@ -1,7 +1,8 @@
 // tests/kernels/moe_mxfp8_relu2_test.cpp - the MXFP4-weight expert product with the squared ReLU quantized in its epilogue
 // (Product::q_act) against the product followed by relu2_quantize: every byte of the activation planes the same, on
 // uneven expert row counts (empty, one row, 127, 128, 129 and larger) at Mistral 5 Nano's expert shapes. --bench: the two paths'
-// microseconds a call. Exit 77 without a GPU.
+// microseconds a call. The first section also checks the product's planes against a host double precision reference (see
+// host_section). Exit 77 without a GPU.
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -11,6 +12,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,12 +44,152 @@ void fill_mxfp4(uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed) {
     }
 }
 
+double e4m3_d(uint8_t b) {
+    const int e = (b >> 3) & 0xF, m = b & 0x7;
+    if (e == 15 && m == 7) return 0.0;
+    const double v = e == 0 ? std::ldexp((double) m, -9) : std::ldexp(1.0 + (double) m * 0.125, e - 7);
+    return (b & 0x80) ? -v : v;
+}
+
+double ue8m0_d(uint8_t u) { return u == 255 ? 0.0 : std::ldexp(1.0, (int) u - 127); }
+
+double e2m1_d(unsigned c) {
+    static const double v[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    return (c & 8) ? -v[c & 7] : v[c & 7];
+}
+
+// The scale byte the quantizer picks for a block whose largest magnitude is `amax` (its ceil(log2(amax / 448)), clamped).
+int scale_byte_d(double amax) {
+    if (!(amax > 0.0)) return 0;
+    int ex = 0;
+    const double m = std::frexp(amax / 448.0, &ex);
+    int e = m == 0.5 ? ex - 1 : ex;
+    e = std::min(127, std::max(-127, e));
+    return e + 127;
+}
+
+// The step of E4M3 around a value of magnitude `v` in units of the block scale (3 mantissa bits, subnormals at 2^-9).
+double e4m3_step(double v) {
+    if (v < std::ldexp(1.0, -6)) return std::ldexp(1.0, -9);
+    int ex = 0;
+    std::frexp(v, &ex);
+    return std::ldexp(1.0, ex - 1 - 3);
+}
+
+// The fused product's planes against double precision on the host: small shapes (3 column tiles, 4 K blocks) and expert row counts
+// that put an expert's first and last rows, a second tile's first row and an empty expert on the tile borders. Every row of every
+// expert is checked, column by column: the value the codes and scale give, against relu2 of the double precision product
+// (the stored activation codes and E2M1 codes), within half an E4M3 step of the block scale plus 2e-5 of the block's largest value
+// (the FP32 accumulation of the product; the existing product test bounds it at 2e-5); and the scale byte, within the range the
+// same slop allows. Rows an expert does not have must keep the fill.
+int host_section() {
+    const int R = 384, C = 512, tokens = 91, n = 6;
+    const int counts[n] = {0, 1, 127, 128, 129, 300};
+    int pairs = 0;
+    std::vector<int32_t> hb(n + 1, 0);
+    for (int j = 0; j < n; ++j) { pairs += counts[j]; hb[j + 1] = pairs; }
+    const size_t mat = (size_t) R * (C / 32) * sizeof(block_mxfp4);
+    const size_t stride = (mat + 15) / 16 * 16;
+    std::vector<uint8_t> hw((size_t) n * stride + 64, 0);
+    for (int j = 0; j < n; ++j) fill_mxfp4(hw.data() + (size_t) j * stride, R, C, 700 + (uint64_t) j);
+    std::mt19937 rng(21);
+    std::normal_distribution<float> nd(0.0f, 4.0f);
+    std::vector<float> hx((size_t) tokens * C);
+    for (float& v : hx) v = nd(rng);
+    std::vector<int32_t> hids((size_t) pairs);
+    for (int i = 0; i < pairs; ++i) hids[(size_t) i] = (int32_t) ((i * 17 + 3) % tokens);
+
+    uint8_t* dw; float* dx; void* dq; int32_t *db, *dids, *dblk; void* da;
+    ck(cudaMalloc(&dw, hw.size()), "w"); ck(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "w up");
+    ck(cudaMalloc(&dx, hx.size() * 4), "x"); ck(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x up");
+    ck(cudaMalloc(&da, mx::act_bytes(tokens, C)), "a");
+    ck(cudaMalloc(&db, (n + 1) * 4), "b"); ck(cudaMemcpy(db, hb.data(), (n + 1) * 4, cudaMemcpyHostToDevice), "b up");
+    ck(cudaMalloc(&dids, (size_t) pairs * 4), "ids"); ck(cudaMemcpy(dids, hids.data(), (size_t) pairs * 4, cudaMemcpyHostToDevice), "ids up");
+    ck(cudaMalloc(&dblk, (n + 1) * 4), "blk");
+    mx::plan_blocks(db, n, dblk, nullptr);
+    mx::quantize_tokens(dx, tokens, C, C, da, nullptr);
+    const size_t ab = mx::act_bytes(pairs, R), guard = 4096;
+    ck(cudaMalloc(&dq, ab + guard), "q");
+    std::vector<uint8_t> ha(mx::act_bytes(tokens, C));
+    ck(cudaDeviceSynchronize(), "quantize");
+    ck(cudaMemcpy(ha.data(), da, ha.size(), cudaMemcpyDeviceToHost), "ha");
+    const size_t soff = ((size_t) tokens * C + 15) & ~(size_t) 15;
+
+    // the double precision products, once
+    std::vector<double> prod((size_t) pairs * R);
+    for (int j = 0; j < n; ++j)
+        for (int i = hb[j]; i < hb[j + 1]; ++i)
+            for (int r = 0; r < R; ++r) {
+                const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + (size_t) j * stride) + (size_t) r * (C / 32);
+                double sum = 0.0;
+                for (int b = 0; b < C / 32; ++b) {
+                    double part = 0.0;
+                    for (int k = 0; k < 32; ++k) {
+                        const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
+                        part += e4m3_d(ha[(size_t) hids[(size_t) i] * C + (size_t) b * 32 + (size_t) k]) * e2m1_d(c);
+                    }
+                    sum += part * ue8m0_d(ha[soff + (size_t) hids[(size_t) i] * (C / 32) + (size_t) b]) * ue8m0_d(wb[b].e);
+                }
+                prod[(size_t) i * R + (size_t) r] = sum;
+            }
+
+    mx::Product f{};
+    f.base = dw; f.stride = stride; f.w_rows = R; f.w_cols = C; f.n = n; f.act = da; f.act_rows = tokens; f.bounds = db;
+    f.blk_off = dblk; f.blocks = mx::max_blocks(pairs, n); f.ids = dids; f.ld_dst = R; f.w_mxfp4 = true;
+    f.q_act = dq; f.q_rows = pairs;
+    int bad = 0;
+    for (float cap : {1.0f, 10.0f}) {
+        f.q_cap = cap;
+        ck(cudaMemset(dq, 0xAB, ab + guard), "fill");
+        mx::run(f, nullptr);
+        ck(cudaDeviceSynchronize(), "fused product");
+        std::vector<uint8_t> hq(ab + guard);
+        ck(cudaMemcpy(hq.data(), dq, ab + guard, cudaMemcpyDeviceToHost), "hq");
+        const size_t qsoff = ((size_t) pairs * R + 15) & ~(size_t) 15;
+        size_t checked = 0, scale_off_range = 0, value_off = 0;
+        double worst = 0.0;
+        for (int i = 0; i < pairs; ++i)
+            for (int b = 0; b < R / 32; ++b) {
+                double v[32], amax = 0.0;
+                for (int k = 0; k < 32; ++k) {
+                    const double x = prod[(size_t) i * R + (size_t) b * 32 + (size_t) k];
+                    const double c = std::max(cap * std::tanh(x / cap), 0.0);
+                    v[k] = c * c;
+                    amax = std::max(amax, v[k]);
+                }
+                const int sb = hq[qsoff + (size_t) i * (R / 32) + (size_t) b];
+                if (sb < scale_byte_d(amax * (1.0 - 4e-5)) || sb > scale_byte_d(amax * (1.0 + 4e-5))) ++scale_off_range;
+                const double sc = ue8m0_d((uint8_t) sb);
+                for (int k = 0; k < 32; ++k) {
+                    const double got = e4m3_d(hq[(size_t) i * R + (size_t) b * 32 + (size_t) k]) * sc;
+                    const double tol = 0.5 * sc * e4m3_step(std::max(v[k], got) / sc) + 2e-5 * amax;
+                    const double err = std::fabs(got - v[k]);
+                    worst = std::max(worst, tol > 0.0 ? err / tol : (err > 0.0 ? 1e9 : 0.0));
+                    value_off += err > tol;
+                    ++checked;
+                }
+            }
+        size_t stray = 0;   // the guard past the planes keeps its fill
+        for (size_t i = ab; i < ab + guard; ++i) stray += hq[i] != 0xAB;
+        std::printf("host reference cap %.1f: %zu values, %zu out of tolerance, %zu scale bytes out of range, worst err/tol %.2f, "
+                    "%zu stray bytes %s\n", cap, checked, value_off, scale_off_range, worst, stray,
+                    value_off == 0 && scale_off_range == 0 && stray == 0 ? "PASS" : "FAIL");
+        bad += value_off != 0 || scale_off_range != 0 || stray != 0;
+    }
+    for (void* q : {(void*) dw, (void*) dx, dq, da, (void*) db, (void*) dids, (void*) dblk}) cudaFree(q);
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    if (host_section() != 0) {
+        std::printf("FAILED\n");
+        return 1;
+    }
     const int n = 512, rows = bench ? 16384 : 4096, k = 10, L = 768, F = 4096;
     const int64_t P = (int64_t) rows * k;
     const size_t up = (size_t) F * (L / 32) * 17, dn = (size_t) L * (F / 32) * 17, stride = (up + dn + 15) / 16 * 16;
