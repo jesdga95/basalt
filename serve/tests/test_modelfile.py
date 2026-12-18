@@ -231,7 +231,9 @@ class Cli(Tmp):
         def sleep(seconds):
             if threading.current_thread() is not threading.main_thread():
                 return real_sleep(seconds)               # the helper threads' own waits
-            if made[0].done:
+            reg = made[0]
+            first = reg.slots[0].svc
+            if reg.done and reg.fatal is None and (first is None or first.boot_error is None):
                 raise KeyboardInterrupt
             real_sleep(0.01)
         # port 0: the start's port probe never meets a server already running on the box

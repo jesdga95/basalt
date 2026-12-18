@@ -77,7 +77,7 @@ public:
         uint64_t bytes = 0, written_bytes = 0, read_bytes = 0;
         uint64_t whole_bytes = 0;   ///< what the written conversations hold, their shared files counted in full
         uint64_t streamed_bytes = 0;   ///< what the streamed writes put in the folder
-        uint64_t counted = 0;   ///< every file the budget holds, other settings' files included
+        uint64_t counted = 0;   ///< every byte the budget holds: other settings' included, read-held files and queued writes counted
         uint64_t budget = 0;    ///< the byte budget open() was given
     };
 
@@ -95,6 +95,11 @@ public:
     /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector
     /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
     Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
+
+    /// Each stored conversation of this identity with no pictures and the control-vector state `cvec`: its live tokens,
+    /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
+    /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
+    void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
@@ -114,8 +119,10 @@ public:
               std::unique_ptr<ConversationKvRead>* kv = nullptr);
 
     /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
-    /// a turn back) are dropped.  False, with nothing queued and a line that says why, when the image is larger than
-    /// the budget or than `queue_cap`, or the queue does not take it now (conversation_queue_takes).
+    /// a turn back) are dropped.  A projected total over the budget makes room least recently used first.  False,
+    /// with nothing queued and a line that says why, when the image is larger than the budget or than `queue_cap`,
+    /// the queue does not take it now (conversation_queue_takes), or the budget cannot hold it once the least
+    /// recently used conversations are evicted.
     bool put(SavedConversation&& image, uint64_t queue_cap);
     /// Whether the queue takes an image of `bytes` now (conversation_queue_takes): one that fits() may still wait for
     /// the images ahead of it.  A caller asks before it copies a conversation off the card.
@@ -135,8 +142,8 @@ public:
     /// The RAM a write() of `tokens` tokens takes beside its source.
     static uint64_t write_bytes(size_t tokens);
     /// Whether a conversation of `bytes` could be written now: what write() and the writer refuse before they begin
-    /// (one larger than the budget, or one fits() finds no room for on the volume), so a caller can tell before it
-    /// makes room for the write.
+    /// (one larger than the budget, one fits() finds no room for in the budget's total or on the volume), so a
+    /// caller can tell before it makes room for the write.
     bool may_take(uint64_t bytes) const;
 
     /// What clear() removed: the conversations of this identity (stored or queued) and the bytes the folder held less.
@@ -159,9 +166,11 @@ public:
 
     Stats stats() const;
     uint64_t queued_bytes() const;
-    /// Whether an image of `bytes` would be written: it is within the budget and within `queue_cap`, and the volume
+    /// Whether an image with these live tokens is written: it is within the budget and within `queue_cap`, the
+    /// folder's total with the image stays within the budget or an eviction could make room for it, and the volume
     /// keeps its floor free after the queue and the image.  A caller asks before it copies a conversation off the
-    /// card, so none is copied for the writer to drop.  Each refusal is said once, until it ends.
+    /// card, so none is copied for the writer to drop; it never evicts, and a false safely means the conversation
+    /// stays in RAM.  Each refusal is said once, until it ends.
     bool fits(uint64_t bytes, uint64_t queue_cap) const;
 
 private:
@@ -185,15 +194,19 @@ private:
     bool write_job(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& error,
                    std::string* staged);
     Entry* find_entry_locked(const Match& m) const;
-    void evict_locked();
+    void evict_locked(uint64_t need = 0);   ///< evicts least recently used jobless entries until counted bytes plus `need` fit `budget_`
     void drop_locked(size_t index, bool keep_file = false);
     void drop_read(const std::string& name, uint64_t entry_id, const std::string& part, std::string& error);
     void unlink_unread_locked();             ///< removes the dropped files no read holds open any more
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old
-    /// What the budget holds now: every indexed conversation's bytes and every shared file's, other settings' included.
-    /// The figure evict_locked() compares against `budget_`, and the one stats() reports.
+    /// What the budget holds now: every indexed conversation's bytes — a queued or active write by its estimate of
+    /// its image — and every shared file's, one a read still holds open included; other settings' included.  The
+    /// figure evict_locked() compares against `budget_` (with the room an admission asks for), and stats() reports.
     uint64_t counted_bytes_locked() const;
+    /// What evicting every jobless, unread entry and reclaiming its unshared part files could free.
+    uint64_t evictable_bytes_locked() const;
+    bool projected_budget_locked(uint64_t need, uint64_t counted) const;
     /// Whether the budget holds an image of `bytes` at all.  One larger would push every other conversation out and
     /// then itself: it is not written, which is said once until a conversation is written again.
     bool within_budget(uint64_t bytes) const;
@@ -203,10 +216,11 @@ private:
 
     std::string dir_;
     mutable std::atomic<bool> full_said_{false};   ///< fits() said the volume is full, once until it has room again
-    mutable std::atomic<bool> over_said_{false};   ///< within_budget() said an image is larger than the budget
+    mutable std::atomic<bool> over_said_{false};   ///< the budget gate said why once (an image larger than it, or no room for it)
     mutable std::atomic<bool> queue_said_{false};  ///< within_queue() said an image is larger than the queue's cap
     /// The writes each gate refused before a byte was copied, counted every time: the `*_said_` flags above say once,
-    /// which is enough for a log line and not enough for a figure.
+    /// which is enough for a log line and not enough for a figure.  refused_budget_ counts both of the budget's
+    /// reasons: an image larger than it, and no room for it once the least recently used are evicted.
     mutable std::atomic<uint64_t> refused_budget_{0}, refused_volume_{0}, refused_queue_{0};
     uint64_t identity_ = 0, budget_ = 0;
     bool open_ = false;
@@ -216,10 +230,11 @@ private:
     int direct_waiting_ = 0;                  ///< write() calls waiting for write_mu_
     std::condition_variable cv_, idle_;
     std::map<std::string, int> reading_;      ///< files a ConversationKvRead holds open: removed once it closed them
-    std::vector<std::string> unlinked_;       ///< conversation files dropped while open for such a read
+    std::map<std::string, uint64_t> unlinked_; ///< dropped files whose removal waits for a read or the OS
     std::vector<std::unique_ptr<Entry>> entries_;
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
     std::deque<std::shared_ptr<Job>> queue_;
+    Job* active_write_ = nullptr;           ///< whose remaining on-disk reservation is held under mu_
     uint64_t queue_bytes_ = 0, writing_bytes_ = 0, clock_ = 0, next_id_ = 0;
     uint64_t revision_ = 0;                   ///< counts the entries indexed and dropped
     bool stop_ = false, busy_ = false;

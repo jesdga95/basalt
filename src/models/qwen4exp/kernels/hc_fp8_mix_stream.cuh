@@ -37,9 +37,11 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
                                                                 const Bf* down_scales, const Bf* inject_w, float* staged,
                                                                 Bf* normalized, float* values, float* inject_out) {
     constexpr int H = G::kWidth, R = G::kRank, K = G::kTotal, Parts = kDownParts, Rows = kDownRowsPerCta;
-    extern __shared__ __align__(16) unsigned char storage[];
-    std::uint8_t* weights = storage;                     // [part][k32 step][row][32], then the partials
-    std::uint8_t* codes = storage + kDownWeightBytes;    // [Columns][K]
+    // Not down_small's `storage`: EDG reads same-named extern __shared__ arrays across one TU's kernels as one
+    // entity, and 16 against its 128 is an error when nvcc's host compiler is clang.
+    extern __shared__ __align__(16) unsigned char stream_storage[];
+    std::uint8_t* weights = stream_storage;                    // [part][k32 step][row][32], then the partials
+    std::uint8_t* codes = stream_storage + kDownWeightBytes;   // [Columns][K]
     __shared__ float sums[Columns][4][8], inverse[Columns][4], maxima[Columns][32], dots[Columns][32], scales[Columns][Parts], inject_parts[Columns][Parts];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, s = tid / 256, i = tid % 256;
     const int row0 = blockIdx.x * Rows;
@@ -160,7 +162,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
         }
     }
     __syncthreads();   // the weights are read: their space takes the partials [part][Columns][Rows]
-    float* partial = reinterpret_cast<float*>(storage);
+    float* partial = reinterpret_cast<float*>(stream_storage);
     if (warp < Parts && g < Columns) {
         partial[(warp * Columns + g) * Rows + 2 * q] = c[0];
         partial[(warp * Columns + g) * Rows + 2 * q + 1] = c[1];

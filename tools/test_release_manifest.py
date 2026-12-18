@@ -6,9 +6,28 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
+import package_release as package
 import release_manifest as rm
 
 SHA = "a" * 40
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_package_includes_bench_device_helper(tmp_path, windows):
+    suffix = ".exe" if windows else ""
+    (tmp_path / "bin").mkdir()
+    for name in set(package.EXECUTABLES) | {"basalt-device"}:
+        (tmp_path / "bin" / (name + suffix)).touch()
+    for rel in package.FILES + package.TOOLS:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    for tree in package.TREES:
+        (tmp_path / tree).mkdir(parents=True, exist_ok=True)
+
+    executables = {rel for _, rel, exe in package.members(tmp_path, windows) if exe}
+    assert f"bin/basalt-bench{suffix}" in executables
+    assert f"bin/basalt-device{suffix}" in executables
 
 
 def folder(tmp_path):

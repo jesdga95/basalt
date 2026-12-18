@@ -63,18 +63,19 @@ bool Session::batch_reserve_stage1(const model::DecodeRequest& r, std::string& e
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string& err) {
-    const size_t row = (size_t) kHcMult * g_.n_embd;
+    const size_t n = (size_t) g_.n_embd;
     ToCard c0(*this, 0);   // the rows feed layer 0, which the first card runs: with a split they ride its stream
     const cudaStream_t st = split_ ? stream_ : (cudaStream_t) v.stream;
     for (int i = 0; i < v.n; ++i) {
         const Session* s = static_cast<const Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
-        if (cudaMemcpyAsync(x_ + (size_t) sg.row0 * row, s->h_emb4_, (size_t) sg.rows * row * sizeof(float), cudaMemcpyHostToDevice,
+        if (cudaMemcpyAsync(cur_ + (size_t) sg.row0 * n, s->h_emb_, (size_t) sg.rows * n * sizeof(float), cudaMemcpyHostToDevice,
                             st) != cudaSuccess) {
             err = "the embeddings' copy failed";
             return false;
         }
     }
+    if (need_x0()) broadcast_streams(cur_, x_, v.w.rows, (int) n, st);
     return true;
 }
 
@@ -197,10 +198,9 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     staged_ = false;
     const int from = take_row0(tokens[0], pos) ? 1 : 0;
     for (int t = from; t < T; ++t) {
-        float* row = h_emb4_ + (size_t) t * kHcMult * n;
+        float* row = h_emb_ + (size_t) t * n;
         std::string e;
         if (!m_.embedding_row(tokens[t], row, e)) return fail(e);
-        for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
     }
     hist_.resize((size_t) pos);
     hist_.insert(hist_.end(), tokens, tokens + T);
@@ -283,10 +283,12 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         if (pre_prev) {
             hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
         } else {
-            for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
+            if (engram_at(0))
+                for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
             rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
         }
         DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+        if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, R, (int) n, mix_st_);
         hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), R, hca, hc_ws_,
                  coef_a_, mix_st_);
         DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));

@@ -42,6 +42,7 @@ void test_json_args();
 void test_ernie55_tool_form();
 void test_shared_block_tool_form();
 void test_open_parameters();
+void test_optional_after_undeclared();
 void test_unordered_nested_objects();
 void test_mixed_union_and_param_close_exclusion();
 }  // namespace grammar_schema_test

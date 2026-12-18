@@ -255,6 +255,27 @@ static void test_text_unions() {
         if (!g) continue;
         CHECK(!pre(g, head + "notes/x.txt"));
     }
+    // Shared text/JSON separator: multiline text and the declared objects both work. A leading '{' is
+    // reserved for the object grammar; brace-leading strings can still use their quoted representation.
+    auto either = tool(R"({"anyOf":[{"type":"string"},{"oneOf":[{"type":"object","properties":{"type":{"const":"stop"},"reason":{"type":"string"}},"required":["type","reason"],"additionalProperties":false},{"type":"object","properties":{"type":{"const":"approve"}},"required":["type"],"additionalProperties":false}]}]})");
+    CHECK(either);
+    if (either) {
+        for (const char* value : {"intro\n\n## heading", "  <b>hello</b>\nworld", "true", "42", "null", "[1]", "",
+                                  "\"{text}\"", "text with {braces}"})
+            CHECK(call_ok(either, head + value + tail));
+        CHECK(call_ok(either, head + R"({"type":"stop","reason":"x"})" + tail));
+        CHECK(call_ok(either, head + R"({"type":"approve"})" + tail));
+        CHECK(!call_ok(either, head + R"({"type":"bogus"})" + tail));
+        CHECK(!call_ok(either, head + " \n" + R"({"type":"bogus"})" + tail));
+        CHECK(!call_ok(either, head + R"({"type":"stop"})" + tail));
+        CHECK(!call_ok(either, head + R"({"type":"approve")" + tail));
+        CHECK(!pre(either, head + "a</parameter>\n<parameter=q>"));
+    }
+    auto object_ref = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/obj"}]}},
+        "required":["p"],"$defs":{"obj":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}}}}])",
+        ToolGrammarOptions{}, err), err);
+    CHECK(object_ref && call_ok(object_ref, head + "text" + tail) && call_ok(object_ref, head + R"({"a":"x"})" + tail) &&
+          !call_ok(object_ref, head + R"({"b":"x"})" + tail));
     auto mixed = tool(R"({"anyOf":[{"type":"string"},{"type":"integer"}]})");
     CHECK(mixed && call_ok(mixed, head + "\"x\"" + tail) && call_ok(mixed, head + "5" + tail));
     auto num = tool(R"({"anyOf":[{"type":"integer"},{"type":"null"}]})");
@@ -856,6 +877,7 @@ int run_grammar_schema_test() {
     test_bare_type_unions();
     test_union_parameters();
     test_open_parameters();
+    test_optional_after_undeclared();
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();

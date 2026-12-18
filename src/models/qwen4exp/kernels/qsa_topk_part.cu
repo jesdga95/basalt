@@ -12,13 +12,13 @@
 // first leaves each group of FAN lists its K best (and again past FAN groups), so the context's depth adds levels and
 // never another kernel. The kept blocks' cells go out in ascending order.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
 #include <cub/block/block_scan.cuh>
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
@@ -424,7 +424,7 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_block_topk_part: %s", cudaGetErrorString(e));
-        std::exit(1);
+        core::end_engine(1);
     }
     return true;
 }

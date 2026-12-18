@@ -268,6 +268,7 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
 
 constexpr int kStqPeerFusedRows = 24;
 constexpr int64_t kStqPeerMinChunkRows = 512;
+constexpr int64_t kStqPeerChunkCandidates[3] = {2048, 1024, kStqPeerMinChunkRows};
 constexpr uint64_t kStqPeerSlackBytes = 64ull << 20;       // streams, events and driver headroom checked in open()
 constexpr uint64_t kStqPeerTierSlackBytes = 64ull << 20;   // peer slot/scratch allocation granularity between plan and open()
 
@@ -279,31 +280,65 @@ struct StqPeerDims {
     uint64_t fused_plan_bytes = 0;
 };
 
+struct StqPeerConfig {
+    int64_t chunk_rows = 0;
+    bool with_acc = false;
+    bool fp16_x = false;
+};
+
 /// Exact peer-device buffer footprint of StqPeerPrefill for one `chunk_rows` candidate (clamped to `max_rows`).
 /// When `with_acc` is true, adds the optional peer-side weighted-sum reduction buffers (`d_acc_`, `d_w_`, `d_pair_`).
-inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, bool with_acc = false) {
+/// When `fp16_x` is true, allocates `d_x_` in FP16 (half size) and omits the FP32-only fused-kernel scratch/plan.
+inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, bool with_acc = false,
+                                   bool fp16_x = false) {
     if (d.n_embd <= 0 || d.n_ff <= 0 || d.max_tokens <= 0 || d.max_rows <= 0) return 0;
     const int64_t cr = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, d.max_rows));
     const uint64_t n = (uint64_t) d.n_embd, ff = (uint64_t) d.n_ff;
     uint64_t b = 0;
-    b += (uint64_t) d.max_tokens * n * 4;     // d_x_
-    b += (uint64_t) d.max_rows * 4;           // d_tok_
-    b += (uint64_t) cr * 4;                   // d_ident_
-    b += (uint64_t) cr * n * 2;               // d_xq1_
-    b += (uint64_t) cr * ff * 2;              // d_xq2_
-    b += (uint64_t) cr * 2 * ff * 4;          // d_gu_
-    b += 2 * d.max_blob_bytes;                // d_blob_[2]
-    b += 2 * 2 * ff * n * 2;                  // dq_gu_[2]
-    b += 2 * n * ff * 2;                      // dq_dn_[2]
-    b += 2 * (uint64_t) cr * n * 4;           // d_out_[2]
-    b += d.fused_scratch_bytes;               // d_fused_scr_
-    b += d.fused_plan_bytes;                  // d_fused_plan_[2]
+    b += (uint64_t) d.max_tokens * n * (fp16_x ? 2 : 4);   // d_x_
+    b += (uint64_t) d.max_rows * 4;                         // d_tok_
+    b += (uint64_t) cr * 4;                                 // d_ident_
+    b += (uint64_t) cr * n * 2;                             // d_xq1_
+    b += (uint64_t) cr * ff * 2;                            // d_xq2_
+    b += (uint64_t) cr * 2 * ff * 4;                        // d_gu_
+    b += 2 * d.max_blob_bytes;                              // d_blob_[2]
+    b += 2 * 2 * ff * n * 2;                                // dq_gu_[2]
+    b += 2 * n * ff * 2;                                    // dq_dn_[2]
+    b += 2 * (uint64_t) cr * n * 4;                         // d_out_[2]
+    if (!fp16_x) {
+        b += d.fused_scratch_bytes;                         // d_fused_scr_
+        b += d.fused_plan_bytes;                            // d_fused_plan_[2]
+    }
     if (with_acc) {
-        b += (uint64_t) d.max_tokens * n * 4; // d_acc_
-        b += (uint64_t) d.max_rows * 4;       // d_w_
-        b += (uint64_t) d.max_rows * 4;       // d_pair_
+        b += (uint64_t) d.max_tokens * n * 4;               // d_acc_
+        b += (uint64_t) d.max_rows * 4;                     // d_w_
+        b += (uint64_t) d.max_rows * 4;                     // d_pair_
     }
     return b;
+}
+
+/// Picks the best StqPeerPrefill buffer configuration whose footprint + `kStqPeerSlackBytes` fits in `avail`.
+/// Prefers peer-side reduction (when enabled) and full FP32 `d_x_`, falling back to half-size FP16 `d_x_` when
+/// `allow_fp16_x` is true and tight peer VRAM leaves less than the FP32 footprint (e.g. post-plan driver overhead).
+inline StqPeerConfig stq_peer_pick_config(const StqPeerDims& d, uint64_t avail, bool enable_reduce,
+                                          bool allow_fp16_x) {
+    StqPeerConfig cfg;
+    for (const bool try_acc : {true, false}) {
+        if (try_acc && (!enable_reduce || (d.n_embd & 3) != 0)) continue;
+        for (const bool try_fp16 : {false, true}) {
+            if (try_fp16 && !allow_fp16_x) continue;
+            for (const int64_t c : kStqPeerChunkCandidates) {
+                const uint64_t need = stq_peer_footprint(d, c, try_acc, try_fp16);
+                if (need > 0 && need + kStqPeerSlackBytes <= avail) {
+                    cfg.chunk_rows = std::min<int64_t>(c, d.max_rows);
+                    cfg.with_acc = try_acc;
+                    cfg.fp16_x = try_fp16;
+                    return cfg;
+                }
+            }
+        }
+    }
+    return cfg;
 }
 
 /// Peer VRAM ExpertTier must hold back beside peer-reserve-mib so StqPeerPrefill::open() fits at least its smallest

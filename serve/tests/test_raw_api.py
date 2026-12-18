@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, gbnf_group_depth
 from serve.config import PENALTY_WINDOW_MAX
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
@@ -335,6 +336,23 @@ class RequestGrammar(RawApi):
                 status, grammar, text = self.engine_grammar(path, {**body, "grammar": self.GBNF})
                 self.assertEqual(status, 200, text)
                 self.assertEqual((grammar["kind"], grammar["bnf"]), ("gbnf", self.GBNF))
+
+    def test_a_grammar_nested_too_deep_is_refused_before_the_engine_sees_it(self):
+        # the engine parses ( ... ) groups by recursion: a deep chain must stop here, not overflow its stack
+        deep = "root ::= " + "(" * 5000 + '"a"' + ")" * 5000
+        for path, body in self.ENDPOINTS:
+            with self.subTest(endpoint=path):
+                status, grammar, text = self.engine_grammar(path, {**body, "grammar": deep})
+                self.assertEqual(status, 400, text)
+                self.assertIn("nested", text)
+                self.assertIsNone(grammar)                     # nothing reached the engine
+
+    def test_parentheses_in_literals_classes_tokens_and_comments_are_not_groups(self):
+        text = 'root ::= "(((((" [(\\])] "\\"(" # ((((((\nx ::= <(a>' + ' "z"'
+        self.assertEqual(gbnf_group_depth(text), 0)
+        text = 'root ::= ' + "(" * GBNF_MAX_GROUP_DEPTH + '"a"' + ")" * GBNF_MAX_GROUP_DEPTH
+        status, grammar, body = self.engine_grammar("/v1/completions", {"prompt": "Hi", "max_tokens": 8, "grammar": text})
+        self.assertEqual((status, grammar["kind"]), (200, "gbnf"), body)    # the deepest allowed still goes through
 
     def test_a_json_schema_reaches_the_engine_from_every_endpoint(self):
         for path, body in self.ENDPOINTS:

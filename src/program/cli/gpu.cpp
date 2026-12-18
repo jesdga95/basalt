@@ -68,6 +68,16 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         }
         return true;
     };
+    if (choice.error.empty() && !o.peer_reserves_mib.empty()) {
+        const size_t peers = choice.cards.size() > 1 ? choice.cards.size() - 1 : 0;
+        if (choice.mode != bp::GpuMode::Peer || peers == 0) {
+            choice.error = "peer-reserve-mib: a per-peer list needs gpu-mode peer with two or more cards";
+        } else if (o.peer_reserves_mib.size() != peers) {
+            choice.error = "peer-reserve-mib: expected one value for every peer or one per peer (" +
+                           std::to_string(peers) + (peers == 1 ? " peer" : " peers") + "), got " +
+                           std::to_string(o.peer_reserves_mib.size());
+        }
+    }
     if (o.gpu_plan) {
         // the dry run of the start on the chosen cards: a context on each and its free memory, nothing allocated past them
         std::string memory;
