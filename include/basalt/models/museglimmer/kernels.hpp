@@ -136,8 +136,6 @@ void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const 
                 float* out, void* stream, bool norm = true);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
-/// g[r][i] = silu(g[r][i]) * u[r][i], `n` values a row, `ld` apart.
-void swiglu_mul(float* g, const float* u, int rows, int n, int64_t ld, void* stream);
 /// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `next_w`, then the next step's input
 /// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows into `xn`.
 struct FfnEnd {

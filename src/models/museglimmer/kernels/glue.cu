@@ -94,16 +94,6 @@ __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ 
     for (int i = threadIdx.x; i < width; i += kThreads) x[(size_t) r * width + i] += yr[i] * inv * w[i];
 }
 
-__global__ void __launch_bounds__(kThreads) swiglu_mul_kernel(float* __restrict__ g, const float* __restrict__ u, int n, int64_t ld) {
-    bk::pdl_wait();
-    bk::pdl_launch_dependents();
-    const int r = blockIdx.y;
-    const int64_t i = (int64_t) blockIdx.x * kThreads + threadIdx.x;
-    if (i >= n) return;
-    const float a = g[r * ld + i];
-    g[r * ld + i] = a / (1.0f + expf(-a)) * u[r * ld + i];
-}
-
 __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int width) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
@@ -154,13 +144,6 @@ void add_norm(float* x, const float* y, const float* w, float eps, int rows, int
     if (rows <= 0) return;
     bk::launch_pdl(add_norm_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, y, w, eps, width);
     check("add_norm");
-}
-
-void swiglu_mul(float* g, const float* u, int rows, int n, int64_t ld, void* stream) {
-    if (rows <= 0) return;
-    bk::launch_pdl(swiglu_mul_kernel, dim3((unsigned) ((n + kThreads - 1) / kThreads), (unsigned) rows), dim3(kThreads), 0,
-                   (cudaStream_t) stream, g, u, n, ld);
-    check("swiglu_mul");
 }
 
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
