@@ -135,7 +135,7 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
     cudaEventRecord(staged_, st);
     cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
     cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
-    forward(n, pos0, io_ + kChunk, caches, st, false);
+    forward(0, m_->geo().n_layers, n, pos0, io_ + kChunk, caches, st, false);
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
