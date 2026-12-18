@@ -94,6 +94,14 @@ pass; the server's queue is not counted.
 | `--ple-delay-us U` | engine | 0 | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
 | `--diag-tier-ram N`, `--diag-tier-vram N` | CLI, serve | off | Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements. |
 
+### CPU expert pool measurements
+
+On a hybrid CPU, look in the engine log for `expert pool: comparing`. The comparison counts
+CPU decode batches that have work. A generated token can account for several batches or none.
+The final `active workers` line names the chosen count. If the pool shuts down early, the log
+gives the batch count reached. Qwen4's `pool_workers` in the startup information counts created
+threads and stays the same when the comparison parks some of them.
+
 ## Quality suite, KLD gate and bench
 
 <!-- flag rows: bench engine -->
