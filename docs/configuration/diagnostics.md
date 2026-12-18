@@ -86,6 +86,10 @@ pass; the server's queue is not counted.
 | `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek: the card the drafter runs on. |
 | `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
 
+With `--decode-timing`, each new image encode reports its grid, row count and elapsed time.
+A prompt part containing media reports media rows, total tokens and wall time for the whole part,
+including text and any interleaved work. Reusing cached embeddings skips the encode.
+
 ## Experts and n-gram table
 
 <!-- flag rows: engine -->
