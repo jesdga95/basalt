@@ -130,6 +130,7 @@ public:
     std::string add_extra_parameter_name(const std::string& name, const JsonValue* properties);
     /// Adds the rules for a schema under `name` ("" for the root) and returns the rule name.
     std::string add_schema(const std::string& name, const SchemaNode& schema);
+    std::string add_text_parameter(const std::string& name, const SchemaNode& schema, const std::string& free_text);
     /// Excludes `tag` (a tool parameter's closing delimiter) from JSON string terminals emitted by subsequent
     /// add_schema() calls; an empty string (or a tag containing a character already forbidden raw in JSON strings)
     /// restores the standard JSON string rules.

@@ -33,7 +33,8 @@ class MiniCPM5(Dialect):
         source = re.sub(assignment + r"\s*\|\s*tojson(?:\([^)]*\))?" + end, escape, source)
         # Keep a string spelling null distinct from a JSON null on replay.
         source = re.sub(r"({%[-+]?\s*if\s+)(?=['\"]<['\"]\s+in\s+val_str\b)",
-                        r"\1(param_value is string and val_str | trim == 'null') or ", source)
+                        lambda m: m[1] + "(param_value is string and (val_str | trim == 'null' or "
+                        "'&' in val_str or '\\n' in val_str)) or ", source)
         source = source.replace("wrap it in a CDATA block:",
                                 "wrap it in a CDATA block (write ]]> as ]]]]><![CDATA[> inside it):")
         return frontend.ChatTemplate(source)

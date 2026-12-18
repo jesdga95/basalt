@@ -576,6 +576,21 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + mid) + " " + args + " " + literal(form.fn_close)));
             continue;
         }
+        auto section_text = [&](const JsonValue* schema) {
+            bool has_string = false;
+            return sections && ((plain_text_branch(schema, has_string) && has_string) || text_union(schema, params));
+        };
+        auto text_value = [&](const JsonValue* schema, const std::string& key, std::string& value) {
+            if (text_rule.empty()) text_rule = free_text_rule(c, form.text_end, form.param_close, form.param_open, form.fn_close);
+            try {
+                const auto doc = build_schema_document(*schema, params);
+                value = c.add_text_parameter(fn_id + "-" + key, *doc.root, text_rule);
+                return true;
+            } catch (const std::exception& e) {
+                err = "tools: " + nm->s + "." + key + ": " + e.what();
+                return false;
+            }
+        };
         const bool split_mids = sections || form.param_mid_text != form.param_mid_value;
         const std::string& tclose = form.param_close_text.empty() ? form.param_close : form.param_close_text;
         std::vector<std::string> req_items, opt_items, req_items_strict;
@@ -607,7 +622,6 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                               ps->get("properties") || ps->get("items"));
                 const auto choices = ps->is(Type::Object) ? string_choice_union(*ps) : std::vector<std::string>{};
                 const auto* fixed = ps->get("const");
-                bool has_string = false;
                 if (sections && fixed && fixed->is(Type::String) && ty && ty->is(Type::String) && ty->s == "string" && !en) {
                     value = text_literal(fixed->s);
                     raw = true;
@@ -623,8 +637,8 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 } else if (!choices.empty()) {
                     value = c.add_rule(fn_id + "-" + m.first + "-choices", "(" + join(choices, " | ") + ")");
                     raw = true;
-                } else if (sections && ((plain_text_branch(ps, has_string) && has_string) || text_union(ps, params))) {
-                    // The parser reserves the literal null for nullable text.
+                } else if (section_text(ps)) {
+                    if (!text_value(ps, m.first, value)) return "";
                     raw = true;
                 } else if (split_mids) {
                     bool has_text = false;
@@ -728,7 +742,11 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             extra_raw = false;
             JsonValue extra_rest;
             const JsonValue* extra_schema = addl;
-            if (split_mids) {
+            const auto* resolved = deref(params, addl);
+            if (section_text(resolved)) {
+                extra_raw = true;
+                if (!text_value(resolved, "additionalProperties", extra_value)) return "";
+            } else if (split_mids) {
                 bool has_text = false;
                 std::set<const JsonValue*> visiting;
                 const bool has_rest = split_text_branches(addl, params, has_text, extra_rest, visiting, 0);
@@ -768,7 +786,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         }
         if (extra && (extra_raw || extra_split)) {
             if (text_rule.empty()) text_rule = free_text_rule(c, form.text_end, form.param_close, form.param_open, form.fn_close);
-            if (extra_raw) extra_value = text_rule;    // an untyped addition takes free text, like an untyped parameter
+            if (extra_raw && extra_value.empty()) extra_value = text_rule;    // an untyped addition takes free text, like an untyped parameter
         }
         auto make_extra_param = [&]() {
             const std::string name = c.add_extra_parameter_name(fn_id + "-extra-name", props);
