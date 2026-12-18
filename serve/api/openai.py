@@ -11,6 +11,7 @@ import uuid
 
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
 from serve.frontend import Event
+from serve.live import LiveRequest
 from serve.service import Service
 
 
@@ -31,22 +32,26 @@ def checked_n(req: dict) -> None:
         raise ValueError(f"n: only 1 choice per request, not {n!r}")
 
 
-def checked_stream_options(req: dict) -> bool:
-    """`stream_options.include_usage`: True when the stream ends with OpenAI's usage-only chunk. A request that does
-    not stream has no stream to end and is answered as if the flag were absent, as OpenAI ignores it without one.
+def checked_stream_options(req: dict) -> tuple[bool, bool]:
+    """`stream_options`: `(include_usage, continuous_usage_stats)`. `include_usage` ends a stream with OpenAI's
+    usage-only chunk; `continuous_usage_stats` (when paired with `include_usage`) also attaches cumulative `usage`
+    counts to every emitted token chunk. A request that does not stream has no stream to end and returns `(False, False)`.
     Other stream_options keys are ignored; ValueError (a 400 before streaming) for a value that is not an object or a
     boolean."""
     options = req.get("stream_options")
     if options is None:
-        return False
+        return False, False
     if not isinstance(options, dict):
         raise ValueError("stream_options: expected an object")
     usage = options.get("include_usage")
-    if usage is None:
-        return False
-    if not isinstance(usage, bool):
+    if usage is not None and not isinstance(usage, bool):
         raise ValueError("stream_options.include_usage: expected a boolean")
-    return usage and bool(req.get("stream"))
+    continuous = options.get("continuous_usage_stats")
+    if continuous is not None and not isinstance(continuous, bool):
+        raise ValueError("stream_options.continuous_usage_stats: expected a boolean")
+    streaming = bool(req.get("stream"))
+    inc = bool(usage) and streaming
+    return inc, inc and bool(continuous)
 
 
 def finish_reason(finish: str) -> str:
@@ -56,9 +61,11 @@ def finish_reason(finish: str) -> str:
 
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None, live=None,
-                  include_usage: bool = False, pin_session: bool = False):
+                  include_usage: bool = False, pin_session: bool = False, continuous_usage: bool = False):
     cid, created = live.id if live else "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model
+    if continuous_usage and live is None:
+        live = LiveRequest(cid, session, None)
 
     want_lp = req.get(LOGPROBS_KEY) is not None
     # tokens' logprobs not yet sent with a chunk: the answer's (OpenAI's `content`), and Basalt's own
@@ -67,15 +74,21 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     lps_reasoning: list[dict] = []
     lps_tools: dict[int, list[dict]] = {}
 
-    def chunk(delta, finish=None):
+    def chunk(delta, finish=None, with_usage: bool = False):
         choice = {"index": 0, "delta": delta, "finish_reason": finish}
         if want_lp and (lps or lps_reasoning or lps_tools or delta.get("content") or finish):
             choice["logprobs"] = logprobs_part(lps, lps_reasoning, lps_tools)
             lps.clear()
             lps_reasoning.clear()
             lps_tools.clear()
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [choice]}
+        out = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+               "choices": [choice]}
+        if with_usage and continuous_usage:
+            prompt_n = len(ids)
+            comp_n = live.generated if live is not None else 0
+            out["usage"] = {"prompt_tokens": prompt_n, "completion_tokens": comp_n,
+                            "total_tokens": prompt_n + comp_n}
+        return out
 
     progress = checked_return_progress(req)
     sent = None                                    # the last prompt_progress sent
@@ -125,22 +138,24 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
-                yield chunk({"reasoning_content": ev.text})
+                yield chunk({"reasoning_content": ev.text}, with_usage=True)
             elif ev.kind == "content" and ev.text:
-                yield chunk({"content": ev.text})
+                yield chunk({"content": ev.text}, with_usage=True)
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name, "arguments": ""}}]})
+                                             "function": {"name": ev.call.name, "arguments": ""}}]}, with_usage=True)
             elif ev.kind == "tool_args":
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
+                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]},
+                            with_usage=True)
             elif ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
             elif ev.kind == "tool_call":
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
+                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]},
+                            with_usage=True)
                 calls += 1
         else:
             # a call whose final tool_call never came was cut off: not "tool_calls"

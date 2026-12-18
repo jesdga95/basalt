@@ -98,8 +98,32 @@ class Surface(unittest.TestCase):
         self.assertEqual(status, 200, raw)
         self.assertGreater(json.loads(raw)["usage"]["total_tokens"], 0)
 
+    def test_continuous_usage_stats_reports_cumulative_counts_per_chunk(self):
+        chunks = self.stream({"model": "basalt", "messages": MSGS,
+                              "stream_options": {"include_usage": True, "continuous_usage_stats": True}})
+        token_chunks = [c for c in chunks if c["choices"] and c["choices"][0]["delta"].get("content")]
+        self.assertGreater(len(token_chunks), 0)
+        prev = 0
+        for c in token_chunks:
+            u = c["usage"]
+            self.assertGreater(u["prompt_tokens"], 0)
+            self.assertGreaterEqual(u["completion_tokens"], prev)
+            self.assertEqual(u["total_tokens"], u["prompt_tokens"] + u["completion_tokens"])
+            prev = u["completion_tokens"]
+        self.assertGreater(prev, 0)
+        self.assertEqual(chunks[-1]["choices"], [])
+        self.assertGreaterEqual(chunks[-1]["usage"]["completion_tokens"], prev)
+
+    def test_continuous_usage_stats_requires_include_usage(self):
+        chunks = self.stream({"model": "basalt", "messages": MSGS,
+                              "stream_options": {"continuous_usage_stats": True}})
+        token_chunks = [c for c in chunks if c["choices"] and c["choices"][0]["delta"].get("content")]
+        self.assertTrue(all("usage" not in c for c in token_chunks))
+
     def test_bad_stream_options_is_a_400(self):
-        for options in ([], {"include_usage": "yes"}, {"include_usage": 1}):
+        for options in ([], {"include_usage": "yes"}, {"include_usage": 1},
+                        {"include_usage": True, "continuous_usage_stats": "yes"},
+                        {"continuous_usage_stats": 1}):
             with self.subTest(options=options):
                 status, raw = self.post("/v1/chat/completions", {"model": "basalt", "messages": MSGS,
                                                                  "stream_options": options})

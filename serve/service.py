@@ -318,6 +318,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     for item in lp_channels.token(lp, state0, parser.state, evs):
                                         yield "logprobs", item
                                 self._note(n, evs, st, rate)
+                                if live is not None:
+                                    live.generated = n
+                                    live.reasoning_tokens = thinking_n
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
                                     run_last = getattr(self.engine, "last", None)
                                     if isinstance(run_last, dict) and run_last is not engine_last0 \

@@ -101,7 +101,9 @@ def _schemas() -> dict:
             "model": {"type": "string", "description": "the loaded model's alias; one model loaded: any name"},
             "messages": {"type": "array", "items": _ref("ChatMessage")},
             "stream": {"type": "boolean", "description": "the reply as server-sent events: one `chat.completion.chunk` per step, a final `usage` chunk under `stream_options`"},
-            "stream_options": {"type": "object", "properties": {"include_usage": {"type": "boolean"}}},
+            "stream_options": {"type": "object", "properties": {
+                "include_usage": {"type": "boolean"},
+                "continuous_usage_stats": {"type": "boolean"}}},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
             "min_p": {"type": "number"}, "seed": {"type": "integer"},
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},

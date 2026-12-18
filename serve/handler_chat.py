@@ -37,7 +37,7 @@ class ChatRoutes:
         self.svc.require_grammar(req.get("response_format"))
         checked_sampling(req)                             # a sampling value out of range is a 400 likewise
         checked_n(req)                                   # and an n other than 1: one choice per request
-        include_usage = checked_stream_options(req)       # and a stream_options that is not an object
+        include_usage, continuous_usage = checked_stream_options(req)  # and a stream_options that is not an object
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
         checked_return_progress(req)                      # and a return_progress that is not a boolean
         max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
@@ -57,7 +57,7 @@ class ChatRoutes:
         chunks = primed(self.svc.monitor.capture(
             openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                           session=self._session_id(req), live=self.live, include_usage=include_usage,
-                          pin_session=self._pin_session()), "openai"), ids)
+                          pin_session=self._pin_session(), continuous_usage=continuous_usage), "openai"), ids)
         if not req.get("stream"):
             return self._json(200, openai_collect(chunks))
         self._sse()

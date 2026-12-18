@@ -20,6 +20,8 @@ class LiveRequest:
         self.client_id = client_id
         self.state = "queued"
         self.thinking = None                     # whether the reply thinks; None until the prompt is rendered
+        self.generated = 0                       # tokens generated so far (updated in Service.run's token loop)
+        self.reasoning_tokens = 0
         self.answer_now = threading.Event()
 
 
