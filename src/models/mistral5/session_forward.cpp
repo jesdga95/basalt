@@ -94,6 +94,21 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
+// The drafts' logits: from the model's Q4_0 copy of the head when it built one and the window is narrow (the 4-bit product's
+// time grows with its columns faster than the full head's, which stays flat to a full tile, so a wide window keeps the
+// full head), else from the full head. The verify path and the prompt call mx8 with the full head.
+void Session::draft_head(Work& w, const float* x, int rows, float* y) {
+    constexpr int kDraftQ4Rows = 6;
+    const void* q4 = m_.draft_head_q4();
+    const Mx8& h = m_.head();
+    if (!q4 || rows > kDraftQ4Rows) {
+        mx8(w, h, x, rows, y);
+        return;
+    }
+    bk::native_quantize_q8_1(x, w.xq, (int) h.K, rows, stream_);
+    bk::native_q4_0_mmvq(q4, w.xq, y, (int) h.K, (int) h.rows, rows, stream_);
+}
+
 void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
     if (rows > kRows) {
         prompt_->bf16(w, n_out, K, x, rows, y, ld_y, stream_);

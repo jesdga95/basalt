@@ -60,7 +60,7 @@ void Session::draft_chain(int n) {
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
-        mx8(w, m_.head(), w.hn, 1, ds_.logits);
+        draft_head(w, w.hn, 1, ds_.logits);
         bk::sample_tokens(ds_.logits, 1, g_.n_vocab, nullptr, 0, greedy, ds_.io + kMaxDrafts + 1 + j, stream_);
         bk::row_logprobs(ds_.logits, 1, g_.n_vocab, ds_.io + kMaxDrafts + 1 + j, 0, ds_.lp + (size_t) j * bk::kLogprobStride,
                          ds_.lp_scr, stream_);

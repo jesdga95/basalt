@@ -439,6 +439,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
+    lreq.full_draft_head = o.full_draft_head;
     lreq.kv = o.kv;
     lreq.ple_io = o.ple_io;
     lreq.rope = o.rope;

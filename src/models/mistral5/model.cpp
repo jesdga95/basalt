@@ -259,6 +259,14 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         mtp_ = true;
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
     }
+    // the drafts' output head: a Q4_0 copy of the full one, built at attach and allocated before the tier is planned so the
+    // tier plans around it; the verify path and the prompt read the full head
+    if (drafts_ > 0 && !req.full_draft_head && E % 128 == 0) {
+        head_q4_bytes_ = (uint64_t) V * (uint64_t) (E / 32) * 18;
+        if (!(head_q4_ = device_buf(head_q4_bytes_)))
+            return fail("the drafts' 4-bit output head does not fit on the card; pass --diag-full-draft-head to draft from the full head");
+        weight_bytes_ += head_q4_bytes_;
+    }
     for (const ExpertLayer& el : pack_.experts)
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
@@ -300,7 +308,37 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
                       kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
+    if (head_q4_) report_draft_head(layers);
     return {};
+}
+
+// The rule the drafts' 4-bit head follows with the tier: its bytes come out of what the tier plans, so the main card keeps
+// fewer copies of the experts. Every expert a layer has a slot on a card (a main-card copy or a second-card home) as long as
+// the slots a layer reach the experts a layer; fewer and the rest run on the CPU path. The copy costs at most
+// ceil(bytes / one slot in every layer) slots a layer, and the load says so, and warns when the copy is what makes the
+// CPU path appear.
+void Mistral5Model::report_draft_head(int layers) {
+    const int n_expert = pack_.geo.n_expert;
+    const uint64_t per_slot = (uint64_t) layers * stage_slot_;
+    const int64_t took = per_slot > 0 ? (int64_t) ((head_q4_bytes_ + per_slot - 1) / per_slot) : 0;
+    const int64_t slots = tier_->gpu_slots() / layers;
+    const int64_t off = std::max<int64_t>(0, n_expert - slots);
+    const int64_t off_without = std::max<int64_t>(0, n_expert - (slots + took));
+    const double gib = (double) head_q4_bytes_ / (double) kGiB;
+    if (off > 0 && off_without == 0) {   // the copy is what puts experts on the CPU path
+        const uint64_t mib = (uint64_t) (off * (int64_t) per_slot >> 20);
+        basalt::log::warn("basalt mistral5",
+                          "drafts' 4-bit output head (%.2f GiB) took up to %lld expert slots a layer from the cards: %lld experts a "
+                          "layer now run on the CPU path, none did without it; give the cards about %llu MiB (%s) or pass "
+                          "--diag-full-draft-head",
+                          gib, (long long) took, (long long) off, (unsigned long long) mib,
+                          tier_->slots_by_card().size() > 1 ? "lower the last second card's --peer-reserve-mib" : "lower --max-context");
+    } else {
+        basalt::log::info("basalt mistral5",
+                          "drafts' 4-bit output head: %.2f GiB, up to %lld expert slots a layer fewer on the cards; %lld of %d "
+                          "experts a layer on the CPU path",
+                          gib, (long long) took, (long long) off, n_expert);
+    }
 }
 
 // The tier: copies of the experts on the card beside what the context needs (every expert in RAM where it holds them),
@@ -367,6 +405,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
     (void) req;
+    if (head_q4_) {   // the head's weights are on the card now: the drafts' 4-bit copy of them
+        mx8_to_q4_0(head_.w, head_q4_, head_.rows, head_.K, nullptr);
+        if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess)
+            return {model::Status::Error, std::string("mistral5: the drafts' 4-bit output head failed to build: ") + cudaGetErrorString(e)};
+    }
     auto s = make_session(*this, err);
     if (!s) return {model::Status::Error, "mistral5: " + err};
     sessions.push_back(std::move(s));

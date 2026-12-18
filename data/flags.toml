@@ -405,6 +405,8 @@ diag-dump.flag = {value = "FILE", type = "string"}
 diag-dump.doc = {binary = "CLI", text = "DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's)."}
 diag-fixed-experts.flag = {models = ["qwen4exp"]}
 diag-fixed-experts.doc = {binary = "CLI, serve", text = "Flash-Next: a prompt's experts all run on the GPU and a window's verifiers see none in VRAM, so the CPU pool computes every window row; two placements of the same experts (a split and its `--diag-gpu-same` reference) then compute the same rows."}
+diag-full-draft-head.flag = {models = ["mistral5"]}
+diag-full-draft-head.doc = {binary = "CLI, serve", text = "Mistral 5 Nano: draft from the full output head, not from its 4-bit copy (the copy is built at load when the drafter is on and takes 0.4 GiB of the expert tier). The verify path always reads the full head. For comparing the two."}
 diag-gpu-check.doc = {binary = "CLI", text = "With `--tokens-file`, `--max-new N` and two or more cards: the prompt and N greedy steps, each step's logits recorded (`--diag-gpu-trace FILE`) or compared with a reference run's (`--diag-gpu-ref FILE`, which feeds the reference's picks so every step sees the same context): bitwise steps, greedy identity, KLD (mean and worst step), top-1 ([several GPUs](../architecture/multi-gpu.md))."}
 diag-gpu-cut.flag = {value = "N", type = "int", default = 0}
 diag-gpu-cut.doc = {binary = "CLI, serve", text = "With `gpu-mode split`: the first layer of the second card, in place of the cut the shares make. One flag for every model."}

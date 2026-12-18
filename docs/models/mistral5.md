@@ -44,7 +44,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   beside a shared expert.
 - **Head:** the final norm and an untied output head.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
-  layer of its own, the same head; it chains up to three drafts.
+  layer of its own; it chains up to three drafts. The drafts read a 4-bit (Q4_0) copy of the output head that the load
+  builds on the card (0.42 GiB, taken from the expert tier, and the load log says what that costs); the verify path reads
+  the full head, so a draft that the 4-bit head gets wrong is rejected and the answers do not change.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540

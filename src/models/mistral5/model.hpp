@@ -91,6 +91,8 @@ public:
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Mx8& head() const { return head_; }
+    /// The drafts' output head: a Q4_0 copy of head() ([n_vocab][n_embd], 18 bytes a 32 values), null when the drafts read head().
+    const void* draft_head_q4() const { return head_q4_; }
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
@@ -116,6 +118,7 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
+    void report_draft_head(int layers);
 
     Pack pack_;
     model::ModelDesc desc_;
@@ -128,6 +131,8 @@ private:
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_;
+    void* head_q4_ = nullptr;
+    uint64_t head_q4_bytes_ = 0;
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;

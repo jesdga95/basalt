@@ -538,6 +538,15 @@ whole-prefix packet of one sequence's queries sharing the staged tile. Licensed 
 reproduced above.
 
 ================================================================================
+ninfer-all (https://github.com/iamwavecut/ninfer-all), Apache License 2.0
+By Valeriy Selitskiy and the ninfer-all contributors.
+================================================================================
+
+Mistral 5 Nano's drafts read a 4-bit (Q4_0) copy of the output head while the verify path keeps the full head: the
+idea comes from ninfer-all, not its code (src/models/mistral5/, kernels/ops.cu mx8_to_q4_0). Licensed under the Apache
+License, Version 2.0, reproduced above.
+
+================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.
 ================================================================================
