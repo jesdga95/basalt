@@ -18,7 +18,7 @@ struct FirstTokenTiming {
         Match,        ///< the prompt is matched against the live, slot, parked and stored conversations
         Ram,          ///< the RAM guard's wait
         Disk,         ///< a stored conversation is read from disk
-        Park,         ///< idle conversations leave the session's room
+        Park,         ///< the current and idle conversations are parked for room
         Restore,      ///< a slot's, a parked or a checkpointed conversation is mounted
         Kv,           ///< the prompt's KV room is backed
         Read,         ///< prompt chunks and pictures through the model's prompt path

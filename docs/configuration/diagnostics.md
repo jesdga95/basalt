@@ -53,7 +53,7 @@ other slots' work and must not be summed across slots.
 Each request pass also prints `basalt serve: to the first token`, ahead of its `prompt` line: the time from the
 engine taking the request to the first token it writes, from the request's own loop or the batch slot it moves to.
 The phases sum to the total: `wait` (a save the previous request left), `match` (prefix matching), `ram` (the RAM
-guard), `disk` (a stored conversation's read), `park` (idle conversations moved out for room), `restore` (a slot's,
+guard), `disk` (a stored conversation's read), `park` (the current and idle conversations parked for room), `restore` (a slot's,
 a parked or a checkpointed conversation mounted), `kv` (the prompt's KV room), `read` (prompt chunks and pictures,
 including slot windows run beside a chunk), `slots` (slot windows between chunks), `windows` (the prompt tail read
 as decode windows, their count in parentheses), `commit`, `checkpoint`, `prompt end` (the prompt buffers given
