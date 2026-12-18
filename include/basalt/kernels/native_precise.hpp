@@ -11,7 +11,7 @@
 // code rounding is round-to-nearest-even on both, the block amax is the order-free fmaxf fold, and the block sum
 // is the xor-butterfly tree the GPU warps run, spelled over a 32-float array on the CPU.
 //
-// THE TRANSLATION UNITS MATTER.  A probe (nvcc, sm_120) shows that --use_fast_math's -ftz flushes subnormal
+// THE TRANSLATION UNITS MATTER.  --use_fast_math's -ftz flushes subnormal
 // results of the explicit _rn intrinsics - and of fmaxf - to zero, while the CPU keeps them.  The precise
 // kernels therefore live in translation units WITHOUT --use_fast_math (iq_kernels.cu and the CPU kernels), where
 // every function below is bit-identical to its host counterpart, subnormal blocks included.  Do not call these
