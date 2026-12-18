@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -40,7 +41,9 @@ int vision(Context& context) {
     float* ple_scratch = nullptr;
     if (has_ple) {
         basalt::kernels::PleIoOptions pio;
-        pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
+        // vram maps the table and copies it to the card below; if the card has no room it is held in RAM as with ram
+        const bool want_vram = o.ple_io == "vram";
+        pio.mode = o.ple_io == "ram" || want_vram ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
         pio.reads = context.reads;   // the table in RAM is a part of the start's one pass
         pio.consts = ple_consts;
@@ -64,6 +67,19 @@ int vision(Context& context) {
                                o.model.c_str(), ple_table.head_dim(), (long long) g.n_embd,
                                (long long) (g.n_embd / basalt::kernels::PLE_N_HEADS));
             return 1;
+        }
+        if (want_vram) {
+            // the card keeps room beside the table for every expert, the reserve and 4 GiB for the KV and the buffers
+            // that load after the cache: the table is not worth an expert moved off the card
+            const uint64_t keep_free = *context.expert_total_bytes + ((uint64_t) std::max(o.vram_reserve_mib, 0) << 20) +
+                                       (4ull << 30);
+            std::string why;
+            if (!basalt::kernels::ple_dev_hold_in_vram(ple_table, ple_consts, keep_free, why)) {
+                basalt::log::warn("basalt generate", "--ple-io vram: %s. The n-gram table is held in RAM instead "
+                                  "(--ple-io ram)", why.c_str());
+                pio.lock = true;
+                if (!ple_table.open(o.model, err, pio)) return fatal_start_error(err);
+            }
         }
         if (pio.mode == basalt::kernels::PleIo::Direct) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
