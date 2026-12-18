@@ -148,6 +148,26 @@ int main() {
         return 1;
     }
     check_rows(direct, "direct", probes, checked, bad);
+    // A tight guard splits a direct read, including the last short batch, without changing row order.
+    constexpr uint64_t floor = 3ull << 30;
+    constexpr int workers = 8;
+    constexpr int heads = k::PLE_N_HEADS;
+    const auto step = k::ple_gather_tokens(7, workers, floor + 3 * workers * heads * k::PLE_ROW_BYTES_MAX, floor);
+    if (step != 3 || k::ple_gather_tokens(7, workers, 0, 0) != 7 ||
+        k::ple_gather_tokens(7, workers, floor - 1, floor) != 1 ||
+        k::ple_gather_tokens(7, workers, floor * 2, floor) != 7) return 1;
+    std::vector<uint32_t> ids(7 * heads);
+    for (auto& row : ids) row = rng() % kRows;
+    std::vector<float> result(ids.size() * k::PLE_HEAD_DIM);
+    for (int64_t t = 0; t < 7; t += step) {
+        if (!direct.gather_rows(ids.data() + t * heads, (size_t) (t + step > 7 ? 7 - t : step),
+                                result.data() + t * heads * k::PLE_HEAD_DIM, err)) return 1;
+    }
+    for (size_t r = 0; r < ids.size(); ++r)
+        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+            ++checked;
+            if (!same(result[r * k::PLE_HEAD_DIM + i], bf16_value(row_bits(ids[r], i)))) ++bad;
+        }
     direct.close();
 
     std::filesystem::remove(path);
