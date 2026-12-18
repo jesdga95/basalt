@@ -4,6 +4,7 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -16,6 +17,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/program/flag_rules.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -40,6 +42,8 @@ Mistral5Model::~Mistral5Model() {
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
+    delete batch_;
+    if (blas_) cublasDestroy((cublasHandle_t) blas_);
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
@@ -283,12 +287,18 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
-    const uint64_t need = session_bytes(g, want, kv_, mtp_) + vision_room;
+    slots_ = std::max(1, req.sessions);
+    // a session's own bytes for each slot (the graphs' room and the batch window's scratch once for all)
+    const uint64_t one = session_bytes(g, want, kv_, mtp_);
+    const uint64_t graphs = 128ull << 20;
+    const uint64_t need = slots_ > 1 ? (one - graphs) * (uint64_t) slots_ + graphs + batch_scratch_bytes(g, want) + vision_room
+                                     : one + vision_room;
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
-                                                            " MiB available; lower --max-context or use --kv int8")};
+                                                            " MiB available; lower --max-context" +
+                                                            (slots_ > 1 ? ", lower --max-running" : "") + " or use --kv int8")};
     ctx_ = want;
     if (!open_tier(req, need, free_b, reads, err)) return fail(err);
     uint64_t on_card = 0;
@@ -367,9 +377,21 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
     (void) req;
-    auto s = make_session(*this, err);
-    if (!s) return {model::Status::Error, "mistral5: " + err};
-    sessions.push_back(std::move(s));
+    {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return {model::Status::Error, "mistral5: cannot open cuBLAS for the prompt path"};
+        blas_ = h;
+        cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    }
+    if (slots_ > 1) {
+        batch_ = new BatchScratch;
+        if (!batch_scratch_init(*batch_, geo(), ctx_, err)) return {model::Status::Error, "mistral5: " + err};
+    }
+    for (int i = 0; i < slots_; ++i) {
+        auto s = make_session(*this, err);
+        if (!s) return {model::Status::Error, "mistral5: " + err};
+        sessions.push_back(std::move(s));
+    }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
     return {};

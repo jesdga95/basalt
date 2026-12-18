@@ -18,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <string>
@@ -56,6 +57,19 @@ struct Work {
 
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
+
+/// What a batch window of up to kBatchRows rows runs on, one for the model: windows run one at a time, so every session's
+/// takes the same scratch and logits (a session's own hold only its caches and states).
+struct BatchScratch {
+    Work w;
+    float* logits = nullptr;            // [kBatchRows][V]
+    std::vector<void*> bufs;
+    ~BatchScratch();
+};
+/// The device bytes of the batch window's scratch for `context` positions.
+uint64_t batch_scratch_bytes(const Geometry& g, int64_t context);
+/// Takes the batch window's scratch; false (and `err`) when the card cannot hold it.
+bool batch_scratch_init(BatchScratch& b, const Geometry& g, int64_t context, std::string& err);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
@@ -96,6 +110,11 @@ public:
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
 
+    // session_batch.cpp
+    int batch_rows() const override { return m_.slots() > 1 ? kBatchRows : 0; }
+    int round_rows(int slots) const override { return slots > 1 ? std::min(slots, kBatchRows) : kRows; }
+    model::Result decode_batch(model::ModelSession* const* sessions, const model::DecodeRequest* reqs, int n) override;
+
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
@@ -118,17 +137,26 @@ private:
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
+    /// One row a slot: the tokens and positions of a batch window to the card.
+    void stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int rows, Session* const* slots);
+    /// The slot tables of the batch window being run, as a launch's arguments: row i is one segment, its slot's states and caches.
+    GdpSlots batch_gdp(int state, int rows) const;
+    SdsaRows batch_sdsa(int layer, int rows) const;
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
     bool check(std::string& err);
+    /// Rows past a window's: a prompt chunk's, on the tensor cores and the experts staged (a batch window's are decode rows).
+    bool prompt_rows(int rows) const { return rows > (in_batch_ ? kBatchRows : kRows); }
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window);
-    void gdp(Work& w, const BlockWeights& b, int rows, bool window);
+    /// `slots` (null: this session's rows): the batch window's row i belongs to slots[i], whose caches and states it reads and
+    /// writes: one row a slot, the DeltaProduct states moved on in place.
+    void body(Work& w, int rows, int head, int64_t keys, bool window, Session* const* slots = nullptr);
+    void gdp(Work& w, const BlockWeights& b, int rows, bool window, Session* const* slots = nullptr);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out);
+              float* out, Session* const* slots = nullptr, int layer = 0);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   bool keys_only);
+                   bool keys_only, Session* const* slots = nullptr, int layer = 0);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out);
@@ -138,7 +166,8 @@ private:
     bool chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err);
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
-    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
+    /// The picks of `rows` rows of the logits, on `on` (null: this session's stream).
+    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t on = nullptr);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n);
@@ -158,12 +187,27 @@ private:
     size_t gs_floats_ = 0;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
+    std::map<std::vector<uint64_t>, core::CapturedGraph> batch_graphs_;   // by keys' bound and rows: the slots are in tables
+    std::set<std::vector<uint64_t>> batch_direct_;
     float* logits_ = nullptr;                // [kRows][V]
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
     float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
+    bool in_batch_ = false;                  // a batch window's body is running (or being captured)
+    // A batch window's slot tables on the card (rewritten with its staging, so a graph holds for any set of slots): a segment a
+    // row, each DeltaProduct layer's convolution state and state of each row, each sparse layer's cache of each row.
+    struct BatchTabs {
+        uint8_t* base = nullptr;
+        Seg* segs = nullptr;
+        float** gconv = nullptr;
+        float** gstate = nullptr;
+        SdsaCache* caches = nullptr;
+        size_t bytes = 0;
+    } btab_;
+    uint8_t* btab_h_ = nullptr;              // pinned: the tables of each staging slot
+    bool win_in_place_ = false;              // a batch window's row: the DeltaProduct states are already past it
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
     Drafts ds_;

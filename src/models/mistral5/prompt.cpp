@@ -40,7 +40,6 @@ PromptPath::~PromptPath() {
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
-    if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
 }
 
@@ -59,13 +58,6 @@ bool PromptPath::init(std::string& err) {
         err = "cannot pin the prompt's staging";
         return false;
     }
-    cublasHandle_t h = nullptr;
-    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
-        err = "cannot open cuBLAS for the prompt path";
-        return false;
-    }
-    blas_ = h;
-    cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     mmq_ = std::make_unique<mmq::Context>();
     return true;
 }
@@ -128,7 +120,12 @@ void PromptPath::free_all() {
 
 bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
+    if (!began_) {
+        fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
+        // another session's open buffers give their room back first: the card holds one session's read at a time
+        PromptPath* open = m_.open_prompt();
+        if (open != nullptr && open != this && !open->end(open->s_.stream_, err)) return false;
+    }
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
     if (began_ && !end(st, err)) return false;
@@ -220,12 +217,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         return false;
     }
     began_ = true;
+    m_.set_open_prompt(this);
     return true;
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
+    if (m_.open_prompt() == this) m_.set_open_prompt(nullptr);
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
     free_all();
@@ -289,7 +288,7 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
                       cudaStream_t st) {
     if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
     bk::f32_to_bf16_bulk(x, xb_, (int64_t) rows * K, st);
-    const cublasHandle_t h = (cublasHandle_t) blas_;
+    const cublasHandle_t h = (cublasHandle_t) m_.blas();
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
     const float one = 1.0f, zero = 0.0f;

@@ -72,6 +72,7 @@ struct MtpWeights {
 
 class TierExperts;
 class PromptPath;
+struct BatchScratch;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -97,6 +98,9 @@ public:
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
+    int slots() const { return slots_; }     ///< the sessions the start makes (--max-running)
+    void* blas() const { return blas_; }   ///< the prompt paths' cublasHandle_t: one for the model, a read at a time uses it
+    BatchScratch* batch() const { return batch_; }   ///< the scratch of their batch windows (null: one session)
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
@@ -105,7 +109,10 @@ public:
     bool experts_off() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
-    void set_prompt(PromptPath* p) const { prompt_ = p; }
+    /// The prompt path whose buffers are open on the card, if any: one at a time, since each takes the room its buffers need
+    /// from the experts' copies.
+    PromptPath* open_prompt() const { return prompt_; }
+    void set_open_prompt(PromptPath* p) const { prompt_ = p; }
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -134,6 +141,9 @@ private:
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
+    int slots_ = 1;
+    BatchScratch* batch_ = nullptr;
+    void* blas_ = nullptr;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;
