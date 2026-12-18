@@ -14,16 +14,19 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace k = basalt::kernels;
@@ -443,6 +446,75 @@ int test_verify_window_and_stage(const std::string& dir) {
     return bad;
 }
 
+int test_scratch_file_safety(const std::string& dir) {
+    const k::QsaShapes s = k::qsa_real_shapes();
+    std::string err;
+    int bad = 0;
+
+    // 1. Collision: pre-create the exact path KvDiskBacking::init will construct; init must fail without
+    //    overwriting or deleting the existing file.
+    {
+        k::KvDiskBacking d;
+        char name_buf[128];
+        std::snprintf(name_buf, sizeof(name_buf), "kv_disk_%lld_%llx.bin",
+                      (long long) basalt::platform::process_id(),
+                      (unsigned long long) reinterpret_cast<uintptr_t>(&d));
+        const std::string collide_path = dir + "/" + name_buf;
+        basalt::platform::remove_file(collide_path);
+
+        void* raw = basalt::platform::DirectFile::alloc_aligned(k::kKvDiskPageBytes);
+        std::memset(raw, 0xA5, k::kKvDiskPageBytes);
+        basalt::platform::DirectFile pre;
+        if (!pre.create_rw(collide_path, err, 1) || !pre.write_all(0, raw, k::kKvDiskPageBytes, err)) {
+            std::fprintf(stderr, "collision pre-create failed: %s\n", err.c_str());
+            basalt::platform::DirectFile::free_aligned(raw);
+            return 1;
+        }
+        pre.close();
+
+        err.clear();
+        const bool ok = d.init(dir, 1, 16, s, err, 8, 8);
+        std::memset(raw, 0, k::kKvDiskPageBytes);
+        basalt::platform::DirectFile chk;
+        const bool survived = chk.open(collide_path, err, 1) && chk.read_all(0, raw, k::kKvDiskPageBytes, err);
+        bool intact = survived;
+        for (size_t i = 0; intact && i < k::kKvDiskPageBytes; ++i)
+            intact = static_cast<uint8_t*>(raw)[i] == 0xA5;
+        chk.close();
+        basalt::platform::DirectFile::free_aligned(raw);
+        basalt::platform::remove_file(collide_path);
+
+        std::printf("  scratch collision: init_failed=%d survived=%d intact=%d\n", (int) !ok, (int) survived, (int) intact);
+        if (ok || !intact) bad = 1;
+    }
+
+    // 2. Post-create allocation failure: init creates the exclusive file, fails cudaHostAlloc, and leaves no file.
+    {
+        k::KvDiskBacking d;
+        char name_buf[128];
+        std::snprintf(name_buf, sizeof(name_buf), "kv_disk_%lld_%llx.bin",
+                      (long long) basalt::platform::process_id(),
+                      (unsigned long long) reinterpret_cast<uintptr_t>(&d));
+        const std::string fail_path = dir + "/" + name_buf;
+        basalt::platform::remove_file(fail_path);
+
+        err.clear();
+        const bool ok = d.init(dir, 1, 16, s, err, 8, 1ll << 40);
+        (void) cudaGetLastError();   // clear the intentional cudaHostAlloc OOM before subsequent GPU tests
+        bool gone = false;
+        for (int i = 0; i < 50 && !gone; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            basalt::platform::DirectFile probe;
+            gone = !probe.open(fail_path, err, 1);
+        }
+        basalt::platform::remove_file(fail_path);
+
+        std::printf("  scratch failed-init cleanup: init_failed=%d gone=%d\n", (int) !ok, (int) gone);
+        if (ok || !gone) bad = 1;
+    }
+    return bad;
+}
+
 int test_failed_read_aborts(const std::string& dir) {
     k::wait_abort_clear();
     const k::QsaShapes s = k::qsa_real_shapes();
@@ -465,50 +537,63 @@ int test_failed_read_aborts(const std::string& dir) {
         return 1;
     }
 
+    const k::KvDiskBytes plan = k::kv_disk_bytes(s, 1, n_blocks, 1024);
+    const k::KvDiskBytes actual = disk.actual_bytes();
+    if (actual.pinned != plan.pinned || actual.pageable != plan.pageable || actual.vram != plan.vram) {
+        std::fprintf(stderr, "kv_disk_bytes mismatch: plan=(%llu,%llu,%llu) actual=(%llu,%llu,%llu)\n",
+                     (unsigned long long) plan.pinned, (unsigned long long) plan.pageable,
+                     (unsigned long long) plan.vram, (unsigned long long) actual.pinned,
+                     (unsigned long long) actual.pageable, (unsigned long long) actual.vram);
+        return 1;
+    }
+
     int32_t* ident = dalloc<int32_t>(4);
     const int32_t id_h[4] = {0, 1, 2, 3};
     ck(cudaMemcpy(ident, id_h, sizeof(id_h), cudaMemcpyHostToDevice), "id");
-    // Only flush blocks [0, 4) to disk, then ask disk_dev with forged flushed_blocks = 128 to read un-flushed block 100.
+    // Flush blocks [0, 4) honestly, then truncate the open backing handle below block 1's offset.
+    // flushed_blocks remains 4 on both host and GPU, so blocks 1..3 pass the range check and their real
+    // DirectFile reads fail short at EOF.
     if (!disk.flush_from_stage(0, stage.attn(ident), 0, 4, nullptr, err)) {
         std::fprintf(stderr, "fail test flush failed: %s\n", err.c_str());
+        return 1;
+    }
+    if (!disk.truncate_backing_for_test(4096, err)) {
+        std::fprintf(stderr, "fail test truncate failed: %s\n", err.c_str());
         return 1;
     }
 
     k::KvStreamMap m = alloc_map(n_blocks, n_slots);
     std::vector<int32_t> hids((size_t) cap, 0);
-    for (int i = 0; i < 404; ++i) hids[(size_t) i] = i;   // includes block 100 (>= actual 4 blocks on disk)
-    const int32_t hst[4] = {403, 404, 101, 404};
+    for (int i = 0; i < 16; ++i) hids[(size_t) i] = i;   // cells 0..15 -> flushed blocks 0..3 (1..3 are past truncated EOF)
+    const int32_t hst[4] = {15, 16, 4, 16};
     int32_t* ids = dalloc<int32_t>((size_t) cap);
     int32_t* steps = dalloc<int32_t>(4);
     ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "ids");
     ck(cudaMemcpy(steps, hst, sizeof(hst), cudaMemcpyHostToDevice), "steps");
 
-    int64_t* h_bad_flushed = nullptr;
-    int64_t* d_bad_flushed = nullptr;
-    halloc_pair<int64_t>(1, &h_bad_flushed, &d_bad_flushed);
-    *h_bad_flushed = 128;   // claims block 100 is on disk when only 4 blocks were flushed
-    k::KvDiskDev bad_dev = disk.dev_for_layer(0);
-    bad_dev.flushed_blocks = d_bad_flushed;
-    k::kv_stream_resolve_disk(m, slots.attn(m.page_table), host_ring.dev, bad_dev, 0, ids, steps, 1, cap, s, nullptr);
+    k::kv_stream_resolve_disk(m, slots.attn(m.page_table), host_ring.dev, disk.dev_for_layer(0), 0, ids, steps, 1, cap, s, nullptr);
     ck(cudaDeviceSynchronize(), "fail resolve sync");
 
-    const bool detected = disk.has_error() && k::wait_abort_code() != 0;
-    std::vector<uint8_t> check_slot(2048);
-    ck(cudaMemcpy(check_slot.data(), slots.dev.k_q, 2048, cudaMemcpyDeviceToHost), "check sentinel");
+    const std::string last_err = disk.last_error();
+    const bool short_read = last_err.find("short or failed disk read") != std::string::npos;
+    const bool no_reads_counted = disk.counters().disk_reads == 0;
+    const bool detected = disk.has_error() && k::wait_abort_code() != 0 && short_read && no_reads_counted;
+    std::vector<uint8_t> check_slots((size_t) n_slots * 2048);
+    ck(cudaMemcpy(check_slots.data(), slots.dev.k_q, check_slots.size(), cudaMemcpyDeviceToHost), "check sentinel");
     bool untouched = true;
-    for (uint8_t b : check_slot) {
+    for (uint8_t b : check_slots) {
         if (b != 0x5A) {
             untouched = false;
             break;
         }
     }
-    std::printf("  failed read detection: has_error=%d abort_word=%s sentinel_untouched=%d\n",
-                (int) disk.has_error(), k::wait_abort_code() ? "set" : "clear", (int) untouched);
+    std::printf("  failed read detection: has_error=%d abort_word=%s short_read=%d reads=%llu sentinel_untouched=%d (%s)\n",
+                (int) disk.has_error(), k::wait_abort_code() ? "set" : "clear", (int) short_read,
+                (unsigned long long) disk.counters().disk_reads, (int) untouched, last_err.c_str());
 
     int bad = (detected && untouched) ? 0 : 1;
     k::wait_abort_clear();
     disk.release();
-    cudaFreeHost(h_bad_flushed);
     free_map(m);
     cudaFree(ident);
     cudaFree(ids);
@@ -530,6 +615,7 @@ int main() {
     std::printf("kv_stream_disk_parity:\n");
     bad += test_decode_parity(dir);
     bad += test_verify_window_and_stage(dir);
+    bad += test_scratch_file_safety(dir);
     bad += test_failed_read_aborts(dir);
     std::printf("%s\n", bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : 1;

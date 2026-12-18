@@ -33,10 +33,18 @@ void Request::respell_prompt() {
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
     int64_t best_cap = 0;
+    HeldMeet left;            // the longest spelling the cells alone left
+    std::string left_from;
     const auto offer = [&](const std::vector<int32_t>& held, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
         const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
-        if (!respell_offer(m, n, want, ctx, req_clip, first_image, meet, best_cap)) return false;
+        const RespellRefusal refusal = respell_refusal(m, meet, n, want, ctx, req_clip, first_image, runtime_.admit_backed);
+        if (refusal == RespellRefusal::PastCells && m.held > left.held) {
+            left = m;
+            left_from = name();
+        }
+        if (refusal != RespellRefusal::Eligible) return false;
+        respell_offer(m, n, want, ctx, req_clip, first_image, runtime_.admit_backed, meet, best_cap);   // Eligible past the check above: commits meet and best_cap
         best = &held;
         from = name();
         return true;
@@ -69,8 +77,13 @@ void Request::respell_prompt() {
                 best = &stored;
             }
         });
+    if (left.held > meet.held)
+        basalt::log::info("basalt serve",
+                          "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
+                          "past the %lld the admission backed",
+                          left_from.c_str(), (long long) respell_grown(left, n), (long long) runtime_.admit_backed);
     if (best == nullptr || !respell_before_media(meet, first_image)) return;
-    const int64_t grown = meet.held + n - meet.resume;
+    const int64_t grown = respell_grown(meet, n);
     want = best_cap;
     const int64_t at = std::mismatch(best->begin(), best->begin() + std::min<int64_t>((int64_t) best->size(), n), ids32.begin()).first - best->begin();
     splice_held(best->data(), meet, ids32.data(), n, ids);
@@ -82,6 +95,7 @@ void Request::respell_prompt() {
 }
 
 Flow Request::restore() {
+    mark_first_phase(FirstTokenTiming::Other);
     runtime_.ckd_finish();   // a save that a request left behind (an error, a cancel) lands before anything moves
     runtime_.cur = ids;
     // The conversation cache's keys are int32: one narrow view per request, so a parked entry or a checkpoint
@@ -93,6 +107,7 @@ Flow Request::restore() {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    mark_first_phase(FirstTokenTiming::Wait);
     // A request for a slot other than 0 reads its prompt in that slot: the request path works on a view of the
     // solo session that carries the slot's state, with the slot's own conversation bookkeeping swapped in
     // for the request (the solo one is put back after it)
@@ -226,6 +241,7 @@ Flow Request::restore() {
     // few tokens (the server's wrap-up after a thinking budget) is part of a reply already streaming: no wait.
     // RAM that stayed low through a whole wait sits there (the machine's steady state): the requests after it start
     // at once, until the guard reads RAM back above its floor.
+    mark_first_phase(FirstTokenTiming::Match);
     const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
     if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
@@ -259,6 +275,7 @@ Flow Request::restore() {
             if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
                 if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
                 else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
+                runtime_.release_park_heap();
                 basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
                                   waited() / 1000.0);
                 basalt::log::info("basalt serve", "prompt %lld tokens = 0 reused + 0 of %lld read in 0 ms "
@@ -282,6 +299,7 @@ Flow Request::restore() {
             basalt::core::progress_at("request");
         }
     }
+    mark_first_phase(FirstTokenTiming::Ram);
     if (from_disk) {
         // The read is part of the restore: the `CONV restored_ms` figure, and the server's restore seconds, start here
         // rather than after the file has been read, or a restore from disk looks as quick as one from RAM.
@@ -354,6 +372,7 @@ Flow Request::restore() {
             }
         }
     }
+    mark_first_phase(FirstTokenTiming::Disk);
     if (incoming) slot_source = -1;
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
     if (own_partial && from_live && !incoming && slot_source < 0) {
@@ -364,6 +383,7 @@ Flow Request::restore() {
     // Reject the entire image before parking/overwriting the outgoing
     // state. Invalid entries can safely fall back to its existing prefix.
     validate_incoming();
+    mark_first_phase(FirstTokenTiming::Other);
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
@@ -376,6 +396,7 @@ Flow Request::restore() {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    mark_first_phase(FirstTokenTiming::Park);
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
         const BSlot& source = runtime_.bs[(size_t) slot_source];
@@ -485,6 +506,7 @@ Flow Request::restore() {
                      runtime_.conversations->size(), runtime_.conversations->bytes());
         runtime_.report_conversations((long long) resume, restore_ms);
     }
+    runtime_.release_park_heap();
     runtime_.ckd_finish();
     if (want_cvec != runtime_.cvec_cached) {
         runtime_.live_ok = false;
@@ -524,6 +546,7 @@ Flow Request::restore() {
         runtime_.checks.clear();
     }
     draft_begin();
+    mark_first_phase(FirstTokenTiming::Restore);
     // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it
     // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end
     turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
@@ -537,10 +560,12 @@ Flow Request::restore() {
     prompt_parts_reset();
     // the cells past this request's room hold nothing it reads (the outgoing conversation is parked by now):
     // a longer one before it gives them back to the expert cache
+    mark_first_phase(FirstTokenTiming::Other);
     if (!release_room()) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    mark_first_phase(FirstTokenTiming::Kv);
     const long long eff_cap = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new;
     read_t0 = Clock::now();   // the net prompt read runs from here: the RESUME says the read starts
     std::printf("RESUME %lld %lld %lld\n", (long long) resume, (long long) n, eff_cap);   // reused, effective prompt, effective cap

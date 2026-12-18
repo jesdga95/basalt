@@ -16,10 +16,12 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -57,6 +59,12 @@ public:
 private:
     const uint8_t* blob_;
 };
+
+// CUDA host callbacks cannot call CUDA themselves. Keep the compute stream busy until the test releases the gate.
+void CUDART_CB wait_for_release(void* data) {
+    const auto& release = *static_cast<std::atomic<bool>*>(data);
+    while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+}
 
 }  // namespace
 
@@ -204,6 +212,26 @@ int main() {
     };
 
     if (failures == 0) {
+        // Cancel before the first chunk with known pending compute-stream work. Unlike the streaming/refill checks
+        // below, this does not depend on a particular DMA rate or on how much work the issuer managed to queue.
+        std::atomic<bool> release{false};
+        std::promise<bool> queued;
+        auto queued_result = queued.get_future();
+        pf.should_stop = [&] {
+            queued.set_value(cudaLaunchHostFunc(cs, wait_for_release, &release) == cudaSuccess);
+            return true;
+        };
+        auto cancelled_run = std::async(std::launch::async, [&] { return pf.run(tokens.data(), kChunk, 0, err); });
+        const bool ready = queued_result.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+                           queued_result.get();
+        const bool waited = ready && cancelled_run.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+        release.store(true, std::memory_order_release);
+        const bool ok = cancelled_run.get();
+        const bool idle = cudaStreamQuery(cs) == cudaSuccess;
+        if (!idle) cudaStreamSynchronize(cs);   // leave the fixture clean even on an unfixed baseline
+        check("early cancellation waits for pending compute-stream work",
+              waited && !ok && err == "cancelled" && idle);
+
         // (a) Early stop via should_stop() + (b) verify non-blocking copy-stream transfers landed and drained.
         cudaMemset(borrow, kInitByte, (size_t) borrow_bytes);
         cudaDeviceSynchronize();

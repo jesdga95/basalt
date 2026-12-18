@@ -54,7 +54,8 @@ endif()
 add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/file.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/memory_advise.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory_available.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
+  ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/direct_file_posix.cpp
+  ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp)
@@ -75,6 +76,11 @@ target_link_libraries(model_file PUBLIC platform warnings)
 # The executables a release ships go to <source>/bin for every generator. A plain RUNTIME_OUTPUT_DIRECTORY gets a
 # per-configuration subdirectory (bin/Release) from the multi-config generators (Visual Studio, Ninja Multi-Config),
 # and the engine finds data/ and its sibling programs relative to bin/; the generator expression stops that.
+# BASALT_BIN_DIR redirects the shipped release binaries elsewhere (e.g. a CI/artifacts
+# dir) without writing the source tree; it defaults to <source>/bin.
+if(NOT DEFINED BASALT_BIN_DIR)
+  set(BASALT_BIN_DIR "${BASALT_CMAKE_ROOT}/bin")
+endif()
 function(basalt_ship_to_bin target)
-  set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_CMAKE_ROOT}/bin>")
+  set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_BIN_DIR}>")
 endfunction()

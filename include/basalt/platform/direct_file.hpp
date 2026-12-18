@@ -1,9 +1,9 @@
 // include/basalt/platform/direct_file.hpp - unbuffered asynchronous reads and aligned positional I/O.
 //
-// Keeps large backing files (the n-gram table, KV disk backing) out of the OS page cache. Linux uses O_DIRECT
-// preads/pwrites (with buffered fallback when the filesystem rejects O_DIRECT); Windows uses overlapped I/O with
-// FILE_FLAG_NO_BUFFERING completed through an I/O completion port for async reads or a thread-local event for
-// synchronous positional reads/writes.
+// Keeps large backing files (the n-gram table, KV disk backing) out of the OS page cache. Linux uses O_DIRECT via
+// io_uring when available (falling back to a pread thread pool if io_uring is unavailable), with buffered fallback
+// when the filesystem rejects O_DIRECT; Windows uses overlapped I/O with FILE_FLAG_NO_BUFFERING completed through an
+// I/O completion port for async reads or a thread-local event for synchronous positional reads/writes.
 //
 // Contract of every request: offset, length and buffer address are multiples of `alignment()` (4096 here).
 // Async reads past end of file return the bytes that exist; `Completion::bytes` says how many. Synchronous
@@ -14,6 +14,13 @@
 #include <string>
 
 namespace basalt::platform {
+
+struct ReadRequest {
+    uint64_t offset = 0;
+    void* buffer = nullptr;
+    uint32_t length = 0;
+    uint64_t tag = 0;
+};
 
 struct Completion {
     uint64_t tag = 0;      ///< the caller's tag from `submit`
@@ -42,8 +49,13 @@ public:
     bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
     /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
     /// synchronous positional I/O (`read_all`/`write_all`). Uses direct I/O when supported, falling back to buffered
-    /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.
+    /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.  The file is marked sparse where the platform
+    /// supports it, so a high-offset write costs no allocated space until it is touched.
     bool create_rw(const std::string& path, std::string& err, int workers = 0);
+    /// Like `create_rw`, but fails when `path` already exists: the caller then knows it did not create the file and
+    /// must never remove it on a later failure.  On Windows the file also carries FILE_FLAG_DELETE_ON_CLOSE, so the
+    /// OS removes it when the last handle closes - a killed engine leaves no scratch KV behind.
+    bool create_rw_exclusive(const std::string& path, std::string& err, int workers = 0);
     void close();
     bool is_open() const;
     /// Whether the open file is read around the file cache. False for `mapped_elsewhere` on Windows, or when Linux
@@ -56,6 +68,11 @@ public:
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
 
+    /// Queue a batch of reads in one submission; returns how many leading requests were accepted (all `count` on
+    /// success; on failure sets `err` and leaves the remaining requests unqueued). Every accepted request produces
+    /// exactly one completion.
+    size_t submit_batch(const ReadRequest* reqs, size_t count, std::string& err);
+
     /// Synchronously write `length` bytes at `offset`. `offset`, `length` and `buffer` must be multiples of
     /// `alignment()` and `length > 0`. Fails if not opened via `create_rw`, unaligned, or on short/failed write.
     bool write_all(uint64_t offset, const void* buffer, uint64_t length, std::string& err);
@@ -63,6 +80,9 @@ public:
     /// Synchronously read `length` bytes at `offset`. `offset`, `length` and `buffer` must be multiples of
     /// `alignment()` and `length > 0`. Fails on short read / EOF or any OS error.
     bool read_all(uint64_t offset, void* buffer, uint64_t length, std::string& err);
+
+    /// Resizes an open writable backing file (including an unlinked POSIX fd or Windows delete-on-close handle).
+    bool truncate(uint64_t bytes, std::string& err);
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.
@@ -78,6 +98,7 @@ public:
 
 private:
     bool finish_open(const std::string& path, std::string& err, int workers);
+    bool create_rw_body(const std::string& path, std::string& err, int workers, bool exclusive);
     struct Impl;
     Impl* impl_ = nullptr;
 };

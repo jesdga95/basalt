@@ -7,10 +7,27 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 namespace {
 int failures = 0;
+
+#if defined(_WIN32)
+std::wstring to_wide_path(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int) s.size(), nullptr, 0);
+    std::wstring w((size_t) n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int) s.size(), w.data(), n);
+    return w;
+}
+#endif
 
 void check(bool ok, const char* what) {
     std::printf("direct_file_rw %-52s -> %s\n", what, ok ? "ok" : "FAILED");
@@ -191,6 +208,79 @@ int main() {
         persist_ok &= verify_page(rbuf.ptr + (kLowPages + i) * page, page, 1000 + i);
     check(persist_ok, "persisted contents match after reopen");
     f.close();
+
+    // 6. Exclusive create: a collision fails and leaves the existing file alone; the created file is removed by
+    // the OS when the last handle closes (Windows: FILE_FLAG_DELETE_ON_CLOSE, Linux: unlink at open).
+    const std::string ex_path = temp_dir() + "/basalt-direct-rw-exclusive-" + std::to_string((long long) process_id()) + ".bin";
+    remove_file(ex_path);
+    DirectFile pre;
+    check(pre.create_rw(ex_path, err, 2), "pre-create the collision target");
+    fill_page(wbuf.ptr, page, 42);
+    check(pre.write_all(0, wbuf.ptr, page, err), "write a sentinel page into the target");
+    pre.close();
+    DirectFile ex;
+    err.clear();
+    check(!ex.create_rw_exclusive(ex_path, err, 2) && !err.empty(), "exclusive create fails on a collision");
+    DirectFile ro;
+    check(ro.open(ex_path, err, 2), "the colliding file survives the failed exclusive create");
+    std::memset(rbuf.ptr, 0, page);
+    check(ro.read_all(0, rbuf.ptr, page, err) && verify_page(rbuf.ptr, page, 42), "its contents are untouched");
+    ro.close();
+    // The collision target was made by a plain create_rw, which carries no DELETE_ON_CLOSE: it stays until the
+    // test removes it.  Clear the path, then a fresh exclusive create must succeed and the OS must remove it.
+    check(remove_file(ex_path), "the collision target is removed");
+    check(ex.create_rw_exclusive(ex_path, err, 2), "exclusive create succeeds on a free path");
+    check(ex.write_all(0, wbuf.ptr, page, err), "write a page into the exclusive file");
+    ex.close();
+    bool gone = false;
+    for (int i = 0; i < 50 && !gone; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        DirectFile probe;
+        gone = !probe.open(ex_path, err, 1);
+    }
+    check(gone, "the exclusive file is gone after the last handle closes");
+    remove_file(ex_path);
+
+    // 7. Sparseness: after a high-offset write the allocated space must stay far below the logical size.
+    const std::string sp_path = temp_dir() + "/basalt-direct-rw-sparse-" + std::to_string((long long) process_id()) + ".bin";
+    remove_file(sp_path);
+    DirectFile sp;
+    check(sp.create_rw(sp_path, err, 2), "create the sparse test file");
+    const uint64_t sp_off = 65536ull * page;   // 256 MiB logical offset
+    check(sp.write_all(sp_off, wbuf.ptr, page, err), "single-page write at a 256 MiB offset");
+    sp.close();
+#if defined(_WIN32)
+    {
+        DWORD hi = 0;
+        SetLastError(NO_ERROR);
+        const DWORD lo = GetCompressedFileSizeW(to_wide_path(sp_path).c_str(), &hi);
+        const DWORD e = GetLastError();
+        const bool ok = !(lo == INVALID_FILE_SIZE && e != NO_ERROR);
+        const uint64_t allocated = ok ? (((uint64_t) hi << 32) | (uint64_t) lo) : 0;
+        check(ok && allocated < sp_off / 2, "allocated space after a high-offset write stays far below the logical size");
+    }
+#else
+    {
+        struct stat st;
+        check(stat(sp_path.c_str(), &st) == 0 && (uint64_t) st.st_blocks * 512ull < sp_off / 2,
+              "allocated space after a high-offset write stays far below the logical size");
+    }
+#endif
+    remove_file(sp_path);
+
+    // 8. Truncate on an open exclusive handle forces a short async read on the truncated page.
+    const std::string tr_path = temp_dir() + "/basalt-direct-rw-trunc-" + std::to_string((long long) process_id()) + ".bin";
+    remove_file(tr_path);
+    DirectFile tr;
+    check(tr.create_rw_exclusive(tr_path, err, 2), "create exclusive file for truncate test");
+    fill_page(wbuf.ptr, page, 7);
+    check(tr.write_all(0, wbuf.ptr, page, err) && tr.write_all(page, wbuf.ptr, page, err), "write two pages");
+    check(tr.truncate(page, err) && tr.size() == page, "truncate open exclusive handle to one page");
+    std::memset(rbuf.ptr, 0, page);
+    check(tr.submit(page, rbuf.ptr, (uint32_t) page, 99, err), "submit read past truncated EOF");
+    Completion tc{};
+    check(tr.wait(&tc, 1, 5000) == 1 && tc.tag == 99 && tc.bytes == 0, "truncated page returns 0-byte EOF completion");
+    tr.close();
 
     check(remove_file(path), "cleanup temp file");
     std::printf("direct_file_rw: %s\n", failures ? "FAILED" : "ok");

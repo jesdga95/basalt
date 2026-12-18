@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/platform/direct_file.hpp"
@@ -26,6 +27,9 @@ inline constexpr int64_t kKvDiskDefaultRingBlocks = 512;
 inline constexpr int64_t kKvDiskMaxWindowBlocks = 4112;
 /// Bounded wait timeout (30 s) for host disk read completion before aborting via wait_abort.
 inline constexpr uint64_t kKvDiskWaitTimeoutNs = 30000000000ull;
+/// Contiguous aligned DirectFile write batch (1 MiB) and the bounded async read queue depth (kv_disk.cpp).
+inline constexpr int64_t kKvDiskFlushBatchBlocks = 256;
+inline constexpr uint32_t kKvDiskMaxReadInFlight = 64;
 
 /// Pinned mapped host doorbell shared between the GPU disk-resolve kernels and the CPU I/O worker.
 /// Padded so req_seq and done_seq sit on separate 64-byte cache lines.
@@ -42,6 +46,29 @@ struct KvDiskDoorbell {
     volatile uint64_t done_seq;
     uint64_t pad2_[7];
 };
+
+/// What one KvDiskBacking::init takes, in one place so the memory plan and the allocation cannot drift apart.
+/// `pinned` is what cudaHostAlloc maps (doorbell, miss arrays, staging codes/scales, flushed counts); `pageable`
+/// is ordinary RAM (the per-layer scale tables and the aligned I/O and flush buffers); `vram` is the two ring
+/// index buffers.  The per-layer host rings belong to the layer state, not to the backing store.
+struct KvDiskBytes {
+    uint64_t pinned = 0;
+    uint64_t pageable = 0;
+    uint64_t vram = 0;
+};
+inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks) {
+    const uint64_t scale_elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP);
+    const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V
+    KvDiskBytes b;
+    b.pinned = sizeof(KvDiskDoorbell) + (uint64_t) staging_blocks * 2 * sizeof(int32_t) +
+               (uint64_t) staging_blocks * kKvDiskPageBytes +
+               (uint64_t) staging_blocks * 2 * half_scale_bytes + (uint64_t) n_layers * sizeof(int64_t);
+    b.pageable = (uint64_t) n_layers * (uint64_t) max_blocks * 2 * half_scale_bytes +   // per-layer scale tables
+                 (uint64_t) staging_blocks * kKvDiskPageBytes +                          // h_io_buf_
+                 (uint64_t) kKvDiskFlushBatchBlocks * kKvDiskPageBytes;                  // h_flush_buf_
+    b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t);                            // ring index buffers
+    return b;
+}
 
 /// Plain device-side descriptor passed by value to kv_stream disk kernels.
 struct KvDiskDev {
@@ -130,7 +157,12 @@ public:
     std::string last_error() const;
     KvDiskCounters counters() const;
     void reset_counters();
+    /// Total host RAM currently held by this backing store plus registered layer rings.
     uint64_t host_bytes() const;
+    /// Actually allocated bytes (tracked as allocations succeed in `init` and `register_layer`).
+    KvDiskBytes actual_bytes() const;
+    /// Test helper: truncates the open backing file handle (works with delete-on-close / unlinked files).
+    bool truncate_backing_for_test(uint64_t bytes, std::string& err);
 
     /// Internal: called by `kv_stream_resolve_disk` on ring-only copies if tracked, or test accounting.
     void note_ring_copies(uint64_t n);
@@ -198,6 +230,9 @@ private:
 
     mutable std::mutex cnt_mu_;
     KvDiskCounters counters_{};
+
+    KvDiskBytes actual_bytes_{};
+    uint64_t registered_ring_bytes_ = 0;
 };
 
 /// Resolves KV block selections with CLOCK residency in VRAM; serves un-flushed recent blocks from the host circular

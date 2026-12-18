@@ -8,6 +8,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "models/qwen4exp/decode/layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -16,6 +17,7 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -174,7 +176,7 @@ uint64_t gdn_split_bound(const core::ModelGeometry& g, int nk0) {
 // and the mixer's as an upper bound; 0 when the geometry takes no mixer split.
 uint64_t peer_split_bound(const Options& o, const core::ModelGeometry& g, const core::NativeHead::Form& head,
                           int64_t n_vocab, int dev0, int dev1) {
-    if (dev1 < 0 || dev1 == dev0) return 0;
+    if (dev1 < 0 || dev1 == dev0 || !core::verify_detail::gdn_peer_supported(dev1)) return 0;
     const double bw0 = core::verify_detail::card_bandwidth(dev0), bw1 = core::verify_detail::card_bandwidth(dev1);
     const int nk0 = core::verify_detail::gdn_keep_heads(g, bw0, bw1);
     const int max_t = kernels::verify_window_rows(o.batch, o.spec);
@@ -529,6 +531,23 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (mtp_on) p.host.pinned += core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0));
     if (!split) {
         p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
+        // The kv-disk tier's shared backing store is one allocation per start when streaming is active
+        // (matching session_init's slots < pages check): add its pinned, pageable, and VRAM bytes once.
+        if (!o.kv_disk.empty() && ask.kv == "int8" && o.kv_resident > 0 && g.n_qsa_layers() > 0) {
+            const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
+            const int64_t pages = (want + sh.page_size - 1) / sh.page_size;
+            const int64_t slots =
+                (std::max(o.kv_resident, basalt::core::qsa_kv_resident_min()) + sh.page_size - 1) / sh.page_size;
+            if (slots < pages) {
+                const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+                const int n_qsa = (int) std::max<int64_t>(g.n_layers / I, g.n_qsa_layers() > 0 ? 1 : 0);
+                const basalt::kernels::KvDiskBytes b =
+                    basalt::kernels::kv_disk_bytes(sh, n_qsa, pages, basalt::kernels::kKvDiskMaxWindowBlocks);
+                p.host.pinned += b.pinned;
+                p.host.pageable += b.pageable;
+                c.workspace += b.vram;
+            }
+        }
         const uint64_t ple = ask.req.ple_io == "ram" ? tensor_bytes(tensors, "per_layer_token_embd.weight") : 0;
         c.workspace += core::pin_mapping_bytes(p.host.pinned + ple);
     }

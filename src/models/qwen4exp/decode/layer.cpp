@@ -193,11 +193,11 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
                   : g_kv_int8 ? basalt::kernels::kKvInt8
                               : basalt::kernels::kKvF16;
     if (!g_kv_disk_dir.empty() && p.mode == 1 && ring_cells == 0) {
-        const uint64_t ring_b = (uint64_t) basalt::kernels::kKvDiskDefaultRingBlocks *
-                                basalt::kernels::kv_block_bytes(s, basalt::kernels::kKvInt8);
-        const uint64_t scale_b =
-            (uint64_t) p.pages * (uint64_t) (s.n_head_kv * s.page_size * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2 * 2);
-        return ring_b + scale_b + 4 * 256;
+        // Per-layer page-locked circular host ring allocated by qsa_state_init. The shared KvDiskBacking buffers
+        // (pinned staging, pageable scale tables and I/O buffers, VRAM index scratch) are added once in memory_plan.
+        return (uint64_t) basalt::kernels::kKvDiskDefaultRingBlocks *
+                   basalt::kernels::kv_block_bytes(s, basalt::kernels::kKvInt8) +
+               4 * 256;
     }
     return (uint64_t) p.pages * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256;
 }
