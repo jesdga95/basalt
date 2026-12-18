@@ -14,7 +14,7 @@ then have no UI to draw).
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
-- `POST /pause` refuses new inference and load requests with 503 and `Retry-After`. Existing requests finish, and health
+- `POST /pause` refuses new inference and load requests with 503 and `Retry-After`. Existing requests continue, and health
   and status remain available. Send `{"unload": true}` to release loaded models too. If the response says `"unload": "busy"`,
   retry after requests drain. A successful server-wide `POST /wake` resumes admission.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
