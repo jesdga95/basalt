@@ -34,6 +34,6 @@ bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s);
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                   const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                   const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
-                  void* merge_after = nullptr, bool rotate_out = false);
+                  void* merge_after = nullptr, bool rotate_out = false, const uint32_t* tree_mask = nullptr);
 
 }  // namespace basalt::kernels

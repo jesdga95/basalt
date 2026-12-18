@@ -180,7 +180,7 @@ struct DraftTree {
 /// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 64) and depth scales.
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale = nullptr, const float* c_scale = nullptr);
+                    const float* u_scale = nullptr, const float* c_scale = nullptr, const SelectorRows& sel = {});
 
 /// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
 /// in a single kernel launch.

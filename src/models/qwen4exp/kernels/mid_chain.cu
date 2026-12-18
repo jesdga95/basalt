@@ -144,7 +144,7 @@ __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
 }
 
 // TM: the window's rows
-template <int TM, int FQ, int FZ, int FO, bool ST>
+template <int TM, int FQ, int FZ, int FO, bool ST, bool TREE = false>
 __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const int T = TM;
@@ -353,13 +353,19 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 #pragma unroll
         for (int t = 0; t < TM; ++t) {
             if (t >= T) break;
-            yq[t] = conv_silu_x(hq, wq, xq, t);
-            yk[t] = conv_silu_x(hk, wk, xk, t);
+            if constexpr (TREE && TM <= RXT) {
+                yq[t] = conv_silu_tree_x(hq, wq, xq, t, a.tree_parent);
+                yk[t] = conv_silu_tree_x(hk, wk, xk, t, a.tree_parent);
+            } else {
+                yq[t] = conv_silu_x(hq, wq, xq, t);
+                yk[t] = conv_silu_x(hk, wk, xk, t);
+            }
             float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
             for (int o = 16; o > 0; o >>= 1) { sq += __shfl_xor_sync(0xffffffffu, sq, o); sk += __shfl_xor_sync(0xffffffffu, sk, o); }
             if (lane == 0) { RS_.part[rank][0][t][rg] = sq; RS_.part[rank][1][t][rg] = sk; }
             if (rg == 1) {
-                yv[t] = conv_silu_x(hv, wv, xv, t);
+                if constexpr (TREE && TM <= RXT) yv[t] = conv_silu_tree_x(hv, wv, xv, t, a.tree_parent);
+                else yv[t] = conv_silu_x(hv, wv, xv, t);
                 if (t < RXT) RS_.v[rank][t][lane] = yv[t];
                 a.h[(size_t) t * Cc + cv] = yv[t];
             }
@@ -389,38 +395,112 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             for (int r = 0; r < RPG; ++r) sreg[r] = stile[(rg * RPG + r) * S + col];
         }
         cbar();   // the state tile is consumed (the out tile lands there); also the ranks' qn/kn
-        if (out_role && hi == n_heads - 1 && tid == 32) out_req(b);
+        if constexpr (!TREE) { if (out_role && hi == n_heads - 1 && tid == 32) out_req(b); }
         float wsum_t = 0.0f;
-        for (int t = 0; t < T; ++t) {
-            if (TM > RXT && t == RXT) {   // the second half's q/k/v into the staging rows, once every rank has read the first's
-                cbar();
+        if constexpr (TM <= RXT) {
+            if constexpr (TREE) {
+                // Exact ancestor-state replay from the initial SMEM state tile (sm): executes the identical
+                // per-step FMA and reduction sequence as linear decode along each node's root-to-node path.
+                int cur_node = -1;
+                for (int t = 0; t < T; ++t) {
+                    const int par = a.tree_parent[t];
+                    if (cur_node != par) {
+                        const float* stile = reinterpret_cast<const float*>(sm);
 #pragma unroll
-                for (int u = RXT; u < TM; ++u) {
-                    if (u >= T) break;
-                    if (rank == 0) { RS_.qn[u - RXT][ltid] = yq[u]; RS_.kn[u - RXT][ltid] = yk[u]; }
-                    if (rg == 1) RS_.v[rank][u - RXT][lane] = yv[u];
+                        for (int r = 0; r < RPG; ++r) sreg[r] = stile[(rg * RPG + r) * S + col];
+                        if (par >= 0) {
+                            int anc[RXT];
+                            int na = 0;
+                            for (int u = par; u >= 0 && na < RXT; u = a.tree_parent[u]) anc[na++] = u;
+                            for (int ai = na - 1; ai >= 0; --ai) {
+                                const int u = anc[ai];
+                                const float ggu = __expf(RS_.g[rank][u]);
+                                const float du = RS_.v[rank][u][lane];
+#pragma unroll
+                                for (int r = 0; r < RPG; ++r)
+                                    sreg[r] = fmaf(ggu, sreg[r], RS_.kn[u][rg * RPG + r] * du);
+                            }
+                        }
+                    }
+                    const float gg = __expf(RS_.g[rank][t]);
+                    float kv = 0.0f;
+#pragma unroll
+                    for (int r = 0; r < RPG; ++r) kv = fmaf(sreg[r], RS_.kn[t][rg * RPG + r], kv);
+                    RS_.red_kv[rank][rg][lane] = kv;
+                    barn(bid, 128);
+                    const float kv_col = RS_.red_kv[rank][0][lane] + RS_.red_kv[rank][1][lane] + RS_.red_kv[rank][2][lane] + RS_.red_kv[rank][3][lane];
+                    const float delta = (RS_.v[rank][t][lane] - gg * kv_col) * RS_.b[rank][t];
+                    float o = 0.0f;
+#pragma unroll
+                    for (int r = 0; r < RPG; ++r) {
+                        sreg[r] = fmaf(gg, sreg[r], RS_.kn[t][rg * RPG + r] * delta);
+                        o = fmaf(sreg[r], RS_.qn[t][rg * RPG + r], o);
+                    }
+                    RS_.red_o[rank][rg][lane] = o;
+                    barn(bid, 128);
+                    if (rg == 0) {
+                        RS_.v[rank][t][lane] = delta;
+                        RS_.oc[rank][t][lane] = (RS_.red_o[rank][0][lane] + RS_.red_o[rank][1][lane] + RS_.red_o[rank][2][lane] + RS_.red_o[rank][3][lane]) * rsqrtf((float) S);
+                    }
+                    barn(bid, 128);
+                    cur_node = t;
                 }
                 cbar();
-            }
-            const int ts = TM > RXT && t >= RXT ? t - RXT : t;   // the token's staging row
-            const float gg = __expf(RS_.g[rank][t]);
-            float kv = 0.0f;
+                if (out_role && hi == n_heads - 1 && tid == 32) out_req(b);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    const float gg = __expf(RS_.g[rank][t]);
+                    float kv = 0.0f;
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) kv = fmaf(sreg[r], RS_.kn[ts][rg * RPG + r], kv);
-            RS_.red_kv[rank][rg][lane] = kv;
-            barn(bid, 128);
-            const float kv_col = RS_.red_kv[rank][0][lane] + RS_.red_kv[rank][1][lane] + RS_.red_kv[rank][2][lane] + RS_.red_kv[rank][3][lane];
-            const float delta = (RS_.v[rank][ts][lane] - gg * kv_col) * RS_.b[rank][t];
-            float o = 0.0f;
+                    for (int r = 0; r < RPG; ++r) kv = fmaf(sreg[r], RS_.kn[t][rg * RPG + r], kv);
+                    RS_.red_kv[rank][rg][lane] = kv;
+                    barn(bid, 128);
+                    const float kv_col = RS_.red_kv[rank][0][lane] + RS_.red_kv[rank][1][lane] + RS_.red_kv[rank][2][lane] + RS_.red_kv[rank][3][lane];
+                    const float delta = (RS_.v[rank][t][lane] - gg * kv_col) * RS_.b[rank][t];
+                    float o = 0.0f;
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) {
-                sreg[r] = fmaf(gg, sreg[r], RS_.kn[ts][rg * RPG + r] * delta);
-                o = fmaf(sreg[r], RS_.qn[ts][rg * RPG + r], o);
+                    for (int r = 0; r < RPG; ++r) {
+                        sreg[r] = fmaf(gg, sreg[r], RS_.kn[t][rg * RPG + r] * delta);
+                        o = fmaf(sreg[r], RS_.qn[t][rg * RPG + r], o);
+                    }
+                    RS_.red_o[rank][rg][lane] = o;
+                    barn(bid, 128);
+                    if (rg == 0)
+                        RS_.oc[rank][t][lane] = (RS_.red_o[rank][0][lane] + RS_.red_o[rank][1][lane] + RS_.red_o[rank][2][lane] + RS_.red_o[rank][3][lane]) * rsqrtf((float) S);
+                }
             }
-            RS_.red_o[rank][rg][lane] = o;
-            barn(bid, 128);
-            if (rg == 0)
-                RS_.oc[rank][t][lane] = (RS_.red_o[rank][0][lane] + RS_.red_o[rank][1][lane] + RS_.red_o[rank][2][lane] + RS_.red_o[rank][3][lane]) * rsqrtf((float) S);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                if (t == RXT) {   // the second half's q/k/v into the staging rows, once every rank has read the first's
+                    cbar();
+#pragma unroll
+                    for (int u = RXT; u < TM; ++u) {
+                        if (u >= T) break;
+                        if (rank == 0) { RS_.qn[u - RXT][ltid] = yq[u]; RS_.kn[u - RXT][ltid] = yk[u]; }
+                        if (rg == 1) RS_.v[rank][u - RXT][lane] = yv[u];
+                    }
+                    cbar();
+                }
+                const int ts = t >= RXT ? t - RXT : t;   // the token's staging row
+                const float gg = __expf(RS_.g[rank][t]);
+                float kv = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) kv = fmaf(sreg[r], RS_.kn[ts][rg * RPG + r], kv);
+                RS_.red_kv[rank][rg][lane] = kv;
+                barn(bid, 128);
+                const float kv_col = RS_.red_kv[rank][0][lane] + RS_.red_kv[rank][1][lane] + RS_.red_kv[rank][2][lane] + RS_.red_kv[rank][3][lane];
+                const float delta = (RS_.v[rank][ts][lane] - gg * kv_col) * RS_.b[rank][t];
+                float o = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) {
+                    sreg[r] = fmaf(gg, sreg[r], RS_.kn[ts][rg * RPG + r] * delta);
+                    o = fmaf(sreg[r], RS_.qn[ts][rg * RPG + r], o);
+                }
+                RS_.red_o[rank][rg][lane] = o;
+                barn(bid, 128);
+                if (rg == 0)
+                    RS_.oc[rank][t][lane] = (RS_.red_o[rank][0][lane] + RS_.red_o[rank][1][lane] + RS_.red_o[rank][2][lane] + RS_.red_o[rank][3][lane]) * rsqrtf((float) S);
+            }
         }
         if (p.in_place != 0 && T == 1) {   // a one-row window keeps its row: the state after it, where it was read
             float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
@@ -673,21 +753,31 @@ bool is_ready(const MidDev& d, int q, int z, int o, bool st) {
 // One kernel per (window rows, projection types) for the projection type triples of the packs, and the generic one (the
 // types picked at run time) for any other.
 #define MID_TRIPLES X(14, 14, 14) X(23, 21, 12) X(8, 8, 8) X(kNativeI8Row, kNativeI8Row, kNativeI8Row)
-template <int T>
+template <int T, bool TREE = false>
 MFn mid_pick_t(int q, int z, int o) {
-#define X(a, b, c) if (q == a && z == b && o == c) return k_mid<T, a, b, c, false>;
+#define X(a, b, c) if (q == a && z == b && o == c) return k_mid<T, a, b, c, false, TREE>;
     MID_TRIPLES
 #undef X
-    return k_mid<T, 0, 0, 0, false>;
+    return k_mid<T, 0, 0, 0, false, TREE>;
 }
 // the stamping instances (bench only): (14, 14, 14) and the generic one
 template <int T>
 MFn mid_pick_st(int q, int z, int o) {
-    if (q == 14 && z == 14 && o == 14) return k_mid<T, 14, 14, 14, true>;
-    return k_mid<T, 0, 0, 0, true>;
+    if (q == 14 && z == 14 && o == 14) return k_mid<T, 14, 14, 14, true, false>;
+    return k_mid<T, 0, 0, 0, true, false>;
 }
 // one instance per window width (the loops over the rows unroll) and type triple
-MFn mid_pick(int T, int q, int z, int o, bool st = false) {
+MFn mid_pick(int T, int q, int z, int o, bool st = false, bool tree = false) {
+#ifdef MID_VARIANT
+    if (tree && !st && q == kNativeI8Row && z == kNativeI8Row && o == kNativeI8Row) {
+        switch (T) {
+            case 2: return k_mid<2, kNativeI8Row, kNativeI8Row, kNativeI8Row, false, true>;
+            case 3: return k_mid<3, kNativeI8Row, kNativeI8Row, kNativeI8Row, false, true>;
+            case 4: return k_mid<4, kNativeI8Row, kNativeI8Row, kNativeI8Row, false, true>;
+            default: break;
+        }
+    }
+#endif
     static_assert(XT == 8, "a case per window width");
     switch (T) {
         case 1: return st ? mid_pick_st<1>(q, z, o) : mid_pick_t<1>(q, z, o);
@@ -742,6 +832,11 @@ void MID_FN(mid_chain_ready)(int n_embd, int type_q, int type_z, int type_o, boo
     bool ok = true;
     for (int t = 1; t <= XT && ok; ++t)
         ok = cudaFuncSetAttribute((const void*) mid_pick(t, type_q, type_z, type_o, stamps), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
+#ifdef MID_VARIANT
+    if (ok && !stamps && type_q == kNativeI8Row && type_z == kNativeI8Row && type_o == kNativeI8Row)
+        for (int t = 2; t <= 4 && ok; ++t)
+            ok = cudaFuncSetAttribute((const void*) mid_pick(t, type_q, type_z, type_o, false, true), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
+#endif
     if (!ok) {
         basalt::log::error("basalt", "mid_chain: FATAL: loading the kernel for types %d/%d/%d failed (%s)", type_q, type_z, type_o, cudaGetErrorString(cudaGetLastError()));
         std::exit(1);
@@ -774,7 +869,9 @@ bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
            a.xq != nullptr && a.bo != nullptr && a.rec.yq != nullptr && a.rec.qkv != nullptr && a.rec.z != nullptr &&
            ((uintptr_t) a.wq & 15) == 0 && ((uintptr_t) a.wz & 15) == 0 && ((uintptr_t) a.wo & 15) == 0 &&
            ((uintptr_t) a.rec.state & 15) == 0 && ((uintptr_t) a.xq & 3) == 0 && a.rec.n_embd == MID_N && a.rec.h_v == R_HV &&
-           a.rec.h_k == R_HK && a.rec.C == R_C && a.rec.nk == 0;
+           a.rec.h_k == R_HK && a.rec.C == R_C && a.rec.nk == 0 &&
+           (a.rec.tree_parent == nullptr ||
+            (MID_N == 2048 && a.T >= 2 && a.T <= RXT && a.type_q == kNativeI8Row && a.type_z == kNativeI8Row && a.type_o == kNativeI8Row));
 }
 
 void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
@@ -814,7 +911,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     // set the next one uses once their predecessor has completed (see the kernel)
     p.par = (unsigned) (a.ord & 1);
     if (a.ord == 0) cudaMemsetAsync(d.cnt, 0, (FLG0 + 2 * NFLG) * 4, (cudaStream_t) stream);
-    launch_pdl(mid_pick(a.T, a.type_q, a.type_z, a.type_o, a.stamps != nullptr), dim3(a.ctas > 0 ? a.ctas : d.ctas), dim3(CT), (size_t) SMEM_MAX, (cudaStream_t) stream, p);
+    launch_pdl(mid_pick(a.T, a.type_q, a.type_z, a.type_o, a.stamps != nullptr, a.rec.tree_parent != nullptr), dim3(a.ctas > 0 ? a.ctas : d.ctas), dim3(CT), (size_t) SMEM_MAX, (cudaStream_t) stream, p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "mid_chain: %s", cudaGetErrorString(e));

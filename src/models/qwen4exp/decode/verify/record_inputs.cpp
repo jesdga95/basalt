@@ -73,6 +73,11 @@ bool Verifier::WindowRecorder::inputs() {
         sg.add(v_.pos_ + MT * NH, v_.m_pos_ + MT * NH, (int64_t) T * NKV);
         sg.add(v_.pos_ + MT * (NH + NKV), v_.m_pos_ + MT * (NH + NKV), (int64_t) T * IQ);
         copy_i32_segs_from_mapped(sg, cs);
+        if (v_.tree_rec_) {
+            copy_i32_from_mapped(v_.tree_parent_, v_.m_tree_par_, T, cs);
+            copy_i32_from_mapped(reinterpret_cast<int32_t*>(v_.tree_mask_), reinterpret_cast<const int32_t*>(v_.m_tree_msk_), T, cs);
+            copy_i32_from_mapped(v_.tree_depth_, v_.m_tree_dep_, T, cs);
+        }
     }
     // the head's first exact row, read once here: every block of the head's kernels reads it, and a read of the mapped
     // word crosses the link

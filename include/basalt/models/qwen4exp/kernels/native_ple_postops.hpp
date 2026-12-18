@@ -50,6 +50,7 @@ struct PleWindowArgs {
     /// The rows are segments of different sequences (device table, one entry per row): a segment's first row holds its
     /// history, which its rows advance in order, as a window of that segment alone would.
     const SegRow* segs = nullptr;
+    const int32_t* tree_parent = nullptr; ///< optional [T] parent index per node (-1 for root)
     float* scratch = nullptr;           ///< 2 * T * 10240 floats
     int T = 0;
 };

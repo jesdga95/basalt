@@ -507,6 +507,11 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     kernels::gqa_warmup();   // opt HD=256 NTL=2 into extended dynamic SMEM before draft graph capture
     df_batch_graph_on_ = basalt::core::exp_flag("df_batch_graph", 1) != 0;
+    d_tree_ = (kernels::DraftTree*) dev(sizeof(kernels::DraftTree), ok);
+    if (!ok || cudaHostAlloc(&h_tree_, sizeof(kernels::DraftTree), cudaHostAllocDefault) != cudaSuccess) {
+        err = "dflash2: tree buffer allocation failed";
+        return false;
+    }
     return true;
 }
 }  // namespace basalt::core
