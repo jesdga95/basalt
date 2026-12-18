@@ -89,7 +89,7 @@ def stored_type(name: str, shape: list[int]) -> str:
 
 def nvfp4_fits(shape: list[int]) -> bool:
     """A 2-D shape the NVFP4 planes run: rows a multiple of 128, K a multiple of 64 (nvfp4_planes.hpp's fits)."""
-    return len(shape) == 2 and shape[0] % 128 == 0 and shape[1] % 64 == 0
+    return len(shape) == 2 and min(shape) > 0 and shape[0] % 128 == 0 and shape[1] % 64 == 0
 
 
 def section_types(tensors: dict) -> dict[str, str]:
@@ -110,9 +110,10 @@ def section_types(tensors: dict) -> dict[str, str]:
             if m.group(1) in group:
                 groups.setdefault((name[:m.start(1)], gi), []).append(name)
     for members in groups.values():
-        kind = "NVFP4_PLANES" if all(nvfp4_fits(tensors[n]["shape"]) for n in members) else None
+        kinds = {types[n] for n in members}
+        kind = "BF16" if "BF16" in kinds else "Q8_0" if "Q8_0" in kinds else "NVFP4_PLANES"
         for n in members:
-            types[n] = kind or stored_type(n, tensors[n]["shape"])
+            types[n] = kind
     return types
 
 

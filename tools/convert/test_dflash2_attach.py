@@ -87,6 +87,13 @@ class SectionTypes(unittest.TestCase):
                    "candidate_selector.predecessor_codebook": {"shape": [1024, 256]}}
         self.assertEqual(set(D.section_types(tensors).values()), {"BF16"})
 
+    def test_plane_shape_and_uniform_fallback(self):
+        for shape in ([0, 64], [128, 0], [-128, 64], [128, -64]):
+            self.assertFalse(D.nvfp4_fits(shape))
+        tensors = {"layers.1.mlp.gate_proj.weight": {"shape": [128, 64]},
+                   "layers.1.mlp.up_proj.weight": {"shape": [128, 48]}}
+        self.assertEqual(set(D.section_types(tensors).values()), {"BF16"})
+
     def test_fallback_chain(self):
         tensors = {"fc.weight": {"shape": [256, 48]},                            # K in neither 64s nor 32s
                    "layers.0.mlp.gate_proj.weight": {"shape": [256, 32]},        # K in 32s, not in 64s
@@ -211,4 +218,3 @@ class Staged(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
