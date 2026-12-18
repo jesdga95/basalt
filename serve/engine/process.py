@@ -304,8 +304,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         with self._slot_drafts_lock:
             self.slot_drafts = {}
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
-        self._conv_cfg = conversation_config(args)  # the tiers' configured sizes: 0 = that tier off, kept across resets
-        self.conversation = dict(self._conv_cfg)    # the cache's figures from the engine's CONV lines; this process's only
+        self.conv_cfg = conversation_config(args)   # the tiers' configured sizes: 0 = that tier off; the panel reads them under the engine's figures
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
         try:                            # a release's BUILD.json gives its version
@@ -900,6 +899,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     if self.proc is proc:
                         self.proc = None
                         self.ended = True
-                self.progress, self.last, self.conversation, self.conversation_totals = None, {}, dict(self._conv_cfg), None
+                self.progress, self.last, self.conversation, self.conversation_totals = None, {}, {}, None
         if not exited and self.proc is proc:
             raise EngineStuck("the engine is still releasing GPU/RAM; retry unloading after it exits")
