@@ -264,10 +264,12 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     }
     const bool seg = s_.lend_segment > 0 && homes_.main == 0 && nb > 0 && core::vmm::supported();
     if (seg) {
+        // The arena's tail goes first, so a lend takes the deepest slot of every layer in turn: the layers with the most
+        // copies give up the most, down to a common level. The experts off the card then stay as even across the layers
+        // as the copies allow, and a prompt's staging (two layers of the most off the card) stays small.
         std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
-            const int la = layer_of[(size_t) a], lb = layer_of[(size_t) b];
-            const int64_t x = (2 * k_of[(size_t) a] + 1) * base_n(lb), y = (2 * k_of[(size_t) b] + 1) * base_n(la);
-            return x != y ? x < y : la < lb;
+            const int64_t ka = k_of[(size_t) a], kb = k_of[(size_t) b];
+            return ka != kb ? ka < kb : layer_of[(size_t) a] < layer_of[(size_t) b];
         });
         phys_.resize((size_t) nb);
         for (int64_t i = 0; i < nb; ++i) phys_[(size_t) order[(size_t) i]] = (int32_t) i;
