@@ -137,6 +137,10 @@ unquoted text or a schema-checked JSON object. A leading `{` selects the object 
 a string that starts with a brace can use a quoted JSON string. Other constrained value unions keep their existing
 grammar.
 
+Qwen raw parameter values can contain a literal `</parameter>`. A following parameter or function close makes the tag
+structural even across ASCII whitespace. Unicode spaces such as a nonbreaking space remain part of the value.
+While required parameters remain, the grammar also restricts closing tags on their own lines.
+
 `POST /v1/completions` and the KoboldCpp API (`POST /api/v1/generate`, `POST /api/extra/generate/stream`) continue the
 prompt as plain text: no chat template, no thinking, no tool parsing, so a grammar there is held from the first
 generated token.

@@ -946,6 +946,15 @@ class UnfinishedToolCall(unittest.TestCase):
         self.assertEqual(a["anthropic", False], ("tool_use", [whole]))
         self.assertEqual((a["anthropic", True][0], json.loads(a["anthropic", True][1])), ("tool_use", whole))
 
+    def test_literal_parameter_closers(self):
+        content = "a\n</parameter>\nb\n</parameter>"
+        whole = {"path": "notes.txt", "content": content}
+        a = self.answers(self.CALL + content + "\n</parameter>\n</function>\n</tool_call>")
+        self.assertEqual((a["openai", False][0], [json.loads(x) for x in a["openai", False][1]]), ("tool_calls", [whole]))
+        self.assertEqual((a["openai", True][0], json.loads(a["openai", True][1])), ("tool_calls", whole))
+        self.assertEqual(a["anthropic", False], ("tool_use", [whole]))
+        self.assertEqual((a["anthropic", True][0], json.loads(a["anthropic", True][1])), ("tool_use", whole))
+
 
 if __name__ == "__main__":
     unittest.main()
