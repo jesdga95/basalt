@@ -53,7 +53,7 @@ public:
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
-    model::KvFormats kv_formats() const override { return {{"fp16"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
         if (!o.spec_given) o.spec = 0;   // no drafter yet: one row a window

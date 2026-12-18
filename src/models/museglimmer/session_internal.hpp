@@ -126,7 +126,7 @@ public:
     model::Result running_restored(int64_t pos, const uint8_t*) override;
 
     int cell_format() const { return 3; }   // fp16
-    size_t cell_bytes() const { return (size_t) g_.n_kv * g_.hd * kv_elem_bytes(m_.kv_type()); }
+    size_t cell_bytes() const { return (size_t) kv_cell_bytes(m_.kv_type(), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;

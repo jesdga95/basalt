@@ -15,6 +15,7 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -36,6 +37,7 @@ struct MmaArgs {
     int64_t ld_gate = 0;
     LayerShape sh;
     KvSegs kv;
+    KvType kv_type = KvType::F16;
     float* out = nullptr;
 };
 
@@ -87,7 +89,9 @@ __device__ __forceinline__ float quad_sum(float v) {
     return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
-template <int RG, bool DEC>
+// KF: the cache format (KvType). An fp16 cache's rows go straight into the tiles (cp.async); an E4M3 or int8 one's are
+// read and converted to fp16 tiles as the next tile is staged.
+template <int RG, bool DEC, int KF>
 __global__ void __launch_bounds__(Cfg<RG>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<RG>;
     constexpr int KS = HD / 16, NT = HD / 8;   // 16-dim steps and 8-dim output tiles
@@ -169,9 +173,33 @@ __global__ void __launch_bounds__(Cfg<RG>::kThreads, 1) attn_mma_kernel(MmaArgs 
             const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
-            const __half* src = static_cast<const __half*>(isv ? cache.v : cache.k) +
-                                kv_elem(isv ? cache.vcs : cache.cs, ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, HD, 2) + 8 * c;
-            cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
+            if constexpr (KF == (int) KvType::F16) {
+                const __half* src = static_cast<const __half*>(isv ? cache.v : cache.k) +
+                                    kv_elem(isv ? cache.vcs : cache.cs, ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, HD, 2) + 8 * c;
+                cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
+            } else {
+                const int64_t cs = isv ? cache.vcs : cache.cs, cell = ok ? (int64_t) (key % (int) cache.cap) : 0;
+                const uint8_t* base = static_cast<const uint8_t*>(isv ? cache.v : cache.k);
+                const uint2 raw = ok ? *reinterpret_cast<const uint2*>(base + kv_elem(cs, cell, sh.n_kv, h, HD, 1) + 8 * c) : make_uint2(0, 0);
+                const unsigned w[2] = {raw.x, raw.y};
+                __half2 o2[4];
+                if constexpr (KF == (int) KvType::F8) {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w[k >> 1] >> (16 * (k & 1))), __NV_E4M3);
+                        o2[k] = __half2(hr);
+                    }
+                } else {
+                    const __half* sc = reinterpret_cast<const __half*>(base + kv_elem(cs, cell, sh.n_kv, 0, HD, 1) + (int64_t) sh.n_kv * HD);
+                    const float s = ok ? __half2float(sc[h * (HD / kKvGroup) + (8 * c) / kKvGroup]) : 0.f;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const unsigned u = w[k >> 1] >> (16 * (k & 1));
+                        o2[k] = __floats2half2_rn((float) (int8_t) (u & 0xffu) * s, (float) (int8_t) ((u >> 8) & 0xffu) * s);
+                    }
+                }
+                *reinterpret_cast<uint4*>(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c) = *reinterpret_cast<const uint4*>(o2);
+            }
         }
     };
 
@@ -276,7 +304,9 @@ __global__ void __launch_bounds__(Cfg<RG>::kThreads, 1) attn_mma_kernel(MmaArgs 
 template <int RG, bool DEC>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<RG>;
-    const auto kernel = attn_mma_kernel<RG, DEC>;
+    const auto kernel = a.kv_type == KvType::F8   ? attn_mma_kernel<RG, DEC, (int) KvType::F8>
+                        : a.kv_type == KvType::I8 ? attn_mma_kernel<RG, DEC, (int) KvType::I8>
+                                                  : attn_mma_kernel<RG, DEC, (int) KvType::F16>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
 }
@@ -295,6 +325,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     MmaArgs a;
     a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.out = p.out;
     a.kv.c[0] = p.kv;
+    a.kv_type = p.kv_type;
     const int G = p.sh.n_head / p.sh.n_kv;
     constexpr int kBlockRows = 16 * 8;   // rows of a block: 8 warps of 16
     const dim3 grid((unsigned) ((rows + kBlockRows / G - 1) / (kBlockRows / G)), (unsigned) p.sh.n_kv);
@@ -305,7 +336,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
 void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     check_shape(d.sh);
     MmaArgs a;
-    a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv;
+    a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) (rows * d.sh.n_kv));

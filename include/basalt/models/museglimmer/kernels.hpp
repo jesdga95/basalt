@@ -44,9 +44,18 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
 inline size_t rope_lo_floats(int hd) { return (size_t) 256 * hd; }
 inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((positions + 255) / 256) * hd; }
 
-/// The cache element type.
-enum class KvType : int { F16 = 0 };
-constexpr int kv_elem_bytes(KvType) { return 2; }
+/// The cache format. F16: fp16 values. F8: E4M3 values, unit scale (saturating). I8: signed 8-bit codes with an fp16
+/// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it).
+enum class KvType : int { F16 = 0, F8 = 1, I8 = 2 };
+/// Bytes of one code (I8, F8) or value (F16).
+constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 ? 2 : 1; }
+constexpr int kKvGroup = 64;   ///< I8: channels a scale
+/// Bytes of a cell (one position's keys, or values, of n_kv heads of hd): the codes [n_kv][hd], then for I8 the scales
+/// [n_kv][hd / kKvGroup] (fp16), padded to 16 bytes.
+constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
+    return t == KvType::I8 ? ((int64_t) n_kv * hd + (int64_t) n_kv * (hd / kKvGroup) * 2 + 15) / 16 * 16
+                           : (int64_t) n_kv * hd * kv_elem_bytes(t);
+}
 
 /// One conversation's caches of a layer: [cap][n_kv][hd] each, position p in cell p % cap (a window layer's ring; a global
 /// layer's cap is its context, so the cell is the position).
