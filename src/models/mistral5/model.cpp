@@ -12,6 +12,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -36,6 +37,9 @@ constexpr uint64_t kMiB = 1ull << 20;
 // What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
+// The positions of the first conversation whose cells the start keeps free beside the expert tier. The rest of a long
+// context's cells map as the conversation grows, out of the tier's slots when the card is short (Session::ensure).
+constexpr int64_t kFirstPositions = 65536;
 // The tier's admission and eviction policy (core::ExpertTierSpec), the set the other expert-cache models run.
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
@@ -402,6 +406,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const uint64_t cells = cell_bytes(g, kv_, mtp_) * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
     kv_pool_.pool.set_budget(cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
     const uint64_t need = cells + slot_bytes(g, mtp_) + batch_bytes(g, batch_rows_, want) + kModuleRoom;
+    // the start refuses a context the card could not hold with the whole tier given up (`need`), but the tier is sized
+    // beside the first positions' cells alone: a short conversation keeps the slots the rest of the cells would have held
+    const uint64_t first_cells =
+        cell_bytes(g, kv_, mtp_) * (uint64_t) std::min<int64_t>(want, kFirstPositions) + (uint64_t) slots_ * (4ull << 20);
+    const uint64_t tier_need = core::policy::need_with_lazy_cells(need, cells, first_cells);
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
@@ -411,7 +420,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
-    if (!open_tier(req, need, free_b, reads, err)) return fail(err);
+    if (!open_tier(req, tier_need, free_b, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
@@ -491,8 +500,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     res.copies = res.homes = need;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
-    res.beside_homes = need - kModuleRoom;
-    res.modules = kModuleRoom;
+    res.modules = std::min<uint64_t>(need, kModuleRoom);
+    res.beside_homes = need - res.modules;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
