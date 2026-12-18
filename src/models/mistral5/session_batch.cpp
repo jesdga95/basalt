@@ -55,6 +55,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         any_head_ = any_head_ || v.head[i] > 0;
     }
     key.push_back(any_head_ ? 1u : 0u);
+    key.push_back(m_.experts()->off_card() ? 1u : 0u);
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
