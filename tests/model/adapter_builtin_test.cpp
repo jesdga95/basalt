@@ -254,6 +254,8 @@ int main(int argc, char** argv) {
         }
         const auto typed = gr::Grammar::parse(gr::tool_call_gbnf(
             R"([{"name":"run","parameters":{"type":"object","properties":{"code":{"type":"string"},)"
+            R"("opt":{"type":["string","null"]},"alt":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
+            R"("fixed":{"type":"string","const":"a&b"},)"
             R"("data":{"type":"array","items":{"type":"string","maxLength":40}},"meta":{"type":"object"}}}}])",
             gr::ToolGrammarOptions{}, err), err);
         check(bool(typed), "minicpm5 compiles plain and wrapped parameter alternatives");
@@ -263,6 +265,10 @@ int main(int argc, char** argv) {
                 return state.accept(R"(<function name="run"><param name=")" + key + "\">" + payload +
                                     "</param></function>") && state.accepting();
             };
+            check(accepts("opt", "null") && accepts("opt", "hello") && accepts("alt", "null") &&
+                      accepts("alt", "<![CDATA[a&b]]>"), "nullable strings use text framing");
+            check(accepts("fixed", "<![CDATA[a&b]]>") && !accepts("fixed", R"("a&b")") &&
+                      !accepts("fixed", "other"), "string constant uses exact text framing");
             check(accepts("code", "v]>") && accepts("code", ""), "plain text and empty strings");
             check(!accepts("code", "a<b") && !accepts("code", "x]]>"), "markup requires a section");
             check(!accepts("meta", R"({"k":["</param>"]})") &&
