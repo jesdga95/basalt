@@ -520,6 +520,13 @@ void test_mixed_union_and_param_close_exclusion() {
             CHECK(call_ok(g, R"(<|tool_call>call:send{msg:{"t":"hi"},opt:<|"|>yes<|"|>}<tool_call|>)"));
             CHECK(!call_ok(g, R"(<|tool_call>call:send{msg:"plain"}<tool_call|>)"));
         }
+        // SendMessage `to` (#3132): a string under an allOf of patterns is text here too, between <|"|> marks
+        const char* gm_send = R"([{"name": "SendMessage", "parameters": {"type": "object", "properties": {
+            "to": {"type": "string", "allOf": [{"pattern": "^[^\\n\\r]*$"}, {"pattern": "^[\\s\\S]{0,300}$"}]},
+            "message": {"type": "string"}}, "required": ["to", "message"], "additionalProperties": false}}])";
+        auto gs = Grammar::parse(tool_call_gbnf(gm_send, ToolGrammarOptions{}, err), err);
+        CHECK(gs && call_ok(gs, R"(<|tool_call>call:SendMessage{message:<|"|>hi<|"|>,to:<|"|>main<|"|>}<tool_call|>)"));
+        CHECK(gs && !call_ok(gs, R"(<|tool_call>call:SendMessage{message:<|"|>hi<|"|>,to:"main"}<tool_call|>)"));
     }
 
     // 3. Equal-mid XML form (Qwen / ERNIE): JSON string parameters still reject text_end ("</parameter>")
