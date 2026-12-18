@@ -136,9 +136,8 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
-        gdp_conv(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, stream_);
+        gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
-        gdp_prep(w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
         gdp_gram(w.conv, ab, lab, rows, s, stream_);
         gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
     }

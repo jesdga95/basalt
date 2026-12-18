@@ -163,6 +163,35 @@ void test_residual() {
     std::printf("bench stream_step write + 2 reads + q8_1, 1 row: %.1f us\n",
                 time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 1, W, nullptr); }));
 
+    {   // a prompt chunk's rows (a block a row) are bitwise the rows one launch each (a cluster a row)
+        const int RB = 512, WB = 4096;
+        auto sb = rnd((size_t) RB * kStreams * WB, -2, 2, 41), ub = rnd((size_t) RB * WB, -1, 1, 42), u2 = rnd((size_t) RB * WB, -1, 1, 43);
+        auto nb = rnd(WB, 0.5f, 1.5f, 44), nb2 = rnd(WB, 0.5f, 1.5f, 45);
+        float *sa = dev(sb), *sc = dev(sb), *dub = dev(ub), *du2 = dev(u2), *dnb = dev(nb), *dnb2 = dev(nb2);
+        float *oa = zeros<float>((size_t) RB * WB), *oa2 = zeros<float>((size_t) RB * WB), *ob = zeros<float>((size_t) RB * WB),
+              *ob2 = zeros<float>((size_t) RB * WB);
+        const size_t qn = (size_t) RB * WB / 32 * 36;
+        uint8_t *qa = zeros<uint8_t>(qn), *qb2 = zeros<uint8_t>(qn);
+        StreamRead ra[2], rb[2];
+        ra[0].logit = d_lg, ra[0].norm = dnb, ra[0].out = oa;
+        ra[1].logit = d_lg2, ra[1].norm = dnb2, ra[1].out = oa2, ra[1].out_q = qa;
+        rb[0] = ra[0], rb[0].out = ob;
+        rb[1] = ra[1], rb[1].out = ob2, rb[1].out_q = qb2;
+        stream_step(sa, dub, du2, d_wl, d_rl, mf, ra, 2, eps, RB, WB, nullptr);
+        for (int r = 0; r < RB; r += 128) {   // fewer rows than the block path takes
+            StreamRead rr[2] = {rb[0], rb[1]};
+            rr[0].out = ob + (size_t) r * WB, rr[1].out = ob2 + (size_t) r * WB;
+            rr[1].out_q = qb2 + (size_t) r * WB / 32 * 36;
+            stream_step(sc + (size_t) r * kStreams * WB, dub + (size_t) r * WB, du2 + (size_t) r * WB, d_wl, d_rl, mf, rr, 2, eps, 128, WB, nullptr);
+        }
+        expect(host(sa, sb.size()) == host(sc, sb.size()) && host(oa, (size_t) RB * WB) == host(ob, (size_t) RB * WB) &&
+                   host(oa2, (size_t) RB * WB) == host(ob2, (size_t) RB * WB) && host(qa, qn) == host(qb2, qn),
+               "stream_step: a chunk's rows (a block a row) are bitwise the cluster kernel's");
+        for (void* p : {(void*) sa, (void*) sc, (void*) dub, (void*) du2, (void*) dnb, (void*) dnb2, (void*) oa, (void*) oa2, (void*) ob,
+                        (void*) ob2, (void*) qa, (void*) qb2})
+            cudaFree(p);
+    }
+
     // relu2
     auto x = rnd(4096, -30, 30, 7);
     float *d_x = dev(x), *d_y = zeros<float>(x.size());
