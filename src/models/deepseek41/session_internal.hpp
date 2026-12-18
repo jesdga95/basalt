@@ -17,6 +17,7 @@
 #include "basalt/ggml/ggml.h"
 
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -189,6 +190,7 @@ public:
     // session_prompt.cpp
     void end_prompt() override;
     model::Result set_logit_bias(const float* bias) override;
+    void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     // session_decode.cpp
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;

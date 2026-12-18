@@ -1,11 +1,11 @@
-// tests/models/qwen4exp/kernels/cvec_parity.cpp - the control vector kernel (basalt/kernels/cvec.hpp) against a host reference.
+// tests/kernels/cvec_parity.cpp - the control vector kernel (basalt/kernels/cvec.hpp) against a host reference.
 //   1. project: h - s (h.v) v per stream and token, against double precision; the steered component is gone.
 //   2. add: h + d.
 //   3. switched off: R unchanged without a pending write; with one, R is BITWISE the write the fused read folds
 //      (fused_gr_read with apply), which is what keeps a loaded-but-off vector identical to the stock engine.
 //   4. a layer without a direction is untouched.
 
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 
 #include <cuda_runtime.h>
@@ -277,6 +277,48 @@ int main() {
                      : "cvec=0: the stock model, bitwise unchanged");
         }
         k::cvec_set_enabled(true);
+    }
+
+    // ---- 7. DeepSeek-V4.1 geometry: n_embd 5120 (the largest MAXK slot), one steered layer
+    std::printf("deepseek41 geometry (n_embd 5120)\n");
+    {
+        constexpr int64_t N2 = 5120, L2 = 40, HC2 = 4, T2 = 3, D2 = HC2 * N2, LAYER2 = 25;
+        constexpr float S2 = 1.375f;
+        std::vector<float> dir2((size_t) (L2 * N2), 0.0f), s2((size_t) L2, 0.0f);
+        {
+            double nrm = 0.0;
+            std::vector<float> v((size_t) N2);
+            for (auto& x : v) { x = nd(rng); nrm += (double) x * x; }
+            nrm = std::sqrt(nrm);
+            for (int64_t j = 0; j < N2; ++j) dir2[(size_t) (LAYER2 * N2 + j)] = (float) (v[(size_t) j] / nrm);
+            s2[(size_t) LAYER2] = S2;
+        }
+        if (!k::cvec_upload(dir2, s2, /*project*/ 0, 1, 39, N2, HC2, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        k::cvec_set_enabled(true);
+        check(k::cvec().covers(LAYER2) && !k::cvec().covers(LAYER2 - 1) && !k::cvec().covers(39 + 1),
+              "n_embd 5120: the steered layer is covered, its neighbours are not");
+        std::vector<float> R2((size_t) (T2 * D2));
+        for (auto& x : R2) x = nd(rng) * 3.0f;
+        float* dR2 = dalloc<float>(R2.size());
+        up(dR2, R2);
+        k::cvec_apply(dR2, LAYER2, T2, D2, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "project 5120");
+        const auto got2 = down(dR2, R2.size());
+        double worst2 = 0.0;
+        for (int64_t t = 0; t < T2; ++t)
+            for (int64_t c = 0; c < HC2; ++c) {
+                const float* h = R2.data() + t * D2 + c * N2;
+                const float* v = dir2.data() + LAYER2 * N2;
+                double dot = 0.0;
+                for (int64_t j = 0; j < N2; ++j) dot += (double) h[j] * v[j];
+                for (int64_t j = 0; j < N2; ++j) {
+                    const double want = h[j] - (double) S2 * dot * v[j];
+                    worst2 = std::fmax(worst2, std::fabs(got2[(size_t) (t * D2 + c * N2 + j)] - want));
+                }
+            }
+        std::printf("    max |err| %.3g\n", worst2);
+        check(worst2 < 1e-4, "n_embd 5120: project matches h - s (h.v) v (s = 1.375)");
+        ck(cudaFree(dR2), "free 5120");
     }
 
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);

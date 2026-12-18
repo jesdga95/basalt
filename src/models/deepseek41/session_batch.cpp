@@ -240,6 +240,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
         if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
             hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
+            if (basalt::kernels::cvec().covers(xcut_ - 1)) basalt::kernels::cvec_apply(x_, xcut_ - 1, R, (int64_t) kHcMult * (int64_t) n, nullptr, 0, nullptr, 0, false, st);
             if (!hand_off_rows(R)) return false;
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
             set_card(head_);
@@ -251,6 +252,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         }
         const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
         if (expand) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        if (expand && basalt::kernels::cvec().covers(il - 1)) basalt::kernels::cvec_apply(x_, il - 1, R, (int64_t) kHcMult * (int64_t) n, nullptr, 0, nullptr, 0, false, st);
         for (size_t k = 0; k < en.layers.size(); ++k) {
             if (en.layers[k] != il) continue;
             const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
@@ -395,6 +397,7 @@ bool Session::batch_layers(const model::BatchView& v) {
     if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
     void* st = stream_;
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+    if (basalt::kernels::cvec().covers(g_.n_layers - 1)) basalt::kernels::cvec_apply(x_, g_.n_layers - 1, R, (int64_t) kHcMult * (int64_t) n, nullptr, 0, nullptr, 0, false, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
     if (!run_batch_head(v, R, st)) return false;
@@ -409,6 +412,7 @@ bool Session::batch_layers_stage0(const model::BatchView& v) {
     set_card(0);
     if (!batch_layers_range(v, 0, xcut_, /*allow_cross_stage=*/false)) return false;
     hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
+    if (basalt::kernels::cvec().covers(xcut_ - 1)) basalt::kernels::cvec_apply(x_, xcut_ - 1, R, (int64_t) kHcMult * (int64_t) n, nullptr, 0, nullptr, 0, false, stream_);
     if (!hand_off_out(R)) return false;
     op_[0]->end_window();
     return true;
@@ -423,6 +427,7 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+    if (basalt::kernels::cvec().covers(g_.n_layers - 1)) basalt::kernels::cvec_apply(x_, g_.n_layers - 1, R, (int64_t) kHcMult * (int64_t) n, nullptr, 0, nullptr, 0, false, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
     if (!run_batch_head(v, R, st)) return false;
