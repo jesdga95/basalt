@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
 #include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -458,6 +459,7 @@ public:
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
         std::optional<DecodeTiming> decode_timing;
+        std::optional<FirstTokenTiming> first_token_timing;   ///< a request's, when this slot writes its first token
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
         // instead of reading its history again (see `slot_source` in the request path).
