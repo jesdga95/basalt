@@ -100,10 +100,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         int n_main = 0, n_peer = 0;
         int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
         double stripe_share = 0.0;
-        if (!peer_compact_ && !lead_on_ && homes_.peer > 0 && !peers_.empty()) {
+        const bool uniform = !peer_compact_ && !has_per_expert(l);
+        if (uniform && !lead_on_ && homes_.peer > 0 && !peers_.empty()) {
             double main_gbps = 0.0, peer_gbps = 0.0;
             peer_bandwidths(l, main_gbps, peer_gbps);
-            stripe_share = core::policy::peer_stripe_share(main_gbps, peer_gbps);
+            stripe_share = core::policy::peer_stripe_share(main_gbps, peer_gbps, uniform);
         }
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
