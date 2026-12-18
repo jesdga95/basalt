@@ -6,6 +6,7 @@ namespace basalt::models::gemma4 {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "gemma4: an empty window"};
+    if (m_.split()) set_card(0);
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "gemma4: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
@@ -39,6 +40,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    if (m_.split()) set_card(0);
     if (stale_) {
         err = stale().message;
         return false;
@@ -67,6 +69,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    if (m_.split()) set_card(0);
     view_ = &v;
     const int64_t keys = full_keys_of(v.w.max_pos);
     bool ok = true;
@@ -122,12 +125,14 @@ void Session::batch_take(const model::BatchView& v, int i) {
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
+    if (m_.split()) set_card(0);
     std::string e;
     if (!draws_.set_bias(bias, stream_, e)) return {model::Status::Error, "gemma4: " + e};
     return {};
 }
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
+    if (m_.split()) set_card(0);
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "gemma4: the row is not in the last window"};
     int32_t t = 0;
@@ -138,6 +143,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 }
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
+    if (m_.split()) set_card(0);
     if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "gemma4: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
@@ -187,6 +193,7 @@ model::Result Session::set_low_memory(bool, int64_t&) {
 }
 
 model::Result Session::copy_logits(int row, float* out) {
+    if (m_.split()) set_card(0);
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "gemma4: no logits for that row"};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "gemma4: copying the logits failed"};
@@ -199,6 +206,7 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    if (m_.split()) set_card(0);
     ds_.pending = 0;
     if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
     n = std::min(n, kRows - 1);
@@ -248,6 +256,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     n = 0;
     if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
     if (ds_.pending == 0) return {};
+    if (m_.split()) set_card(0);
     std::optional<core::OnDevice> device;
     if (m_.split()) device.emplace(m_.card_device(1));
     const cudaStream_t st = m_.split() ? second_stream_ : stream_;

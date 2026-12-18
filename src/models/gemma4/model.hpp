@@ -169,7 +169,8 @@ private:
         uint64_t work = 0, extra = 0;
         uint64_t need() const { return work + floor.plan.conv(floor.plan.context) + extra; }
     };
-    RangeBudget range_budget(int part, int cut) const;
+    RangeBudget range_budget(int part, int cut, bool wide) const;
+    bool planned_split_wide(int cut) const;
     ExpertRoom expert_room(int lo, int hi) const;
     core::ExpertTierSpec tier_spec(int part, const model::LoadRequest& req) const;
     bool open_tier(const model::LoadRequest& req, int part, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
@@ -181,6 +182,7 @@ private:
     std::array<uint64_t, 2> floor_extra_{};
     std::array<core::KvFloorShape, 2> floor_shape_;
     std::array<uint64_t, 2> gran_{};
+    mutable std::vector<uint8_t> split_wide_cuts_;   ///< per split cut: the batch windows use the wide row count
     std::array<uint64_t, 2> split_need_{}, split_free_{};
     uint64_t pool_room(int part = 0) const;
     std::array<std::unique_ptr<TierExperts>, 2> experts_;
@@ -254,5 +256,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int
                                   int hi = -1, bool head = true);
 /// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
 void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets, int rows);
+/// Two staging buffers of `experts` off-card experts (`slot` bytes each) and the zeroed tail the products read past.
+uint64_t expert_stage_bytes(uint64_t slot, int experts);
 
 }  // namespace basalt::models::gemma4

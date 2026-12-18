@@ -7,6 +7,7 @@
 // reads the request's bias through bias().
 #pragma once
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -31,6 +32,12 @@ class HeadDraws {
 public:
     /// Device memory the session owns from then on (it frees it with its other buffers); null when there is none.
     using Take = std::function<void*(size_t bytes)>;
+
+    /// Device bytes the draw buffers can take for `n_vocab`: the request bias, a redraw's own bias and the grammar mask.
+    static uint64_t persistent_bytes(int n_vocab) {
+        const uint64_t v = n_vocab > 0 ? (uint64_t) n_vocab : 0;
+        return 2 * cuda_malloc_bytes(v * sizeof(float)) + cuda_malloc_bytes(((v + 31) / 32) * sizeof(uint32_t));
+    }
 
     /// Before the first request: the vocabulary, and how the buffers below are taken (each once, at its first use).
     void init(int n_vocab, Take take) {

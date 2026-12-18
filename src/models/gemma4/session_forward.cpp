@@ -36,6 +36,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
             Session& s;
             ~Reset() { s.set_card(0); }
         } reset{*this};
+        set_card(0);
         if (TierExperts* ex = m_.experts(0); ex && !ex->begin_window(main_stream_, err)) return false;
         {
             const core::OnDevice on(m_.card_device(1));
@@ -93,6 +94,7 @@ bool Session::split_body(int rows, int head, int64_t keys, float* logits, std::s
         Session& s;
         ~Reset() { s.set_card(0); }
     } reset{*this};
+    set_card(0);
     Shared& first = *sh_;
     const size_t residual = (size_t) rows * g_.n_embd * sizeof(float);
     const size_t act = (size_t) rows * g_.n_embd * sizeof(uint16_t);
@@ -318,7 +320,7 @@ void Session::dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, boo
     c.m[0] = {m.w, m.rows, row_scales ? nullptr : m.scale, y, m.rows};
     if (row_scales) c.m[0].row_scales = m.scale;
     c.n = 1;
-    wg::gemm(c, ds_.act, 1, sh_->ws, stream_);
+    wg::gemm(c, ds_.act, 1, x_->ws, stream_);
 }
 
 // `n` drafts in a chain (launches only): each step embeds its token beside the state, runs the drafter's layers at the
@@ -343,7 +345,7 @@ void Session::draft_chain(int n) {
             c.K = DE;
             c.m[0] = {w.q.w, w.q.rows, w.q.scale, ds_.q, qd};
             c.n = 1;
-            wg::gemm(c, ds_.act, 1, sh_->ws, stream_);
+            wg::gemm(c, ds_.act, 1, x_->ws, stream_);
             Prep p;
             p.q = ds_.q, p.ldq = qd, p.pos = pos, p.q_norm = w.q_norm, p.rope = w.rope, p.eps = g_.rms_eps;
             p.sh = w.sh, p.kv_type = m_.kv_type(), p.q_out = ds_.qp, p.q_only = true;
@@ -363,7 +365,7 @@ void Session::draft_chain(int n) {
             gu.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, ds_.gt, dw.n_ff_pad};
             gu.m[1] = {w.up.w, w.up.rows, w.up.scale, ds_.up, dw.n_ff_pad};
             gu.n = 2;
-            wg::gemm(gu, ds_.act, 1, sh_->ws, stream_);
+            wg::gemm(gu, ds_.act, 1, x_->ws, stream_);
             gelu_mul(ds_.gt, ds_.up, 1, (int) dw.n_ff_pad, dw.n_ff_pad, dw.n_ff_pad, ds_.h, stream_);
             dproduct(w.down, ds_.h, dw.n_ff_pad, ds_.mlp);
             FfnEnd fe;
@@ -379,6 +381,7 @@ void Session::draft_chain(int n) {
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st) {
+    if (m_.split()) set_card(0);
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;

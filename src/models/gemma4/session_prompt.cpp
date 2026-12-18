@@ -34,6 +34,7 @@ bool Session::split_suffix(const int32_t* tokens, int rows, int64_t pos, cudaStr
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
 // no scratch, stream or graph with the windows.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    if (m_.split()) set_card(0);
     std::optional<core::OnDevice> on;
     if (r.beside) {
         if (m_.split()) return {model::Status::Error, "gemma4: a split prompt reads between decode windows"};
@@ -101,6 +102,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 // ---- [vision] images (vision.hpp, vision_encoder.hpp): a picture's rows stand in for its <|image|> tokens' embeddings,
 // read as one prompt chunk whose window layers attend both ways among them.
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    if (m_.split()) set_card(0);
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: started without --vision"};
     std::string err;
@@ -111,6 +113,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
+    if (m_.split()) set_card(0);
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};

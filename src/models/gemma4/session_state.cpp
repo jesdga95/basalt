@@ -74,6 +74,7 @@ size_t Session::cells_bytes(int64_t positions) const {
 // A full layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run (V alone when its keys
 // are its values).
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (m_.split()) set_card(0);
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
     for (int c = 0; c < (m_.split() ? 2 : 1); ++c) {
@@ -110,6 +111,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (m_.split()) set_card(0);
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     for (int c = 0; c < (m_.split() ? 2 : 1); ++c) {
@@ -142,6 +144,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
+    if (m_.split()) set_card(0);
     const int64_t target = std::min<int64_t>(positions, m_.context());
     bool refused = false;
     std::string err;
@@ -172,6 +175,7 @@ model::Result Session::kv_back(int64_t positions) {
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
+    if (m_.split()) set_card(0);
     const int cards = m_.split() ? 2 : 1;
     for (int c = 0; c < cards; ++c) {
         const core::OnDevice on(m_.card_device(c));
