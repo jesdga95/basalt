@@ -23,6 +23,22 @@
 
 namespace basalt::kernels {
 
+namespace {
+int score_grid_ctas() {
+    static std::atomic<int> grid_of[64];   // two CTAs per multiprocessor
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+    int gx = grid_of[dev].load(std::memory_order_acquire);
+    if (gx == 0) {
+        int sms = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        gx = 2 * (sms > 0 ? sms : 64);
+        grid_of[dev].store(gx, std::memory_order_release);
+    }
+    return gx;
+}
+}  // namespace
+
 void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
                       bool skip_identity) {
@@ -37,17 +53,7 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     if (nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
-        static std::atomic<int> grid_of[64];   // two CTAs per multiprocessor
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
-        int gx = grid_of[dev].load(std::memory_order_acquire);
-        if (gx == 0) {
-            int sms = 0;
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            gx = 2 * (sms > 0 ? sms : 64);
-            grid_of[dev].store(gx, std::memory_order_release);
-        }
-        const dim3 g((unsigned) gx);
+        const dim3 g((unsigned) score_grid_ctas());
         const auto go = [&](auto kernel, dim3 grid) {
             launch_pdl(kernel, grid, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
                        (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
@@ -79,12 +85,22 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
         qsa_block_scores_seg_wide(t, q_idx, steps, nq, max_blocks, s, scores, stream);
         return;
     }
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * MQS || t.n_rows < nq) {
-        basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry or row count");
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * 16 || t.n_rows < nq ||
+        (reinterpret_cast<uintptr_t>(q_idx) & 15u) != 0) {
+        basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry, row count or alignment");
         core::end_engine(1);
     }
-    launch_pdl(block_scores_seg_kernel, dim3(256, (unsigned) ((nq + MQS - 1) / MQS)), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t, q_idx, steps,
-               (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+    if (max_blocks <= 0) return;
+    const unsigned gx = (unsigned) score_grid_ctas();
+    for (int64_t off = 0; off < nq; off += kSegPlanMax) {
+        QsaSegTable sub = t;
+        sub.rows = t.rows + off;
+        sub.n_rows = t.n_rows - (int) off;
+        const int chunk = (int) (nq - off < kSegPlanMax ? nq - off : kSegPlanMax);
+        launch_pdl(block_scores_seg_kernel, dim3(gx), dim3(SEG_WARPS * 32), 0, (cudaStream_t) stream, sub,
+                   q_idx + (size_t) off * IDX_HEADS * IDX_DIM, steps + (size_t) off * kStepCount, chunk, max_blocks,
+                   scores + (size_t) off * max_blocks, skip_identity ? 1 : 0);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
