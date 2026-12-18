@@ -147,7 +147,7 @@ int host_section() {
         ck(cudaMemcpy(hq.data(), dq, ab + guard, cudaMemcpyDeviceToHost), "hq");
         const size_t qsoff = ((size_t) pairs * R + 15) & ~(size_t) 15;
         size_t checked = 0, scale_off_range = 0, value_off = 0;
-        double worst = 0.0;
+        double worst = 0.0, max_abs = 0.0, max_rel = 0.0;
         for (int i = 0; i < pairs; ++i)
             for (int b = 0; b < R / 32; ++b) {
                 double v[32], amax = 0.0;
@@ -164,6 +164,8 @@ int host_section() {
                     const double got = e4m3_d(hq[(size_t) i * R + (size_t) b * 32 + (size_t) k]) * sc;
                     const double tol = 0.5 * sc * e4m3_step(std::max(v[k], got) / sc) + 2e-5 * amax;
                     const double err = std::fabs(got - v[k]);
+                    max_abs = std::max(max_abs, err);
+                    if (v[k] > 0.0) max_rel = std::max(max_rel, err / v[k]);
                     worst = std::max(worst, tol > 0.0 ? err / tol : (err > 0.0 ? 1e9 : 0.0));
                     value_off += err > tol;
                     ++checked;
@@ -175,6 +177,33 @@ int host_section() {
                     "%zu stray bytes %s\n", cap, checked, value_off, scale_off_range, worst, stray,
                     value_off == 0 && scale_off_range == 0 && stray == 0 ? "PASS" : "FAIL");
         bad += value_off != 0 || scale_off_range != 0 || stray != 0;
+        std::printf("  max abs error %.8g, max relative error at nonzero values %.8g\n", max_abs, max_rel);
+
+        // The last token of a multi-tile expert also occurs earlier in this expert. Compare those positions
+        // to running just that one token through the same weights, with its scales immediately after the codes.
+        int32_t bounds[n + 1] = {};
+        bounds[n] = 1;
+        ck(cudaMemcpy(db, bounds, sizeof(bounds), cudaMemcpyHostToDevice), "one row");
+        mx::plan_blocks(db, n, dblk, nullptr);
+        mx::Product one = f;
+        one.ids = dids + pairs - 1;
+        one.q_rows = 1;
+        one.blocks = mx::max_blocks(1, n);
+        ck(cudaMemset(dq, 0xAB, ab), "fill one");
+        mx::run(one, nullptr);
+        std::vector<uint8_t> row(mx::act_bytes(1, R));
+        ck(cudaMemcpy(row.data(), dq, row.size(), cudaMemcpyDeviceToHost), "one result");
+        int probes = 0, mismatches = 0;
+        for (int i = hb[n - 1]; i < pairs; ++i) {
+            if (hids[i] != hids.back()) continue;
+            ++probes;
+            mismatches += std::memcmp(row.data(), hq.data() + i * R, R) != 0 ||
+                          std::memcmp(row.data() + R, hq.data() + qsoff + i * (R / 32), R / 32) != 0;
+        }
+        std::printf("  one row vs %d positions: %d differing\n", probes, mismatches);
+        bad += probes < 2 || mismatches != 0;
+        ck(cudaMemcpy(db, hb.data(), (n + 1) * 4, cudaMemcpyHostToDevice), "restore");
+        mx::plan_blocks(db, n, dblk, nullptr);
     }
     for (void* q : {(void*) dw, (void*) dx, dq, da, (void*) db, (void*) dids, (void*) dblk}) cudaFree(q);
     return bad;
