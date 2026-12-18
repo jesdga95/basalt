@@ -2,6 +2,7 @@
 // prompt) and parallel (head, row) merge stage (fp32 and bit-exact fused Q8_1) for Mistral 5 sparse MQA.
 #pragma once
 
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "kernels/cuda/fp4_cvt.cuh"
@@ -13,6 +14,7 @@
 
 namespace basalt::models::mistral5 {
 namespace {
+namespace bk = ::basalt::kernels;
 
 constexpr int kAttnThreads = 256;
 constexpr int kAttnKeys = 32;
@@ -82,7 +84,10 @@ __device__ __forceinline__ void unpack16_to_smem(uint4 raw, __nv_bfloat16* dst) 
 // (and shrinks for MAX_H == 8 so higher CTA residency fits).
 template <int MAX_H = kSdsaMaxHeads>
 struct AttnSmem {
-    __nv_bfloat16 kv[kAttnKeys][kKvLd];
+    union {
+        __nv_bfloat16 kv[kAttnKeys][kKvLd];
+        float rotated[MAX_H][kSdsaHeadDim];
+    };
     union {
         float s[2][MAX_H][kAttnKeys];
         __nv_bfloat16 p[2][MAX_H][kPLd];
@@ -114,6 +119,62 @@ __device__ __forceinline__ float4 load_f4_checked(const uint8_t* p, bool aligned
     return make_float4(f[0], f[1], f[2], f[3]);
 }
 
+// One warp per head. Same butterfly order as kv4_hadamard256, with the last three stages local to each lane.
+__device__ __forceinline__ void rotate_head(const float* src, float (&v)[8], int lane) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float x = src[i * 32 + lane];
+#pragma unroll
+        for (int h = 1; h < 32; h *= 2) {
+            const float b = __shfl_xor_sync(0xffffffffu, x, h);
+            x = (lane & h) ? b - x : x + b;
+        }
+        v[i] = x;
+    }
+#pragma unroll
+    for (int h = 1; h < 8; h *= 2) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i & h) continue;
+            const float a = v[i], b = v[i + h];
+            v[i] = a + b;
+            v[i + h] = a - b;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= 0.0625f;
+}
+
+__device__ __forceinline__ uint4 load_nvfp4(const uint8_t* row, int part, int e_off) {
+    const auto* w = reinterpret_cast<const uint32_t*>(row + part * 128 + e_off / 2);
+    return make_uint4(w[0], w[1], row[256 + part * 16 + e_off / 16], 0);
+}
+
+__device__ __forceinline__ void unpack_nvfp4(uint4 raw, __nv_bfloat16* dst) {
+    const float s = bk::kv4_e4m3_value(raw.z) * 16384.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t b = (uint8_t) ((i < 4 ? raw.x : raw.y) >> (8 * (i & 3)));
+        reinterpret_cast<uint32_t*>(dst)[i] =
+            pack_bf16(bk::kv4_e2m1_value14(b & 15) * s, bk::kv4_e2m1_value14(b >> 4) * s);
+    }
+}
+
+__device__ void kv_store_nvfp4_stage(const float* k, const float* v, int64_t ld, const int32_t* pos,
+                                     uint8_t* cache, int64_t cs) {
+    __shared__ float xs[kSdsaHeadDim];
+    const int r = blockIdx.x, d = threadIdx.x;
+    uint8_t* row = cache + (size_t) pos[r] * cs;
+    for (int part = 0; part < 2; ++part) {
+        const float y = bk::kv4_hadamard256((part ? v : k)[(size_t) r * ld + d], xs, d);
+        const uint32_t sc = bk::kv4_group_scale(bk::kv4_amax16(y));
+        const uint32_t code = bk::kv4_group_code(y, bk::kv4_e4m3_value(sc));
+        const uint32_t next = __shfl_down_sync(0xffffffffu, code, 1);
+        if (!(d & 1)) row[part * 128 + d / 2] = (uint8_t) (code | (next << 4));
+        if (!(d & 15)) row[256 + part * 16 + d / 16] = (uint8_t) sc;
+    }
+}
+
 template <KvFmt F>
 __device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ cache, size_t rb, bool aligned16,
                                                     int32_t k_idx0, int32_t k_idx1, int part, int e_off) {
@@ -130,6 +191,9 @@ __device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ 
             r.a1 = load_u4_checked(p, aligned16);
             r.a1b = load_u4_checked(p + 16, aligned16);
         }
+    } else if constexpr (F == KvFmt::Nvfp4) {
+        if (k_idx0 >= 0) r.a0 = load_nvfp4(cache + (size_t) k_idx0 * rb, part, e_off);
+        if (k_idx1 >= 0) r.a1 = load_nvfp4(cache + (size_t) k_idx1 * rb, part, e_off);
     } else {
         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off);
         if (k_idx0 >= 0) r.a0 = load_u4_checked(cache + (size_t) k_idx0 * rb + boff, aligned16);
@@ -145,6 +209,9 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem<MAX
         *reinterpret_cast<uint4*>(&sm.kv[kk0][e_off + 8]) = r.a0b;
         *reinterpret_cast<uint4*>(&sm.kv[kk1][e_off]) = r.a1;
         *reinterpret_cast<uint4*>(&sm.kv[kk1][e_off + 8]) = r.a1b;
+    } else if constexpr (F == KvFmt::Nvfp4) {
+        unpack_nvfp4(r.a0, &sm.kv[kk0][e_off]);
+        unpack_nvfp4(r.a1, &sm.kv[kk1][e_off]);
     } else {
         unpack16_to_smem<F>(r.a0, &sm.kv[kk0][e_off]);
         unpack16_to_smem<F>(r.a1, &sm.kv[kk1][e_off]);
@@ -182,16 +249,29 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     };
     auto load_scales = [&](int32_t t_base, int nt_cur) -> float4 {
         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);
-        if constexpr (F == KvFmt::Bf16) return make_float4(1.f, 1.f, 1.f, 1.f);
+        if constexpr (F == KvFmt::Bf16 || F == KvFmt::Nvfp4) return make_float4(1.f, 1.f, 1.f, 1.f);
         const int32_t key = key_at(t_base, tid);
         return load_f4_checked(cache + (size_t) key * rb + 2 * kSdsaHeadDim, aligned16);
     };
 
     constexpr int kQRegs = (MAX_H == 8) ? 2 : 4;
     uint32_t qa[8][kQRegs];
+    if constexpr (F == KvFmt::Nvfp4) {
+        for (int h = warp; h < heads; h += 8) {
+            float v[8];
+            rotate_head(q + (size_t) r * ld_q + h * kSdsaHeadDim, v, lane);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sm.rotated[h][32 * i + lane] = v[i];
+        }
+        __syncthreads();
+    }
     {
         const float* qr = q + (size_t) r * ld_q;
-        auto at = [&](int h, int d) { return h < heads ? qr[(size_t) h * kSdsaHeadDim + d] : 0.f; };
+        auto at = [&](int h, int d) {
+            if (h >= heads) return 0.f;
+            if constexpr (F == KvFmt::Nvfp4) return sm.rotated[h][d];
+            return qr[(size_t) h * kSdsaHeadDim + d];
+        };
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             const int d = grp * 128 + ks * 16 + 2 * t;
@@ -205,6 +285,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
             }
         }
     }
+    if constexpr (F == KvFmt::Nvfp4) __syncthreads();
     if (tid < MAX_H) {
         sm.m[tid] = -INFINITY;
         sm.l[tid] = 0.f;
@@ -339,18 +420,32 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     }
 
     if constexpr (WHOLE_ROW) {
+        float* dst = out + (size_t) r * heads * kSdsaHeadDim;
+        if constexpr (F == KvFmt::Nvfp4) {
+            __syncthreads();
+            dst = &sm.rotated[0][0];
+        }
         const float l0 = sm.l[g];
         const float l1 = (MAX_H > 8 && g + 8 < kSdsaMaxHeads) ? sm.l[g + 8] : 1.f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
             if (g < heads)
-                *reinterpret_cast<float2*>(out + ((size_t) r * heads + g) * kSdsaHeadDim + d) =
+                *reinterpret_cast<float2*>(dst + g * kSdsaHeadDim + d) =
                     make_float2(o[j][0] / l0, o[j][1] / l0);
             if constexpr (MAX_H > 8) {
                 if (g + 8 < heads)
-                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + g + 8) * kSdsaHeadDim + d) =
+                    *reinterpret_cast<float2*>(dst + (g + 8) * kSdsaHeadDim + d) =
                         make_float2(o[j][2] / l1, o[j][3] / l1);
+            }
+        }
+        if constexpr (F == KvFmt::Nvfp4) {
+            __syncthreads();
+            for (int h = warp; h < heads; h += 8) {
+                float v[8];
+                rotate_head(sm.rotated[h], v, lane);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) out[((size_t) r * heads + h) * kSdsaHeadDim + 32 * i + lane] = v[i];
             }
         }
     } else {
@@ -380,7 +475,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
 
 // Block per (head, row), 256 threads (1 per head dim): computes per-head chunk weights once in smem, reduces coalesced,
 // and writes fp32 (Q8 == false) or bit-exact Q8_1 blocks (Q8 == true, 1 warp = 32 values = 1 block).
-template <bool Q8>
+template <bool Q8, bool Rotate>
 __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_k, int chunks,
                             const Part* __restrict__ parts, const float* __restrict__ outs, float* __restrict__ out,
                             ::basalt::kernels::Q81Fm* __restrict__ out_q8, int r0) {
@@ -418,7 +513,11 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
             O += outs[pi * kSdsaHeadDim + d] * expf(parts[pi].m - M);
         }
     }
-    const float val = O / L;
+    float val = O / L;
+    if constexpr (Rotate) {
+        __shared__ float xs[kSdsaHeadDim];
+        val = bk::kv4_hadamard256(val, xs, d);
+    }
     if constexpr (Q8) {
         const size_t blk_idx = ((size_t) r * heads + h) * (kSdsaHeadDim / 32) + (size_t) (d >> 5);
         ::basalt::kernels::q8_1_store_fm(val, out_q8, blk_idx, d & 31);

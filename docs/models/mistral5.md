@@ -130,13 +130,14 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   copy of the running state to host memory even if the document is never edited. The server also keeps the
   prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
   reused for another question. With the option off, ordinary document checkpoints work as before.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
-  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card
-  or in tensor mode, automatic expert copies can use the space for cells beyond the default context until the conversation
-  needs it. The engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the
-  full amount.
+- **Context:** the DeltaProduct state has a fixed size. Each sparse attention layer keeps a 528-byte FP8 row per
+  position by default. `--kv int8` uses the same space. With either setting the optional MTP block keeps a 1,024-byte
+  BF16 row. `--kv nvfp4` rotates keys and values with a Hadamard transform and stores each layer's row, including
+  MTP, in 288 bytes. Every format also keeps a 132-byte FP8 indexer row per layer, padded to 144 bytes in the pool.
+  A smaller cache leaves room for more expert copies. With one slot on one card or in tensor mode, automatic expert
+  copies can use the space for cells beyond the default context until the conversation needs it. The engine checks that
+  the full context fits at startup. Fixed placements and expert homes still reserve the full amount. See
+  [precision](../precision/mistral5.md) for the quality cost.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -247,7 +248,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
   agree with the start of any unfinished row. The model verifies every token and keeps only the matching
   prefix. Sampling and grammars keep the ordinary window.
-- `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv fp8|int8|nvfp4` selects the attention cache format (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
