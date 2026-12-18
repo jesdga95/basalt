@@ -19,11 +19,11 @@ namespace bk = basalt::kernels;
 bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err) {
     const MtpWeights& mt = *m_.mtp();
     const int E = g_.n_embd;
-    const bool chunk = &w != &w_;
+    const bool chunk = is_prompt_work(w);
     for (int r0 = 0; r0 < rows; r0 += w.R) {
         const int n = std::min(w.R, rows - r0);
-        if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
-        else stage(w, next + r0, n, pos0 + r0);
+        if (chunk) sh_->prompt->stage(next + r0, n, pos0 + r0, stream_);
+        else stage_mtp(next + r0, n, pos0 + r0);
         embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
         mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.ffh, stream_);
         mx8(w, mt.eh, w.ffh, n, w.xf);
@@ -52,7 +52,7 @@ void Session::draft_chain(int n) {
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
-        sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, m_.context(), w.upd);
+        sdsa(w, mt.sdsa, -1, mtp_cache_, w.xa, 1, pos, m_.context(), w.upd);
         add(ds_.x, w.upd, ds_.res, E, stream_);
         bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
@@ -100,6 +100,24 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
     ds_.pending = n;
+    return {};
+}
+
+model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
+                                   const int* n, int count) {
+    if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
+    // The MTP block routes through the single shared TierExperts doorbell (MoeBell): chain each session's draft
+    // stream after the previous one via a GPU event so two streams never ring MoeBell concurrently.
+    for (int i = 0; i < count; ++i) {
+        auto* s = dynamic_cast<Session*>(peers[i]);
+        if (!s || &s->m_ != &m_)
+            return {model::Status::Error, "mistral5: draft_batch of sessions not belonging to this model"};
+        if (i > 0 && cudaStreamWaitEvent(s->stream_, sh_->draft_ev, 0) != cudaSuccess)
+            return {model::Status::Error, "mistral5: the drafter stream wait failed"};
+        if (model::Result r = s->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
+        if (i + 1 < count && cudaEventRecord(sh_->draft_ev, s->stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: the drafter event record failed"};
+    }
     return {};
 }
 

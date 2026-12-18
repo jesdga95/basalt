@@ -177,9 +177,10 @@ model::Result Session::copy_idle_end(model::ModelSession& from, int64_t position
     const core::OnDevice on(m_.device());
     if (!can_copy_cells_from(from, positions))
         return {model::Status::Error, "mistral5: cannot copy this idle slot"};
-    if (model::Result r = copy_cells_from(from, positions); !r.ok()) return r;
+    // Settle source first so GDP states and MTP caches are populated up to `positions` before copying cells.
     core::RunningState src, dst;
     if (model::Result r = from.running_state(positions, true, src); !r.ok()) return r;
+    if (model::Result r = copy_cells_from(from, positions); !r.ok()) return r;
     if (model::Result r = running_state(positions, false, dst); !r.ok()) return r;
     if (src.head.size() != dst.head.size() || src.regions.size() != dst.regions.size())
         return {model::Status::Error, "mistral5: idle slot state layout mismatch"};

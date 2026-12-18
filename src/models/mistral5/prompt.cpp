@@ -150,7 +150,7 @@ PromptPlan plan_prompt(const Geometry& g, int rows, int64_t context, uint8_t* ba
 
 }  // namespace
 
-PromptPath::PromptPath(Mistral5Model& m, Session& s) : m_(m), s_(s), w_(std::make_unique<Work>()) {}
+PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
@@ -244,11 +244,14 @@ void PromptPath::free_all() {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
-    if (!m_.end_active_prompt(this, err)) return false;
+    if (began_ && last_stream_ && last_stream_ != st) cudaStreamSynchronize(last_stream_);
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
+    if (began_ && rows_ >= want) {
+        last_stream_ = st;
+        return true;
+    }
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
@@ -319,8 +322,21 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         tier->settle();
         most = most_off();
     }
-    if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
-    if (!alloc_all(err)) return false;
+    const auto restore_tier = [&] {
+        std::string re;
+        tier->reclaim(re, true);
+        tier->grow();
+        m_.experts()->prompt_begin(st, re);
+        cudaStreamSynchronize(st);
+    };
+    if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
+        restore_tier();
+        return false;
+    }
+    if (!alloc_all(err)) {
+        restore_tier();
+        return false;
+    }
     stage_n_ = most;
     if (most > 0) {
         const size_t bytes = 2 * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
@@ -328,6 +344,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             cudaGetLastError();
             staging_ = nullptr;
             free_all();
+            restore_tier();
             err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
             return false;
         }
@@ -352,18 +369,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     if (cudaStreamSynchronize(st) != cudaSuccess) {
         free_all();
+        restore_tier();
         err = "cannot write the prompt's expert tables";
         return false;
     }
     began_ = true;
-    m_.set_active_prompt(this, st);
+    last_stream_ = st;
     return true;
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
-    m_.clear_active_prompt(this);
     if (!began_) return true;
     began_ = false;
+    if (last_stream_ && last_stream_ != st) cudaStreamSynchronize(last_stream_);
+    last_stream_ = nullptr;
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
     free_all();

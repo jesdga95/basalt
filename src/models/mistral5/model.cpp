@@ -5,6 +5,7 @@
 
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -38,6 +39,7 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
+    shared_.reset();    // prompt path and shared scratch before the tier/experts
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
@@ -49,13 +51,6 @@ Mistral5Model::~Mistral5Model() {
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
 
 bool Mistral5Model::experts_off() const { return experts_ && experts_->off_card(); }
-
-bool Mistral5Model::end_active_prompt(PromptPath* except, std::string& err) const {
-    if (!active_prompt_ || active_prompt_ == except) return true;
-    PromptPath* p = active_prompt_;
-    cudaStream_t st = active_prompt_stream_;
-    return p->end(st, err);
-}
 
 void* Mistral5Model::device_buf(uint64_t bytes) {
     void* p = nullptr;
@@ -294,9 +289,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
-    // the reserve is the tier's floor: free beside the tier and the session's bytes for good
-    const int n_sessions = std::max(req.sessions, 1);
-    const uint64_t need = (uint64_t) n_sessions * session_bytes(g, want, kv_, mtp_) + vision_room;
+    // the reserve is the tier's floor: free beside the tier and the sessions' + shared scratch's bytes for good
+    n_sessions_ = std::max(req.sessions, 1);
+    window_rows_ = mistral5::window_rows(n_sessions_);
+    const uint64_t need = shared_bytes(g, want, window_rows_, n_sessions_ > 1) +
+                          (uint64_t) n_sessions_ * session_bytes(g, want, kv_, mtp_) + vision_room;
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
@@ -360,7 +357,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
-    if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_latent * sizeof(float),
+    const size_t tier_pairs = (size_t) window_rows_ * (size_t) g.n_used;
+    if (cudaHostAlloc((void**) &tier_rows_, tier_pairs * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         tier_rows_ = nullptr;
@@ -368,12 +366,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         return false;
     }
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
-    const int n_sessions = std::max(req.sessions, 1);
     core::ExpertTier::Reserve res;
     res.copies = need;
     res.homes = need + PromptPath::min_reserve_bytes(g, ctx_);
-    res.beside_homes = 0;   // sessions are already allocated before plan_ext() / reclaim() / replan()
-    res.modules = (uint64_t) n_sessions * (128 * kMiB);   // CUDA module + per-session graph headroom before first decode
+    res.beside_homes = 0;   // sessions and shared scratch are allocated before plan_ext() / reclaim() / replan()
+    res.modules = (uint64_t) n_sessions_ * (128 * kMiB);   // CUDA module + per-session / batch graph headroom before first decode
     res.per_off = 2 * slot;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
@@ -381,9 +378,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
 }
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    (void) req;
     std::string err;
-    const int n_sessions = std::max(req.sessions, 1);
-    for (int i = 0; i < n_sessions; ++i) {
+    shared_ = make_shared(*this, err);
+    if (!shared_) return {model::Status::Error, "mistral5: " + err};
+    for (int i = 0; i < n_sessions_; ++i) {
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};
         sessions.push_back(std::move(s));

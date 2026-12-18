@@ -34,7 +34,7 @@ public:
     static constexpr int kMinChunk = 512;
     static constexpr int kExpSubRows = 2048;
 
-    PromptPath(Mistral5Model& m, Session& s);
+    explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
@@ -71,11 +71,11 @@ private:
     uint64_t work_bytes(int R) const;
 
     Mistral5Model& m_;
-    Session& s_;
     std::unique_ptr<Work> w_;
     std::unique_ptr<prefill::mmq::Context> mmq_;
     std::set<std::pair<int, int64_t>> loaded_;
     cudaStream_t copy_ = nullptr;
+    cudaStream_t last_stream_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;

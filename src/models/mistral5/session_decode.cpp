@@ -32,7 +32,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
-        const int32_t* p = draw(r, t0, head, err);
+        const int32_t* p = draw(r, t0, head, err, stream_);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
@@ -44,6 +44,97 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the window failed"};
     stale_ = false;
     return {};
+}
+
+bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    if (stale_ && r.pos > 0) {
+        err = stale().message;
+        return false;
+    }
+    if (r.n_tokens < 1 || r.n_tokens > kRows) {
+        err = "a batch segment's rows exceed kRows";
+        return false;
+    }
+    if (r.pos + r.n_tokens > m_.context()) {
+        err = "the window runs past the context";
+        return false;
+    }
+    return settle(r.pos, err);
+}
+
+bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
+    if (!prompt_end(err)) return false;
+    TierExperts* ex = m_.experts();
+    if (!ex->begin_window(v.stream, err)) return false;
+    stage_shared(v.w.tokens.data(), v.w.positions.data(), v.w.rows, 0, v.stream);
+    bool any_head = false;
+    batch_sessions_.clear();
+    batch_sessions_.reserve((size_t) v.n);
+    for (int i = 0; i < v.n; ++i) {
+        auto* seg = static_cast<Session*>(v.ss[i]);
+        batch_sessions_.push_back(seg);
+        seg->stale_ = true;
+        key.push_back((uint64_t) seg->keys_of(v.reqs[i].pos + v.reqs[i].n_tokens - 1));
+        if (v.head[i] > 0) any_head = true;
+    }
+    key.push_back(any_head ? 1ull : 0ull);
+    lookups_ += (int64_t) v.w.rows * g_.n_used * g_.n_moe;
+    return true;
+}
+
+bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    const bool any_head = std::any_of(v.head, v.head + v.n, [](int h) { return h > 0; });
+    view_ = &v;
+    struct ClearView {
+        const model::BatchView*& vp;
+        ~ClearView() { vp = nullptr; }
+    } clear{view_};
+    try {
+        embed_streams(m_.embedding(), sh_->w.io, v.w.rows, g_.n_embd, sh_->w.streams, v.stream);
+        body(sh_->w, v.w.rows, any_head ? v.w.rows : 0, 0, true, sh_->blog);
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    return check(err);
+}
+
+void Session::batch_take(const model::BatchView& v, int i) {
+    if (i == 0) {
+        TierExperts* ex = m_.experts();
+        ex->issue_copies();
+        ex->end_window(v.w.rows, v.stream);
+    }
+    const model::DecodeRequest& r = v.reqs[i];
+    const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+    const int h = v.head[i];
+    const int64_t E = g_.n_embd, V = g_.n_vocab;
+    hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
+    head_rows_ = h;
+    win_pos_ = r.pos;
+    win_rows_ = r.n_tokens;
+    win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
+    cudaMemcpyAsync(tap_, sh_->w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, v.stream);
+    if (h == 0) return;
+    cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice,
+                    v.stream);
+    if (r.logits)
+        cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
+}
+
+const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
+    return draw(v.reqs[i], 0, v.head[i], err, v.stream);
+}
+
+bool Session::batch_end(std::optional<cudaError_t> synced) {
+    std::string err;
+    const bool ok = synced.has_value() && *synced == cudaSuccess && !m_.experts()->failed(err);
+    if (ok) {
+        for (Session* seg : batch_sessions_) seg->stale_ = false;
+    }
+    batch_sessions_.clear();
+    return ok;
 }
 
 model::Result Session::set_logit_bias(const float* bias) {

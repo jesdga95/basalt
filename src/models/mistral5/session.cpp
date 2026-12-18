@@ -53,12 +53,12 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     {
         bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
         bk::native_expert_gateless(L, g.clamp);
-        w.ex_scr = a(bk::native_expert_scratch_bytes(L, (int64_t) std::min(R, kRows) * g.n_used));   // windows only
+        w.ex_scr = a(bk::native_expert_scratch_bytes(L, (int64_t) std::min(R, kBatchRows) * g.n_used));   // windows only
     }
     w.ex_rows = f(P * g.n_latent);
-    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
-    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, R > kRows ? (int64_t) 1 << 24 : 0);
-    w.pass = (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
+    // a window's passes are its rows (up to kRows per segment in a batch)
+    w.score_cap = (int64_t) std::min(R, kRows) * context;
+    w.pass = std::min(R, kRows);
     w.scores = f(w.score_cap);
     w.sel = (int32_t*) a((size_t) w.pass * g.top_k * 4);
     w.attn_scr = a(attn_scratch_bytes(w.pass, g.n_head, g.top_k, context));
@@ -128,7 +128,7 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector
     return ok;
 }
 
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+uint64_t shared_bytes(const Geometry& g, int64_t context, int batch_rows, bool blog) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -136,20 +136,78 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
         return mark;
     };
     Work w;
-    lay_work(w, g, kRows, context, count);
+    lay_work(w, g, batch_rows, context, count);
+    if (blog) count((size_t) batch_rows * (size_t) g.n_vocab * sizeof(float));
+    return sum + PromptPath::bytes(g, context);
+}
+
+uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
     Own o;
     lay_own(o, g, context, kv, mtp, count);
     if (mtp) {
         Drafts d;
         lay_drafts(d, g, context, count);
     }
-    return sum + PromptPath::bytes(g, context) + (128ull << 20);   // and the graphs
+    return sum + (128ull << 20);   // and the graphs
+}
+
+Shared::~Shared() {
+    batch.graphs.clear();
+    prompt.reset();
+    if (draft_ev) cudaEventDestroy(draft_ev);
+    for (cudaEvent_t& e : stage_ev)
+        if (e) cudaEventDestroy(e);
+    for (void* p : bufs) cudaFree(p);
+    for (void* p : pinned) cudaFreeHost(p);
+}
+
+bool Shared::init(Mistral5Model& m, std::string& err) {
+    R = m.window_rows();
+    batch.set_slots(m.sessions());
+    for (cudaEvent_t& e : stage_ev)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create a shared staging event";
+            return false;
+        }
+    if (cudaEventCreateWithFlags(&draft_ev, cudaEventDisableTiming) != cudaSuccess) {
+        err = "cannot create a shared draft event";
+        return false;
+    }
+    bool ok = true;
+    const auto a = [&](size_t bytes) { return core::device_take(bufs, bytes, ok); };
+    lay_work(w, m.geo(), R, m.context(), a);
+    if (m.sessions() > 1) blog = (float*) a((size_t) R * (size_t) m.geo().n_vocab * sizeof(float));
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for the shared forward scratch";
+        return false;
+    }
+    void* h = nullptr;
+    if (cudaHostAlloc(&h, (size_t) kStage * 2 * (size_t) R * 4, cudaHostAllocDefault) != cudaSuccess) {
+        err = "cannot pin the shared staging";
+        return false;
+    }
+    pinned.push_back(h);
+    io_h = (int32_t*) h;
+    prompt = std::make_unique<PromptPath>(m);
+    if (!prompt->init(err)) return false;
+    return true;
+}
+
+std::unique_ptr<Shared> make_shared(Mistral5Model& model, std::string& err) {
+    auto sh = std::make_unique<Shared>();
+    if (!sh->init(model, err)) return nullptr;
+    return sh;
 }
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
-    m_.clear_active_prompt(prompt_);
-    delete prompt_;
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -161,17 +219,8 @@ Session::~Session() {
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
-bool Session::work_init(Work& w, int R, std::string& err) {
-    bool ok = true;
-    lay_work(w, g_, R, m_.context(), [&](size_t b) { return alloc(b, ok); });
-    if (!ok) {
-        cudaGetLastError();
-        err = "out of device memory for the forward's scratch";
-    }
-    return ok;
-}
-
 bool Session::init(std::string& err) {
+    sh_ = &m_.shared();
     if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
@@ -181,7 +230,6 @@ bool Session::init(std::string& err) {
             err = "cannot create an event";
             return false;
         }
-    if (!work_init(w_, kRows, err)) return false;
     bool ok = true;
     const auto a = [&](size_t b) { return alloc(b, ok); };
     Own o;
@@ -210,13 +258,13 @@ bool Session::init(std::string& err) {
     cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
     cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) kStage * 2 * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }
     pinned_.push_back(h);
-    io_h_ = (int32_t*) h;
-    pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    mtp_io_h_ = (int32_t*) h;
+    pick_h_ = mtp_io_h_ + (size_t) kStage * 2;
     if (m_.mtp()) {
         if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
@@ -230,8 +278,6 @@ bool Session::init(std::string& err) {
         bool k = true;
         return alloc(bytes, k);
     });
-    prompt_ = new PromptPath(m_, *this);
-    if (!prompt_->init(err)) return false;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session's setup failed";
         return false;
@@ -295,9 +341,9 @@ bool Session::settle(int64_t pos, std::string& err) {
             const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
             if (from == win_pos_ - 1) {   // the row before the window first: its state is h_last_
                 cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
-                if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
-            } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
+                if (!mtp_history(ds_.w, from, 1, next.data(), ds_.w.hn, err)) return false;
+                if (to - from > 1 && !mtp_history(ds_.w, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
+            } else if (!mtp_history(ds_.w, from, (int) (to - from), next.data(), h, err)) {
                 return false;
             }
         }

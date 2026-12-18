@@ -317,16 +317,17 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
                                                                 int32_t* ids_m, MoeBell* bell, uint32_t* seq) {
     namespace bk = basalt::kernels;
-    __shared__ uint32_t off_rows, stopped;
+    __shared__ unsigned long long off_rows;
+    __shared__ uint32_t stopped;
     const int n = rows * k;
     if (threadIdx.x == 0) off_rows = 0;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
-        if (e >= 0 && !tab[e]) atomicOr(&off_rows, 1u << (i / k));
+        if (e >= 0 && !tab[e]) atomicOr(&off_rows, 1ull << (i / k));
     }
     __syncthreads();
-    const uint32_t m = off_rows;
+    const uint64_t m = off_rows;
     if (!m) return;
     uint32_t ticket = 0;
     if (threadIdx.x == 0) {
@@ -339,7 +340,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     if (stopped) return;
     for (int i = threadIdx.x; i < n; i += kRingThreads) ids_m[i] = ids[i];
     for (int r = 0; r < rows; ++r)
-        if (m >> r & 1)
+        if ((m >> r) & 1ull)
             for (int c = threadIdx.x; c < width; c += kRingThreads) x_m[(size_t) r * width + c] = x[(size_t) r * width + c];
     if (threadIdx.x == 0) bk::doorbell_store_relaxed(&bell->ticket, ticket);
     __threadfence_system();
@@ -428,7 +429,7 @@ void mtp_concat(const float* e, const float* h, const float* we, const float* wh
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream) {
     if (rows <= 0) return;
-    if (rows > kRows || rows * k > kMoePairs || layer < 0 || layer > 0xff)
+    if (rows > kBatchRows || rows * k > kMoePairs || layer < 0 || layer > 0xff)
         throw std::runtime_error("mistral5 moe_ring: rows, pairs or layer");
     moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq);
     check("moe_ring");

@@ -13,8 +13,10 @@
 #include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt.hpp"
 
 #include <cuda_runtime.h>
 
@@ -73,7 +75,25 @@ struct Drafts {
     int pending = 0;
 };
 
-class Session final : public model::ModelSession {
+/// Forward scratch, batch logits, staging, prompt path and graph cache shared across all sessions of a model.
+struct Shared {
+    int R = 0;                                // batch_rows (window_rows(n_sessions))
+    Work w;                                   // shared decode/batch forward scratch for R rows
+    float* blog = nullptr;                    // [R][n_vocab] batch logits (when sessions > 1)
+    int32_t* io_h = nullptr;                  // pinned [kStage][2 * R]
+    cudaEvent_t stage_ev[kStage] = {};
+    cudaEvent_t draft_ev = nullptr;
+    uint64_t stage_n = 0;
+    std::unique_ptr<PromptPath> prompt;
+    model::BatchShared batch;
+    std::vector<void*> bufs;
+    std::vector<void*> pinned;
+
+    ~Shared();
+    bool init(Mistral5Model& m, std::string& err);
+};
+
+class Session final : public model::BatchSession {
 public:
     explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override;
@@ -81,6 +101,7 @@ public:
 
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
+    int batch_rows() const override { return sh_->R; }
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
@@ -95,8 +116,25 @@ public:
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
 
+protected:
+    // BatchSession hooks (session_decode.cpp)
+    const char* batch_name() const override { return "mistral5"; }
+    int64_t batch_context() const override { return m_.context(); }
+    model::BatchShared& batch_shared() override { return sh_->batch; }
+    cudaStream_t batch_stream() const override { return stream_; }
+    bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
+    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
+    bool batch_forward(const model::BatchView& v, std::string& err) override;
+    void batch_take(const model::BatchView& v, int i) override;
+    const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
+
+public:
+
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                              int count) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
 
     // session_prompt.cpp
@@ -125,20 +163,21 @@ private:
     }
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
-    bool work_init(Work& w, int R, std::string& err);
     bool settle(int64_t pos, std::string& err);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
-    void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
+    void stage_shared(const int32_t* tokens, const int32_t* positions, int rows, int64_t pos0, cudaStream_t st);
+    void stage_mtp(const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
     bool check(std::string& err);
+    bool is_prompt_work(const Work& w) const { return sh_ && sh_->prompt && &w == &sh_->prompt->work(); }
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
-    void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window);
+    void bf16(Work& w, const uint16_t* wt, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
+    void body(Work& w, int rows, int head, int64_t keys, bool window, float* logits_dst);
     void gdp(Work& w, const BlockWeights& b, int rows, bool window);
-    void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out);
+    void sdsa(Work& w, const SdsaWeights& s, int state, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
+              int64_t keys, float* out);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
@@ -150,17 +189,19 @@ private:
     bool chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err);
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
-    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
+    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n);
 
     Mistral5Model& m_;
     const Geometry& g_;
+    Shared* sh_ = nullptr;
+    const model::BatchView* view_ = nullptr;
+    std::vector<Session*> batch_sessions_;
     cudaStream_t stream_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
-    Work w_;                                  // a window's
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
@@ -179,7 +220,7 @@ private:
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
     Drafts ds_;
-    int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
+    int32_t *pick_ = nullptr, *pick_h_ = nullptr, *mtp_io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
@@ -191,7 +232,6 @@ private:
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
     int64_t lookups_ = 0;
-    PromptPath* prompt_ = nullptr;
 };
 
 }  // namespace basalt::models::mistral5

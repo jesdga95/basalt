@@ -14,12 +14,14 @@ namespace basalt::models::mistral5 {
 // buffers hold, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
 bool Session::chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err) {
-    if (!prompt_->begin(stream_, rows, err)) return false;
-    rows = std::min(rows, prompt_->chunk_rows());
-    Work& w = prompt_->work();
+    PromptPath* prompt = sh_->prompt.get();
+    if (!prompt->begin(stream_, rows, err)) return false;
+    rows = std::min(rows, prompt->chunk_rows());
+    Work& w = prompt->work();
     const int E = g_.n_embd;
-    prompt_->stage(tokens, rows, pos0, stream_);
-    prompt_->start(stream_);
+    view_ = nullptr;
+    prompt->stage(tokens, rows, pos0, stream_);
+    prompt->start(stream_);
     try {
         if (embeds) {
             cudaMemcpyAsync(w.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_);
@@ -27,13 +29,13 @@ bool Session::chunk(const int32_t* tokens, const float* embeds, int& rows, int64
         } else {
             embed_streams(m_.embedding(), w.io, rows, E, w.streams, stream_);
         }
-        body(w, rows, 0, keys_of(pos0 + rows - 1), false);
+        body(w, rows, 0, keys_of(pos0 + rows - 1), false, nullptr);
         if (m_.mtp()) {
             std::vector<int32_t> next((size_t) rows);
             for (int i = 0; i < rows; ++i) next[(size_t) i] = tokens ? tokens[i] : g_.img_token;
             if (pos0 > 0 && mtp_next_ == pos0 - 1) {   // the row before: its state is h_last_
                 cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, pos0 - 1, 1, next.data(), ds_.w.hn, err)) return false;
+                if (!mtp_history(ds_.w, pos0 - 1, 1, next.data(), ds_.w.hn, err)) return false;
             }
             if (rows > 1 && !mtp_history(w, pos0, rows - 1, next.data() + 1, w.hn, err)) return false;
             cudaMemcpyAsync(h_last_, w.hn + (size_t) (rows - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
@@ -50,7 +52,7 @@ bool Session::chunk(const int32_t* tokens, const float* embeds, int& rows, int64
 
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) {
-    return prompt_->end(stream_, err) && m_.end_active_prompt(nullptr, err);
+    return sh_->prompt->end(stream_, err);
 }
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
@@ -126,8 +128,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     if (tier) {
         tier->grow();
         std::string pe;
-        m_.experts()->prompt_begin(stream_, pe);
-        cudaStreamSynchronize(stream_);
+        const bool restored = m_.experts()->prompt_begin(stream_, pe) && cudaStreamSynchronize(stream_) == cudaSuccess;
+        if (!restored && ok) return {model::Status::Error, "mistral5: " + (pe.empty() ? std::string("restoring expert tables failed") : pe)};
     }
     if (!ok) return {model::Status::Error, "mistral5: " + err};
     grid = {};
@@ -152,8 +154,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         if (n > kRows) {
             ok = chunk(nullptr, rows + (size_t) t0 * E, n, pos + t0, err);
         } else {
-            ok = cudaMemcpyAsync(w_.hn, rows + (size_t) t0 * E, (size_t) n * E * 4, cudaMemcpyHostToDevice, stream_) == cudaSuccess &&
-                 forward(nullptr, n, pos + t0, 0, w_.hn, err);
+            ok = cudaMemcpyAsync(sh_->w.hn, rows + (size_t) t0 * E, (size_t) n * E * 4, cudaMemcpyHostToDevice, stream_) == cudaSuccess &&
+                 forward(nullptr, n, pos + t0, 0, sh_->w.hn, err);
         }
         if (!ok) return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the picture's rows failed") : err)};
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);

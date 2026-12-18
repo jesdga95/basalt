@@ -9,12 +9,17 @@
 // null.
 #pragma once
 
+#include "basalt/model/batch_rows.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::mistral5 {
 
 constexpr int kRows = 16;            ///< rows of a decode window
+constexpr int kBatchRows = 64;       ///< widest batched decode window across sessions
+/// Rows of a batch window of `sessions` sessions (model::batch_window_rows).
+constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kRows, kBatchRows); }
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
 constexpr int kSdsaMaxHeads = 16;    ///< its query heads
@@ -63,7 +68,7 @@ struct MoeBell {
     alignas(64) uint32_t done;
     uint32_t abort;
 };
-constexpr int kMoePairs = kRows * 16;   ///< a window's (row, slot) pairs at most
+constexpr int kMoePairs = kBatchRows * 16;   ///< a batched window's (row, slot) pairs at most
 /// When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,

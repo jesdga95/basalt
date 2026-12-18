@@ -73,6 +73,7 @@ struct MtpWeights {
 
 class TierExperts;
 class PromptPath;
+struct Shared;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -105,10 +106,10 @@ public:
     uint64_t stage_slot() const { return stage_slot_; }
     bool experts_off() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
+    int sessions() const { return n_sessions_; }
+    int window_rows() const { return window_rows_; }
+    Shared& shared() const { return *shared_; }
     ImageEncoder& encoder() const { return vis_; }
-    void set_active_prompt(PromptPath* p, cudaStream_t st) const { active_prompt_ = p; active_prompt_stream_ = st; }
-    void clear_active_prompt(PromptPath* p) const { if (active_prompt_ == p) { active_prompt_ = nullptr; active_prompt_stream_ = nullptr; } }
-    bool end_active_prompt(PromptPath* except, std::string& err) const;
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -137,19 +138,24 @@ private:
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
+    int n_sessions_ = 1;
+    int window_rows_ = kRows;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
+    std::unique_ptr<Shared> shared_;
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
-    mutable PromptPath* active_prompt_ = nullptr;
-    mutable cudaStream_t active_prompt_stream_ = nullptr;
 };
 
+/// Shared forward scratch and prompt path over `model`; null with `err` set.
+std::unique_ptr<Shared> make_shared(Mistral5Model& model, std::string& err);
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
-/// The device bytes a session takes for `context` positions beside the weights: its caches, its states and its scratch.
+/// The device bytes shared across all sessions for `batch_rows` batched rows (`blog`: batch logits when sessions > 1).
+uint64_t shared_bytes(const Geometry& g, int64_t context, int batch_rows, bool blog);
+/// The device bytes one session takes for `context` positions beside the weights and shared scratch.
 uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
 
 }  // namespace basalt::models::mistral5
