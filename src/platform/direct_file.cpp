@@ -859,7 +859,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             if (timeout_ms == 0) return 0;
             int timeout = -1;
             if (timeout_ms > 0) {
-                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now()).count();
+                const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - clock::now()).count();
                 if (left <= 0) return 0;
                 timeout = (int) std::min<int64_t>(left, INT_MAX);
             }
