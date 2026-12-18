@@ -595,9 +595,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ExpertPool::parallel_for: inline short-circuit, multi-worker dispatch, >0xfff0 chunking, active_workers=1
+    // Exercise both sides of the 16-bit batch limit and a partial third batch.
     {
-        for (int n_tasks : {0, 1, 2, 17, 1000, 70000}) {
+        for (int n_tasks : {0, 1, 2, 17, 1000, 65534, 65535, 65536, 70000, 131071}) {
             std::vector<int> hits((size_t) n_tasks, 0);
             pool.parallel_for(
                 n_tasks,

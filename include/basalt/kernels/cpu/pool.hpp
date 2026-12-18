@@ -302,6 +302,7 @@ private:
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
     int mode_ = 0;   // 7 idle work, 8 native batch, 9 grouped native batch, 10 parallel_for
+    int par_base_ = 0;
     ParallelFn par_fn_ = nullptr;
     void* par_ctx_ = nullptr;
     ExpertJobMulti* mjobs_ = nullptr;

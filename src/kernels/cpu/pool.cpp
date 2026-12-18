@@ -515,7 +515,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         if (mode_ == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
         } else if (mode_ == 10) {
-            par_fn_(par_ctx_, (int) i);
+            par_fn_(par_ctx_, par_base_ + ci);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
@@ -980,19 +980,14 @@ void ExpertPool::parallel_for(int n_tasks, ParallelFn fn, void* ctx) {
         return;
     }
     batch_gate_.acquire();
-    if (n_tasks <= 0xfff0) {
-        par_fn_ = fn;
-        par_ctx_ = ctx;
-        run_phase(10, n_tasks);
-    } else {
-        for (int base = 0; base < n_tasks;) {
-            const int chunk = (std::min)(0xfff0, n_tasks - base);
-            struct Slice { ParallelFn fn; void* ctx; int base; } sl{fn, ctx, base};
-            par_fn_ = [](void* p, int i) { auto* s = (Slice*) p; s->fn(s->ctx, s->base + i); };
-            par_ctx_ = &sl;
-            run_phase(10, chunk);
-            base += chunk;
-        }
+    par_fn_ = fn;
+    par_ctx_ = ctx;
+    // The batch head has a 16-bit count. Workers report indices in the caller's full range.
+    for (int base = 0; base < n_tasks;) {
+        par_base_ = base;
+        const int chunk = (std::min)(0xffff, n_tasks - base);
+        run_phase(10, chunk);
+        base += chunk;
     }
     par_fn_ = nullptr;
     par_ctx_ = nullptr;
