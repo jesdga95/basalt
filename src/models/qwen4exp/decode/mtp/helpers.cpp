@@ -17,6 +17,10 @@ basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
 
 bool read_file(const FileRange& r, std::vector<uint8_t>& out) {
     if (r.empty() || !r.exists()) return false;
+    if (r.held) {
+        out = *r.held;
+        return true;
+    }
     // `fread` passes a request bigger than the stream buffer straight to the read call.
     FILE* f = basalt::platform::open_file_utf8(r.path, "rb");
     if (f == nullptr) return false;
