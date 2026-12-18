@@ -41,7 +41,7 @@ struct TierExperts::Impl {
     int32_t* h_log = nullptr;
     int log_rows = 0;
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
-    // mapped: the bell, the experts' inputs [kRows][width], the choices [kMoePairs], the host's rows [kMoePairs][width]
+    // mapped: the bell, the experts' inputs [kBatchRows][width], the choices [kMoePairs], the host's rows [kMoePairs][width]
     MoeBell* bell = nullptr;
     MoeBell* bell_dev = nullptr;
     uint32_t* seq = nullptr;
@@ -51,7 +51,7 @@ struct TierExperts::Impl {
     int32_t* ids_dev = nullptr;
     float* out_m = nullptr;
     float* out_dev = nullptr;
-    uint8_t* acts = nullptr;             // [kRows][kNativeActBytes]
+    uint8_t* acts = nullptr;             // [kBatchRows][kNativeActBytes]
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     std::thread server;
@@ -97,7 +97,7 @@ struct TierExperts::Impl {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
         std::fill(job_of.begin(), job_of.end(), -1);
-        bool quant[kRows] = {};
+        bool quant[kBatchRows] = {};
         int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
@@ -226,7 +226,7 @@ TierExperts::~TierExperts() = default;
 
 std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::ExpertTier& tier, float* rows, std::string& err) {
     const Geometry& g = m.geo();
-    if (g.n_used * kRows > kMoePairs || g.n_layers > 0xff + 1) {
+    if (g.n_used * kBatchRows > kMoePairs || g.n_layers > 0xff + 1) {
         err = "gemma4: the experts off the card do not fit this geometry";
         return nullptr;
     }
@@ -242,7 +242,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::Exper
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) kMoePairs);
     p.job_of.assign((size_t) g.n_expert, -1);
-    p.acts = (uint8_t*) platform::alloc_aligned((size_t) kRows * cpu::kNativeActBytes, 64);
+    p.acts = (uint8_t*) platform::alloc_aligned((size_t) kBatchRows * cpu::kNativeActBytes, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (!p.acts || cudaMalloc(&p.d_tab, tab_n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
@@ -250,7 +250,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::Exper
         cudaHostAlloc((void**) &p.h_log, (size_t) p.n_layers * kMoePairs * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &p.bell, sizeof(MoeBell), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.bell_dev, p.bell, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.x_m, (size_t) kRows * p.width * sizeof(float), mapped) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.x_m, (size_t) kBatchRows * p.width * sizeof(float), mapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.x_dev, p.x_m, 0) != cudaSuccess ||
         cudaHostAlloc((void**) &p.ids_m, (size_t) kMoePairs * sizeof(int32_t), mapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.ids_dev, p.ids_m, 0) != cudaSuccess || !(p.out_m = rows) ||

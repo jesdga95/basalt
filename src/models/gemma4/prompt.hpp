@@ -96,6 +96,7 @@ private:
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;                        // experts a buffer holds
     bool began_ = false;                     // begin ran (end gives the copies beside the homes back)
+    bool lent_ = false;                      // begin lent expert-tier segments for staging
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {};
     cudaEvent_t pace_[2] = {};           // a paced chunk's last two slices

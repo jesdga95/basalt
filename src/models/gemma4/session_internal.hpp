@@ -10,7 +10,9 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_map.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/tier_reports.hpp"
@@ -171,6 +173,8 @@ public:
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
+    uint64_t kv_room_wanted(int64_t positions) override;
+    void kv_room_take() override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
