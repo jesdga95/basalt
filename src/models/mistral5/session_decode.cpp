@@ -117,6 +117,10 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     }
     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "mistral5: " + e};
+    graphs_.clear();
+    direct_.clear();
+    ds_.graphs.clear();
+    ds_.direct.clear();
     expert_slots = t->gpu_slots();
     return {};
 }
