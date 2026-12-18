@@ -188,11 +188,12 @@ inline int unified_carve_homes_by_bytes(uint64_t host_avail, int main_homes, Hom
     return main_homes - h;
 }
 
-/// Target fraction of top GPU-resident ranks assigned to a peer card by memory bandwidth.
-/// Returns 0 when bandwidth is unknown or the peer is under 40% of the main card's bandwidth
-/// (preserving main-first banded placement for much slower peers).
-inline double peer_stripe_share(double main_gbps, double peer_gbps) {
-    if (main_gbps <= 0.0 || peer_gbps <= 0.0) return 0.0;
+/// Target fraction of top GPU-resident ranks assigned to a peer card by memory bandwidth for layers with uniform
+/// per-expert blob sizes. Returns 0 when per-expert blob sizes vary (preserving prefix Hall-condition slot sizing and
+/// compact peer packing), bandwidth is unknown, or the peer is under 40% of the main card's bandwidth (preserving
+/// main-first banded placement for much slower peers).
+inline double peer_stripe_share(double main_gbps, double peer_gbps, bool uniform_blobs = true) {
+    if (!uniform_blobs || main_gbps <= 0.0 || peer_gbps <= 0.0) return 0.0;
     if (peer_gbps < 0.4 * main_gbps) return 0.0;
     return peer_gbps / (main_gbps + peer_gbps);
 }

@@ -77,10 +77,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
         double stripe_share = 0.0;
-        if (!peer_compact_ && homes_.peer > 0 && !peers_.empty()) {
+        const bool uniform = !peer_compact_ && !has_per_expert(l);
+        if (uniform && homes_.peer > 0 && !peers_.empty()) {
             double main_gbps = 0.0, peer_gbps = 0.0;
             peer_bandwidths(l, main_gbps, peer_gbps);
-            stripe_share = core::policy::peer_stripe_share(main_gbps, peer_gbps);
+            stripe_share = core::policy::peer_stripe_share(main_gbps, peer_gbps, uniform);
         }
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);

@@ -1,6 +1,7 @@
 // tests/core/peer_balance_test.cpp - peer rank striping, load-aware promotion, rebalancing, and group sizing tests.
 #include "basalt/core/tier_policy.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -25,23 +26,30 @@ void check(bool cond, const char* expr, int line) {
 }  // namespace
 
 int main() {
-    // 1. peer_stripe_share: bandwidth-proportional striping with slow-peer banded fallback
+    // 1. peer_stripe_share: bandwidth-proportional striping with slow-peer and non-uniform-blob banded fallback
     CHECK(peer_stripe_share(0.0, 1000.0) == 0.0);
     CHECK(peer_stripe_share(1000.0, 0.0) == 0.0);
+    CHECK(peer_stripe_share(1000.0, 1000.0, /*uniform_blobs=*/false) == 0.0);
+    CHECK(peer_stripe_share(500.0, 1000.0, /*uniform_blobs=*/false) == 0.0);
     CHECK(peer_stripe_share(1000.0, 399.0) == 0.0);
     CHECK(std::fabs(peer_stripe_share(1000.0, 400.0) - (400.0 / 1400.0)) < 1e-9);
     CHECK(std::fabs(peer_stripe_share(1000.0, 500.0) - (1.0 / 3.0)) < 1e-9);
     CHECK(std::fabs(peer_stripe_share(1000.0, 1000.0) - 0.5) < 1e-9);
     CHECK(std::fabs(peer_stripe_share(500.0, 1000.0) - (2.0 / 3.0)) < 1e-9);
 
-    // 2. place_of_rank with peer_share: exact slot-count conservation across all plans and shares
+    // 2. place_of_rank with peer_share: exact slot-count conservation and GPU-prefix invariance across all plans
     for (int mp : {0, 10, 80, 115}) {
         for (int pp : {0, 7, 46, 133}) {
             for (int rp : {0, 100, 251, 384}) {
                 const Homes h = plan_homes(384, mp, pp, rp, -1);
+                const int gpu_n = (h.main > 0 ? h.main : std::min(115, h.ram)) + h.peer;
                 for (double ps : {0.0, 0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0}) {
                     int n[4] = {0, 0, 0, 0};
-                    for (int r = 0; r < 384; ++r) ++n[(int) place_of_rank(h, 115, r, ps)];
+                    for (int r = 0; r < 384; ++r) {
+                        const Place pl = place_of_rank(h, 115, r, ps);
+                        ++n[(int) pl];
+                        if (r >= gpu_n) CHECK(pl != Place::Main && pl != Place::Peer);
+                    }
                     CHECK(n[(int) Place::Main] == h.main);
                     CHECK(n[(int) Place::Peer] == h.peer);
                     CHECK(n[(int) Place::Ram] == h.ram);
