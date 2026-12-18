@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 6387bfa3a0ead67f7794e344e5fb75a01fd78b2e78bed4dcefbecf36e072e454
+// table sha256 78ed7fbd604c887c8b631fbd20539da39478c08959e0e69b924d9687a1013427
 // models sha256 ddf978cf5d9b0b167416fe91f83a875e193b79a6912acdb76b4f195db56ed846
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -29,6 +29,10 @@ BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, tr
 BASALT_FLAG(conversation_idle_seconds, "--conversation-idle-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(cvec_dir, "--cvec-dir", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(cvec_mode, "--cvec-mode", Choice, false, false, 0x1, 0x0, 0, "project|add", "--cvec-mode: add or project, got '{value}'", "basalt")
+BASALT_FLAG(decensor, "--decensor", Custom, false, true, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(decensor_dir, "--decensor-dir", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(decensor_layer_range, "--decensor-layer-range", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(decensor_strength, "--decensor-strength", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_batch_check, "--diag-batch-check", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_drafter_gpu, "--diag-drafter-gpu", Int, false, false, 0x2, 0x0, 0, "", "", "basalt")
