@@ -12,6 +12,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -75,19 +76,19 @@ struct Own {
 };
 
 template <class A>
-void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&& a) {
+void lay_own(Own& o, const Geometry& g, int64_t context, int64_t resident, KvFmt kv, bool mtp, A&& a) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int ng = g.gdp_layers(), ns = g.sdsa_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     o.caches.assign((size_t) ns, SdsaCache{});
     for (SdsaCache& c : o.caches) {
         c.fmt = kv;
-        c.kv = (uint8_t*) a((size_t) context * kv_row_bytes(kv));
+        c.kv = (uint8_t*) a((size_t) resident * kv_row_bytes(kv));
         c.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
     }
     if (mtp) {
         o.mtp.fmt = KvFmt::Bf16;
-        o.mtp.kv = (uint8_t*) a((size_t) context * kv_row_bytes(KvFmt::Bf16));
+        o.mtp.kv = (uint8_t*) a((size_t) resident * kv_row_bytes(KvFmt::Bf16));
         o.mtp.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
     }
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
@@ -128,7 +129,7 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector
     return ok;
 }
 
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+uint64_t session_bytes(const Geometry& g, int64_t context, int64_t resident, KvFmt kv, bool mtp) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -138,7 +139,7 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
     Work w;
     lay_work(w, g, kRows, context, count);
     Own o;
-    lay_own(o, g, context, kv, mtp, count);
+    lay_own(o, g, context, resident, kv, mtp, count);
     if (mtp) {
         Drafts d;
         lay_drafts(d, g, context, count);
@@ -185,7 +186,7 @@ bool Session::init(std::string& err) {
     bool ok = true;
     const auto a = [&](size_t b) { return alloc(b, ok); };
     Own o;
-    lay_own(o, g_, m_.context(), m_.kv_fmt(), m_.mtp() != nullptr, a);
+    lay_own(o, g_, m_.context(), m_.resident(), m_.kv_fmt(), m_.mtp() != nullptr, a);
     if (m_.mtp()) lay_drafts(ds_, g_, m_.context(), a);
     if (!ok) {
         cudaGetLastError();
@@ -199,14 +200,28 @@ bool Session::init(std::string& err) {
     logits_ = o.logits, lp_ = o.lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
     // every cache zeroed once: a key the indexer scores is always written before it is read, the zeros keep a stray read
     // finite
-    for (const SdsaCache& c : caches_) {
-        cudaMemsetAsync(c.kv, 0, (size_t) m_.context() * kv_row_bytes(c.fmt), stream_);
+    const auto init_cache = [&](SdsaCache& c) {
+        c.resident = m_.resident();
+        cudaMemsetAsync(c.kv, 0, (size_t) c.resident * kv_row_bytes(c.fmt), stream_);
         cudaMemsetAsync(c.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
-    }
-    if (mtp_cache_.kv) {
-        cudaMemsetAsync(mtp_cache_.kv, 0, (size_t) m_.context() * kv_row_bytes(KvFmt::Bf16), stream_);
-        cudaMemsetAsync(mtp_cache_.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
-    }
+        if (c.resident == m_.context()) return true;
+        const size_t bytes = (size_t) (m_.context() - c.resident) * kv_row_bytes(c.fmt);
+        void* tail = nullptr;
+        if (cudaHostAlloc(&tail, bytes, cudaHostAllocMapped) != cudaSuccess) {
+            err = "cannot pin the KV tail in RAM; raise --kv-resident or lower --max-context";
+            return false;
+        }
+        pinned_.push_back(tail);
+        if (cudaHostGetDevicePointer((void**) &c.tail, tail, 0) != cudaSuccess) {
+            err = "cannot map the KV tail on the card";
+            return false;
+        }
+        std::memset(tail, 0, bytes);
+        return true;
+    };
+    for (SdsaCache& c : caches_)
+        if (!init_cache(c)) return false;
+    if (mtp_cache_.kv && !init_cache(mtp_cache_)) return false;
     cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
     cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
     void* h = nullptr;

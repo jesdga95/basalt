@@ -125,9 +125,11 @@ constexpr size_t kIdxRowBytes = kIdxDim + 4;
 
 /// One SDSA layer's caches: rows by position.
 struct SdsaCache {
-    uint8_t* kv = nullptr;       ///< [positions][kv_row_bytes]
+    uint8_t* kv = nullptr;       ///< [resident][kv_row_bytes], or all positions when tail is null
     uint8_t* idx = nullptr;      ///< [positions][kIdxRowBytes]
     KvFmt fmt = KvFmt::Fp8;
+    uint8_t* tail = nullptr;     ///< rows from resident on, mapped RAM or the prompt's staged copy
+    int64_t resident = 0;
 };
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.

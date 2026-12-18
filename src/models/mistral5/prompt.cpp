@@ -78,6 +78,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
     Work w;
     uint64_t sum = 0;
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
+    sum += (size_t) (m_.context() - m_.resident()) * kv_row_bytes(m_.kv_fmt());
     sum += std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide));
     sum += (uint64_t) (P + 2) * 4 + bk::moe_sort_scratch((int) P, g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4;
     sum += prefill::mxfp8::act_bytes(R, LT) + prefill::mxfp8::act_bytes(P, F) + (uint64_t) P * F * 4 + (uint64_t) (g.n_expert + 1) * 4;
@@ -92,6 +93,8 @@ bool PromptPath::alloc_all(std::string& err) {
     const int64_t wide = std::max<int64_t>({g.n_ff, F, (int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd});
     bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
+    if (m_.resident() < m_.context())
+        w_->kv_stage = (uint8_t*) a((size_t) (m_.context() - m_.resident()) * kv_row_bytes(m_.kv_fmt()));
     xq_ = a(std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide)));
     iota_ = (int32_t*) a((size_t) P * 4);
     bounds1_ = (int32_t*) a(8);
@@ -236,6 +239,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 }
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    w_->prompt_end = pos0 + rows;
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens ? tokens[i] : 0;
