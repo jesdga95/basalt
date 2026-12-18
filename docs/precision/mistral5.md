@@ -57,11 +57,11 @@ The pack scores through the decode path that serves requests (`--spec 0`), on on
 | multi-turn | 0.0065 |
 | code | 0.0042 |
 | reasoning | 0.0019 |
-| tools | 0.0040 |
+| tools | 0.0041 |
 | long | 0.0100 |
-| **all** | **0.00600 ± 0.00016** |
+| **all** | **0.00603 ± 0.00016** |
 
-Over the whole suite: top-1 agreement **97.33%**, PPL ratio **1.0054**. The error bar is the conversation bootstrap of the
+Over the whole suite: top-1 agreement **97.31%**, PPL ratio **1.0054**. The error bar is the conversation bootstrap of the
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 

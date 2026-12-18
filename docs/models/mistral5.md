@@ -137,16 +137,16 @@ Decode, tok/s (`--seed 1`; the fixtures are `conv`, `struct` and `prose`):
 
 | Cards | Drafter | Conversation | Structured output | Prose |
 | --- | --- | ---: | ---: | ---: |
-| 5090 | off (`--spec 0`) | 197 | 201 | 191 |
-| 5090 | MTP (`--spec 4`, the default) | 252 | 439 | 234 |
-| 5090 + 5060 Ti | off (`--spec 0`) | 212 | 205 | 210 |
-| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 296 | 428 | 283 |
+| 5090 | off (`--spec 0`) | 201 | 200 | 201 |
+| 5090 | MTP (`--spec 4`, the default) | 265 | 459 | 268 |
+| 5090 + 5060 Ti | off (`--spec 0`) | 214 | 206 | 213 |
+| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 290 | 438 | 295 |
 
 Prompt read, tok/s (the same tool and flags, `-p 16384,65536`):
 
 | Cards | 16K tokens | 64K tokens |
 | --- | ---: | ---: |
-| 5090 | 11,050 | 11,436 |
-| 5090 + 5060 Ti | 11,005 | 11,409 |
+| 5090 | 10,711 | 11,102 |
+| 5090 + 5060 Ti | 10,630 | 11,086 |
 
 The second card raises decode; the prompt read is the same within the run-to-run spread.
