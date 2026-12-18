@@ -67,18 +67,6 @@ bool PromptPath::open_bounce(std::string& err) {
     core::ExpertTier* tier = m_.tier();
     if (!tier || tier->peers().empty() || tier->peer_homes() <= 0) return true;
     const auto& peers = tier->peers();
-    bounce_.st.assign(peers.size(), nullptr);
-    bounce_.out.assign(peers.size() * 2, nullptr);
-    int prev = 0;
-    cudaGetDevice(&prev);
-    bool ok = true;
-    for (size_t c = 0; c < peers.size() && ok; ++c) {
-        cudaSetDevice(peers[c]->device());
-        ok = cudaStreamCreateWithFlags(&bounce_.st[c], cudaStreamNonBlocking) == cudaSuccess &&
-             cudaEventCreateWithFlags(&bounce_.out[c * 2], cudaEventDisableTiming) == cudaSuccess &&
-             cudaEventCreateWithFlags(&bounce_.out[c * 2 + 1], cudaEventDisableTiming) == cudaSuccess;
-    }
-    cudaSetDevice(prev);
     // a second card whose memory the main card reaches, and the other way: its experts are copied card to card in one hop in
     // place of two through the bounce. Peer access is enabled here for each pair that allows it.
     direct_.assign(peers.size(), 0);
@@ -99,8 +87,24 @@ bool PromptPath::open_bounce(std::string& err) {
     for (size_t c = 0; c < peers.size(); ++c)
         direct_[c] = reach(m_.device(), peers[c]->device()) && reach(peers[c]->device(), m_.device()) &&
                      core::peer_copy_verified(peers[c]->device(), copy_);
-    basalt::log::info("basalt mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
-                      (int) std::count(direct_.begin(), direct_.end(), 1), peers.size());
+    const int n_direct = (int) std::count(direct_.begin(), direct_.end(), 1);
+    const bool mirrored = tier->peer_ram_mirrored();
+    basalt::log::info("basalt mistral5",
+                      "the prompt's staging copies the experts of %d of %zu second cards card to card, the others %s",
+                      n_direct, peers.size(), mirrored ? "from the RAM mirror" : "through the host");
+    if (mirrored || n_direct == (int) peers.size()) return true;
+    bounce_.st.assign(peers.size(), nullptr);
+    bounce_.out.assign(peers.size() * 2, nullptr);
+    int prev = 0;
+    cudaGetDevice(&prev);
+    bool ok = true;
+    for (size_t c = 0; c < peers.size() && ok; ++c) {
+        cudaSetDevice(peers[c]->device());
+        ok = cudaStreamCreateWithFlags(&bounce_.st[c], cudaStreamNonBlocking) == cudaSuccess &&
+             cudaEventCreateWithFlags(&bounce_.out[c * 2], cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&bounce_.out[c * 2 + 1], cudaEventDisableTiming) == cudaSuccess;
+    }
+    cudaSetDevice(prev);
     const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
     if (!ok || cudaHostAlloc((void**) &bounce_.host, bytes, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -320,15 +324,17 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             const uint8_t* dev = src.dev;
             if (!dev) {
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
-                Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                const int pc = src.peer ? tier->peer_card_index(l) : -1;
+                const bool use_direct = pc >= 0 && (size_t) pc < direct_.size() && direct_[(size_t) pc] != 0;
+                Staged x{k++, use_direct ? nullptr : tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
-                if (!x.host) {   // a second card's home
-                    if (!src.peer || nb >= bounce_.n) {
+                if (!x.host) {   // a second card's home (direct card-to-card, or via bounce without a RAM mirror)
+                    if (!src.peer || (!use_direct && nb >= bounce_.n)) {
                         free_all();
                         err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
                         return false;
                     }
-                    x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
+                    x.peer = src.peer, x.card = pc, x.bk = use_direct ? 0 : nb++;
                 }
                 ram_[(size_t) l].push_back(x);
             }

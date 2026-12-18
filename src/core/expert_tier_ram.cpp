@@ -20,7 +20,7 @@ namespace basalt::core {
 bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t max_blob = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
-    cover_ = homes_.ram;
+    cover_ = peer_mirror_ ? n_expert_ : homes_.ram;
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
     spare_.assign((size_t) n_layers_, -1);
@@ -93,6 +93,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     peer_for(l)->admit(l, e, local);
                     peer_owner_[(size_t) slot] = e;
                     device_home[idx] = local;   // the load sink finds the card from the layer
+                    if (peer_mirror_) held.push_back(e);
                     break;
                 }
                 case core::policy::Place::Ram: held.push_back(e); break;
@@ -124,7 +125,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 }
                 ram_compact_span_[(size_t) l] = off;
             } else {
-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+                spare_[(size_t) l] = peer_mirror_ ? -1 : cover_;   // mirrored: all experts live in RAM, no swap spare needed
             }
         }
     }
@@ -137,7 +138,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + (peer_mirror_ ? 0 : 1));
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
@@ -145,7 +146,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + (peer_mirror_ ? 0 : 1));
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -587,7 +588,7 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
         const int64_t n = base_shares ? base_n(l) : n_each;
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
-            if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
+            if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0 || (!peers_.empty() && peer_for(l)->slot_ptr(l, e))) continue;
             if (!bulk_place(l, e)) {
                 if (sized) continue;
                 break;

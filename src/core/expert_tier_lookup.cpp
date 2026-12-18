@@ -46,9 +46,11 @@ void ExpertTier::apply(const PeerMove& m) {
     core::PeerExperts* p = peer_for(m.layer);   // m.slot is that card's local slot
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
-    ram_idx_[base + m.out] = m.place;
-    spare_[(size_t) m.layer] = ram_idx_[base + m.in];
-    ram_idx_[base + m.in] = -1;
+    if (m.place >= 0) {
+        ram_idx_[base + m.out] = m.place;
+        spare_[(size_t) m.layer] = ram_idx_[base + m.in];
+        ram_idx_[base + m.in] = -1;
+    }
 }
 
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
@@ -205,7 +207,7 @@ uint64_t ExpertTier::ram_bytes() const {
     for (int l = 0; l < n_layers_; ++l)
         n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                  ? ram_compact_span_[(size_t) l]
-                 : (uint64_t) (cover_ + 1) * s_.layers[(size_t) l].blob_bytes;
+                 : (uint64_t) (cover_ + (peer_mirror_ ? 0 : 1)) * s_.layers[(size_t) l].blob_bytes;
     return n;
 }
 
@@ -472,7 +474,11 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || spare_[(size_t) layer] < 0) return false;
+    if (homes_.peer == 0 || (!peer_mirror_ && spare_[(size_t) layer] < 0)) return false;
+    if (peer_mirror_) {
+        for (const PeerMove& m : peer_moves_)
+            if (m.layer == layer) return false;   // keep at most one in-flight peer swap per layer
+    }
     const size_t base = (size_t) layer * n_expert_;
     int32_t slot = -1;
     uint64_t oldest = ~0ull;
@@ -488,16 +494,16 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     // the second card computes an expert ~3.6x slower than the main card: a promotion goes there only when what it
     // replaces has gone unused well longer than the main card's oldest
     if (slot < 0 || oldest + core::policy::kPeerMoveAge >= on_main) return false;
-    const int32_t place = spare_[(size_t) layer];
-    spare_[(size_t) layer] = -1;
+    const int32_t place = peer_mirror_ ? -1 : spare_[(size_t) layer];
+    if (!peer_mirror_) spare_[(size_t) layer] = -1;
     const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);
-    const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : slot_stride;
+    const uint64_t out_bytes = peer_mirror_ ? 0 : (out_e >= 0 ? blob_bytes_at(layer, out_e) : slot_stride);
+    uint8_t* to_ram = peer_mirror_ ? nullptr : (ram_[(size_t) layer] + (size_t) place * slot_stride);
     // `slot` is global (peer_owner_'s); the card is told its own number for it
     const int32_t local = core::policy::local_slot(blocks_, homes_.peer, layer, (int) (slot - (int64_t) layer * homes_.peer));
-    peer_moves_.push_back({layer, e, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride, src,
-                           in_bytes, out_bytes});
+    peer_moves_.push_back({layer, e, out_e, local, place, to_ram, src, in_bytes, out_bytes});
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
     return true;
@@ -831,7 +837,7 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
+        if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
         if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its victim

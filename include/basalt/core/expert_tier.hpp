@@ -374,6 +374,8 @@ public:
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
     bool tier_failed() const { return tier_failed_; }
     bool peer_compact() const { return peer_compact_; }
+    /// True when peer-homed experts also keep an immutable pinned RAM mirror (1-hop prefill & 1-way peer swap).
+    bool peer_ram_mirrored() const { return peer_mirror_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
@@ -673,6 +675,7 @@ private:
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
     std::vector<uint64_t> peer_init_room_;                    ///< [card] free peer VRAM before open_slots
     bool peer_compact_ = false;                               ///< true when peer slots use exact v8 per-expert sizes
+    bool peer_mirror_ = false;                                ///< true when peer homes are also mirrored in pinned RAM
     uint64_t peer_prefill_keep(uint64_t room) const {
         if (s_.peer_prefill_reserve_bytes == 0) return 0;
         return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);

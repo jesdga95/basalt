@@ -122,8 +122,9 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
         int64_t empty = 0;
         for (int64_t s = lo; s < lo + live_n(l); ++s) empty += owner_[(size_t) s] < 0;
         for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s) empty += owner_[(size_t) s] < 0;
-        const auto held = [&](int e) {   // resident, or claimed and not landed yet
+        const auto held = [&](int e) {   // resident on either GPU, or claimed and not landed yet
             if (res_[(size_t) l * n_expert_ + e] >= 0) return true;
+            if (!peers_.empty() && peer_for(l)->slot_ptr(l, e)) return true;
             for (int64_t s = lo; s < lo + live_n(l); ++s)
                 if (owner_[(size_t) s] == e) return true;
             for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s)

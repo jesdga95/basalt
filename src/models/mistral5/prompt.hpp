@@ -136,7 +136,7 @@ private:
     int stage_n_ = 0;
     struct Staged {
         int k;
-        const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
+        const uint8_t* host;      // null: homed on a second card (copied card-to-card or through bounce_)
         uint64_t bytes;
         const uint8_t* peer = nullptr;
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
