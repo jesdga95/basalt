@@ -77,7 +77,8 @@ layer on a 32 GB card), placed by the shared expert tier.
   CPU pool through mapped memory while the card computes its own. Experts a conversation keeps routing to are copied to
   the card in place of the ones it stopped using.
 - **Prompt:** a chunk reads every expert on the card: each layer's RAM experts are copied to a staging on the card two
-  layers ahead of the products. The chunk's buffers and the staging borrow part of the copies while a prompt is read and
+  layers ahead of the products. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and sparse
+  attention share scratch because only one runs in each block. The buffers and staging borrow part of the copies and
   give them back before the conversation decodes. If even a 512-row chunk cannot fit, the engine returns the borrowed
   memory and reads the remaining text or image rows in smaller decode windows. This is slower and logs a warning.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps

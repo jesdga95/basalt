@@ -114,13 +114,13 @@ bool PromptPath::init(std::string& err) {
 // The bytes of the buffers alloc_all takes (the staging apart).
 uint64_t PromptPath::work_bytes(int rows) const {
     const Geometry& g = m_.geo();
-    const int64_t R = rows, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
+    const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     Work w;
     uint64_t sum = 0;
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
     sum += mx::act_bytes(R, wide);
-    sum += 16 + ExpertBufs::bytes(g, std::max(P, (int64_t) (g.n_ff + F - 1) / F * R), P);   // its H planes hold an MLP's too
+    sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
@@ -129,18 +129,17 @@ uint64_t PromptPath::work_bytes(int rows) const {
 
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
-    const int64_t R = rows_, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
+    const int64_t R = rows_, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
     xq_ = a(mx::act_bytes(R, wide));
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
-    const int64_t PH = std::max(P, (int64_t) (g.n_ff + F - 1) / F * R);   // the H planes hold an MLP's [R][n_ff] too
-    eb_.sort_scr = a(bk::moe_sort_scratch((int) PH, g.n_expert));
+    eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    eb_.tok = (int32_t*) a((size_t) PH * 4), eb_.dst = (int32_t*) a((size_t) PH * 4), eb_.exp = (int32_t*) a((size_t) PH * 4);
-    eb_.xq_h = a(mx::act_bytes(PH, F));
+    eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
+    eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -428,10 +427,8 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
-uint64_t ExpertBufs::bytes(const Geometry& g, int64_t max_pairs, int64_t choices) {
-    const int64_t P = max_pairs;
-    return bk::moe_sort_scratch((int) std::max(P, choices), g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 +
-           mx::act_bytes(P, g.n_ff_exp) + 6 * 256;   // and the allocations' alignment
+size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
+    return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
 }
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
