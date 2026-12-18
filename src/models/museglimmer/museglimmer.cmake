@@ -12,3 +12,4 @@ target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 cublas_library core
   ${_gpu_runtime_target})
 include(src/models/museglimmer/vision/vision.cmake)
+include(src/models/museglimmer/split.cmake)
