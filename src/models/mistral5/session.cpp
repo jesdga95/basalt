@@ -62,6 +62,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.scores = f(w.score_cap);
     w.sel = (int32_t*) a((size_t) w.pass * g.top_k * 4);
     w.attn_scr = a(attn_scratch_bytes(w.pass, g.n_head, g.top_k, context));
+    w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(w.pass, g.top_k, context), 256));
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
