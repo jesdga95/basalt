@@ -473,10 +473,13 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
 // NORM: the row is RMSNorm'd first (x * rsqrt(mean(x^2) + eps) * nw), the normed row optionally written to xn (Xn: FP32,
 // or rounded to BF16).
 // AMAX: each row's largest |value| is given (rowmax), so the row is read once.  In: float or __nv_bfloat16 rows.
+// fixed_g: one calibrated scale for every token (a checkpoint's static input_scale) in place of amax / (6 * 448); a
+// value past 6 * 448 * g saturates.
 template <bool NORM, bool AMAX = false, class In = float, class Xn = float>
 __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
                                 float* __restrict__ gs, int cols, int64_t ld, int64_t rows, const float* __restrict__ nw = nullptr,
-                                float eps = 0.0f, Xn* __restrict__ xn = nullptr, const float* __restrict__ rowmax = nullptr) {
+                                float eps = 0.0f, Xn* __restrict__ xn = nullptr, const float* __restrict__ rowmax = nullptr,
+                                const float* __restrict__ fixed_g = nullptr) {
     const int lane = threadIdx.x & 31;
     const int64_t r = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int nb = cols / 16, ktiles = cols / 256;
@@ -529,7 +532,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
     float amax = 0.0f;
     if (AMAX) {
         amax = rowmax[r];
-    } else {
+    } else if (!fixed_g || (NORM && xn)) {
         for (int b = lane; b < nb; b += 32) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -550,7 +553,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     }
-    const float g = amax * (1.0f / (6.0f * 448.0f));
+    const float g = fixed_g ? *fixed_g : amax * (1.0f / (6.0f * 448.0f));
     if (lane == 0) gs[r] = g;
     const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
     const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
@@ -689,6 +692,36 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
     quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows);
     ck(cudaGetLastError(), "quantize");
+}
+
+void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, const float* input_scale, void* act, float* gs,
+                     void* stream) {
+    if (rows <= 0) return;
+    if (cols % 256 || (ld & 3) || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
+        basalt::log::error("basalt", "fp4 dense: quantize_static %lld columns, ld %lld", (long long) cols, (long long) ld);
+        std::exit(1);
+    }
+    uint8_t* codes = (uint8_t*) act;
+    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
+    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
+    quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
+                                                                    (float*) nullptr, nullptr, input_scale);
+    ck(cudaGetLastError(), "quantize_static");
+}
+
+void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t rows, int64_t cols, const float* input_scale,
+                              void* act, float* gs, void* stream) {
+    if (rows <= 0) return;
+    if (cols % 256 || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
+        basalt::log::error("basalt", "fp4 dense: rms_norm_quantize_static %lld columns", (long long) cols);
+        std::exit(1);
+    }
+    uint8_t* codes = (uint8_t*) act;
+    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
+    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
+    quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps,
+                                                                   (float*) nullptr, nullptr, input_scale);
+    ck(cudaGetLastError(), "rms_norm_quantize_static");
 }
 
 void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs,

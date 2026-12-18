@@ -69,8 +69,10 @@ class Release:
             s = fp4(P + "mlp.gate_proj", FF, H)
             fp4(P + "mlp.up_proj", FF, H, s)
             fp4(P + "mlp.down_proj", H, FF)
-            for n in ("gate_proj", "up_proj", "down_proj"):
-                self.tens[P + f"mlp.{n}.input_scale"] = ("F32", (), np.array([rng.uniform(0.01, 1)], "<f4").tobytes())
+            s_in = np.array([rng.uniform(0.01, 1)], "<f4").tobytes()   # gate and up share theirs, as the release's do
+            self.tens[P + "mlp.gate_proj.input_scale"] = ("F32", (), s_in)
+            self.tens[P + "mlp.up_proj.input_scale"] = ("F32", (), s_in)
+            self.tens[P + "mlp.down_proj.input_scale"] = ("F32", (), np.array([rng.uniform(0.01, 1)], "<f4").tobytes())
             for n in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
                 bf16(P + n + ".weight", H)
         write_safetensors(d / "model-00001-of-00001.safetensors", self.tens)
