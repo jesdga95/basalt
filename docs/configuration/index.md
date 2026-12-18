@@ -282,6 +282,20 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
 
+## Thinking in Responses output
+
+`/v1/responses` sends a reasoning item's thinking on exactly one channel, chosen by `reasoning.summary`:
+
+| `reasoning.summary` | The thinking arrives as | Events |
+|---|---|---|
+| `auto`, `concise`, `detailed` | the item's `summary` (one `summary_text` part); no `content` | `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` / `.done`, `response.reasoning_summary_part.done` |
+| omitted, `null`, `none` | the item's `content` (one `reasoning_text` part); `summary` is `[]` | `response.reasoning_text.delta` / `.done` |
+
+The summary channel carries the raw thinking at every level: Basalt does not summarize it. Codex asks for `auto` and
+shows the thinking as its reasoning summary. Clients that read `reasoning_text`, as open-weight servers send it, omit
+`reasoning.summary`. Any other value is refused (400). A reasoning item sent back in `input` reaches the prompt once,
+from its `content`, else Basalt's own `encrypted_content`, else its `summary`.
+
 ## Imported Responses history
 
 `/v1/responses` replays explicit `input_text` from an `agent_message` item as assistant history.
