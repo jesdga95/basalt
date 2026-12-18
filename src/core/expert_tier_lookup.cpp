@@ -102,8 +102,10 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle() {
+    drain_direct_pending();
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
+    wait_stage_all();
     land_all();
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
              {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
@@ -126,11 +128,18 @@ void ExpertTier::begin_token(int n_tokens) {
 void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+    if (!direct_read_err_.empty()) {
+        err = std::move(direct_read_err_);
+        direct_read_err_.clear();
+        return false;
+    }
+    drain_direct_pending();
     land(layer);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (reads_.is_open() && !direct_vram_ssd_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (direct_vram_ssd_) std::fill(lk.reading, lk.reading + k, false);
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -446,7 +455,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             }
         }
     };
-    if (homes_.main == 0 || (homes_too && spare_[(size_t) layer] >= 0))
+    if (homes_.main == 0 || (homes_too && (spare_[(size_t) layer] >= 0 || direct_vram_ssd_)))
         scan(base_lo_[(size_t) layer], live_n(layer));
     if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
     if (slot < 0 && !looks_.empty()) best = tick_;
@@ -648,8 +657,10 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fet
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
+    if (s_.diag_tier_frozen) return 0;
+    if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
     // with the RAM tier caching the file the bus stays with the reads and the promotions
-    if (s_.diag_tier_frozen || reads_.is_open()) return 0;
+    if (reads_.is_open()) return 0;
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
     int np = 0, nf = 0;
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
@@ -789,7 +800,13 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     return started;
 }
 
-void ExpertTier::await_fetch(cudaStream_t main) { cudaStreamWaitEvent(main, fetch_ev_, 0); }
+void ExpertTier::await_fetch(cudaStream_t main) {
+    if (direct_vram_ssd_) {
+        await_direct_ssd(main);
+        return;
+    }
+    cudaStreamWaitEvent(main, fetch_ev_, 0);
+}
 
 void ExpertTier::release_fetch(cudaStream_t main) {
     if (!fetch_scratch_used_ || fetch_scratch_banks_ <= 0) return;
