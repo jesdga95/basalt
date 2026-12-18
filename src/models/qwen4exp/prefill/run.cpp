@@ -17,7 +17,24 @@ using namespace detail;
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     Run run(*this, tokens, n, pos0, err);
-    return run.execute();
+    const bool ok = run.execute();
+    if (!ok) {
+        // Early return skips Run::finish(); Chunk has already unwound and joined the
+        // issuer thread while Run's OnDevice guard is still active. Drain all prefill
+        // streams so callers can safely refill borrowed cache slots, preserving the first error.
+        auto drain = [&](cudaStream_t stream) {
+            const cudaError_t st = cudaStreamSynchronize(stream);
+            if (st != cudaSuccess) {
+                if (err.empty()) err = std::string("prefill: ") + cudaGetErrorString(st);
+                (void) cudaGetLastError();
+            }
+        };
+        drain(run.m.cs);
+        if (run.m.copy != nullptr) drain(run.m.copy);
+        if (run.m.cpu_s != nullptr) drain(run.m.cpu_s);
+        if (run.m.dq_s != nullptr) drain(run.m.dq_s);
+    }
+    return ok;
 }
 
 bool Prefill::Run::execute() {
@@ -47,6 +64,12 @@ bool Prefill::Run::execute() {
         }
     }
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
+        // The drain names an error at the boundary it was first seen at, and fails the read on it; a clean drain
+        // proves nothing on its own - a queued kernel may not have faulted yet.
+        if (!core::cuda_drain_error("an error was first seen between the prompt read's chunks")) {
+            err = "prefill: a CUDA error was pending between chunks";
+            return false;
+        }
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         Chunk chunk(*this, c0);
         if (!chunk.execute()) return false;
@@ -71,6 +94,11 @@ bool Prefill::Run::finish() {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    // The drains run at the top of a chunk or layer: after the last layer's work, nothing else would.
+    if (!core::cuda_drain_error("an error was first seen after the prompt read's last layer")) {
+        err = "prefill: a CUDA error was pending after the last layer";
+        return false;
+    }
     static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
                                  basalt::core::exp_flag("qsa_select_3x", 0) == 0;
     if (tp_check) log_two_pass_counts(m.cs);
@@ -85,6 +113,12 @@ bool Prefill::Run::Chunk::execute() {
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
+        // As at the chunk boundaries, and without it a one-chunk read's layers have no bounded interval - the
+        // chunk loop's drain ran before any of them.
+        if (!core::cuda_drain_error("an error was first seen between the prompt read's layers")) {
+            err = "prefill: a CUDA error was pending between layers";
+            return false;
+        }
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         if (!layer(l)) return false;
         if (c0 == 0) {   // this run's first chunk: c0 is the offset within it, pos0 the absolute one

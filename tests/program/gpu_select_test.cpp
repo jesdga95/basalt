@@ -61,6 +61,20 @@ static std::string cards(const GpuChoice& c) {
 }
 
 int main() {
+    // --plan-reclaim-mib: CARD:MIB pairs by --gpu number, in bytes; the card each names, else 0
+    {
+        std::vector<GpuReclaim> r;
+        std::string err;
+        CHECK(parse_plan_reclaim("", r, err) && r.empty());
+        CHECK(parse_plan_reclaim(" 0:21504, 1:3100 ", r, err) && r.size() == 2);
+        CHECK(reclaim_of(r, 0) == 21504ull << 20 && reclaim_of(r, 1) == 3100ull << 20 && reclaim_of(r, 2) == 0);
+        CHECK(!parse_plan_reclaim("0:1,0:2", r, err));
+        CHECK_STR(err, "plan-reclaim-mib 0:1,0:2: GPU 0 is listed twice");
+        for (const char* bad : {"0", "0:", ":5", "0:-1", "a:1", "0:1,", "0:1x"}) {
+            CHECK(!parse_plan_reclaim(bad, r, err));
+            CHECK(err.find("expected CARD:MIB pairs like 0:21504,1:3100") != std::string::npos);
+        }
+    }
     // Parsing: a number, a list, all; any other word (the removed "auto" too) gets the one error.
     {
         const char* want = "gpu \"%s\": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md";
@@ -133,6 +147,12 @@ int main() {
         CHECK_STR(gpu_plan_json({}, GpuChoice{}, "qwen4exp", "", 0, 8, 8192, "Qwen3.8-Flash-Next", "--route-tail-skip"),
                   "{\"arch\":\"qwen4exp\",\"model\":\"Qwen3.8-Flash-Next\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
                   "\"lossy\":\"--route-tail-skip\",\"spec\":8,\"max_context\":8192,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
+        CHECK_STR(gpu_plan_json({}, GpuChoice{}, "qwen35", "", 0, 0, 0, "Qwen3.8-27B", "", "",
+                                "{\"supported\":[\"fp16\",\"k8v5\"],\"default\":\"fp16\",\"experimental\":[\"k8v5\"]}"),
+                  "{\"arch\":\"qwen35\",\"model\":\"Qwen3.8-27B\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
+                  "\"lossy\":\"\",\"kv\":{\"supported\":[\"fp16\",\"k8v5\"],\"default\":\"fp16\",\"experimental\":[\"k8v5\"]},"
+                  "\"spec\":0,\"max_context\":0,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
                   "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
         // every error text of the setting rules
         CHECK_STR(pick("0,1", v).error, "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");

@@ -20,6 +20,44 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(off.clear() > 0 && off.slot_size() == 0 && off.slot_bytes() == 0 && off.size() == 0,
               "a clear drops the idle slots' conversations too");
     }
+    {   // the bytes the cache destroys come back to its caller (#2568): what reached the allocator, not what a
+        // take handed to a session or a spill handed to the tier below.
+        auto kv = [](size_t n) {
+            std::vector<ConversationKv> v(2);
+            for (auto& l : v) l.k.resize(n, 1);
+            return v;
+        };
+        ConversationCache off(0, 4);
+        const size_t one = image({1, 2, 3}).bytes();
+        off.put_slot(image({1, 2, 3}), 1);
+        check(off.take_freed() == 0, "a park that destroys nothing frees nothing");
+        off.put_slot(image({9, 8, 7}), 1);   // past keep=1: the first park dies
+        check(off.take_freed() == one, "an evicted park's bytes reach the release caller");
+        const size_t short4 = image({4, 4, 4, 1}).bytes();
+        off.put_slot(image({4, 4, 4, 1}), 1);   // the {9,8,7} park dies with it
+        check(off.take_freed() == one, "the second keep-overflow eviction counts too");
+        off.put_slot(image({4, 4, 4, 1, 5}), 1);   // the same conversation's longer copy supersedes the shorter
+        check(off.take_freed() == short4, "a superseded copy's bytes reach the release caller");
+        const auto m = off.best(std::vector<int64_t>{4, 4, 4, 1, 5}, {}, true);
+        auto back = off.take(m.index);
+        check(off.take_freed() == 0, "a take hands the bytes to the session and frees nothing");
+        ConversationCache with(1 << 20, 4);   // retaining is a budgeted-cache thing
+        const int marker = 0, other = 0;
+        with.retain(kv(152), 16, {}, &marker);
+        const size_t retained = with.retained_bytes();
+        check(retained > 0 && with.take_freed() == 0, "retaining counts no free");
+        with.drop_reuse_unless(&other);   // another owner arrives: the retained buffers die
+        check(with.take_freed() == retained, "a shed retained set counts its bytes");
+        off.put_slot(image({1, 2, 3}), 1);
+        check(off.drop_untiered_park() && off.take_freed() == one, "untiered eviction counts its destroyed image");
+        off.put_slot(image({1, 2, 3}), 1);
+        off.clear();
+        check(off.take_freed() == one, "clear counts destroyed images");
+        off.set_spill(true);
+        off.put_slot(image({1, 2, 3}), 1);
+        off.clear();
+        check(off.take_freed() == 0 && off.take_spilled().size() == 1, "clear moving a park to disk frees nothing");
+    }
     {   // one slot, no budget: a side request displaces the conversation, the next turn takes it back, the side one waits
         ConversationCache off(0, 4);
         const std::vector<int32_t> next{1, 2, 3, 4, 5};
@@ -38,32 +76,159 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
               off.slot_bytes() == 0 && off.evictions() == evictions + 1, "release the previous park before a new capture");
         check(!off.drop_untiered_park() && off.evictions() == evictions + 1, "no previous park to drop twice");
     }
-    {   // beside a budget: the idle slots' conversations neither count against it nor leave for it
+    {   // beside a budget: the idle slots' conversations count against it like every other park. Over the budget the
+        // oldest leaves first across both kinds; within it they are kept past the budgeted parks.
         const size_t one = image({1, 2, 3}).bytes();
-        ConversationCache cache(one, 1);
-        cache.put_slot(image({9, 8, 7}), 4);
-        check(cache.put(image({1, 2, 3})), "a budgeted park fits beside an idle slot's conversation");
-        check(cache.put(image({5, 6})) && cache.size() == 2 && cache.slot_size() == 1 &&
-                  cache.best(b, {}, true).tokens == 3 && cache.best(a, {}, true).tokens == 0,
-              "the budget's evictions leave the idle slot's conversation");
+        ConversationCache cache(one * 2, 4);
         cache.set_spill(true);
-        cache.put_slot(image({4, 4, 4}), 1);
-        const auto spilled = cache.take_spilled();
-        check(spilled.size() == 1 && spilled[0].live.ids == std::vector<int32_t>({9, 8, 7}) &&
-                  cache.slot_size() == 1 && cache.size() == 2,
-              "an idle slot's conversation past `keep` goes to the tier below");
+        cache.put_slot(image({9, 8, 7}), 4);
+        check(cache.put(image({1, 2, 3})) && cache.size() == 2 && cache.slot_size() == 1 &&
+                  cache.bytes() <= one * 2 && cache.best(a, {}, true).tokens == 3 &&
+                  cache.best(b, {}, true).tokens == 3,
+              "a budgeted park fits beside an idle slot's conversation within the budget");
+        check(cache.put(image({5, 6})) && cache.size() == 2 && cache.slot_size() == 1 &&
+                  cache.bytes() <= one * 2 && cache.best(b, {}, true).tokens == 3 &&
+                  cache.best(a, {}, true).tokens == 0 && cache.best(std::vector<int64_t>{5, 6, 7}, {}, true).tokens == 2,
+              "over the budget the oldest budgeted park leaves first, the idle slot's kept");
+        cache.put_slot(image({7, 7, 7}), 1);
+        check(cache.slot_size() == 2 && cache.bytes() <= one * 2 && cache.evictions() == 2,
+              "a slot park over the budget sheds the oldest budgeted park, the slot's kept");
+    }
+    {   // a later turn of the same conversation supersedes its earlier copy (drop_superseded), within a budget that
+        // holds both checkpointed images: the supersede rule is exercised without tripping the oversized-image rule.
+        const size_t one = image({1, 2, 3}).bytes();
+        ConversationCache cache(one * 8, 4);
+        cache.set_spill(true);
         SavedConversation turn = image({4, 4, 4, 5, 5});
         ConversationCheckpoint cp;
         cp.ids = {4, 4, 4};
         turn.checkpoints.push_back(cp);
         SavedConversation older = image({4, 4, 4, 1});
         older.checkpoints.push_back(cp);
+        check(older.bytes() <= one * 8 && turn.bytes() <= one * 8, "the checkpointed images fit the budget");
         cache.put_slot(std::move(older), 4);
         cache.put_slot(std::move(turn), 4);
-        check(cache.superseded() == 1 && cache.slot_size() == 2, "a later turn of the same conversation supersedes its copy");
+        check(cache.superseded() == 1 && cache.slot_size() == 1, "a later turn of the same conversation supersedes its copy");
+    }
+    {   // A single image larger than the whole budget, in an empty cache,
+        // must not be inserted over the budget. With spilling on it is routed to the tier below (kept, not lost);
+        // with spilling off it is refused outright. Both leave bytes() at or under the budget.
+        const size_t budget = image({1, 2, 3}).bytes();
+        auto oversized = [&](size_t pad) {
+            SavedConversation s;
+            s.live.ids = {1, 2, 3};
+            s.live.state_a.resize(pad, 3);
+            s.cvec = true;
+            return s;
+        };
+        check(oversized(budget + 528).bytes() > budget, "the image is larger than the whole budget");
+        {   // spilling ON: routed to the tier below, never inserted over the budget, identity AND payload kept (no data loss)
+            ConversationCache cache(budget, 4);
+            cache.set_spill(true);
+            SavedConversation big_img = oversized(budget + 528);
+            ConversationCheckpoint cp;
+            cp.ids = {1, 2};
+            big_img.checkpoints.push_back(cp);
+            cache.put_slot(std::move(big_img), 4);
+            check(cache.bytes() <= budget && cache.size() == 0 && cache.slot_size() == 0,
+                  "an oversized single image is not inserted over the budget (spill on)");
+            auto spilled = cache.take_spilled();
+            check(spilled.size() == 1 && spilled[0].from_slot && spilled[0].live.ids == std::vector<int32_t>({1, 2, 3}) &&
+                  spilled[0].checkpoints.size() == 1 && spilled[0].checkpoints[0].ids == std::vector<int32_t>({1, 2}),
+                  "the oversized image is routed to the tier below, its conversation identity and checkpoints kept (spill on)");
+        }
+        {   // spilling OFF: refused outright, never inserted over the budget, never silently lost from a full cache
+            ConversationCache cache(budget, 4);
+            cache.put_slot(oversized(budget + 528), 4);
+            check(cache.bytes() <= budget && cache.size() == 0 && cache.slot_size() == 0,
+                  "an oversized single image is refused, not inserted over the budget (spill off)");
+            check(cache.take_spilled().empty(), "with no tier below nothing is spilled");
+        }
+        // the budgeted put() path refuses it too (make_room's refusal), consistently
+        {
+            ConversationCache cache(budget, 4);
+            check(!cache.put(oversized(budget + 528)) && cache.bytes() <= budget && cache.size() == 0,
+                  "put() refuses an oversized single image, staying under the budget");
+        }
+        {   // Reject before eviction; an unrelated useful park remains available.
+            ConversationCache cache(budget, 4);
+            cache.set_spill(true);
+            cache.put_slot(image({9, 8, 7}), 1);
+            check(!cache.can_fit_slot(oversized(budget + 528).bytes()), "an oversized slot capture cannot fit");
+            cache.put_slot(oversized(budget + 528), 1);
+            check(cache.size() == 1 && cache.evictions() == 0 && cache.best(b, {}, true).tokens == 3 &&
+                      cache.take_spilled().size() == 1,
+                  "an oversized incoming slot spills without evicting the unrelated resident image");
+        }
+        {   // Ready and in-flight prefault allocations already consume this global budget.
+            ConversationCache cache(budget, 4);
+            auto reserved = cache.prefault_counter();
+            reserved->store(budget);
+            check(!cache.can_fit_slot(budget) && cache.can_fit_slot(budget, budget),
+                  "a slot capture may only credit prefault bytes that it will consume");
+            cache.put_slot(image({1, 2, 3}), 1);
+            check(cache.size() == 0 && cache.bytes() + cache.prefault_bytes() <= budget,
+                  "idle parks also leave room for reserved prefault buffers");
+        }
+    }
+    {   // Admission (can_fit/retain) counts accounted_bytes() = bytes_ + retained
+        // K/V, but eviction ran on bytes_ alone, so a slot whose retained K/V was accounted at admission was not
+        // counted when evicting. Eviction now speaks the same currency: the retained buffers are dropped (never
+        // spilled) to make room, so bytes() stays at or under the budget.
+        auto kv = [](size_t n) {
+            std::vector<ConversationKv> v(2);
+            for (auto& l : v) l.k.resize(n, 1);
+            return v;
+        };
+        ConversationCache probe(1 << 20, 4);
+        probe.retain(kv(152), 16);
+        const size_t retained = probe.retained_bytes();
+        check(retained > 0, "the probe retained some K/V");
+        // the reviewers' exact case: a budget that holds the retained K/V (304 B) and nothing more, then a fitting
+        // 76 B slot image. Eviction on bytes_ alone admits it without counting the retained K/V, so bytes() reaches
+        // retained + 76 (380 > 304). Eviction on accounted_bytes() drops the retained buffers to make room, keeping
+        // bytes() at or under the budget.
+        ConversationCache cache(retained, 4);
+        cache.set_spill(true);
+        cache.retain(kv(152), 16);
+        check(cache.retained_bytes() == retained && cache.bytes() == retained,
+              "retained K/V admitted, filling the budget");
+        cache.put_slot(image({1, 2, 3}), 4);   // a fitting slot image on top of the retained K/V
+        check(cache.bytes() <= retained,
+              "a fitting slot image over a full retained-K/V budget does not push bytes() over it (admit==evict currency)");
+        check(cache.retained_bytes() == 0, "the retained K/V is dropped to make room, never spilled");
+        check(cache.slot_size() == 1 && cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, true).tokens == 3,
+              "the slot image stays for a fast resume");
+    }
+    {   // the core of the patch: slot parks count toward the global budget. Over it, the oldest leaves to the tier
+        // below across both kinds; slot ownership and fast resume survive for what stays.
+        const size_t one = 1u << 20;
+        auto padded = [](std::initializer_list<int32_t> ids) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.state_a.resize(one, 3);
+            s.cvec = true;
+            return s;
+        };
+        ConversationCache cache(one * 3, 4);
+        cache.set_spill(true);
+        cache.put_slot(padded({1, 2, 3}), 4);
+        cache.put_slot(padded({4, 5, 6}), 4);
+        check(cache.slot_size() == 2 && cache.bytes() <= one * 3, "two slot parks stay within the budget");
+        cache.put_slot(padded({7, 8, 9}), 4);   // the third would fill it past its edge: the oldest leaves
+        auto spilled = cache.take_spilled();
+        check(spilled.size() == 1 && spilled[0].from_slot &&
+              spilled[0].live.ids == std::vector<int32_t>({1, 2, 3}),
+              "the oldest slot park leaves to the tier below, keeping its slot identity");
+        check(cache.slot_size() == 2 && cache.bytes() <= one * 3, "the cache is back under the budget");
+        check(cache.put(padded({10, 11, 12})) && cache.bytes() <= one * 3,
+              "a budgeted park over the budget sheds more, staying under it");
+        check(cache.best(std::vector<int32_t>{10, 11, 12, 13}, {}, true).tokens == 3,
+              "the new park stays for a fast resume");
     }
     {   // serial multi-session workflow (e.g. max-running=1, keep=1) with a configured cache budget keeps up to slots_
-        // distinct parked conversations within budget_ instead of capping at keep=1
+        // distinct parked conversations within budget_ instead of capping at keep=1: the budget is global, so the
+        // fourth park makes room for itself across both kinds
         const size_t one = image({1, 2, 3}).bytes();
         ConversationCache cache(one * 3, 4);
         cache.put_slot(image({1, 2, 3}), 1);
@@ -71,9 +236,10 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         cache.put_slot(image({7, 8, 9}), 1);
         check(cache.slot_size() == 3, "put_slot(keep=1) with budget keeps 3 distinct conversations within budget");
         cache.put_slot(image({10, 11, 12}), 1);
-        check(cache.slot_size() == 3 && cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, true).tokens == 0 &&
-                  cache.best(std::vector<int32_t>{4, 5, 6, 99}, {}, true).tokens == 3,
-              "put_slot(keep=1) evicts oldest when slot_bytes exceeds budget");
+        check(cache.slot_size() == 3 && cache.bytes() <= one * 3 &&
+                  cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, true).tokens == 0 &&
+                  cache.best(std::vector<int32_t>{7, 8, 9, 99}, {}, true).tokens == 3,
+              "put_slot(keep=1) evicts the oldest park when the global budget is over");
     }
     {   // the longest parked conversation a caller accepts leaves, an idle slot's or a budgeted one alike
         ConversationCache cache(1 << 20, 4);
@@ -190,6 +356,7 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
     }
     {
         // a large checkpoint buffer returns to the pool and comes back at the same size, with its contents intact
+        (void) CheckpointBytes::allocator_type::release_pooled();
         const size_t big = (size_t(3) << 20) + 5;
         const uint8_t* first = nullptr;
         {
@@ -389,8 +556,9 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         cache.retain(std::move(retained), 16);
         const size_t reclaimable = cache.evictable_bytes();
         check(cache.retained_bytes() > 0 && cache.slot_bytes() > 0 &&
-              reclaimable == cache.bytes() - cache.slot_bytes() - cache.retained_bytes(),
-              "RAM-shed: reclaimable bytes exclude idle slots and retained K/V");
+              reclaimable == cache.bytes() - cache.retained_bytes() &&
+              reclaimable > cache.bytes() - cache.slot_bytes() - cache.retained_bytes(),
+              "RAM-shed: reclaimable bytes count every parked conversation, idle slots' included, and exclude the retained K/V");
         size_t calls = 0;
         const size_t shed = cache.evict_until_fits([&] { ++calls; return calls >= 3; });
         check(shed == 2, "RAM-shed: two oldest parks shed before the caller passes");
@@ -529,6 +697,32 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(cache.locked_bytes() == 0 && g_unlocked == both / 2,
               "clearing the tier hands back every lock it held");
     }
+    {   // what the cap and the OS leave unlocked counts itself instead of vanishing
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;
+        ConversationCache capped(1 << 20, 4);
+        capped.set_lock(&kFakeLock, kv);                  // the cap holds one buffer's worth
+        check(capped.put(kv_image({1, 2}, kv)), "park an image under a tight cap");
+        check(capped.locked_bytes() == kv && capped.lock_skipped_bytes() == kv,
+              "the cap's leftover counts as skipped, not lost");
+        ConversationCache halved(1 << 20, 4);
+        halved.set_lock(&kHalfLock, both);                // the OS takes half of each range
+        check(halved.put(kv_image({3, 4}, kv)), "park an image the OS only half-locks");
+        check(halved.locked_bytes() == kv && halved.lock_skipped_bytes() == kv,
+              "a partial lock's remainder counts as skipped too");
+    }
+    {   // a park reports the lock IT got, not the tier's total moved by the eviction the same park made
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;
+        ConversationCache tight(both + both / 2 - 1, 4);   // room for one park, not for that park and a smaller one
+        tight.set_lock(&kFakeLock, 1 << 20);               // the cap never bites: the older lock goes back by eviction
+        check(tight.put_slot(kv_image({1, 2}, kv), 1).locked == both, "the first park locks all of its own K/V");
+        const auto small = tight.put_slot(kv_image({3}, kv / 2), 1);   // it evicts the locked one on its way in
+        check(small.locked == both / 2 && small.skipped == 0,
+              "the park that handed back a bigger lock still reports only what it locked itself");
+        check(tight.locked_bytes() == both / 2 && tight.lock_skipped_bytes() == 0,
+              "the tier keeps the smaller image's lock after the eviction: its total moved the other way");
+    }
     {   // the ceiling is read for every park: what the machine spares at one instant is not what it spares later
         g_locked = g_unlocked = 0;
         const size_t kv = 64 << 10, both = 2 * kv;
@@ -547,6 +741,78 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         cache.clear();
         check(cache.locked_bytes() == 0 && g_unlocked == 2 * both,
               "clearing the tier hands back what both locked images hold");
+    }
+    {   // a refused lock (0 bytes locked) stops asking for the remaining chunks of that park
+        static int zero_calls = 0;
+        static const HostRangeLock kZeroLock = {
+            [](const void*, size_t) -> size_t { ++zero_calls; return 0; },
+            fake_unlock,
+        };
+        zero_calls = 0;
+        ConversationCache cache(1 << 20, 4);
+        cache.set_lock(&kZeroLock, 1 << 20);
+        check(cache.put(kv_image({1, 2}, 64 << 10)) && cache.locked_bytes() == 0,
+              "a refused lock still parks the image pageable");
+        check(zero_calls == 1, "a refused lock stops asking after the first 0-byte refusal");
+    }
+    {   // untiered prefault credits recyclable 16 MiB segments already held by the sole parked slot
+        constexpr size_t seg = ConversationBuffer::segment_bytes;
+        ConversationCache off(0, 4);
+        check(off.recyclable_slot_segments() == 0 && off.untiered_prefault_target(3) == 3,
+              "empty untiered cache prefaults the full segment count");
+        SavedConversation parked = image({1, 2, 3});
+        ConversationKv layer;
+        layer.k.resize_for_overwrite(2 * seg + (64 << 10));   // 2 full segments + 1 tail segment
+        layer.v.resize_for_overwrite(64 << 10);               // tail only
+        parked.kv.push_back(std::move(layer));
+        parked.recycle_segments = true;
+        off.put_slot(std::move(parked), 1);
+        check(off.recyclable_slot_segments() == 2,
+              "recyclable_slot_segments counts only full 16 MiB segments in the sole untiered slot");
+        check(off.untiered_prefault_target(1) == 0 && off.untiered_prefault_target(2) == 0,
+              "no extra segments prefaulted when the parked slot already covers the replacement");
+        check(off.untiered_prefault_target(3) == 1,
+              "only the delta above the parked slot's recyclable segments is prefaulted");
+
+        // Prefaulting only the delta (1 segment) + drop_untiered_park(3 * seg) yields all 3 segments in the pool.
+        ConversationPrefault prefault(0);
+        prefault.grow_to(off.untiered_prefault_target(3));
+        while (prefault.fill_one([](size_t) { return true; })) {}
+        prefault.close(&off.segment_pool());
+        check(off.segment_pool().bytes() == seg, "pool holds only the 1 delta segment before replacement");
+        check(off.drop_untiered_park(3 * seg), "drop_untiered_park releases the parked slot");
+        check(off.segment_pool().bytes() == 3 * seg,
+              "drop_untiered_park tops up the delta pool with the 2 recycled segments");
+        check(off.recyclable_slot_segments() == 0 && off.untiered_prefault_target(3) == 3,
+              "after dropping the parked slot, no recyclable slot segments remain");
+
+        // Non-recyclable, tiered, or spilling caches report 0 recyclable slot segments.
+        SavedConversation non_recyclable = image({4, 5});
+        ConversationKv nr_layer;
+        nr_layer.k.resize_for_overwrite(seg);
+        non_recyclable.kv.push_back(std::move(nr_layer));
+        non_recyclable.recycle_segments = false;
+        off.put_slot(std::move(non_recyclable), 1);
+        check(off.recyclable_slot_segments() == 0, "non-recyclable slot reports 0 recyclable segments");
+
+        ConversationCache tiered(64 << 20, 4);
+        SavedConversation tiered_slot = image({6, 7});
+        ConversationKv t_layer;
+        t_layer.k.resize_for_overwrite(seg);
+        tiered_slot.kv.push_back(std::move(t_layer));
+        tiered_slot.recycle_segments = true;
+        tiered.put_slot(std::move(tiered_slot), 1);
+        check(tiered.recyclable_slot_segments() == 0, "tiered cache reports 0 untiered recyclable segments");
+
+        ConversationCache spilling(0, 4);
+        spilling.set_spill(true);
+        SavedConversation spill_slot = image({8, 9});
+        ConversationKv s_layer;
+        s_layer.k.resize_for_overwrite(seg);
+        spill_slot.kv.push_back(std::move(s_layer));
+        spill_slot.recycle_segments = true;
+        spilling.put_slot(std::move(spill_slot), 1);
+        check(spilling.recyclable_slot_segments() == 0, "spilling cache reports 0 untiered recyclable segments");
     }
 }
 }  // namespace conversation_cache_test

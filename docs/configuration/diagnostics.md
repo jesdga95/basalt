@@ -3,6 +3,29 @@
 Flags for measuring, debugging and testing the engine. All are off by default and are not settings.
 Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `basalt-bench`.
 
+## A native crash in the Python server
+
+Check which process exited. If stderr shows `Fatal Python error` and frames from
+`serve.server`, save the traceback from the server. The server enables Python's
+`faulthandler` at import. A failing allocation in the tokenizer may be where the
+allocator detected damage from an earlier write. An instrumented engine binary
+cannot check the separate Python process's heap.
+
+For a short reproduction from a Linux checkout, use the same Python environment,
+engine and configuration as the failing run. Start the server with CPython's
+debug allocator and allocation traces enabled.
+
+```sh
+PYTHONMALLOC=debug PYTHONTRACEMALLOC=5 python -m serve.server --engine-bin bin/basalt --config basalt_config.json
+```
+
+Replay a synthetic request with the same image count, approximate token count and
+concurrency. Compare it with a text-only request and a single client. Save the first
+allocator diagnostic, Python version, package versions and server revision. Tracing adds
+memory and CPU overhead. The checks only cover Python-managed allocations and cannot
+rule out errors in native libraries. Keep core dumps private because they can contain
+credentials and prompt data. Review any backtraces for sensitive values before sharing.
+
 ## One-shot generation
 
 <!-- flag rows: engine -->
@@ -17,7 +40,8 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--image FILE`, `--image-at N`, `--image-pad-id ID` | CLI, serve | | A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's). |
 | `--vision-external` | serve | off | The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it). |
 | `--list-flags` | engine | | Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config. |
-| `--gpu-plan` | engine | | Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON and exit. |
+| `--gpu-plan` | engine | | Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit. |
+| `--plan-reclaim-mib CARD:MIB,..` | engine | none | With `--gpu-plan`: memory per card, in MiB and by `--gpu` number, to count as free on top of what the driver reports, for a start that replaces processes running now (a server it restarts). [GPUs](gpus.md#a-start-that-replaces-a-running-server) |
 
 ## Timing and profiles
 
@@ -37,7 +61,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--trace-ring[=S]` | serve | Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on. |
 | `--trace-dir DIR` | serve | Where the trace dumps go (default `basalt-traces`). |
 | `--trace-gap-ms MS` | serve | A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute. |
-| `--decode-timing` | serve | Qwen4: decode windows, host phases and adaptive swap bytes. |
+| `--decode-timing` | serve | Qwen4: decode windows, host phases, adaptive swap bytes and the time to the first token by phase. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window). |
 | `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. The elastic KV plans its expert-cache cuts from the free VRAM after startup checkpoint reservation (rounded to 32 MiB). If that query fails, it uses live room; otherwise only live room more than 256 MiB below the plan overrides it. Both fallbacks warn. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. For benchmarks. Config: `"reproducible": true` under `engine`. |
 
@@ -48,6 +72,16 @@ time overlaps the loop. Swap MiB count submitted expert copies into devices that
 promotions from peers) and evictions back to RAM, not refills of the peer cache. Batch slot reports use
 shared verify timings and the engine's adaptive totals while the slot was active. These may include
 other slots' work and must not be summed across slots.
+
+Each request pass also prints `basalt serve: to the first token`, ahead of its `prompt` line: the time from the
+engine taking the request to the first token it writes, from the request's own loop or the batch slot it moves to.
+The phases sum to the total: `wait` (a save the previous request left), `match` (prefix matching), `ram` (the RAM
+guard), `disk` (a stored conversation's read), `park` (the current and idle conversations parked for room), `restore` (a slot's,
+a parked or a checkpointed conversation mounted), `kv` (the prompt's KV room), `read` (prompt chunks and pictures,
+including slot windows run beside a chunk), `slots` (slot windows between chunks), `windows` (the prompt tail read
+as decode windows, their count in parentheses), `commit`, `checkpoint`, `prompt end` (the prompt buffers given
+back) and `other`; then `decode setup` and `first window`. A request that waits for room or gives way starts a new
+pass; the server's queue is not counted.
 
 ## Dumps and speculation tests
 
@@ -75,6 +109,10 @@ other slots' work and must not be summed across slots.
 | `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek: the card the drafter runs on. |
 | `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
 
+With `--decode-timing`, each new image encode reports its grid, row count and elapsed time.
+A prompt part containing media reports media rows, total tokens and wall time for the whole part,
+including text and any interleaved work. Reusing cached embeddings skips the encode.
+
 ## Experts and n-gram table
 
 <!-- flag rows: engine -->
@@ -82,6 +120,14 @@ other slots' work and must not be summed across slots.
 |---|---|---|---|
 | `--ple-delay-us U` | engine | 0 | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
 | `--diag-tier-ram N`, `--diag-tier-vram N` | CLI, serve | off | Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements. |
+
+### CPU expert pool measurements
+
+On a hybrid CPU, look in the engine log for `expert pool: comparing`. The comparison counts
+CPU decode batches that have work. A generated token can account for several batches or none.
+The final `active workers` line names the chosen count. If the pool shuts down early, the log
+gives the batch count reached. Qwen4's `pool_workers` in the startup information counts created
+threads and stays the same when the comparison parks some of them.
 
 ## Quality suite, KLD gate and bench
 
@@ -99,7 +145,10 @@ other slots' work and must not be summed across slots.
 | `--kld-t N` | bench | 3 | Tokens per verify window in `--kld`. |
 | `--ppl-base`, `--ppl-out` | serve | | Base file for `ppl=` requests (wikitext KLD), and where `ppl=` and `score=` requests write rows. |
 | `ppl=K`, `ppl_t=T` | request keys | | Wikitext KLD gate: score chunk K; window width T. |
+| `ppl_score`, `ppl_force` | request keys | `1`, `0` | Timing modes on a `ppl=` request. `ppl_score=0` forces the same tokens through the same windows without scoring or writing rows, so a run's cost can be read apart from its scoring. `ppl_force=1` drafts and sizes windows as decoding does and judges the drafts against the chunk's tokens, so every drafting rule writes the same text and the runs are comparable by speed alone; the rows are not scored, and relaxed drafting and grammar enforcement are off for the replay. |
 | `score=N`, `score_top=K` | request keys | | Teacher-force the request's own ids and write the rows from position N to `--ppl-out` with their K likeliest ids (0: the whole row). [quality suite](../precision/quality-suite.md) |
+
+To inspect the engine command before a run, use `bin/basalt-bench --config basalt_config.json --print-command`.
 
 <!-- flag rows: bench -->
 | Bench flag | Default | What it does |
@@ -108,6 +157,7 @@ other slots' work and must not be summed across slots.
 | `-p DEPTHS` | `-p 16384` with no `-t` or `-p` | Prefill depths, e.g. `32k`. |
 | `-r N` | 1 | Repetitions; above 1 the table shows mean and deviation. |
 | `--seed N` | | Seed every decode request. |
+| `--config FILE` | | Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`. |
 | `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |
 | `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |
 | `-o md` or `json` | md | Output format. |
@@ -116,7 +166,7 @@ other slots' work and must not be summed across slots.
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
 | `--community`, `--submitter NAME`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
-`basalt-device` (the build folder, or an unpacked release's `bin/`): `--list-devices`, `--link-rates`, `--selftest`.
+`basalt-device` (the build folder, or an unpacked release's `bin/`): `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
 
 ## Experiment keys (`--exp`)
 
@@ -138,13 +188,19 @@ other slots' work and must not be summed across slots.
 | `--state B` | the geometry's own recurrent state and convolution history | Bytes of non-evictable state. |
 | `--pool B` | the budget after the fixed costs | Set the expert budget directly. |
 
+## Console colors
+
+On a terminal, the [server log](../running.md#the-console-log) highlights loading, prompt reading and generation.
+Green marks `ready`, `loaded` and `end=stop`. Yellow marks warnings and `end=length`. Red marks errors.
+Redirected output stays plain, as does output with `TERM=dumb`.
+
 ## Environment variables
 
 | Variable | What it does |
 | --- | --- |
 | `CUDA_VISIBLE_DEVICES` | Narrows the cards the engine sees; `gpu` numbers count within its list ([GPUs](gpus.md)). |
 | `CUBLAS_WORKSPACE_CONFIG` | When unset, adapters that supply their own cuBLAS workspaces (currently `qwen4exp`) set `:16:8` for the default pool. An explicit value takes precedence; other adapters leave it unchanged. |
-| `NO_COLOR` | Turns off the colored error and warning lines of the server's console. |
+| `NO_COLOR` | Set to any nonempty value (such as `1`) to disable all [console colors](#console-colors) in the server. |
 | `BASALT_I8_RASTER` | The int8 prompt GEMM's raster group in token tiles: `0` tokens fastest, N that many tiles a group. Unset: tokens fastest below 64 MB of L2, 4 tiles above. |
 | `BASALT_QSA_UNION_CAP` | Qwen4-35B-A3B and Flash-Next prompt reads: cap of the sparse-attention union kernel in blocks, 1 up to its limit. For sweeps; the output is deterministic for a cap. |
 | `BASALT_QSA_DUMP` | Path: append each prompt chunk's sparse-attention selection to this file, to compare with another implementation. |

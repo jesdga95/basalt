@@ -2,6 +2,9 @@
 // batch window, and the image encoder's commands.
 #include "session_runtime.hpp"
 
+#include <cctype>
+#include <iomanip>
+
 namespace basalt::program::serve {
 
 // Slot `b` preempted: its cells to RAM and its pool pages back (swap preemption); false when they could not be saved.
@@ -89,9 +92,15 @@ void SessionRuntime::sched_note() {
             which += (which.empty() ? "" : ",") + std::to_string(b);
         }
     }
-    if (running == sched_running_ && swapped == sched_swapped_) return;
+    // a slot that resumes and another preempted in one round leave both counts as they were: the slots and the
+    // preemption count still moved, so the line goes out again
+    if (running == sched_running_ && swapped == sched_swapped_ && preempted_total_ == sched_preemptions_ &&
+        which == sched_which_)
+        return;
     sched_running_ = running;
     sched_swapped_ = swapped;
+    sched_preemptions_ = preempted_total_;
+    sched_which_ = which;
     std::printf("INFO running=%d preempted=%d preemptions=%lld preempted_slots=%s\n", running, swapped, (long long) preempted_total_,
                 which.empty() ? "-" : which.c_str());
     std::fflush(stdout);
@@ -194,6 +203,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
+    std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
+    for (size_t b = 0; b < bs.size() && b < holds.size(); ++b) {
+        const BSlot& sl = bs[b];
+        if (!sl.swapped)
+            holds[b] = {std::max<int64_t>((int64_t) sl.ids.size(), sl.active ? sl.p : 0), sl.active};
+    }
+    // Slot 0 also serves the solo path. Keep both books' positions if they name the same model session.
+    if (solo_out != nullptr || live_ok || solo_busy) {
+        const auto& ids = solo_out != nullptr ? solo_out->live : live;
+        holds[0].positions = std::max<int64_t>(holds[0].positions, (int64_t) ids.size());
+        holds[0].active = holds[0].active || solo_busy;
+    }
+    session().images_begin(holds);
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
         const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;
@@ -240,8 +262,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         std::string word;
         in >> word;
         std::vector<std::string> words;
-        while (in >> word) words.push_back(word);
-        if (words.empty() || words.size() % 2 != 0) fail = "expected: ENC <image> <out> ...";
+        constexpr const char* usage = "expected: ENC <image> <out> ...";
+        for (;;) {
+            in >> std::ws;
+            if (in.eof()) break;
+            if (!(in >> std::quoted(word)) || word.empty()) { fail = usage; break; }
+            const int next = in.peek();
+            if (next != std::char_traits<char>::eof() && !std::isspace(static_cast<unsigned char>(next))) {
+                fail = usage;
+                break;
+            }
+            words.push_back(word);
+        }
+        if (words.empty() || words.size() % 2 != 0) fail = usage;
         for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
             std::vector<uint8_t> bytes;
             if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
@@ -257,6 +290,9 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
                                                            : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
             if (!er.ok()) { fail = er.message; break; }
+            if (basalt::core::diagnostics().decode_timing)
+                basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
+                                  i / 2 + 1, words.size() / 2, grid.nx, grid.ny, rows_n, ms_since(te));
             std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
             const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
             const bool ok = fo && write_record(fo, rows, rows_n, grid);
@@ -278,6 +314,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         }
     }
     session().images_done();
+    // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
+    if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);

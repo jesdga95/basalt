@@ -8,13 +8,17 @@
 // the K/V in its files gives the same bytes through its sink as a whole read. A conversation written from its source a
 // buffer at a time (as from a session's device buffers) leaves the same files as the queued write of its image, and a
 // write that fails leaves the files and the index as they were; one the budget does not hold is refused or reported,
-// and the budget does not count what a read still holds open; one that fails before its entry is indexed leaves the
-// copy it would replace. A match reads the entry it matched or none, and one touched is evicted last. A read buffer
-// that could not be allocated is allocated again by the next read, and the conversation stays. A write asked from
-// within a write on the same thread is refused instead of waiting for itself.
+// and the budget counts what a read still holds open and what a write has queued; one that fails before its entry is
+// indexed leaves the copy it would replace. A match reads the entry it matched or none, and one touched is evicted
+// last. A read buffer that could not be allocated is allocated again by the next read, and the conversation stays. A
+// write asked from within a write on the same thread is refused instead of waiting for itself.
 #include "conversation_store_fixture.hpp"
 
 using namespace conversation_store_test;
+
+namespace conversation_store_test {
+void xxh64_and_parallel_hash_parity();
+}  // namespace conversation_store_test
 
 
 // The test's operator new: one allocation of `fail_new_of` bytes fails (0: none), or of up to kFailSlack bytes more,
@@ -37,8 +41,10 @@ void operator delete(void* p) noexcept { release(p); }
 void operator delete(void* p, std::size_t) noexcept { release(p); }
 
 int main() {
-    const std::string dir = basalt::platform::temp_dir() + "/basalt-store-test-" +
-                            std::to_string((long long) basalt::platform::process_id());
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("basalt-store-test-" + std::to_string((long long) basalt::platform::process_id()));
+    const auto utf8_path = path.u8string();
+    const std::string dir(utf8_path.begin(), utf8_path.end());
     std::vector<int32_t> ids(10000);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
     const SavedConversation src = [&] {   // its live end far past the last checkpoint
@@ -334,13 +340,18 @@ int main() {
     kv_left_in_files(dir + "-kv", id);
     written_from_source(dir + "-source", id);
     the_writers_are_told_apart(dir + "-tellers", id);
+    cleared_store(dir + "-cleared", id);
     failed_write_keeps_stored(dir + "-failed", id);
     index_before_name(dir + "-index", id);
     stale_match(dir + "-stale", id);
     touched_evicted_last(dir + "-touched", id);
     written_within_budget(dir + "-budget", id);
+    queued_writes_count_against_budget(dir + "-queued-budget", id);
+    read_held_files_count_against_budget(dir + "-readheld-budget", id);
+    refusal_releases_after_lru_trim(dir + "-lru-trim", id);
     same_name_again(dir + "-again", id);
     interrupted_write(dir + "-interrupted", id);
+    xxh64_and_parallel_hash_parity();
     write_within_a_write(dir + "-within", id);
     ram_tier_to_store(dir + "-tiers", id);
     read_without_buffers(dir + "-buffers", id);

@@ -54,6 +54,31 @@ struct Dev {
     template <typename T> T* as() const { return (T*) p; }
 };
 
+// Unused tail entries are intentionally non-unit. Check both orders and the homogeneous control.
+void mixed_scales(cudaStream_t stream) {
+    const float gu[] = {1.f, 2.f, -1.f, 3.f}, scales[] = {0.5f, 1.5f, 0.75f, 0.f};
+    const int32_t bounds[] = {0, 2};
+    Dev x(sizeof(gu)), tail(sizeof(scales)), b(sizeof(bounds)), out(2 * sizeof(float));
+    ck(cudaMemcpyAsync(x.p, gu, sizeof(gu), cudaMemcpyHostToDevice, stream), "gate/up");
+    ck(cudaMemcpyAsync(tail.p, scales, sizeof(scales), cudaMemcpyHostToDevice, stream), "scales");
+    ck(cudaMemcpyAsync(b.p, bounds, sizeof(bounds), cudaMemcpyHostToDevice, stream), "bounds");
+    for (int mask : {1, 2, 3}) {
+        mmq::SwigluForm form;
+        form.scale_gu = mask & 1;
+        form.scale_down = mask & 2;
+        mmq::swiglu(x.as<float>(), out.as<float>(), 2, 1, false, stream, tail.as<float>(), b.as<int32_t>(), 1, form);
+        float got[2];
+        ck(cudaMemcpyAsync(got, out.p, sizeof(got), cudaMemcpyDeviceToHost, stream), "activation");
+        ck(cudaStreamSynchronize(stream), "mixed scales");
+        for (int r = 0; r < 2; ++r) {
+            const double g = gu[2 * r] * (form.scale_gu ? scales[0] : 1.f);
+            const double u = gu[2 * r + 1] * (form.scale_gu ? scales[1] : 1.f);
+            const double want = g / (1.0 + std::exp(-g)) * u * (form.scale_down ? scales[2] : 1.f);
+            if (!(std::abs(got[r] - want) < 1e-5)) throw std::runtime_error("mixed expert scale mismatch");
+        }
+    }
+}
+
 template <typename F> void parallel(int n, F f) {
     const int nt = std::max(1u, std::thread::hardware_concurrency());
     std::vector<std::thread> th;
@@ -412,6 +437,7 @@ int main(int argc, char** argv) {
         }
         cudaStream_t s;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+        mixed_scales(s);
         const int rc = parity(s);
         if (do_bench) bench(s);
         cudaStreamDestroy(s);

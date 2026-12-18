@@ -4,11 +4,43 @@ One file holds everything the engine, the server and the vision sidecar load: we
 drafter, 8-bit hyper-connection copies, vision projector, and the GGUF metadata with default sampling. Flags and the expert profile are
 not in it.
 
-- **Layout:** a 64 KiB header (magic `BASALTMF`, version 2, up to 511 named sections with offset, size and SHA-256), then sections aligned
-  to 2 MiB. Authoritative: [model_format.hpp](../include/basalt/core/model_format.hpp).
-- **Versions:** the engine reads version 2 only. Version 1 files convert with
+- **Layout:** a 64 KiB header (magic `BASALTMF`, version 2 for one file and 3 for parts, up to 511 named sections with offset, size and SHA-256), then sections aligned
+  to 2 MiB; a pack too large for one file comes in [parts](#packs-in-parts). Authoritative: [model_format.hpp](../include/basalt/core/model_format.hpp).
+- **Versions:** a pack of one file is written as version 2, so older engines read it; a pack in parts is version 3 in every file, which an older engine refuses with its version error. Version 1 files convert with
   [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), without a download. What changed:
   [file format changes](basalt-file-changelog.md).
+
+## Packs in parts
+
+Hugging Face takes files of up to 500 GB, so a larger pack comes in parts: `NAME-01.basalt`, `NAME-02.basalt`, and so on. A pack
+that fits in one file stays a plain `NAME.basalt`; the engine reads it as a pack of one part.
+
+- **Run part 1.** `--model NAME-01.basalt` is the only part `--model` takes; the engine finds the others beside it by
+  replacing the trailing `-01` with `-02`, `-03`, ... in the same folder, and nothing else. Another part passed to
+  `--model` fails with `NAME-02.basalt: not part 1`. Keep the parts together and under those names when you download or move them.
+- **What a part holds.** A section is never split, so each part holds whole sections. Part 1 holds the header and the index:
+  each section's part and offset in that part's file, and every later part's size and the pack's id. Every other part has a short
+  header of its own (its number, the pack's id and its own sections), so the engine tells a file of another pack from a part
+  of this one. A missing part fails with `NAME-02.basalt: missing`, a part of another pack with `NAME-02.basalt: not this pack`,
+  a short one with `NAME-02.basalt: truncated`. The layout is in [model_format.hpp](../include/basalt/core/model_format.hpp).
+- **Convert.** `tools/convert/convert.py --max-part-gb N` (default 480, in GB of 10^9 bytes) cuts a pack larger than N at section
+  boundaries into parts, filling each part in section order. One section larger than N is an error naming it.
+- **Re-split an existing pack** without reconverting; every section arrives byte for byte and is checked against its hash:
+
+```sh
+python3 tools/resplit.py PACK-01.basalt --out DIR --max-part-gb 480     # new files in DIR; a large limit joins the parts
+python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut one file where it lies, no second copy
+```
+
+  `--in-place` moves the later parts out of the file's tail chunk by chunk, reading each chunk back from the disk before it
+  shortens the file; run the command again to continue after an interruption.
+- **Tools.** `verify_pack.py`, `tools/model_file.py` and the server read a pack of parts through part 1 and count it once, with its
+  size the parts together. Tools that add a section to a pack (`--into`) or take a pack as input (`--sections-from`, `--splice`)
+  read one file: join the parts first with `resplit.py`.
+- **Verification memory.** `python3 tools/convert/verify_pack.py PACK.basalt --gguf SOURCE.gguf --max-ram 4G`
+  checks a standard pack without mapping its files into memory. The budget limits worker buffers (at least `64M`),
+  with interpreter and metadata overhead additional; Windows also caps the process working set. Packs converted from
+  the special BF16 source format use a separate verifier and require omitting `--max-ram`.
 
 ## Build a pack from a GGUF
 
@@ -18,7 +50,9 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 ```
 
 `--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
-without the official tuned drafter is slower than the official file.
+without the official tuned drafter is slower than the official file. `--mmproj` takes the projector as llama.cpp's converter
+writes it: a model whose encoder reads its matrices as BF16 or F32 (qwen4exp) gets them rewritten on the way into the pack
+(`pack_vision.projector_target_type`), so an F16 projector is not a problem.
 
 Each pack's sections, inputs and converter command are on the page for its model.
 
@@ -26,9 +60,9 @@ Each pack's sections, inputs and converter command are on the page for its model
 
 Sections, the DSpark drafter and how to attach it: [DeepSeek packs](model-file/deepseek.md#deepseek-pack).
 
-## DeepSeek NVFP4 pack
+## DeepSeek native pack
 
-Built from NVIDIA's checkpoint: [DeepSeek packs](model-file/deepseek.md#deepseek-nvfp4-pack).
+Built from DeepSeek's release: [DeepSeek packs](model-file/deepseek.md#deepseek-native-pack).
 
 ## Flash-Next packs
 
@@ -63,3 +97,7 @@ The NVFP4 pack: [Hy4-flash packs](model-file/hy4-flash.md#hy4-flash-nvfp4-pack).
 ## ERNIE-5.5-Flash pack
 
 [ERNIE-5.5-Flash pack](model-file/ernie55.md).
+
+## Mistral 5 Nano pack
+
+[Mistral 5 Nano pack](model-file/mistral5.md).

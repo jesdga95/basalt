@@ -1,6 +1,8 @@
 // Flash-Next adapter. Decode, prefill and the drafter stay on the engine's own paths (core/verify, prefill,
 // mtp); this adapter owns the architecture guard, the geometry and the side-table/tokenizer descriptions.
+#include "basalt/model/memory_plan.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
 #include "models/qwen4exp/meta.hpp"
 
@@ -34,6 +36,10 @@ public:
     std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
         return run_engine(static_cast<Options&>(o), cards);
     }
+
+    model::KvFormats kv_formats() const override { return qwen4exp::kv_formats(); }
+
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { qwen4exp::plan_memory(ask, out); }
 
     int max_slots() const override { return kernels::kMaxBatchSlots; }   // a round of more slots runs several batch windows
     // The slots are state slots while the K/V backs from the elastic KV (the expert cache's tail gives way to cells as a
@@ -84,9 +90,9 @@ public:
                     int& code) const override {
         return qwen4exp::apply_flag(row, value, args, static_cast<Options&>(o), code);
     }
-    // the pack's drafter runs in windows of 8 unless --spec says otherwise (resolve_model_options)
+    // The verifier includes the extra rows for prompt lookup. A pack's drafter defaults to 8.
     int planned_spec(const program::CommonOptions& o) const override {
-        if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
+        if (o.spec_given) return o.spec >= 2 ? cli::lookup_window(o).value_or(o.spec) : 0;
         core::ModelFile file;
         std::string err;
         if (o.model.empty() || !file.open(o.model, err)) return 0;

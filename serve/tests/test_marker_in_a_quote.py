@@ -14,7 +14,8 @@ from unittest import mock
 
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate, OutputParser, ends_in_a_quote
-from serve.service import QUOTE_CONTINUE_MAX, Service
+from serve.service_core import QUOTE_CONTINUE_MAX
+from serve.service import Service
 from serve.util.text import ByteTokenizer, IM_END
 
 ROOT = Path(__file__).resolve().parents[2]

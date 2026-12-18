@@ -29,6 +29,7 @@ public:
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Gemma4Model>(); }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { gemma4::plan_memory(ask, out); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "gemma4"}; }
     // the 26B A4B's routing order (the experts the card keeps first); a dense pack routes nothing
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
@@ -52,11 +53,12 @@ public:
         f.trigger = "<|tool_call>";
         return f;
     }
-    // A reply's thinking: <|channel>thought\n ... <channel|>, then the answer.
+    // A reply's thinking: <|channel>thought\n ... <channel|>, then the answer (the model emits <|channel> itself).
     program::grammar::ReplyForm reply_form() const override {
         program::grammar::ReplyForm f;
         f.think_open = "<|channel>";
         f.think_close = "<channel|>";
+        f.reply_opens_think = true;
         return f;
     }
     PreTokenizer pretokenizer() const override {
@@ -72,12 +74,10 @@ public:
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // one architecture for every size: the pack's experts and layer count name it
-    // --kv: attention caches as fp16 (default) or fp8; --spec, --suffix-draft, --draft-log: the drafter's windows
+    // --kv: the attention caches; --spec, --suffix-draft, --draft-log: the drafter's windows
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8") {
-            basalt::log::error("basalt gemma4", "--kv %s: the attention caches are fp16 (the default) or fp8", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt gemma4")) return code;
         // the pack's assistant drafter offers its own draft count plus the anchor unless --spec caps it
         core::ModelFile file;
         std::string err;

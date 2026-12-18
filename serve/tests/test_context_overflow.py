@@ -8,7 +8,8 @@ from unittest import mock
 from serve.frontend import ChatTemplate
 from serve.engine.mock import MockEngine
 from serve.handler import serve
-from serve.service import CTX_SLACK, Service
+from serve.prompt import CTX_SLACK
+from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]

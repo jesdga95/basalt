@@ -281,14 +281,18 @@ int main() {
             ck(cudaHostAlloc((void**) &peer_blob[(size_t) e], g.stride, cudaHostAllocPortable), "host blob");
             std::memcpy(peer_blob[(size_t) e], blobs[(size_t) e].data(), g.bytes);
         }
-        std::vector<std::vector<int32_t>> tok(E);
+        std::vector<std::vector<int32_t>> tok(E), pair_idx(E);
         std::vector<basalt::prefill::PeerShare::Expert> ex;
         for (int e = 0; e < E; ++e) {
-            for (int32_t p : rt.pairs[(size_t) e]) tok[(size_t) e].push_back(p / K);
+            for (int32_t p : rt.pairs[(size_t) e]) {
+                tok[(size_t) e].push_back(p / K);
+                pair_idx[(size_t) e].push_back(p);
+            }
             basalt::prefill::PeerShare::Expert q;
             q.blob = peer_blob[(size_t) e];
             q.on_peer = e < E / 2;
             q.tok = tok[(size_t) e].data();
+            q.pair = pair_idx[(size_t) e].data();
             q.n = (int) tok[(size_t) e].size();
             ex.push_back(q);
         }
@@ -360,6 +364,89 @@ int main() {
                             (long long) s.n, s.max_rel);
                 if (s.max_rel > 1e-2) ++fail;
             }
+        }
+
+        // peer-side FP32 weighted-sum reduction + zero-copy peer-resident experts against weighted sum of `first`
+        {
+            std::vector<float> rw((size_t) T * K);
+            std::uniform_real_distribution<float> ud(0.05f, 0.35f);
+            for (float& v : rw) v = ud(rng);
+            float* dw = nullptr;
+            float* dacc = nullptr;
+            ck(cudaMalloc(&dw, rw.size() * 4), "rw");
+            ck(cudaMalloc(&dacc, (size_t) T * N * 4), "dacc");
+            cudaMemcpy(dw, rw.data(), rw.size() * 4, cudaMemcpyHostToDevice);
+            basalt::prefill::PeerShare::Dims d;
+            d.n_embd = N;
+            d.n_ff = FF;
+            d.group_bytes = g.stride * 8;
+            d.act_bytes = mmq::q8_bytes(T, N);
+            d.max_tokens = T;
+            d.max_rows = (int64_t) T * K;
+            d.n_expert = E;
+            d.launch_experts = 8;
+            d.launch_rows = 2048;
+            basalt::prefill::PeerShare share;
+            std::string err;
+            if (!share.open(0, 1, d, err)) throw std::runtime_error(err);
+            basalt::prefill::PeerShare::Layer Lz = L;
+            Lz.zero_copy = (mmq::read_past_bytes(kGu, N) == 0 && mmq::read_past_bytes(kDown, FF) == 0);
+            cudaEvent_t a, b;
+            cudaEventCreate(&a);
+            cudaEventCreate(&b);
+            bool active = false;
+            for (int rep = 0; rep < 3; ++rep) {
+                cudaMemsetAsync(dacc, 0, (size_t) T * N * 4, st);
+                basalt::prefill::PeerShare::Reduce red{dw, (int64_t) T * K, dacc, false};
+                cudaEventRecord(a, st);
+                if (!share.run(Lz, dx, T, ex, ddst, st, err, &red)) throw std::runtime_error(err);
+                if (!share.join(st, err)) throw std::runtime_error(err);
+                cudaEventRecord(b, st);
+                active = red.active;
+            }
+            ck(cudaStreamSynchronize(st), "share reduced");
+            float red_ms = 0;
+            cudaEventElapsedTime(&red_ms, a, b);
+            cudaEventDestroy(a);
+            cudaEventDestroy(b);
+            share.release_reduce();
+            std::vector<float> got_acc((size_t) T * N);
+            cudaMemcpy(got_acc.data(), dacc, got_acc.size() * 4, cudaMemcpyDeviceToHost);
+            double rmax_abs = 0, rmax_rel = 0;
+            for (int t = 0; t < T; ++t) {
+                double nrm = 0;
+                std::vector<double> ref_t(N, 0.0);
+                for (int j = 0; j < K; ++j) {
+                    const double wt = rw[(size_t) t * K + j];
+                    const float* row = first.data() + ((size_t) t * K + j) * N;
+                    for (int c = 0; c < N; ++c) ref_t[(size_t) c] += wt * (double) row[c];
+                }
+                for (int c = 0; c < N; ++c) nrm = std::max(nrm, std::fabs(ref_t[(size_t) c]));
+                for (int c = 0; c < N; ++c) {
+                    const double df = std::fabs((double) got_acc[(size_t) t * N + c] - ref_t[(size_t) c]);
+                    rmax_abs = std::max(rmax_abs, df);
+                    rmax_rel = std::max(rmax_rel, df / std::max(nrm, 1e-30));
+                }
+            }
+            std::printf("peer share reduced+zero_copy (active=%d, %.0f us): max abs %.3g, max rel %.3g\n",
+                        (int) active, red_ms * 1e3, rmax_abs, rmax_rel);
+            if (!active || rmax_rel > 1e-5) ++fail;
+
+            // Duplicate token index within one expert must disable peer-side reduction and fall back cleanly.
+            if (E > 0 && tok[0].size() >= 2) {
+                std::vector<int32_t> dup_tok = tok[0];
+                dup_tok[1] = dup_tok[0];
+                std::vector<basalt::prefill::PeerShare::Expert> ex_dup = ex;
+                ex_dup[0].tok = dup_tok.data();
+                basalt::prefill::PeerShare::Reduce red_dup{dw, (int64_t) T * K, dacc, true};
+                if (!share.run(Lz, dx, T, ex_dup, ddst, st, err, &red_dup)) throw std::runtime_error(err);
+                if (!share.join(st, err)) throw std::runtime_error(err);
+                ck(cudaStreamSynchronize(st), "share dup fallback");
+                std::printf("peer share duplicate-tok guard: active=%d (want 0)\n", (int) red_dup.active);
+                if (red_dup.active) ++fail;
+            }
+            cudaFree(dw);
+            cudaFree(dacc);
         }
 
         // a double-precision reference on a sample of rows (FP32 activations, ggml's dequantized weights)

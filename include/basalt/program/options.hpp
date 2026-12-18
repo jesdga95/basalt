@@ -52,6 +52,10 @@ struct CommonOptions {
     int expert_cache = model::flag_default::expert_cache;
     /// Multi-GPU: the VRAM a card after the main one leaves free
     int peer_reserve_mib = model::flag_default::peer_reserve_mib;
+    std::vector<int> peer_reserves_mib; ///< --gpu order, excluding the main card
+    int peer_reserve_for(size_t peer) const {
+        return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
+    }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
@@ -80,8 +84,10 @@ struct CommonOptions {
     bool grammar = false;
     /// --script-filter off|auto|ban-cjk: suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai,
     /// Arabic) in replies without touching the hot path. off (default, exact): disabled; auto: -10.0 logit penalty on
-    /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul.
-    enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2 };
+    /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul;
+    /// ban-latin: -10.0 penalty on Latin letters when the last user turn has none, with Latin allowed
+    /// inside inline code and fenced code.
+    enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2, ban_latin = 3 };
     ScriptFilter script_filter = ScriptFilter::off;
     /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
     /// a request that sets one of them to more than off is refused, naming the flag.
@@ -108,6 +114,9 @@ struct CommonOptions {
     std::string gpu, gpu_mode, gpu_share;
     basalt::model::GpuCards gpus;      ///< the cards chosen, main first, with their mode and shares (set by cli::select_gpus)
     bool gpu_plan = false;
+    /// --plan-reclaim-mib: memory --gpu-plan counts as free on top of the driver's figure, per card (a running server the
+    /// planned start replaces holds it now)
+    std::vector<GpuReclaim> plan_reclaim;
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
     std::string model_name;            ///< the pack's community-row name from the model registry (empty when unknown), for --gpu-plan
@@ -175,6 +184,7 @@ struct CommonOptions {
     int64_t conversation_cache_min_free_mib = model::flag_default::conversation_cache_min_free_mib;
     /// --serve: park only conversations of at least N tokens (0 = park every one)
     int conversation_cache_min_tokens = model::flag_default::conversation_cache_min_tokens;
+    int conversation_idle_seconds = model::flag_default::conversation_idle_seconds;   // 0: an idle conversation never expires
     /// --serve: the disk tier stores only conversations of at least N tokens (-1 = the model's own floor)
     int conversation_cache_disk_min_tokens = model::flag_default::conversation_cache_disk_min_tokens;
     /// --serve: the folder of the disk tier (the server names one inside the model cache folder): a conversation

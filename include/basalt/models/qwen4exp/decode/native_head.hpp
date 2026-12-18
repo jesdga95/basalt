@@ -16,6 +16,20 @@ class ModelFile;
 /// tensor is read from the shard that holds it.
 class NativeHead {
 public:
+    /// The head's form, from the pack's headers alone (plan_form): what `load` uploads and what the buffers sized around
+    /// the head read of it (the verify window's arena, the drafters' bound heads).
+    struct Form {
+        uint64_t weight_bytes = 0;   ///< the rows `load` uploads (an int8 head's bit planes with their scales)
+        uint64_t vproxy_bytes = 0;   ///< a Q6_K head's 2-bit copy for the verify window's two-stage head (0: none)
+        int64_t n_out = 0;           ///< vocabulary rows
+        int type = -1;               ///< output.weight's GGUF type; -1 for the int8 head
+        bool i8 = false;             ///< the pack's int8 head (head_i8): held as bit planes, read by its own kernels
+        bool planes = false;         ///< a Q8_0 head finish() rewrites into bit planes
+        uint64_t bytes() const { return weight_bytes + vproxy_bytes; }
+        uint64_t row_bytes() const { return n_out > 0 ? weight_bytes / (uint64_t) n_out : 0; }
+        /// Whether the verify window's two-stage head reads this head (a Q8_0 head in bit planes, or the int8 head).
+        bool screened() const { return planes || i8; }
+    };
     NativeHead() = default;
     ~NativeHead();
     NativeHead(const NativeHead&) = delete;
@@ -29,8 +43,8 @@ public:
     /// Once the rows have landed: the forms some kernels read are made from them (an int8 or Q8_0 head's bit planes, a
     /// Q6_K head's 2-bit copy).
     bool finish(std::string& err);
-    /// The bytes `load` uploads, from the headers only.
-    static bool plan_bytes(const std::vector<std::string>& shards, const ModelFile& mf, uint64_t& out, std::string& err);
+    /// The head `load` makes, from the headers only.
+    static bool plan_form(const std::vector<std::string>& shards, const ModelFile& mf, Form& out, std::string& err);
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_ != nullptr || i8p_ != nullptr; }
@@ -52,6 +66,8 @@ public:
     const void* i8p() const { return i8p_; }
     /// Whether the verify window's two-stage head reads this head (a Q8_0 head in bit planes, or the int8 head).
     bool screened() const { return planes_planned() || i8p_ != nullptr; }
+    /// The form this head loaded in (plan_form's, unless its 2-bit copy did not fit).
+    Form form() const;
 
 private:
     bool load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err);

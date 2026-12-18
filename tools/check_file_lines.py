@@ -38,6 +38,7 @@ VENDORED = (
 # Basalt's own files inside the vendored directories: the limit applies to them.
 OWN = frozenset({
     "src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp",
+    "src/kernels/cpu/ggml/ggml_mxfp4_neon.inc",
     "src/kernels/cpu/ggml/ggml_mxfp8_neon.inc",
     "src/kernels/cpu/ggml/ggml_nvfp4_neon.inc",
     "src/prefill/mmq/mmq_host.cu",

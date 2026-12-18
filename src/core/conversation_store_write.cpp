@@ -158,6 +158,23 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
                           (unsigned long long) (queue_cap >> 20));
         return false;
     }
+    // Refuse without draining the LRU when even the reclaimable files cannot fund the incoming image.
+    // Otherwise trim the LRU before queuing; a write or read in progress cannot be evicted.
+    if (const uint64_t counted = counted_bytes_locked(); counted > budget_ - bytes) {
+        if (projected_budget_locked(bytes, counted)) evict_locked(bytes);
+        const uint64_t have = counted_bytes_locked();
+        if (have > budget_ - bytes) {
+            ++refused_budget_;
+            const bool say = !over_said_.exchange(true);
+            lk.unlock();
+            if (say)
+                basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to "
+                                  "disk: the folder holds %llu MiB of %llu MiB and no eviction can make room "
+                                  "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
+                                  (unsigned long long) (have >> 20), (unsigned long long) (budget_ >> 20));
+            return false;
+        }
+    }
     auto job = std::make_shared<Job>();
     job->image = std::move(image);
     auto fresh = entry_of(image_source(job->image), bytes);
@@ -254,7 +271,14 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     {
         std::lock_guard<std::mutex> lk(mu_);
         --direct_waiting_;
+        if (!projected_budget_locked(job.bytes, counted_bytes_locked())) {
+            ++refused_budget_;
+            cv_.notify_all();
+            error = "conversation store: the disk budget has no room for the write";
+            return false;
+        }
         revision = revision_;
+        active_write_ = &job;
     }
     // The conversation file stays beside its name until it has been checked: the index and the files it names are
     // as they were while this can still fail.  What a write that is not published holds goes whichever way it ends.
@@ -271,6 +295,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
             } catch (const std::bad_alloc&) {
             }
             std::lock_guard<std::mutex> lk(st.mu_);
+            st.active_write_ = nullptr;
             if (!published) {
                 st.release_locked(job.held);
                 ++st.stats_.dropped;
@@ -315,8 +340,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     if (ok) {
         superseded = superseded_locked(*fresh);
         entries_.reserve(entries_.size() + 1);
-        // what the budget keeps once it has evicted every other conversation: this one's files (the queued images
-        // are not counted against it)
+        // what the budget keeps once it has evicted every other conversation: this one's files against the whole
+        // budget — the queued images count against it too, and files larger than it are not put in place
         std::vector<std::string> held = job.held;
         std::sort(held.begin(), held.end());
         held.erase(std::unique(held.begin(), held.end()), held.end());
@@ -340,6 +365,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         Entry& e = place_locked(std::move(fresh));
         const uint64_t entry_id = e.id;
         end.published = true;
+        active_write_ = nullptr;
         ++stats_.written;
         ++stats_.streamed;   // the caller-thread path: no image of it was ever in RAM
         stats_.streamed_bytes += wrote;
@@ -380,6 +406,7 @@ void ConversationStore::writer() {
             queue_.pop_front();
             queue_bytes_ -= job->bytes;
             writing_bytes_ = job->bytes;
+            active_write_ = job.get();
             busy_ = true;
         }
         std::string why;
@@ -388,6 +415,7 @@ void ConversationStore::writer() {
         if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", why.c_str());
         std::unique_lock<std::mutex> lk(mu_);
         writing_bytes_ = 0;
+        active_write_ = nullptr;
         stats_.written_bytes += wrote;
         Entry* mine = nullptr;
         for (auto& e : entries_) if (e->job == job) mine = e.get();
@@ -540,9 +568,12 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     };
     // the K/V blocks below the tail
     job.blocks.clear();
+    const uint64_t prefix_seed = img.cvec ? 1 : 2;
+    Xxh64Stream prefix_stream(prefix_seed);
     for (int64_t b = 0; b < nb; ++b) {
         Srcs srcs;
         const int64_t c0 = b * kBlockCells;
+        prefix_stream.update(ids.data() + c0, (size_t) kBlockCells * sizeof(int32_t));
         for (size_t i = 0; i < img.kv.size(); ++i) {
             const ConversationKvSource& kv = img.kv[i];
             for (int k = 0; k < 5; ++k) {
@@ -555,7 +586,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kBlockFile;
-        h.prefix_key = key_of(ids.data(), (size_t) (c0 + kBlockCells), imgs, img.cvec);
+        h.prefix_key = key_from_ids_hash(prefix_stream.digest(), (size_t) (c0 + kBlockCells), imgs);
         h.n_kv = (int64_t) img.kv.size();
         h.block_cells = kBlockCells;
         h.position = b;
@@ -565,13 +596,21 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     }
     // the checkpoints' states
     job.check_keys.clear();
+    Xxh64Stream ck_stream(prefix_seed);
+    size_t ck_hashed = 0;
     for (const ConversationCheckpoint* c : img.checkpoints) {
         Srcs srcs;
         add_state(srcs, state_bytes(*c), 0);
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kStateFile;
-        h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.cvec);
+        if (c->ids.size() >= ck_hashed) {
+            ck_stream.update(ids.data() + ck_hashed, (c->ids.size() - ck_hashed) * sizeof(int32_t));
+            ck_hashed = c->ids.size();
+            h.prefix_key = key_from_ids_hash(ck_stream.digest(), ck_hashed, imgs);
+        } else {
+            h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.cvec);
+        }
         h.n_ids = 0;
         h.position = (int64_t) c->ids.size();
         uint64_t key = 0;

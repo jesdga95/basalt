@@ -57,7 +57,7 @@ class WaitingImages(ImageServer):
             self.assertTrue(done.wait(5))
 
     def test_a_request_past_the_waiting_budget_is_told_to_retry(self):
-        import serve.service as service
+        import serve.service_prompt as service
         self.start()
         with mock.patch.object(service, "IMAGE_WAITING_BYTES", len(PNG) - 1):
             reply = self.post("/v1/chat/completions", openai_body(DATA))
@@ -69,7 +69,7 @@ class WaitingImages(ImageServer):
         self.assertEqual(self.svc.images_waiting, 0)
 
     def test_requests_waiting_for_the_turn_count_together(self):
-        import serve.service as service
+        import serve.service_prompt as service
         self.start()
         with mock.patch.object(service, "IMAGE_WAITING_BYTES", len(PNG) + 1):
             with self.svc.fifo:                                  # a request is encoding: the next ones wait

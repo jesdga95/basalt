@@ -228,6 +228,13 @@ __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], ui
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+// The weight row staged as column g (0..31) of a block's tile: a warp's 16 columns are its two 8-column MMA tiles, and
+// tile db column c holds d = 4 (c / 2) + 2 db + c % 2, so the lane that owns columns 2 q, 2 q + 1 of both tiles holds
+// the four adjacent d = 4 q .. 4 q + 3.
+__device__ __forceinline__ int um_col(int g) {
+    const int s = g & 15, db = s >> 3, c = s & 7;
+    return (g & 16) + 4 * (c >> 1) + 2 * db + (c & 1);
+}
 // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
 template <bool F8>
 __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __restrict__ lq, const float* __restrict__ ls,
@@ -256,7 +263,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int id = tid + i * 256, row = id >> 2, ch = id & 3;
-            const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + row % UM_BD;
+            const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + um_col(row % UM_BD);
             um_cp16(Bs + st * UM_BN * UM_BK + um_at(row, ch), w16 + wr * RW + kt * UM_BK + ch * 8, true);
         }
         um_commit();
@@ -313,34 +320,48 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
             const float sa = ls[t];
             const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
             const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+            // the column order of the weight rows (um_col) puts four adjacent columns d in one lane's accumulators
+            // (db 0: d, d + 1; db 1: d + 2, d + 3), so every read and write of the rows is one 8-byte access
+            const int d = d0 + wn * 16 + 4 * q;
+            float s4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-            for (int db = 0; db < 2; ++db) {
-                const int d = d0 + wn * 16 + db * 8 + 2 * q;
-                float s0 = 0.0f, s1 = 0.0f;
-#pragma unroll
-                for (int c = 0; c < HC; ++c) {
-                    const float2 r = rv2(R + t * D + c * N + d);
-                    const float2 wv = *reinterpret_cast<const float2*>(w + c * N + d);
-                    float2 sw;
-                    if constexpr (F8) {
-                        const uint32_t b2 = *reinterpret_cast<const uint32_t*>((const uint16_t*) ws_ + c * N + d);
-                        sw = make_float2(__uint_as_float(b2 << 16), __uint_as_float(b2 & 0xffff0000u));
-                    } else {
-                        sw = *reinterpret_cast<const float2*>((const float*) ws_ + c * N + d);
-                    }
-                    const float g0 = (float) acc[mt][c][db][rh * 2] * sa * sw.x;
-                    const float g1 = (float) acc[mt][c][db][rh * 2 + 1] * sa * sw.y;
-                    const float x0 = r.x * rsc[c] * wv.x, x1 = r.y * rsc[c] * wv.y;
-                    s0 = fmaf(x0, sigm(g0), s0);
-                    s1 = fmaf(x1, sigm(g1), s1);
+            for (int c = 0; c < HC; ++c) {
+                const uint2 ru = *reinterpret_cast<const uint2*>(R + t * D + c * N + d);
+                const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
+                float sw[4];
+                if constexpr (F8) {
+                    const uint2 b4 = *reinterpret_cast<const uint2*>((const uint16_t*) ws_ + c * N + d);
+                    sw[0] = __uint_as_float(b4.x << 16);
+                    sw[1] = __uint_as_float(b4.x & 0xffff0000u);
+                    sw[2] = __uint_as_float(b4.y << 16);
+                    sw[3] = __uint_as_float(b4.y & 0xffff0000u);
+                } else {
+                    const float4 f4 = *reinterpret_cast<const float4*>((const float*) ws_ + c * N + d);
+                    sw[0] = f4.x; sw[1] = f4.y; sw[2] = f4.z; sw[3] = f4.w;
                 }
-                s0 /= (float) HC;
-                s1 /= (float) HC;
-                const int64_t i = t * N + d;
-                if (mixed) *reinterpret_cast<float2*>(mixed + i) = make_float2(s0, s1);
-                if (mixed16) *reinterpret_cast<uint32_t*>(mixed16 + i) = (uint32_t) bf(s0) | ((uint32_t) bf(s1) << 16);
-                if (mixed_h) *reinterpret_cast<uint32_t*>(mixed_h + i) = (uint32_t) hf(s0) | ((uint32_t) hf(s1) << 16);
+                const float rv4[4] = {__uint_as_float(ru.x << 16), __uint_as_float(ru.x & 0xffff0000u),
+                                      __uint_as_float(ru.y << 16), __uint_as_float(ru.y & 0xffff0000u)};
+                const float wv4[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float gj = (float) acc[mt][c][j >> 1][rh * 2 + (j & 1)] * sa * sw[j];
+                    const float xj = rv4[j] * rsc[c] * wv4[j];
+                    s4[j] = fmaf(xj, sigm(gj), s4[j]);
+                }
             }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s4[j] /= (float) HC;
+            const int64_t i = t * N + d;
+            if (mixed) {
+                *reinterpret_cast<float2*>(mixed + i) = make_float2(s4[0], s4[1]);
+                *reinterpret_cast<float2*>(mixed + i + 2) = make_float2(s4[2], s4[3]);
+            }
+            if (mixed16)
+                *reinterpret_cast<uint2*>(mixed16 + i) = make_uint2((uint32_t) bf(s4[0]) | ((uint32_t) bf(s4[1]) << 16),
+                                                                    (uint32_t) bf(s4[2]) | ((uint32_t) bf(s4[3]) << 16));
+            if (mixed_h)
+                *reinterpret_cast<uint2*>(mixed_h + i) = make_uint2((uint32_t) hf(s4[0]) | ((uint32_t) hf(s4[1]) << 16),
+                                                                    (uint32_t) hf(s4[2]) | ((uint32_t) hf(s4[3]) << 16));
         }
 }
 // gr_silu then i8::quantize of its BF16 rows (i8_rows.cuh: the same codes and scale): a warp per token

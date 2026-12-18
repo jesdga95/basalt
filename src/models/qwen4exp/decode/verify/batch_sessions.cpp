@@ -45,8 +45,8 @@ struct SlotsArena {
 
 }  // namespace
 
-uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, const SessionState& ss, int slots, int max_t) {
-    return slots > 0 ? SlotsArena(g, slots, plan_rows(g, ss, max_t)).bytes : 0;
+uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t) {
+    return slots > 0 ? SlotsArena(g, slots, plan_rows(g, k, max_t)).bytes : 0;
 }
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {

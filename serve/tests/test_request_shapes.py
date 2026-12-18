@@ -381,6 +381,9 @@ class GpuChoice(unittest.TestCase):
             e.lines.put(line)
         self.assertEqual(e.encode_images([("/a", "/a.sve"), ("/b", "/b.sve")]), ["OK 64 8 8 12", "OK 16 4 4 3"])
         self.assertEqual(sent, ["ENC /a /a.sve /b /b.sve"])
+        e.lines.put("ENC OK 32 4 8 8\n")
+        self.assertEqual(e.encode_images([(r"C:\Program Files\in.png", r"C:\Program Files\out.sve")], register=True), ["OK 32 4 8 8"])
+        self.assertEqual(sent[-1], r'ENCM "C:\\Program Files\\in.png" "C:\\Program Files\\out.sve"')
         e.lines.put("ENC ERR cannot read the image /x\n")
         with self.assertRaisesRegex(ValueError, "cannot read the image /x"):
             e.encode_images([("/x", "/x.sve")])

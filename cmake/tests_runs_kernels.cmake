@@ -13,6 +13,18 @@ if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(stdin_stop_test PROPERTIES TIMEOUT 600)
 endif()
 
+# --gpu-plan's memory section reads only a pack's header, metadata and small sections: each pack is copied that far into a
+# sparse file and planned under read_guard.c, which ends the process on a read of any other byte (real packs:
+# -DBASALT_PLAN_SPARSE_MODELS="<pack>;<pack>", with python3; Linux, where LD_PRELOAD reaches the engine's reads)
+if(BASALT_PLAN_SPARSE_MODELS AND Python3_Interpreter_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_library(read_guard SHARED tests/platform/read_guard.c)
+  target_link_libraries(read_guard PRIVATE ${CMAKE_DL_LIBS})
+  basalt_gpu_test(NAME gpu_plan_sparse_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gpu_plan_sparse_test.py
+                          $<TARGET_FILE:basalt> $<TARGET_FILE:read_guard> ${BASALT_PLAN_SPARSE_MODELS})
+  set_tests_properties(gpu_plan_sparse_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
+
 # a conversation's next turn after a sleep gives the tokens it gave before it, its state held by the driver's process
 # checkpoint meanwhile (runs the real engine on a model pack: -DBASALT_SLEEP_WAKE_MODEL=<pack>, with python3; on a
 # card that holds only a part of the experts, -DBASALT_SLEEP_WAKE_ARGS="--expert-cache;N;--adapt-swaps;0")
@@ -48,6 +60,14 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/batch_spec_identity_test.py
                           $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
+endif()
+
+# Qwen4 or Flash-Next: a request's bias follows its own rows in solo and shared windows.
+if(BASALT_SLOT_BIAS_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME slot_logit_bias_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/slot_logit_bias_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_SLOT_BIAS_MODEL} ${BASALT_SLOT_BIAS_ARGS})
+  set_tests_properties(slot_logit_bias_test PROPERTIES TIMEOUT 600)
 endif()
 
 # where batch invariance ends for a model with experts in RAM: a short request alone, then beside a conversation whose cache
@@ -93,6 +113,16 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/split_vision_test.py
                           $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} -- ${BASALT_BATCH_IDENTITY_ARGS})
   set_tests_properties(split_vision_test PROPERTIES TIMEOUT 1200 SKIP_RETURN_CODE 77)
+endif()
+
+# a sampled window queues its head sampling after the host serves its rings: with the stream's queue nearly full, a
+# launch before that blocked in the driver while the window waited for the host (#1806). The test's fill (FILL=1019) is
+# tuned to the ~1021-entry queue measured on Windows; BASALT_WINDOW_FILL sets another driver's
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME window_fill_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/window_fill_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} -- ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(window_fill_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
 endif()
 
 # a seeded reply continued in a new run (solo, batch slot, a pass after a thinking budget) draws what one run draws
@@ -313,6 +343,13 @@ add_executable(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
 target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
+# native_mmvq's MXFP8 and BF16 tensor-core rows and MMQ's MXFP8 products against exact host sums, the columns bitwise
+# alone and batched (synthetic, GPU, no model; --bench adds decode GB/s and prompt TFLOPS)
+add_executable(mmvq_mx_parity tests/kernels/mmvq_mx_parity.cu)
+target_include_directories(mmvq_mx_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mmvq_mx_parity PRIVATE kernels mmq ${_gpu_runtime_target})
+basalt_gpu_test(NAME mmvq_mx_parity COMMAND mmvq_mx_parity)
+set_tests_properties(mmvq_mx_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # native_mmvq wide exact MMA path (ncols > 8) for Q8_0, Q6_K, Q5_K, Q4_K: bitwise vs T single-column calls,
 # position/width invariance, CUDA Graph capture, and L2-cold microbench (--bench)
 add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)
@@ -452,7 +489,8 @@ target_include_directories(hc_fp8_mix_ref_parity PRIVATE ${_gpu_include_director
 target_link_libraries(hc_fp8_mix_ref_parity PRIVATE model_qwen4exp_hc_fp8_mix $<LINK_ONLY:kernels> ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fp8_mix_ref_parity COMMAND hc_fp8_mix_ref_parity)
 set_tests_properties(hc_fp8_mix_ref_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp)
+add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp
+    tests/models/qwen4exp/kernels/mid_chain_parity_a3b_bench.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mid_chain_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mid_chain_parity COMMAND mid_chain_parity 20)
@@ -461,7 +499,8 @@ basalt_gpu_test(NAME mid_chain_parity_a3b COMMAND mid_chain_parity --a3b-parity)
 set_tests_properties(mid_chain_parity_a3b PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 # mid_chain with one SM held (mid_chain_parity --hold), built with a short wait bound: below it the launch waits for the
 # release and is bitwise, past it the waits give up through the abort word instead of trapping
-add_executable(mid_chain_hold tests/models/qwen4exp/kernels/mid_chain_parity.cpp src/models/qwen4exp/kernels/mid_chain.cu)
+add_executable(mid_chain_hold tests/models/qwen4exp/kernels/mid_chain_parity.cpp
+    tests/models/qwen4exp/kernels/mid_chain_parity_a3b_bench.cpp src/models/qwen4exp/kernels/mid_chain.cu)
 target_include_directories(mid_chain_hold PRIVATE ${_gpu_include_directories})
 target_compile_definitions(mid_chain_hold PRIVATE MKB_NS=200000000ull)
 target_link_libraries(mid_chain_hold PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -528,6 +567,9 @@ endif()
 add_executable(quantize_act_parity tests/kernels/quantize_act_parity.cpp)
 target_include_directories(quantize_act_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(quantize_act_parity PRIVATE kernels ${_gpu_runtime_target})
+# its host transcription of ggml's Q8_K reference rounds through nearest_int as ggml does: no FMA contraction (see
+# ggml_quants in cpu_prefill_libs.cmake), which C++ applies by default whenever the flags carry FMA
+target_compile_options(quantize_act_parity PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
 basalt_gpu_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
 
 if(BASALT_MODEL_QWEN4EXP)
@@ -649,6 +691,11 @@ target_link_libraries(qsa_dec_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu
 basalt_gpu_test(NAME qsa_dec_fused_parity COMMAND qsa_dec_fused_parity 20)
 basalt_gpu_test(NAME qsa_dec_fused_fp4_parity COMMAND qsa_dec_fused_parity 20 0 1)
 basalt_gpu_test(NAME qsa_dec_fused_fp4_split_parity COMMAND qsa_dec_fused_parity 20 1 1)
+# the QSA selection front (pair projection + qsa_dec_idx_post) vs the per-projection launches, bitwise
+add_executable(qsa_front_parity tests/models/qwen4exp/kernels/qsa_front_parity.cpp)
+target_include_directories(qsa_front_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_front_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_front_parity COMMAND qsa_front_parity 20)
 add_executable(qsa_seg_parity tests/models/qwen4exp/kernels/qsa_seg_parity.cpp)
 target_include_directories(qsa_seg_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_seg_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -741,4 +788,18 @@ add_executable(s2_expert_grouped_parity tests/models/qwen4exp/kernels/s2_expert_
 target_include_directories(s2_expert_grouped_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(s2_expert_grouped_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME s2_expert_grouped_parity COMMAND s2_expert_grouped_parity --selftest)
+# The MTP draft layer's shared-weight kernels give a row in a several-row pass its bits alone (GPU, synthetic).
+add_executable(mtp_rows_parity tests/models/qwen4exp/kernels/mtp_rows_parity.cpp)
+target_include_directories(mtp_rows_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mtp_rows_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME mtp_rows_parity COMMAND mtp_rows_parity)
+set_tests_properties(mtp_rows_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+# Mistral 5 Nano's routed experts at decode, L2-cold: the time a layer and the outputs' hash (synthetic, GPU, no model)
+add_executable(m5_expert_bench tests/kernels/m5_expert_bench.cu)
+target_include_directories(m5_expert_bench PRIVATE ${_gpu_include_directories})
+target_link_libraries(m5_expert_bench PRIVATE kernels ${_gpu_runtime_target})
+# Mistral 5 Nano's dense MXFP8 GEMVs at decode, L2-cold: the time a call, GB/s and the outputs' hash (synthetic, GPU)
+add_executable(m5_mx_bench tests/kernels/m5_mx_bench.cu)
+target_include_directories(m5_mx_bench PRIVATE ${_gpu_include_directories})
+target_link_libraries(m5_mx_bench PRIVATE kernels ${_gpu_runtime_target})

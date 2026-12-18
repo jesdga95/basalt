@@ -36,7 +36,6 @@ struct Context {
     bool* multi_gpu = nullptr;
     bool* pipe_batch_want = nullptr;
     const int* kPairMib0 = nullptr;
-    const int* kPairMibLater = nullptr;
     const bool* no_spec = nullptr;
     basalt::kernels::RopeScaling* rope_cfg = nullptr;
     std::string* err = nullptr;

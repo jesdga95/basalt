@@ -43,7 +43,6 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/q6k_head.cu
   src/models/qwen4exp/kernels/q80_proxy.cu
   src/models/qwen4exp/kernels/q80_vhead.cu
-  src/models/qwen4exp/kernels/qsa_prompt_union.cu
     src/models/qwen4exp/kernels/qsa_topk_part.cu
   src/models/qwen4exp/kernels/fused_gdn.cu
   src/models/qwen4exp/kernels/qsa_select.cu
@@ -67,10 +66,11 @@ add_library(model_qwen4exp_kernels STATIC
 # links it PUBLIC, so qsa_prompt_attn_parity and the engine still find it. It links kernels and kernels_cpu;
 # src is added to its includes for the shared fp4_cvt.cuh.
 add_library(model_qwen4exp_prompt_attn STATIC src/models/qwen4exp/kernels/qsa_prompt_attn.cu
-            src/models/qwen4exp/kernels/qsa_dec_attn.cu)
+            src/models/qwen4exp/kernels/qsa_dec_attn.cu
+            src/models/qwen4exp/kernels/qsa_prompt_union.cu)
 set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(model_qwen4exp_prompt_attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(model_qwen4exp_prompt_attn PUBLIC kernels kernels_cpu)
+target_link_libraries(model_qwen4exp_prompt_attn PUBLIC kernels kernels_cpu prefill_i8)
 # the peer window kernel on the tensor-core experts: the a-variant architecture, its E2M1 codes convert with cvt.rn.f16x2.e2m1x2
 add_library(model_qwen4exp_peer_tiles STATIC src/models/qwen4exp/kernels/dec_moe_peer_t_m0.cu
             src/models/qwen4exp/kernels/dec_moe_peer_t_m1.cu)
@@ -137,8 +137,21 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/draft.cpp
   src/models/qwen4exp/decode/mtp/stores.cpp
   src/models/qwen4exp/decode/mtp/batching.cpp
+  src/models/qwen4exp/decode/mtp/slots.cpp
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
   src/models/qwen4exp/conversation/conversation_state.cpp)
+if(BUILD_TESTING)
+  option(BASALT_MTP_SLOT_CHECKS "Build the MTP slot comparison and fault-injection engine" OFF)
+  if(BASALT_MTP_SLOT_CHECKS)
+    target_sources(model_qwen4exp_engine PRIVATE src/models/qwen4exp/decode/mtp/slot_check.cpp)
+    set_source_files_properties(
+      src/models/qwen4exp/decode/mtp/draft.cpp
+      src/models/qwen4exp/decode/mtp/lifecycle.cpp
+      src/models/qwen4exp/decode/mtp/slots.cpp
+      src/models/qwen4exp/serve/session.cpp
+      PROPERTIES COMPILE_DEFINITIONS BASALT_MTP_SLOT_CHECKS)
+  endif()
+endif()
 target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_qwen4exp_kernels kernels_cpu window_gemm ${_gpu_runtime_target})
 

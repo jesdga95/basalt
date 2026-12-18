@@ -4,6 +4,31 @@
 
 get_filename_component(BASALT_CMAKE_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
+# Ninja matches /showIncludes byte for byte. With a UTF-8 console and a different system code page, CMake can
+# decode cl's localized prefix in the latter and write a prefix Ninja never sees. Keep CMake's conversion for a
+# legacy console: only take the raw prefix if it round-trips as UTF-8.
+function(basalt_ninja_includes)
+  set(probe "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/basalt-includes")
+  file(WRITE "${probe}/probe.h" "\n")
+  file(WRITE "${probe}/probe.c" "#include \"probe.h\"\n")
+  execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /nologo /Zs /showIncludes probe.c
+                  WORKING_DIRECTORY "${probe}" OUTPUT_VARIABLE includes RESULT_VARIABLE result ENCODING NONE)
+  if(result EQUAL 0 AND includes MATCHES "(^|\n)([^\r\n]+: +)([^\r\n]*probe\\.h)")
+    set(prefix "${CMAKE_MATCH_2}")
+    file(WRITE "${probe}/prefix.txt" "${prefix}")
+    file(STRINGS "${probe}/prefix.txt" utf8 ENCODING UTF-8)
+    if(prefix STREQUAL utf8)
+      set(CMAKE_CL_SHOWINCLUDES_PREFIX "${prefix}" PARENT_SCOPE)
+    endif()
+  elseif(result EQUAL 0)
+    message(WARNING "basalt_ninja_includes: cl /showIncludes did not report probe.h; keeping CMake's prefix")
+  endif()
+endfunction()
+if(CMAKE_GENERATOR MATCHES "^Ninja" AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC"
+   AND CMAKE_CL_SHOWINCLUDES_PREFIX MATCHES "[^ -~]")
+  basalt_ninja_includes()
+endif()
+
 # Warnings live on an INTERFACE target the project's own C++ code links, NOT in add_compile_options: applied
 # globally they would also hit the extracted ggml C and CUDA sources, whose warnings are not this project's to fix.
 # The flags are guarded by COMPILE_LANGUAGE:CXX so nvcc never receives them as inputs, and by the compiler id:
@@ -31,7 +56,8 @@ add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/memory_advise.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory_available.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp)
+  ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
+  ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp)
 target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
 # dlopen (DynLib) lives in libdl before glibc 2.34
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
@@ -49,6 +75,11 @@ target_link_libraries(model_file PUBLIC platform warnings)
 # The executables a release ships go to <source>/bin for every generator. A plain RUNTIME_OUTPUT_DIRECTORY gets a
 # per-configuration subdirectory (bin/Release) from the multi-config generators (Visual Studio, Ninja Multi-Config),
 # and the engine finds data/ and its sibling programs relative to bin/; the generator expression stops that.
+# BASALT_BIN_DIR redirects the shipped release binaries elsewhere (e.g. a CI/artifacts
+# dir) without writing the source tree; it defaults to <source>/bin.
+if(NOT DEFINED BASALT_BIN_DIR)
+  set(BASALT_BIN_DIR "${BASALT_CMAKE_ROOT}/bin")
+endif()
 function(basalt_ship_to_bin target)
-  set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_CMAKE_ROOT}/bin>")
+  set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_BIN_DIR}>")
 endfunction()

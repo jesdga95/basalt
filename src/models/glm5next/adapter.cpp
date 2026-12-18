@@ -36,9 +36,7 @@ namespace {
 
 class Adapter final : public model::ModelAdapter {
 public:
-    explicit Adapter(const char* name) : name_(name) {}
-
-    const char* arch() const override { return name_; }
+    const char* arch() const override { return kArch; }
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
 
@@ -93,19 +91,15 @@ public:
         f.trigger = "<tool_call>";
         return f;
     }
-
-private:
-    const char* name_;
 };
 
 }  // namespace
 
 std::unique_ptr<model::ModelAdapter> make_adapter() {
     // A pack converted from the release's GGUF keeps that file's `general.architecture` (glm5-next) in its gguf_kv,
-    // which is what the registry looks an adapter up by; the same adapter answers to it. Packs this converter writes
-    // carry kArch and need no alias.
-    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(kGgufArch));
-    return std::make_unique<Adapter>(kArch);
+    // which is what the registry looks an adapter up by; the same adapter is found by it and still reports kArch.
+    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(), kGgufArch);
+    return std::make_unique<Adapter>();
 }
 
 }  // namespace basalt::models::glm5next

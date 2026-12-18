@@ -20,6 +20,9 @@ public:
     /// Reserves `bytes` of address space; a grow maps whole steps of `step_granules` allocation granules. Without virtual
     /// memory management the whole array is allocated at once.
     bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4);
+    /// The array on `bytes` of a range another array reserved, from `base` (whole granules from a granule; needs virtual
+    /// memory management): this array backs and gives back its bytes there and never releases the range, which outlives it.
+    bool open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules = 4);
     /// Backs at least the first `bytes` bytes (rounded up to the allocation granularity; the new bytes are zeroed, on
     /// `stream`, which this waits for: null is the legacy stream, whose work queues behind whatever else runs on the card).
     /// False with `err` when the device has no memory for them with `keep_free` left; what was backed stays.
@@ -29,6 +32,9 @@ public:
     bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
     uint64_t growth(uint64_t bytes) const;
+    /// The device bytes ensure(bytes) backs from nothing (its rounding included), whatever is backed now; 0 for a plain
+    /// array, which is backed whole from open.
+    uint64_t span(uint64_t bytes) const;
     /// Gives back the whole allocations that lie past `bytes` (the device is synchronised first); the address range stays.
     /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
     /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).
@@ -55,6 +61,7 @@ private:
     bool unusable_ = false;   // a map, clear or release could not be confirmed: the range's backing is not known
     bool out_of_memory_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
+    bool borrowed_ = false;   // the range is another array's (open_at): it is not released here
     std::vector<Extent> extents_;
     KvReservoir* reservoir_ = nullptr;   // the source of extents_' pages (one granule each); null: its own mappings
 };

@@ -60,23 +60,17 @@ def from_checkpoint(a) -> None:
     import checkpoint as C
     out = Path(a.out)
     src = Path(a.sections_from) if a.sections_from else None
-    if src is not None and src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "deepseek41":
-        if a.dense_q8_0 or a.mtp_dense:
-            die("a deepseek41 BASE takes no --dense-q8-0 or --mtp-dense")
-        import checkpoint_deepseek41 as D
-        D.build(a, Job, fingerprint, source_record)
-        return
     if src is not None and src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "glm5next":
         import checkpoint_glm5next as G
         G.build(a, Job, source_record)
         return
     if a.stream_shards:
-        die("--stream-shards takes a deepseek41 BASE")
+        die("--stream-shards needs a DeepSeek-V4.1 --checkpoint")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     if src is not None and not src.is_file():
         die(f"missing input: {src}")
-    base = ModelFile(str(src)) if src is not None else None
+    base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
     q6k = not a.dense_q8_0
     try:
@@ -102,10 +96,9 @@ def from_checkpoint(a) -> None:
         dense_i8 = C.DenseInt8(dense_src, a.dense_i8_scale) if a.dense_i8 else None
         # --dense-i8 only: the int8 copy is the only one; the projections it stands in for leave gguf
         dropped = set(dense_i8.replaced) if a.dense_i8 == "only" else set()
-        # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
         ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
-        ple_dim = S.PLE_DIM if base is not None else Q4.Spec.from_text_config(ck.text).ple_head_dim
+        ple_dim = Q4.Spec.from_text_config(ck.text).ple_head_dim
         ples = [C.ple_table(ck, ple_dim, quant=a.ple_q or "q8_0", layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
         if len(ples) > 1 and base is not None:
             die("a BASE has one n-gram table")
@@ -364,7 +357,7 @@ def from_exl3(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     if src is not None and not src.is_file():
         die(f"missing input: {src}")
-    base = ModelFile(str(src)) if src is not None else None
+    base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
     q6k = not a.dense_q8_0
     try:
@@ -527,7 +520,7 @@ def requant_dense(a) -> None:
         die(f"missing input: {src}")
     if a.checkpoint and not Path(a.checkpoint).is_dir():
         die(f"missing input: {a.checkpoint}")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     gguf_off, _ = base.section("gguf")
     tensors = meta["tensors"]
