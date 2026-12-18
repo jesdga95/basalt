@@ -68,8 +68,8 @@ struct Drafts {
     int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
-    std::map<int, core::CapturedGraph> graphs;
-    std::set<int> direct;
+    std::map<int, core::CapturedGraph> graphs;   // [step] its captured launches
+    std::set<int> direct;                        // the steps whose first launch ran direct
     int pending = 0;
 };
 
@@ -140,7 +140,8 @@ private:
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
-    void draft_chain(int n);
+    void draft_step(int j);
+    bool launch_step(int j, std::string& err);
 
     Mistral5Model& m_;
     const Geometry& g_;
