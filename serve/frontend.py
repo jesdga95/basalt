@@ -12,7 +12,6 @@ import json
 import re
 import threading
 from collections import OrderedDict
-from datetime import datetime
 from pathlib import Path
 
 import jinja2
@@ -68,7 +67,6 @@ class ChatTemplate:
                                             extensions=["jinja2.ext.loopcontrols", _Generation])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
         self.source = source
         self.template = env.from_string(self.source)
 
