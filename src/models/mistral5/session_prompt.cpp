@@ -2,6 +2,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_tier.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -66,6 +67,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
+    if (elastic_) {   // the whole prompt's positions backed before its chunks borrow from the tier
+        const int64_t need = std::min<int64_t>(m_.context(), r.pos + std::max(r.total_tokens, r.n_tokens));
+        if (!prompt_->began() && r.pos == 0) trim_positions(need);
+        if (need > backed_ && prompt_->began() && !prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+        if (!ensure_positions(need, err)) return {model::Status::Refused, "mistral5: " + err};
+    }
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     int done = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
@@ -114,7 +121,39 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         }
     }
     std::string err;
-    if (!enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err)) return {model::Status::Error, "mistral5: " + err};
+    // the encoder's buffers borrow part of the tier's copies while the picture is read (none is held for it at start)
+    core::ExpertTier* tier = m_.tier();
+    bool lent = false;
+    {
+        const uint64_t room = enc.region_bytes() + (64ull << 20);
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        if (tier && free_b < tier->free_floor() + room) {
+            if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
+                cudaStreamSynchronize(stream_) != cudaSuccess)
+                return {model::Status::Error,
+                        "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
+            tier->settle();
+            if (tier->partial_lend() && tier->lend(room)) {
+                lent = true;
+            } else {
+                tier->lend_all();
+                lent = true;
+            }
+            tier->settle();
+            if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: " + err};
+        }
+    }
+    const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
+    if (lent) {
+        std::string e2;
+        if (!tier->reclaim(e2, true)) return {model::Status::Error, "mistral5: " + e2};
+        tier->grow();
+        if (!m_.experts()->prompt_begin(stream_, e2) || cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + e2};
+    }
+    if (!encoded) return {model::Status::Error, "mistral5: " + err};
     grid = {};
     return {};
 }
@@ -127,6 +166,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     std::string err;
     stale_ = true;
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+    if (elastic_ && pos + n_rows > backed_) {
+        if (prompt_->began() && !prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+        if (!ensure_positions(pos + n_rows, err)) return {model::Status::Refused, "mistral5: " + err};
+    }
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
     for (int t0 = 0; t0 < n_rows;) {

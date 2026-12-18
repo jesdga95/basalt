@@ -74,6 +74,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (n < 1 || pos < 1 || pos + n > m_.context()) return {};
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!ensure_positions(pos + n, err)) return {};   // no drafts past the backed positions; the next window grows them
     if (stale_ || !settle(pos, err)) return {};   // the next window reports what is wrong
     if (mtp_next_ != pos - 1) return {};          // no state for the row before the anchor
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);

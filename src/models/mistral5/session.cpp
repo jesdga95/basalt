@@ -4,14 +4,17 @@
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -74,21 +77,23 @@ struct Own {
     int32_t* pick = nullptr;
 };
 
-template <class A>
-void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&& a) {
+// `cache` (bytes a position -> the cache's rows over the context) takes the attention caches.
+template <class A, class C>
+void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&& a, C&& cache) {
+    (void) context;
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int ng = g.gdp_layers(), ns = g.sdsa_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     o.caches.assign((size_t) ns, SdsaCache{});
     for (SdsaCache& c : o.caches) {
         c.fmt = kv;
-        c.kv = (uint8_t*) a((size_t) context * kv_row_bytes(kv));
-        c.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
+        c.kv = (uint8_t*) cache(kv_row_bytes(kv));
+        c.idx = (uint8_t*) cache(kIdxRowBytes);
     }
     if (mtp) {
         o.mtp.fmt = KvFmt::Bf16;
-        o.mtp.kv = (uint8_t*) a((size_t) context * kv_row_bytes(KvFmt::Bf16));
-        o.mtp.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
+        o.mtp.kv = (uint8_t*) cache(kv_row_bytes(KvFmt::Bf16));
+        o.mtp.idx = (uint8_t*) cache(kIdxRowBytes);
     }
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
@@ -138,7 +143,8 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
     Work w;
     lay_work(w, g, kRows, context, count);
     Own o;
-    lay_own(o, g, context, kv, mtp, count);
+    const int64_t start = kv_start_positions(context);
+    lay_own(o, g, context, kv, mtp, count, [&](size_t row) { return count((size_t) start * row); });
     if (mtp) {
         Drafts d;
         lay_drafts(d, g, context, count);
@@ -185,7 +191,24 @@ bool Session::init(std::string& err) {
     bool ok = true;
     const auto a = [&](size_t b) { return alloc(b, ok); };
     Own o;
-    lay_own(o, g_, m_.context(), m_.kv_fmt(), m_.mtp() != nullptr, a);
+    elastic_ = elastic_kv(m_.context());
+    std::string kv_err;
+    lay_own(o, g_, m_.context(), m_.kv_fmt(), m_.mtp() != nullptr, a, [&](size_t row) -> void* {
+        if (!elastic_) return a((size_t) m_.context() * row);
+        auto ea = std::make_unique<core::ElasticArray>();
+        if (!ea->open((uint64_t) m_.context() * row, kv_err, /*step_granules=*/1)) {
+            ok = false;
+            return nullptr;
+        }
+        void* p = ea->data();
+        kv_ea_.push_back(std::move(ea));
+        kv_row_.push_back(row);
+        return p;
+    });
+    if (!kv_err.empty()) {
+        err = "mistral5: elastic KV: " + kv_err;
+        return false;
+    }
     if (m_.mtp()) lay_drafts(ds_, g_, m_.context(), a);
     if (!ok) {
         cudaGetLastError();
@@ -199,13 +222,18 @@ bool Session::init(std::string& err) {
     logits_ = o.logits, lp_ = o.lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
     // every cache zeroed once: a key the indexer scores is always written before it is read, the zeros keep a stray read
     // finite
-    for (const SdsaCache& c : caches_) {
-        cudaMemsetAsync(c.kv, 0, (size_t) m_.context() * kv_row_bytes(c.fmt), stream_);
-        cudaMemsetAsync(c.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
-    }
-    if (mtp_cache_.kv) {
-        cudaMemsetAsync(mtp_cache_.kv, 0, (size_t) m_.context() * kv_row_bytes(KvFmt::Bf16), stream_);
-        cudaMemsetAsync(mtp_cache_.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
+    // (elastic: each position's cells are zeroed as they are backed)
+    if (elastic_) {
+        if (!ensure_positions(kv_start_positions(m_.context()), err)) return false;
+    } else {
+        for (const SdsaCache& c : caches_) {
+            cudaMemsetAsync(c.kv, 0, (size_t) m_.context() * kv_row_bytes(c.fmt), stream_);
+            cudaMemsetAsync(c.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
+        }
+        if (mtp_cache_.kv) {
+            cudaMemsetAsync(mtp_cache_.kv, 0, (size_t) m_.context() * kv_row_bytes(KvFmt::Bf16), stream_);
+            cudaMemsetAsync(mtp_cache_.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
+        }
     }
     cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
     cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
@@ -238,6 +266,89 @@ bool Session::init(std::string& err) {
         return false;
     }
     return true;
+}
+
+bool elastic_kv(int64_t context) {
+    static const bool on = [] {
+        const char* v = std::getenv("MISTRAL5_ELASTIC_KV");
+        return !v || !v[0] || std::atoi(v) != 0;
+    }();
+    return on && context > kKvBase;
+}
+
+int64_t kv_start_positions(int64_t context) { return elastic_kv(context) ? kKvBase : context; }
+
+bool Session::ensure_positions(int64_t positions, std::string& err) {
+    if (!elastic_ || positions <= backed_) return true;
+    int64_t target = kKvBase;
+    while (target < positions && target < m_.context()) target <<= 1;
+    target = std::min<int64_t>(target, m_.context());
+    core::ExpertTier* tier = m_.tier();
+    const uint64_t keep = tier ? tier->free_floor() : (256ull << 20);
+    std::string e;
+    const auto map = [&] {
+        for (size_t i = 0; i < kv_ea_.size(); ++i)
+            if (!kv_ea_[i]->ensure((uint64_t) target * kv_row_[i], keep, e, stream_)) return false;
+        return true;
+    };
+    uint64_t need = 0;
+    for (size_t i = 0; i < kv_ea_.size(); ++i) need += kv_ea_[i]->growth((uint64_t) target * kv_row_[i]);
+    bool ok = map();
+    if (!ok && tier && m_.experts()) {
+        // the window's experts drained and the tables written, the tier lends what the cells need, then takes back what
+        // fits
+        if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
+            cudaStreamSynchronize(stream_) != cudaSuccess)
+            return false;
+        tier->settle();
+        if (!(tier->partial_lend() && tier->lend(need + (64ull << 20)))) tier->lend_all();
+        tier->settle();
+        e.clear();
+        ok = map();
+        if (!ok) {
+            tier->lend_all();
+            tier->settle();
+            e.clear();
+            ok = map();
+        }
+        std::string r;
+        if (!tier->reclaim(r, true))
+            basalt::log::warn("basalt mistral5", "elastic KV: the tier takes back its copies: %s", r.c_str());
+        tier->grow();
+        if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+    }
+    if (!ok) {
+        err = "elastic KV cannot back " + std::to_string((long long) target) + " positions: " + e;
+        return false;
+    }
+    if (backed_ > 0)
+        basalt::log::info("basalt mistral5", "elastic KV: %lld -> %lld positions backed (%.0f MiB more)",
+                          (long long) backed_, (long long) target, (double) need / (1024.0 * 1024.0));
+    backed_ = target;
+    return true;
+}
+
+void Session::trim_positions(int64_t positions) {
+    if (!elastic_) return;
+    int64_t target = kKvBase;
+    while (target < positions && target < m_.context()) target <<= 1;
+    target = std::min<int64_t>(target, m_.context());
+    if (backed_ <= target) return;
+    cudaStreamSynchronize(stream_);
+    for (size_t i = 0; i < kv_ea_.size(); ++i) kv_ea_[i]->trim((uint64_t) target * kv_row_[i]);
+    basalt::log::info("basalt mistral5", "elastic KV: %lld -> %lld positions backed", (long long) backed_,
+                      (long long) target);
+    backed_ = target;
+    core::ExpertTier* tier = m_.tier();
+    if (!tier || !m_.experts()) return;
+    std::string e;
+    if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess) return;
+    tier->settle();
+    if (!tier->reclaim(e, true))
+        basalt::log::warn("basalt mistral5", "elastic KV trim: the tier takes back its copies: %s", e.c_str());
+    tier->grow();
+    m_.experts()->prompt_begin(stream_, e);
+    cudaStreamSynchronize(stream_);
 }
 
 int64_t Session::keys_of(int64_t last) const {

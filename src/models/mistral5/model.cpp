@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -283,7 +284,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
-    const uint64_t need = session_bytes(g, want, kv_, mtp_) + vision_room;
+    // a picture's buffers borrow from the tier while it is read (Session::encode_image); MISTRAL5_VISION_RESERVE=1
+    // keeps the reservation beside the tier
+    const char* vr = std::getenv("MISTRAL5_VISION_RESERVE");
+    const uint64_t need = session_bytes(g, want, kv_, mtp_) + ((vr && vr[0] == '1') ? vision_room : 0);
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
