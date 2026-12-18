@@ -1,0 +1,61 @@
+# Muse Glimmer 1.5 precision
+
+Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 1.5](../models/museglimmer.md). Pack:
+[model file](../model-file/museglimmer.md).
+
+## Summary
+
+- **The weights are Meta's NVFP4 release, bit for bit.** The converter's verify step rebuilds every release tensor from
+  the pack and compares bytes ([model file](../model-file/museglimmer.md#metas-bits-unchanged)).
+- **Decode is A16:** every product takes the release's NVFP4 weights against bf16 activations. Teacher-forced on eight chat
+  prompts, the engine's decode matches an fp32 reference of the same weights and activations to mean KLD 0.00007 (top-1
+  99.6%; the misses are near-ties).
+- **The prompt path is the release's recipe:** the MLP W4A4, its activations rounded to NVFP4 with the release's static
+  input scales; the attention projections, the embedding and the head stay A16, as the model card states.
+- **Greedy tokens do not depend on batching:** alone, in any slot and beside other slots, a request gives the same tokens.
+
+## Weights
+
+| Tensors | Stored as | From the release |
+| --- | --- | --- |
+| Attention projections (q, gate, k, v stacked; o), MLP, embedding, head | NVFP4 planes (E2M1, an E4M3 scale per 16 values, the FP32 tensor scale) | the release's bytes, re-laid out losslessly |
+| Norms | BF16 | as stored |
+| The MLP's input scales | FP32 | as stored |
+
+## Activations
+
+The release trains the MLP's activations to NVFP4 (quantization-aware distillation) and serves the attention projections and
+the head in BF16; it also allows W4A16 on hardware without NVFP4 activations. Both are measured here against the BF16 base
+model ([meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)), fp32 on the CPU,
+on eight chat-templated prompts (chat, code, a C bug fix, Spanish, Chinese, arithmetic, verse; 1,409 positions):
+
+| NVFP4 weights with | mean KLD vs BF16 | median | p99 | top-1 vs BF16 |
+| --- | ---: | ---: | ---: | ---: |
+| bf16 activations (A16) | 0.171 | 0.076 | 1.72 | 80.98% |
+| MLP activations NVFP4, per-token scale (the training recipe) | 0.209 | 0.092 | 1.56 | 75.80% |
+| MLP activations NVFP4, the release's static input scales (as ModelOpt runtimes serve it) | 0.209 | 0.092 | 1.52 | 78.28% |
+
+A16 is closer to the base on every prompt. Decode runs A16; a prompt chunk runs the MLP with static-scale NVFP4 activations,
+which reads long prompts at several times the A16 rate.
+
+## The prompt path
+
+Eight prompts: the first 101 tokens through the prompt path, then the next 601 rows scored by A16 decode (teacher-forced):
+
+| Prompt path | vs A16: KLD / top-1 | vs MLP-NVFP4 static: KLD / top-1 | vs BF16: KLD / top-1 |
+| --- | --- | --- | --- |
+| MLP W4A4 (static scales), attention A16 | 0.0083 / 94.3% | 0.063 / 86.7% | 0.166 / 80.9% |
+| MLP and attention W4A4 (per-token scales) | 0.0297 / 91.4% | 0.090 / 85.7% | 0.181 / 80.0% |
+
+Rounding the attention's projections too moves the rows after the prompt three to four times as far.
+
+## KV cache
+
+`--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64
+channels (272 bytes per position and layer against 512); `fp8` unit-scale E4M3. Eight prompts as above, against A16:
+
+| `--kv` | mean KLD | top-1 |
+| --- | ---: | ---: |
+| fp16 | 0.0083 | 94.3% |
+| int8 | 0.0098 | 94.5% |
+| fp8 | 0.0168 | 93.3% |
