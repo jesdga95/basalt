@@ -156,6 +156,7 @@ struct TierAsk {
     uint64_t host_available = 0, host_total = 0, host_buffers = 0, ram_reserve = 0;
     uint64_t resident_budget = 0;
     int diag_tier_ram = -1;
+    bool unified = false;          ///< GPU allocations consume host memory
     bool keep_homes = false;       ///< keep GPU homes even when RAM could hold all experts
 };
 

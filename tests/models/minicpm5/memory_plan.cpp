@@ -23,6 +23,9 @@ void check_plan(const core::ModelFile& file, bool draft) {
     ask.host_available = 32ull << 30;
     ask.cards.resize(1);
     auto adapter = make_adapter();
+    const auto spec = Model::measure(ask.req, file).spec;
+    require(spec.n_layers == Layers - 1 && !spec.profile_layers && !spec.profile_layer_lo,
+            "one tier owns all routed layers");
     const int layers = Layers + (draft && file.meta().get("tensors")->get("dspark.fc.weight") ? Stages : 0);
     auto at = [&](int64_t ctx, uint64_t free) {
         ask.cards.front().total = ask.cards.front().free = free;
