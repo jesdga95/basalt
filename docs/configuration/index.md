@@ -283,6 +283,10 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `decensor` | entry or engine (`[SPEC]`) | `off`, `auto`, or file | `off` | Flash-Next only. Runtime orthogonal-projection decensoring from a GGUF control-vector map (`1D` or `2D` F32 basis) or local cache lookup (`auto`). Default off. |
+| `decensor-strength` | entry or engine | number | `1.0` | Flash-Next only. Linear projection scale for `decensor` (`0` disables projection with no graph change). |
+| `decensor-dir` | entry or engine | directory | `basalt-decensor` | Flash-Next only. Cache directory for `decensor` `auto` hash lookup. |
+| `decensor-layer-range` | entry or engine | `A B` | map's layers | Flash-Next only. Inclusive 1-based layer range applied from the `decensor` map. |
 
 ## Thinking in Responses output
 

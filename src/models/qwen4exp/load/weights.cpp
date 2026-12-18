@@ -345,6 +345,19 @@ int weights(Context& context) {
                 return 1;
             }
         }
+    } else if (o.decensor.active()) {
+        std::string ce;
+        if (!cli::load_decensor_vector(o, *context.model_file, g, cvec_summary, ce)) {
+            basalt::log::error("basalt generate", "decensor: %s", ce.c_str());
+            return 2;
+        }
+        if (tp_on) {
+            const basalt::core::OnDevice on1(context.tp->dev);
+            if (!basalt::kernels::cvec_replicate(ce)) {
+                basalt::log::error("basalt generate", "TP=2 rank 1 decensor vector: %s", ce.c_str());
+                return 1;
+            }
+        }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",

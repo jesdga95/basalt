@@ -120,6 +120,44 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
         break;
     }
+    case Flag::decensor: {
+        const std::string word = args.current();
+        const bool eq = word.size() >= 11 && word[10] == '=';
+        std::string spec = eq ? word.substr(11) : std::string("auto");
+        if (!eq && args.peek() != nullptr && args.peek()[0] != '-') {
+            spec = args.peek();
+            args.take();
+        }
+        if (eq && spec.empty()) {
+            basalt::log::error("basalt", "--decensor=: expected auto, off, or a GGUF path");
+            code = 2;
+            return true;
+        }
+        o.decensor.spec = (spec == "off") ? std::string() : spec;
+        break;
+    }
+    case Flag::decensor_strength:
+        if (!std::isfinite(value.real)) {
+            basalt::log::error("basalt", "--decensor-strength needs a finite number");
+            code = 2;
+            return true;
+        }
+        o.decensor.strength = (float) value.real;
+        break;
+    case Flag::decensor_dir: o.decensor.cache_dir = text; break;
+    case Flag::decensor_layer_range: {
+        model::FlagValue first, last;
+        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, first, code)) return true;
+        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, last, code)) return true;
+        if (first.number <= 0 || last.number < first.number) {
+            basalt::log::error("basalt", "--decensor-layer-range: expected 1 <= A <= B");
+            code = 2;
+            return true;
+        }
+        o.decensor.layer_start = (int32_t) first.number;
+        o.decensor.layer_end = (int32_t) last.number;
+        break;
+    }
     case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
     case Flag::no_prompt_split: o.no_prompt_split = true; break;
@@ -183,6 +221,10 @@ std::optional<int> finish_flags(Options& o) {
     if (o.relaxed_drafting > 0.0f) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
+    }
+    if (o.decensor.active() && !o.cvec_files.empty()) {
+        basalt::log::error("basalt generate", "--decensor cannot be combined with --control-vector or --control-vector-scaled");
+        return 2;
     }
     return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
 }

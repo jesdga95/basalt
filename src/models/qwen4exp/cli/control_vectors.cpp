@@ -2,6 +2,8 @@
 #include "control_vectors.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/decensor.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/log.hpp"
@@ -85,6 +87,79 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
     // the line llama.cpp's patched build prints, so a log shows the same thing
     basalt::log::info("basalt generate", "control vector mode = %s, dir = %s, layers %d..%d (%d steered)",
                  o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
+    return true;
+}
+
+bool load_decensor_vector(const Options& o, const basalt::core::ModelFile& model_file,
+                          const basalt::core::ModelGeometry& g, std::string& summary, std::string& err) {
+    if (!o.decensor.active()) return true;
+    if (o.decensor.strength == 0.0f) {
+        summary = "0";
+        basalt::log::info("basalt generate", "decensor strength is 0; leaving the model unchanged");
+        return true;
+    }
+
+    basalt::core::DecensorModelInfo info;
+    info.n_embd = g.n_embd;
+    info.n_layer = g.n_layers;
+    info.model_size = (int64_t) model_file.pack_bytes();
+    info.model_path = o.model;
+    if (const basalt::core::Json* kv = model_file.meta().get("gguf_kv")) {
+        auto get_str = [&](const char* key) -> std::string {
+            const basalt::core::Json* v = kv->get(key);
+            if (v == nullptr) return {};
+            if (v->is_string()) return v->s;
+            if (v->type == basalt::core::Json::Type::Int) return std::to_string(v->i64());
+            return {};
+        };
+        if (const basalt::core::Json* toks = kv->get("tokenizer.ggml.tokens")) {
+            info.n_vocab = (int64_t) toks->count;
+        }
+        info.arch = get_str("general.architecture");
+        info.name = get_str("general.name");
+        info.basename = get_str("general.basename");
+        info.file_type = get_str("general.file_type");
+        info.quantization_version = get_str("general.quantization_version");
+        info.chat_template = get_str("tokenizer.chat_template");
+    }
+
+    basalt::core::DecensorMap map;
+    std::string resolved_path;
+    const auto status = basalt::core::decensor_resolve_map(o.decensor, info, map, resolved_path, err);
+    if (status == basalt::core::DecensorResolveStatus::Disabled) return true;
+    if (status == basalt::core::DecensorResolveStatus::CacheMiss) {
+        err = "no cached decensor map at '" + resolved_path +
+              "' (automatic contrast-prompt extraction is not yet wired for this model; pass --decensor <file.gguf>)";
+        return false;
+    }
+    if (status != basalt::core::DecensorResolveStatus::Loaded) return false;
+
+    const int64_t L = g.n_layers;
+    const int64_t N = g.n_embd;
+    const int n_dir = map.n_dir;
+    std::vector<float> dir((size_t) L * (size_t) n_dir * (size_t) N, 0.0f);
+    std::vector<float> s((size_t) L, 0.0f);
+    int first = (int) L;
+    int last = 0;
+    for (size_t idx = 0; idx < map.active_layers.size(); ++idx) {
+        const int il = map.active_layers[idx];
+        if (il < 1 || il >= L) continue;
+        first = std::min(first, il);
+        last = std::max(last, il);
+        s[(size_t) il] = o.decensor.strength;
+        std::copy(map.bases[idx].begin(), map.bases[idx].end(),
+                  dir.begin() + (size_t) il * (size_t) n_dir * (size_t) N);
+    }
+    if (first > last) {
+        err = "decensor map has no layers within 1.." + std::to_string((long long) (L - 1));
+        return false;
+    }
+    if (!basalt::kernels::cvec_upload(dir, s, /*mode=*/0, first, last, N, g.hc, err, n_dir)) return false;
+    summary = "decensor:" + std::to_string(first) + "-" + std::to_string(last) +
+              "x" + std::to_string(n_dir);
+    basalt::log::info("basalt generate", "decensor map %s (layers %d..%d, %zu active, n_dir=%d, strength=%.3f)",
+                      resolved_path.c_str(), first, last, map.active_layers.size(), n_dir,
+                      (double) o.decensor.strength);
     return true;
 }
 
