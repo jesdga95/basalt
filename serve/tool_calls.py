@@ -327,7 +327,7 @@ def _deref(root: dict, schema):
         cur = root
         for part in ref[2:].split("/"):
             if isinstance(cur, dict):
-                cur = cur.get(part)
+                cur = cur.get(part.replace("~1", "/").replace("~0", "~"))
             elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
                 cur = cur[int(part)]
             else:
