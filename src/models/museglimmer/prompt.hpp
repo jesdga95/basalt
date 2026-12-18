@@ -1,8 +1,9 @@
 // src/models/museglimmer/prompt.hpp - the prompt path of Muse Glimmer: a read of more rows than a decode window runs in
-// chunks of up to kChunk rows, each one forward over chunk-wide row buffers. The products are W4A4 on the FP4
-// block-scaled tensor cores (prefill/fp4_dense.hpp: the release's NVFP4 weights, the activations rounded to FP4 with a
-// scale per token), the attention flash style over the caches (attn_prompt); the rest are the decode forward's kernels over
-// all the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
+// chunks of up to kChunk rows, each one forward over chunk-wide row buffers. The attention's products are decode's
+// (window_gemm: the release's NVFP4 weights against bf16 activations, A16); the MLP's are W4A4 on the FP4 block-scaled
+// tensor cores (prefill/fp4_dense.hpp), its activations rounded to NVFP4 with the release's static input scales, as the
+// release's recipe runs it; the attention runs flash style over the caches (attn_prompt); the rest are the decode
+// forward's kernels over all the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
 // window and a chunk, so the chunk's keys go straight to their cells.
 #pragma once
 
@@ -40,7 +41,7 @@ public:
 private:
     struct Carve;
     void layout(Carve& c, const Geometry& g);
-    void chunk_a16(int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st, bool paced);
+    void forward(int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st, bool paced);
 
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
@@ -50,10 +51,10 @@ private:
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]
     float *qg_ = nullptr, *qp_ = nullptr, *att_ = nullptr;      // [C][qgkv rows], [C][n_head hd] x 2
     float *g_ = nullptr, *u_ = nullptr;                         // [C][n_ff]
-    void* a4_ = nullptr;                                        // FP4 activations
-    float* gs_ = nullptr;                                       // and their token scales [C]
-    void *act_ = nullptr, *act_h_ = nullptr;                    // A16: bf16 rows [C][max(E, qd)], [C][n_ff]
-    float* wpart_ = nullptr;                                    // A16: the window products' workspace
+    void* a4_ = nullptr;                                        // the MLP's FP4 activations
+    float* gs_ = nullptr;                                       // and their scales [C]
+    void* act_ = nullptr;                                       // bf16 rows [C][max(E, qd)]
+    float* wpart_ = nullptr;                                    // the window products' workspace
     int32_t* wtick_ = nullptr;
     size_t wpart_n_ = 0, wtick_n_ = 0;
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices

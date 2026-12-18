@@ -258,6 +258,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!(w.attn_norm = norm(b + "attn_norm.weight", true, err)) || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
             !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
             return fail(err);
+        if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
+            !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
+            return fail(err);
     }
 
     // the context: what the weights leave, less the card's spare
@@ -379,7 +382,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
         }
-        if (name.ends_with(".input_scale")) continue;
+        if (name.ends_with(".ffn_up.input_scale")) continue;   // the prompt path reads gate's for both
         c.weights += core::cuda_malloc_bytes(t.bytes);
     }
     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
