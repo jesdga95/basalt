@@ -240,10 +240,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         tier->settle();
         most = most_off();
     }
-    // the pass: narrower chunks leave room for more chunks' streams and rows beside the buffers, and the chunks of a pass
-    // share each layer's staging, so the experts off the card are copied in once a pass. The widest chunks whose pass
-    // covers the current prompt piece are taken, or else those whose pass covers the most of it; with every
-    // expert on the card, or no room for a second chunk, a pass is one chunk at the width found above.
+    // Keep the single-chunk row boundaries. Changing the width can change the products' rounding.
+    // Use only the remaining room for extra streams, without another lend or a smaller chunk.
     int pass = 1;
     if (most > 0 && rows_ < want) {
         size_t free_b = 0, total_b = 0;
@@ -251,25 +249,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
-        const uint64_t stage_b = 2 * (uint64_t) most * slot, row_b = pass_row_bytes(g);
-        const int64_t goal = rows;
-        const int top = std::min(kMaxChunk, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-        int best_r = 0, best_s = 1;
-        int64_t best_n = 0;
-        for (int r = top; r >= kMinChunk; r -= kMinChunk) {
-            const uint64_t own_r = work_bytes(r) + kMargin + stage_b;
-            if (own_r > avail) continue;
-            const int64_t s = std::min<int64_t>({(int64_t) kMaxPass, 1 + (int64_t) ((avail - own_r) / ((uint64_t) r * row_b)),
-                                                 (goal + r - 1) / r});
-            const int64_t n = std::min<int64_t>(s * r, goal);
-            if (n > best_n) best_r = r, best_s = (int) s, best_n = n;
-            if (n >= goal) break;
-        }
-        if (best_s > 1) {
-            rows_ = fit_ = best_r;
-            pass = best_s;
-        }
+        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
+        const uint64_t spare = free_b > need ? free_b - need : 0;
+        pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
+                                        (uint64_t) ((rows + rows_ - 1) / rows_)});
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     cudaError_t status = alloc_all();
