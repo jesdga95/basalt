@@ -497,6 +497,12 @@ void test_sdsa(KvFmt fmt) {
 void test_topk_split() {
     const int top_k = 2048, wide = 512;
     const int64_t LK = 200000;
+    // Prompt scratch is sized for a full pass but reused for the last, possibly much shorter, pass.
+    const size_t capacity = idx_topk_scratch_bytes(wide, top_k, LK);
+    bool fits = capacity > 0;
+    for (int rows = 1; rows < wide; ++rows) fits = fits && idx_topk_scratch_bytes(rows, top_k, LK) <= capacity;
+    expect(fits, "idx_topk scratch covers every partial pass");
+    if (!fits) return;
     struct Case {
         const char* name;
         int64_t n;
@@ -513,7 +519,7 @@ void test_topk_split() {
         const std::vector<int32_t> p1(1, (int32_t) (cs.n - 1)), pw(wide, (int32_t) (cs.n - 1));
         int32_t *d_p1 = dev(p1), *d_pw = dev(pw);
         int32_t *d_a = zeros<int32_t>(top_k), *d_b = zeros<int32_t>((size_t) wide * top_k);
-        void* scr = zeros<uint8_t>(idx_topk_scratch_bytes(1, top_k, LK));
+        void* scr = zeros<uint8_t>(capacity);
         idx_topk(d_s, 0, d_p1, 1, top_k, LK, d_a, scr, nullptr);
         idx_topk(d_s, 0, d_pw, wide, top_k, LK, d_b, nullptr, nullptr);
         cudaDeviceSynchronize();
