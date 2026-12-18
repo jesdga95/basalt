@@ -107,7 +107,10 @@ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint
 From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/checkpoint_museglimmer.py)
   --checkpoint DIR   meta-models/Muse-Glimmer-1.5-30B-NVFP4: every NVFP4 matrix (projections, embedding, head) keeps its
                      codes and scales as NVFP4_PLANES, an attention layer's q, gate, k and v as one matrix; norms F32;
-                     tokenizer and metadata from the release's files. The text model only (no vision, no drafter)
+                     tokenizer and metadata from the release's files. The text model only (no vision)
+  --drafter DIR      Meta's DFlash 2 drafter for it (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) as dflash.*
+                     tensors: its NVFP4 projections as NVFP4_PLANES, the rest BF16, every byte as released. --verify
+                     takes the same --drafter DIR and compares every drafter tensor byte for byte
 
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
@@ -778,12 +781,13 @@ def main():
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
-        if a.out or a.sections_from or a.dspark or a.dflash2:
-            ap.error("--verify with --checkpoint takes nothing else but --workers")
+        glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
+        if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
+            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter for a Muse Glimmer pack)")
         try:
-            if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
+            if glimmer:
                 import verify_museglimmer
-                ok = verify_museglimmer.verify(a.verify, a.checkpoint)
+                ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter)
             else:
                 import verify_mistral5
                 ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers)
@@ -867,8 +871,8 @@ def main():
             G.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
-            if a.drafter or a.head or a.dflash2:
-                ap.error("a Muse Glimmer --checkpoint takes only --out, --name, --workers and --force")
+            if a.head or a.dflash2:
+                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --name, --workers and --force")
             import checkpoint_museglimmer as MG
             MG.build(a, Job, fingerprint, die)
             return
