@@ -19,6 +19,8 @@ namespace basalt::models::museglimmer {
 
 class MuseGlimmerModel;
 struct Geometry;
+struct DraftState;
+struct Mat;
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
@@ -34,9 +36,11 @@ public:
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
     cudaStream_t beside_stream() const { return beside_; }
-    /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap). A no-op until
-    /// the model holds a drafter.
-    void drafter_tap(int j, const float* x, int rows) { (void) j, (void) x, (void) rows; }
+    /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
+    /// block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
+    void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
+    /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
+    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and act_rows() (layer l0's attention input,
     /// bf16). After it, x_rows() holds the residual and, l1 < n_layers, act_rows() layer l1's attention input.
@@ -48,6 +52,8 @@ public:
 private:
     struct Carve;
     void layout(Carve& c, const Geometry& g);
+    /// y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor cores.
+    void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
@@ -65,6 +71,10 @@ private:
     void* blas_ = nullptr;                                      // cublasHandle_t
     void* blas_ws_ = nullptr;
     float* zero_ = nullptr;                                     // the products' beta
+    float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
+    void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
+    int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]
+    int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
 };

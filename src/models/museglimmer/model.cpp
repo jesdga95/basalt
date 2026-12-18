@@ -3,6 +3,7 @@
 // pool.
 #include "models/museglimmer/model.hpp"
 
+#include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/models/vram_reserve.hpp"
@@ -108,6 +109,25 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets) {
     wg::workspace_need(h, p, t);
     partial = std::max(partial, p);
     tickets = std::max(tickets, t);
+    const DraftGeometry& d = g.draft;
+    if (d.layers == 0) return;
+    // the drafter's products (drafter.cpp): a tap's block of fc, q k v, o, gate and up, down, k v of the context, the
+    // convolutions' kernel projections and the selector's (BF16)
+    const int64_t dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
+    wg::Call dc[7];
+    for (wg::Call& x : dc) x.fmt = wg::Format::Nvfp4;
+    dc[0].K = E, dc[0].m[0].rows = E;
+    dc[1].K = E, dc[1].m[0].rows = dq, dc[1].m[1].rows = dc[1].m[2].rows = dk, dc[1].n = 3;
+    dc[2].K = dq, dc[2].m[0].rows = E;
+    dc[3].K = E, dc[3].m[0].rows = dc[3].m[1].rows = d.n_ff, dc[3].n = 2, dc[3].epi = wg::Epilogue::SwiGLU;
+    dc[4].K = d.n_ff, dc[4].m[0].rows = E;
+    dc[5].fmt = wg::Format::Bf16, dc[5].K = E, dc[5].m[0].rows = 4 * E / d.conv_group;
+    dc[6].fmt = wg::Format::Bf16, dc[6].K = E, dc[6].m[0].rows = d.rank;
+    for (const wg::Call& x : dc) {
+        wg::workspace_need(x, p, t);
+        partial = std::max(partial, p);
+        tickets = std::max(tickets, t);
+    }
 }
 
 MuseGlimmerModel::MuseGlimmerModel() = default;
@@ -233,6 +253,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 
     if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
+    if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
     // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing)
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     {
@@ -381,6 +402,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
     for (const auto& [name, t] : pack.tensors) {
+        if (name.starts_with("dflash.")) {   // the drafter, when it runs: its BF16 vectors as fp32, the rest as stored
+            if (req.draft) c.weights += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+            continue;
+        }
         if (t.type == kTypeBF16) {   // a norm: its fp32 factors
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;

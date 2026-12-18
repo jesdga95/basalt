@@ -17,6 +17,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
         if (!forward(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "museglimmer: " + err};
+        draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
         if (!want) continue;
@@ -63,6 +64,14 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
+    if (ds_) {   // the segment's rows into this session's rings (its tap sum in the batch's scratch rows)
+        const int64_t E = g_.n_embd;
+        const float* dacc = sh_->draft.dacc + (size_t) sg.row0 * E;
+        Shared* was = x_;
+        x_ = sh_.get();
+        draft_commit(dacc, sg.rows, r.pos, v.stream);
+        x_ = was;
+    }
     head_rows_ = h;
     if (h == 0) return;
     cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
