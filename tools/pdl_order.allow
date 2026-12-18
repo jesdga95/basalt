@@ -21,6 +21,7 @@ basalt::kernels::q80p_screen_kernel p+32                                        
 basalt::kernels::i8p_screen_kernel p+48                                            # k (the int8 head's list length), set before the window's graph as q80p's
 basalt::kernels::moe_plan_kernel p+16                                              # blobs: the constant blob table
 basalt::kernels::head_topk::topk_sliced_kernel p+16,p+32,p+40                  # the head's row scales and draft-vocab row ids (map.per in the index): set at load
+basalt::kernels::mx_screen_score_kernel p+32                                       # map: the draft head's row tokens, set at load; its context rows are rewritten before the drafts' graph, never in it
 
 # the grid and value tables
 basalt::kernels::dense_tc_kernel sym,p+24                                          # n_in
