@@ -194,23 +194,11 @@ class ControlsTest(unittest.TestCase):
         self.assertTrue(self.render(reasoning_effort="off").endswith("<think></think>"))
         self.assertTrue(self.render().endswith("<|im_start|>assistant\n<think>"))
 
-    def test_unknown_settings_are_request_errors(self):
-        for kw in ({"reasoning_effort": "ultra"}, {"enable_thinking": "no"}, {"preserve_thinking": "no"}):
+    def test_conflicting_or_unknown_settings_are_request_errors(self):
+        for kw in ({"enable_thinking": False, "reasoning_effort": "high"}, {"enable_thinking": True, "reasoning_effort": "off"},
+                   {"reasoning_effort": "maximum"}, {"enable_thinking": "no"}, {"preserve_thinking": "no"}):
             with self.subTest(kw), self.assertRaises(TemplateRequestError):
                 self.render(**kw)
-
-    def test_effort_aliases_are_case_insensitive(self):
-        for given, named in (("none", "off"), ("disabled", "off"), ("off", "off"), ("low", "low"), ("medium", "high"),
-                             ("high", "high"), ("max", "xhigh"), ("maximum", "xhigh"), ("extreme", "xhigh"),
-                             ("xhigh", "xhigh"), (" Medium ", "high")):
-            with self.subTest(given):
-                self.assertIn(f"Reasoning effort is set to {named}.", self.render(reasoning_effort=given))
-
-    def test_thinking_off_wins_over_an_effort(self):
-        for kw in ({"enable_thinking": False, "reasoning_effort": "high"},
-                   {"enable_thinking": True, "reasoning_effort": "off"}):
-            with self.subTest(kw):
-                self.assertIn("Reasoning effort is set to off.", self.render(**kw))
 
     def test_a_refused_message_is_a_request_error(self):
         t = Qwen4Template()
@@ -225,9 +213,9 @@ class ControlsTest(unittest.TestCase):
 
 
 class TerseTest(unittest.TestCase):
-    """The terse block is opt-in (terse=True), appended to the last leading system message (its own system turn when
-    none leads), as the Qwen Sharp template joins it: content trimmed, two newlines, the lead for the effort, the
-    shared instructions."""
+    """The terse block is opt-in (terse=True), appended to the last leading client system message (its own system turn
+    after the effort/tools turn when none leads), as the Qwen Sharp template joins it: content trimmed, two newlines,
+    the lead for the effort, the shared instructions."""
 
     def render(self, messages, **kw):
         return Qwen4Template().render(messages, **kw)
@@ -254,26 +242,38 @@ class TerseTest(unittest.TestCase):
         self.assertEqual(Qwen4ChatEncoder.terse_text("high"), Qwen4ChatEncoder.TERSE_LEAD + "\n" + block)
         self.assertEqual(Qwen4ChatEncoder.terse_text("off"), Qwen4ChatEncoder.TERSE_LEAD_OFF + "\n" + block)
 
-    def test_on_after_the_effort_line(self):
+    def test_own_system_turn_after_the_effort_turn_when_no_system_leads(self):
         text = Qwen4ChatEncoder.terse_text("high")
         prompt = self.render([{"role": "user", "content": "x"}], terse=True)
-        self.assertIn(text, prompt)
-        self.assertIn("Reasoning effort is set to high.\n\n" + text, prompt)
-        self.assertLess(prompt.find("Reasoning effort is set to high."), prompt.find(text))
-        self.assertLess(prompt.find(text), prompt.find("<|im_start|>user"))
+        self.assertIn("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+                      "<|im_start|>system\n" + text + "<|im_end|>\n<|im_start|>user\n", prompt)
+        self.assertEqual(prompt.count(text), 1)
 
-    def test_on_adds_the_block_to_the_default_prompt(self):
+    def test_on_adds_the_terse_turn_to_the_default_prompt(self):
         text = Qwen4ChatEncoder.terse_text("high")
         off = self.render([{"role": "user", "content": "x"}])
         on = self.render([{"role": "user", "content": "x"}], terse=True)
-        self.assertEqual(on, off.replace("Reasoning effort is set to high.",
-                                         "Reasoning effort is set to high.\n\n" + text))
+        self.assertEqual(on, off.replace("<|im_start|>user\n",
+                                         "<|im_start|>system\n" + text + "<|im_end|>\n<|im_start|>user\n", 1))
+
+    def test_own_system_turn_follows_the_effort_and_tools_turn(self):
+        text = Qwen4ChatEncoder.terse_text("high")
+        tool = {"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}
+        prompt = self.render([{"role": "user", "content": "x"}], tools=[tool], terse=True)
+        effort, tools, block = (prompt.find("Reasoning effort is set to high."), prompt.find("# Tools"),
+                                prompt.find(text))
+        self.assertNotEqual(tools, -1)
+        self.assertLess(effort, tools)
+        self.assertLess(tools, block)              # the block is its own system turn, after the tools schema
+        self.assertLess(block, prompt.find("<|im_start|>user"))
+        self.assertIn("<|im_end|>\n<|im_start|>system\n" + text + "<|im_end|>\n<|im_start|>user\n", prompt)
 
     def test_goes_on_the_last_leading_system_message(self):
         text = Qwen4ChatEncoder.terse_text("high")
         prompt = self.render([{"role": "system", "content": "be brief"}, {"role": "user", "content": "x"}], terse=True)
         self.assertIn("be brief\n\n" + text, prompt)
         self.assertEqual(prompt.count(text), 1)
+        self.assertLess(prompt.find("Reasoning effort is set to high."), prompt.find("be brief"))
 
     def test_leading_system_content_is_trimmed_before_the_block(self):
         text = Qwen4ChatEncoder.terse_text("high")
@@ -290,7 +290,8 @@ class TerseTest(unittest.TestCase):
     def test_thinking_off_uses_the_off_lead(self):
         text = Qwen4ChatEncoder.terse_text("off")
         prompt = self.render([{"role": "user", "content": "x"}], enable_thinking=False, terse=True)
-        self.assertIn("Reasoning effort is set to off.\n\n" + text, prompt)
+        self.assertIn("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                      "<|im_start|>system\n" + text + "<|im_end|>\n", prompt)
         self.assertNotIn(Qwen4ChatEncoder.TERSE_LEAD + "\n", prompt)
 
     def test_reasoning_effort_off_uses_the_off_lead(self):

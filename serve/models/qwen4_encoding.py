@@ -1,6 +1,7 @@
 # Vendored from Qwen/Qwen4-35B-A3B encoding_qwen4.py (Apache-2.0, Copyright Qwen; the license text is in THIRD_PARTY_LICENSES).
 # Pruned: the tokenizer protocol, the token, label and joined-string rendering and the token-id response parser are
-# removed; the segment encoder is unchanged.
+# removed; the segment encoder is unchanged except for the optional Qwen Sharp terse block (TERSE_* below, added by
+# this repository; see THIRD_PARTY_LICENSES).
 """Qwen4 chat protocol encoder.
 
 Input  : OpenAI-compatible messages (+ optional ``tools``).
@@ -70,10 +71,10 @@ class Qwen4ChatEncoder:
         for effort_level in SUPPORTED_REASONING_EFFORTS
     }
     # Qwen Sharp v22.5.0 terse block, verbatim: https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates
-    # (qwen4/chat_template.jinja, Apache-2.0). The block is the lead (thinking off or on) plus the shared
-    # instructions; joined as the template joins it: on the LAST LEADING system message, (trimmed content, two
-    # newlines, block), or its own system turn when none leads. Opt in per request with
-    # chat_template_kwargs: {"terse": true}.
+    # (qwen4/chat_template.jinja, Apache-2.0; see THIRD_PARTY_LICENSES). The block is the lead (thinking off or on) plus
+    # the shared instructions. As in the Sharp template it joins the LAST LEADING client system message: (trimmed
+    # content, two newlines, block); with no leading client system message it is its own system turn after the
+    # effort/tools turn. Opt in per request with chat_template_kwargs: {"terse": true}.
     TERSE_LEAD_OFF: ClassVar[str] = (
         "Answer directly and concisely. Give the answer with only what it needs to be correct and usable."
     )
@@ -94,12 +95,28 @@ class Qwen4ChatEncoder:
     def terse_text(cls, reasoning_effort: ReasoningEffortType) -> str:
         """The full Sharp terse block for an effort: the lead line, a newline, the shared instructions."""
         return (cls.TERSE_LEAD_OFF if reasoning_effort == "off" else cls.TERSE_LEAD) + "\n" + cls.TERSE_INSTRUCTIONS
-    # Sharp's effort aliases (case-insensitive); unknown values still raise
-    EFFORT_ALIASES: ClassVar[dict[str, ReasoningEffortType]] = {
-        "none": "off", "disabled": "off", "off": "off",
-        "low": "low",
-        "medium": "high", "high": "high",
-        "max": "xhigh", "maximum": "xhigh", "extreme": "xhigh", "xhigh": "xhigh",
+    # (enable_thinking, reasoning_effort) -> effective_reasoning_effort
+    THINKING_MAPPING: ClassVar[
+        dict[
+            tuple[bool | None, ReasoningEffortType],
+            ReasoningEffortType | None,
+        ]
+    ] = {
+        (None, None): "high",
+        (None, "off"): "off",
+        (None, "low"): "low",
+        (None, "high"): "high",
+        (None, "xhigh"): "xhigh",
+        (False, None): "off",
+        (False, "off"): "off",
+        (False, "low"): None,
+        (False, "high"): None,
+        (False, "xhigh"): None,
+        (True, None): "high",
+        (True, "off"): None,
+        (True, "low"): "low",
+        (True, "high"): "high",
+        (True, "xhigh"): "xhigh",
     }
 
     def __init__(self):
@@ -116,28 +133,28 @@ class Qwen4ChatEncoder:
         enable_thinking: bool | None = None,
         reasoning_effort: ReasoningEffortType = "high",
     ) -> ReasoningEffortType:
-        """Normalize the thinking controls with Sharp's effort rules: case-insensitive aliases, and no conflict
-        errors - enable_thinking False always wins; otherwise an explicit reasoning_effort is taken, else high."""
+        """Validate and normalize the thinking control values."""
         if enable_thinking is not None and not isinstance(enable_thinking, bool):
             raise ValueError(
                 f"unsupported enable_thinking value: {enable_thinking!r}, expected True, False, or None"
             )
 
-        effort = None
-        if reasoning_effort is not None and reasoning_effort != "":
-            key = str(reasoning_effort).strip().lower()
-            effort = cls.EFFORT_ALIASES.get(key)
-            if effort is None:
-                raise ValueError(
-                    f"unsupported reasoning_effort value: {reasoning_effort!r}, expected one of "
-                    f"{cls.SUPPORTED_REASONING_EFFORTS} or an alias: none, disabled, medium, max, maximum, extreme"
-                )
+        if (
+            reasoning_effort is not None
+            and reasoning_effort not in cls.SUPPORTED_REASONING_EFFORTS
+        ):
+            raise ValueError(
+                f"unsupported reasoning_effort value: {reasoning_effort!r}, expected one of {cls.SUPPORTED_REASONING_EFFORTS}"
+            )
 
-        if enable_thinking is False:
-            return "off"
-        if effort is not None:
-            return effort
-        return "high"
+        effective_reasoning_effort = cls.THINKING_MAPPING.get(
+            (enable_thinking, reasoning_effort), None
+        )
+        if effective_reasoning_effort is None:
+            raise ValueError(
+                f"conflict thinking settings: {enable_thinking=} {reasoning_effort=} "
+            )
+        return effective_reasoning_effort
 
     def normalize_messages(
         self,
@@ -255,22 +272,28 @@ class Qwen4ChatEncoder:
         segs: list[EncodeSegment] = []
         tools_norm = self._normalize_tools(tools)
 
-        # reasoning effort instructions in system messages
-        effort_instructions = self.REASONING_INSTRUCTIONS.get(reasoning_effort)
-        if effort_instructions is not None:
-            msgs.insert(0, {"role": "system", "content": effort_instructions})
-
-        # the Sharp terse block: appended to the last leading system message, or its own system turn when none leads
+        # the Sharp terse block joins the last leading CLIENT system message (found before the effort turn is added);
+        # with no leading client system message it is its own system turn after the effort/tools turn.
+        last_sys = -1
         if terse:
-            terse_text = self.terse_text(reasoning_effort)
-            last_sys = -1
             for i, m in enumerate(msgs):
                 if m.get("role") == "system":
                     last_sys = i
                 else:
                     break
+
+        # reasoning effort instructions in system messages
+        effort_instructions = self.REASONING_INSTRUCTIONS.get(reasoning_effort)
+        if effort_instructions is not None:
+            msgs.insert(0, {"role": "system", "content": effort_instructions})
+            if last_sys >= 0:
+                last_sys += 1
+
+        if terse:
+            terse_text = self.terse_text(reasoning_effort)
             if last_sys < 0:
-                msgs.insert(0, {"role": "system", "content": terse_text})
+                # its own system turn after the effort turn (tools join the first system turn), before the client turns
+                msgs.insert(1 if effort_instructions is not None else 0, {"role": "system", "content": terse_text})
             else:
                 m = msgs[last_sys]
                 msgs[last_sys] = dict(m, content=self._terse_system_content(m.get("content"), terse_text))
