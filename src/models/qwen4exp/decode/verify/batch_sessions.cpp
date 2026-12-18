@@ -230,7 +230,7 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     const OnDevice on_device(device_);
     SessionState* home = ss_;
     if (!bind_session(s, err, fresh)) return false;
-    bool ok = refresh_ar(err) && capture_commit(solo_max_t(), err);   // the widest bucket; capture(T) fills the others
+    bool ok = refresh_ar(err) && capture_commit(solo_max_t(), err);   // every bucket up to the widest
     for (int T = 1; ok && T <= solo_max_t(); ++T) ok = capture(T, err);
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }

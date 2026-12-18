@@ -718,6 +718,7 @@ private:
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
     bool capture_commit(int T, std::string& err);
+    bool capture_commit_bucket(int b, std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     double prof_graph0_ = 0;                        // the graph's start to layer 0's first stamp (ns, summed)
     static constexpr int kProfPer = 33;              // stamps per layer (32 left the hc-read second
