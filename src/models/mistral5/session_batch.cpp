@@ -66,7 +66,7 @@ model::Result Session::decode_batch(model::ModelSession* const* sessions, const 
         auto it = batch_graphs_.find(key);
         if (it != batch_graphs_.end()) {
             ok = it->second.launch(stream_, err);
-        } else if (batch_direct_.insert(key).second) {   // a slot set's first window runs direct
+        } else if (batch_direct_.insert(key).second || batch_nocapture_.count(key) != 0) {   // a slot set's first window runs direct, as does a key whose graph did not fit
             run();
         } else {
             if (batch_graphs_.size() >= 64) batch_graphs_.clear();
@@ -76,7 +76,18 @@ model::Result Session::decode_batch(model::ModelSession* const* sessions, const 
                 run();
                 ok = gr.end(stream_, err) && gr.launch(stream_, err);
             }
-            if (ok) batch_graphs_.emplace(key, std::move(gr));
+            if (ok) {
+                batch_graphs_.emplace(key, std::move(gr));
+            } else if (gr.status() == cudaErrorMemoryAllocation) {
+                // The graph did not fit in device memory. The capture only recorded the window, so nothing ran: free this
+                // session's other graphs, clear the error the instantiate left, run the window uncaptured and keep this key so.
+                cudaGetLastError();
+                err.clear();
+                batch_graphs_.clear();
+                batch_nocapture_.insert(key);
+                run();
+                ok = true;
+            }
         }
     } catch (const std::exception& e) {
         err = e.what();

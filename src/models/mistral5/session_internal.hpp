@@ -189,6 +189,7 @@ private:
     std::set<uint64_t> direct_;
     std::map<std::vector<uint64_t>, core::CapturedGraph> batch_graphs_;   // by keys' bound and rows: the slots are in tables
     std::set<std::vector<uint64_t>> batch_direct_;
+    std::set<std::vector<uint64_t>> batch_nocapture_;   // keys whose graph did not fit in device memory: they run uncaptured
     float* logits_ = nullptr;                // [kRows][V]
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
