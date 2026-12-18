@@ -305,9 +305,10 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             # the engine's own choice and its own flag rules, printed once here; the engine then sees only these cards,
             # main first
             if isinstance(plan, ValueError):
-                words = file_engine + cli_engine
-                hint = (" (--kv q4_0 was removed, use --kv nvfp4 if supported)"
-                        if any(k == "--kv" and v == "q4_0" for k, v in zip(words, words[1:])) else "")
+                from serve.config import engine_groups
+                groups = engine_groups(file_engine + cli_engine)
+                kv = next((v for k, *v in reversed(groups) if k == "--kv"), [])
+                hint = f" (requested --kv {kv[0]})" if kv else ""
                 raise ModelError(f"{a.model}: {plan}{hint}")
             if isinstance(plan, list):
                 cfg["pool_plans"], plan = plan, plan[0]

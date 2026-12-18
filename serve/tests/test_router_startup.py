@@ -125,7 +125,7 @@ class Startup(unittest.TestCase):
             raise ValueError("bad format")
         code, err, _, _ = self.run_main({"models": [{"model": "a.basalt", "kv": "q4_0"}]}, plan)
         self.assertEqual(code, 2)
-        self.assertIn("--kv q4_0 was removed", err.split("no model passed its checks")[-1])
+        self.assertIn("requested --kv q4_0", err.split("no model passed its checks")[-1])
         from serve.config import slots_text
         self.assertIn("requested --max-running 2", slots_text(1, 786432, "full", 2))
 
