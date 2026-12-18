@@ -74,7 +74,7 @@ KvSegs Session::kv_segs(int l) const {
 
 // The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
 // those of its rows: a row's arithmetic does not depend on the rows beside it.
-void Session::attn_rows(const Attn& a, int64_t qd, int rows) {
+void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
     for (int r0 = 0; r0 < rows; r0 += kRows) {
         const int n = std::min(kRows, rows - r0);
         Attn g = a;
@@ -92,17 +92,17 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows) {
             }
             g.kv.at.row0[g.kv.at.n] = n;
         }
-        attn_decode(g, n, stream_);
+        attn_decode(g, n, st);
     }
 }
 
-void Session::product(const Mat& m, float* y, int64_t ld_y, int rows, const void* act) {
+void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = m.K;
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
     c.n = 1;
-    wg::gemm(c, act, rows, x_->ws, stream_);
+    wg::gemm(c, act, rows, x.ws, st);
 }
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
@@ -111,17 +111,27 @@ void Session::product(const Mat& m, float* y, int64_t ld_y, int rows, const void
 void Session::body(int rows, int head, int64_t full_keys, float* logits) {
     Shared& x = *x_;
     const int E = g_.n_embd;
-    const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* tok = x.io;
-    const int32_t* pos = x.io + x.R;
     bk::PdlScope pdl(true, true);
     const Mat& em = m_.embedding();
     embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-    for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
+    layers(x, 0, g_.n_layers, rows, full_keys, stream_);
+    if (head <= 0) return;
+    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+    const Mat& hm = m_.head();
+    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+}
+
+void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st) {
+    const int E = g_.n_embd;
+    const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
+    const int32_t* pos = x.io + x.R;
+    for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        product(w.qgkv, x.qg, QG, rows, x.act);
+        product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -130,18 +140,18 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits) {
         p.kv_type = m_.kv_type();
         p.q_out = x.qp;
         p.kv = kv_segs(l);
-        attn_prep(p, rows, stream_);
+        attn_prep(p, rows, st);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.kv_type();
         a.kv = p.kv;
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
         a.act = x.act;
-        attn_rows(a, qd, rows);
-        product(w.o, x.tmp, E, rows, x.act);
-        add_norm(x.x, x.tmp, w.post_attn, g_.post_eps, rows, E, stream_);
+        attn_rows(a, qd, rows, st);
+        product(x, w.o, x.tmp, E, rows, x.act, st);
+        add_norm(x.x, x.tmp, w.post_attn, g_.post_eps, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
-        wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+        wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
         {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
@@ -151,9 +161,9 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits) {
             c.n = 2;
             c.epi = wg::Epilogue::SwiGLU;
             c.act_out = x.act_h;
-            wg::gemm(c, x.act, rows, x.ws, stream_);
+            wg::gemm(c, x.act, rows, x.ws, st);
         }
-        product(w.down, x.mlp, E, rows, x.act_h);
+        product(x, w.down, x.mlp, E, rows, x.act_h, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
@@ -161,15 +171,10 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits) {
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
-        ffn_end(fe, rows, E, stream_);
+        ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);
     }
-    if (head <= 0) return;
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-    const Mat& hm = m_.head();
-    product(hm, x.hraw, hm.rows, head, x.act);
-    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st) {
