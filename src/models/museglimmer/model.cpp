@@ -36,7 +36,10 @@ constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMi
 // what a session keeps beside the pool (the sampling buffers and staging)
 constexpr uint64_t kSessionOwn = 16 * kMiB;
 
-uint64_t cell_bytes(const Geometry& g, KvType kv) { return (uint64_t) g.n_kv * g.hd * kv_elem_bytes(kv); }
+// --kv's word as the cache format (the adapter checked it: fp16, fp8 or int8)
+KvType kv_type_of(const std::string& kv) { return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : KvType::F16; }
+
+uint64_t cell_bytes(const Geometry& g, KvType kv) { return (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd); }
 
 // One conversation's caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv) {
@@ -214,7 +217,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "museglimmer: " + err};
     flags_ = req;
     cudaGetDevice(&device_);
-    kv_ = KvType::F16;
+    kv_ = kv_type_of(req.kv);
     const Geometry& g = pack_.geo;
     desc_.arch = "museglimmer";
     desc_.n_layers = g.n_layers;
@@ -368,7 +371,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const Pack& pack = read.pack;
     const Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
-    const KvType kv = KvType::F16;
+    const KvType kv = kv_type_of(ask.kv);
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
