@@ -51,6 +51,8 @@ struct Work {
     int32_t* sel = nullptr;                                     // [pass][top_k]
     void* attn_scr = nullptr;
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
+    void* region = nullptr;                                     // proj, conv, go, gn, att and ffh, end to end
+    size_t region_bytes = 0;
 };
 
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.

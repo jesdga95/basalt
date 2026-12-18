@@ -32,16 +32,27 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.R = R;
     w.streams = f((int64_t) R * kStreams * E);
     w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
-    w.proj = f(R * proj_width(g));
-    w.conv = f((int64_t) R * g.gdp.conv_cols());
+    const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
+    {   // the mixer's and the shared expert's rows in one region: a prompt chunk's routed experts run before the mixer
+        // and keep their intermediate rows there (Work::region)
+        const auto al = [](int64_t floats) { return (size_t) ((floats * 4 + 255) / 256 * 256); };
+        const size_t sz[] = {al(R * proj_width(g)), al((int64_t) R * g.gdp.conv_cols()), al((int64_t) R * g.gdp.out_cols()),
+                             al((int64_t) R * g.gdp.out_cols()), al((int64_t) R * g.n_head * g.head_dim), al(R * wide)};
+        size_t total = 0;
+        for (size_t b : sz) total += b;
+        uint8_t* at = (uint8_t*) a(total);
+        w.region = at;
+        w.region_bytes = total;
+        float** dst[] = {&w.proj, &w.conv, &w.go, &w.gn, &w.att, &w.ffh};
+        for (int i = 0; i < 6; ++i) {
+            *dst[i] = (float*) at;
+            at += sz[i];
+        }
+    }
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n));
-    w.go = f((int64_t) R * g.gdp.out_cols()), w.gn = f((int64_t) R * g.gdp.out_cols());
     w.xln = f(R * E), w.iq = f((int64_t) R * g.idx_heads * g.idx_dim), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = f((int64_t) R * g.idx_heads * g.idx_dim), w.qw = f((int64_t) R * kIdxMaxHeads);
-    w.att = f((int64_t) R * g.n_head * g.head_dim);
-    const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
-    w.ffh = f(R * wide);
-    w.xq = a(q8_bytes(R, wide));
+    w.xq = a(q8_bytes(std::min(R, kRows), wide));   // the GEMV path's: a prompt chunk's products quantize into its own
     w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));

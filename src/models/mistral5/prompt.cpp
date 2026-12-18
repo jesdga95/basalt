@@ -30,6 +30,12 @@ constexpr int kTypeMxfp4 = 39, kTypeMxfp8 = 46;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
+// The experts' intermediate rows (fp32, then MXFP8) of P pairs in the Work's region, when it holds them.
+uint64_t h_region_bytes(int64_t P, int64_t F) { return ((uint64_t) P * F * 4 + 255) / 256 * 256; }
+bool in_region(const Work& w, int64_t P, int64_t F) {
+    return w.region_bytes >= h_region_bytes(P, F) + prefill::mxfp8::act_bytes(P, F);
+}
+
 }  // namespace
 
 PromptPath::PromptPath(Mistral5Model& m, Session& s) : m_(m), s_(s), w_(std::make_unique<Work>()) {}
@@ -80,7 +86,8 @@ uint64_t PromptPath::work_bytes(int rows) const {
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
     sum += std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide));
     sum += (uint64_t) (P + 2) * 4 + bk::moe_sort_scratch((int) P, g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4;
-    sum += prefill::mxfp8::act_bytes(R, LT) + prefill::mxfp8::act_bytes(P, F) + (uint64_t) P * F * 4 + (uint64_t) (g.n_expert + 1) * 4;
+    sum += prefill::mxfp8::act_bytes(R, LT) + (uint64_t) (g.n_expert + 1) * 4;
+    if (!in_region(w, P, F)) sum += prefill::mxfp8::act_bytes(P, F) + (uint64_t) P * F * 4;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
@@ -98,9 +105,15 @@ bool PromptPath::alloc_all(std::string& err) {
     sort_scr_ = a(bk::moe_sort_scratch((int) P, g.n_expert));
     bounds_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     tok_ = (int32_t*) a((size_t) P * 4), dst_ = (int32_t*) a((size_t) P * 4), exp_ = (int32_t*) a((size_t) P * 4);
-    xq_lat_ = a(prefill::mxfp8::act_bytes(R, LT)), xq_h_ = a(prefill::mxfp8::act_bytes(P, F));
+    xq_lat_ = a(prefill::mxfp8::act_bytes(R, LT));
     blk_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    h_ = (float*) a((size_t) P * F * 4);
+    if (in_region(*w_, P, F)) {   // the experts' rows in the mixer's region: the mixer runs after them
+        h_ = (float*) w_->region;
+        xq_h_ = (uint8_t*) w_->region + h_region_bytes(P, F);
+    } else {
+        xq_h_ = a(prefill::mxfp8::act_bytes(P, F));
+        h_ = (float*) a((size_t) P * F * 4);
+    }
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
@@ -159,6 +172,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        basalt::log::info("basalt mistral5", "prompt path: %d rows want %llu MiB (buffers %llu, staging %d experts) of %llu MiB free above the floor",
+                          rows_, (unsigned long long) (need >> 20), (unsigned long long) (own >> 20), most,
+                          (unsigned long long) (avail >> 20));
         if (avail >= need) break;
         // lending takes slots from every layer, so the staging grows by about two slots for each one a layer gives up
         const uint64_t short_b = need - avail, ask = need + short_b / 4 + 2 * short_b / (uint64_t) NL;
