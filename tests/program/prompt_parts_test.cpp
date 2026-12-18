@@ -200,7 +200,7 @@ int run_prompt_parts_test() {
             {{1, 9, 3}, {}},              // different branch: ignored
         };
         std::vector<FakeCk> kept;
-        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept);
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 3);
         check(kept.size() == 2 && kept[0].ids.size() == 2 && kept[1].ids.size() == 5,
               "in_slot admission keeps both root and turn checkpoint at live.size()");
         check(checks.size() == 2 && checks[0].ids.size() == 6 && checks[1].ids.size() == 3,
@@ -210,7 +210,7 @@ int run_prompt_parts_test() {
         const std::vector<int32_t> live = {1, 2, 3, 4, 5};
         std::vector<FakeCk> checks = {{{1, 2, 3, 4, 5}, {}}};
         std::vector<FakeCk> kept;
-        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept);
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 3);
         check(kept.size() == 1 && kept[0].ids.size() == 5,
               "single turn checkpoint at live.size() is kept once without root duplication");
         check(checks.empty(), "a lone kept checkpoint leaves the chain once");
@@ -227,7 +227,7 @@ int run_prompt_parts_test() {
             {{1, 9}, {}},              // another branch
         };
         std::vector<FakeCk> kept;
-        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept);
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 3);
         check(kept.size() == 3 && kept[0].ids.size() == 2 && kept[1].ids.size() == 4 && kept[2].ids.size() == 5,
               "a slot keeps its root and its two latest turn ends, shortest first");
         check(checks.size() == 2 && checks[0].ids.size() == 3 && checks[1].ids == std::vector<int32_t>({1, 9}),
@@ -253,12 +253,12 @@ int run_prompt_parts_test() {
         auto ck = [](size_t n) { return FakeCk{std::vector<int32_t>(n, 1), {}}; };
         std::vector<int32_t> live(70, 1);
         std::vector<FakeCk> chain{ck(5), ck(10), ck(30), ck(40), ck(50), ck(60)}, kept;
-        basalt::program::serve::select_slot_checkpoints(chain, live, eq, kept, 40);
+        basalt::program::serve::select_slot_checkpoints(chain, live, eq, kept, 3, 40);
         check(kept.size() == 4 && kept[1].ids.size() == 40 &&
                   kept[2].ids.size() == 50 && kept[3].ids.size() == 60,
               "slot admission retains the media end and two latest turn ends");
         std::vector<FakeCk> text_chain{ck(5), ck(10), ck(30), ck(40), ck(50), ck(60)}, text_kept;
-        basalt::program::serve::select_slot_checkpoints(text_chain, live, eq, text_kept);
+        basalt::program::serve::select_slot_checkpoints(text_chain, live, eq, text_kept, 3);
         check(text_kept.size() == 3 && text_kept[1].ids.size() == 50,
               "text admission retains its three-checkpoint policy");
         check(basalt::program::serve::slot_checkpoint_victim(text_kept, -1) == 1,
@@ -275,7 +275,7 @@ int run_prompt_parts_test() {
         const std::vector<int32_t> live(60, 1);
         auto ck = [](size_t n) { return FakeCk{std::vector<int32_t>(n, 1), {}}; };
         std::vector<FakeCk> checks{ck(5), ck(10), ck(30), ck(40), ck(50)}, kept;
-        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 30);
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 3, 30);
         check(kept.size() == 4 && kept[0].ids.size() == 5 && kept[1].ids.size() == 30 &&
                   kept[2].ids.size() == 40 && kept[3].ids.size() == 50,
               "media admission keeps root, before-last, after-media and turn in the existing pool");
@@ -286,11 +286,11 @@ int run_prompt_parts_test() {
         check(basalt::program::serve::slot_checkpoint_victim(kept, 30) == 2,
               "media prefix survives repeated turn rotation");
         std::vector<FakeCk> text{ck(5), ck(10), ck(30), ck(40), ck(50)}, text_kept;
-        basalt::program::serve::select_slot_checkpoints(text, live, eq, text_kept);
+        basalt::program::serve::select_slot_checkpoints(text, live, eq, text_kept, 3);
         check(text_kept.size() == 3 && text_kept[1].ids.size() == 40,
               "text admission retains its unchanged three-checkpoint policy");
         std::vector<FakeCk> both_src{ck(5), ck(10), ck(30), ck(40), ck(50), ck(60)}, both_kept;
-        basalt::program::serve::select_slot_checkpoints(both_src, std::vector<int32_t>(70, 1), eq, both_kept, 30, 40);
+        basalt::program::serve::select_slot_checkpoints(both_src, std::vector<int32_t>(70, 1), eq, both_kept, 3, 30, 40);
         check(both_kept.size() == 5 && both_kept[1].ids.size() == 30 && both_kept[2].ids.size() == 40,
               "both before-last and after-media checkpoints can be retained together");
         check(basalt::program::serve::slot_checkpoint_victim(both_kept, 30, 40) == 3,
@@ -301,7 +301,7 @@ int run_prompt_parts_test() {
         const std::vector<int32_t> live = {1, 2, 3, 4, 5};
         std::vector<FakeCk> checks = {{{1, 2, 3}, {}}, {{1, 2}, {}}, {{1, 2, 3, 4}, {}}};
         std::vector<FakeCk> kept;
-        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept);
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 3);
         check(kept.size() == 3 && kept[0].ids.size() == 2 && kept[1].ids.size() == 3 && kept[2].ids.size() == 4 &&
                   checks.empty(),
               "the kept checkpoints leave the chain shortest first, whatever their order in it");
@@ -348,7 +348,7 @@ int run_prompt_parts_test() {
                 for (const StampedCk& c : chain) stamps.push_back(c.used);
                 chain.erase(chain.begin() + (std::ptrdiff_t) eviction_victim(stamps.data(), stamps.size(), cap));
             }
-            basalt::program::serve::select_slot_checkpoints(chain, live, eq, slot);
+            basalt::program::serve::select_slot_checkpoints(chain, live, eq, slot, 3);
             root_kept = root_kept && !slot.empty() && slot.front().ids.size() == 100;
         }
         check(root_kept, "slot 0's root outlives any number of turns: merged back first, it stays pinned");
@@ -555,7 +555,7 @@ int run_prompt_parts_test() {
         std::vector<Ck> slot{ck(100, Ck::kRoot), ck(200, Ck::kTurnEnd)};   // the system prompt; the user turn's end
         basalt::program::serve::mark_turn_anchor(slot, 200);
         check(slot[1].anchor && !slot[0].anchor, "the user turn's end is the chain's anchor, the root is not");
-        constexpr size_t most = basalt::program::conv_cache::kSlotCheckpoints + 1;   // with an anchor, one more
+        constexpr size_t most = 3 + 1;   // with an anchor, one more
         for (int t = 1; t <= 6; ++t) {   // tool calls: each request's turn end, the anchor left where it is
             while (slot.size() >= most) slot.erase(slot.begin() + (std::ptrdiff_t) basalt::program::serve::slot_checkpoint_victim(slot));
             slot.push_back(ck(200 + 300 * t, Ck::kTurnEnd));
@@ -572,7 +572,7 @@ int run_prompt_parts_test() {
         std::vector<Ck> chain = std::move(slot), kept;
         const std::vector<int32_t> live(2100, 1);
         const auto same = [](const int32_t* a, size_t n_ids, const int32_t* b) { return std::equal(a, a + n_ids, b); };
-        basalt::program::serve::select_slot_checkpoints(chain, live, same, kept);
+        basalt::program::serve::select_slot_checkpoints(chain, live, same, kept, 3);
         check(kept.size() == 4 && kept[1].ids.size() == 200 && kept[1].anchor,
               "an admission keeps the anchor beside the root and the latest turn ends");
         basalt::program::serve::mark_turn_anchor(kept, 2000);
@@ -580,6 +580,26 @@ int run_prompt_parts_test() {
         std::vector<Ck> only{ck(100, Ck::kRoot), ck(200, Ck::kTurnEnd)};
         only[1].anchor = true;
         check(basalt::program::serve::slot_checkpoint_victim(only) == 1, "with nothing else left the anchor can go");
+    }
+    {   // side requests between two turns: each leaves its turn end after the chat's
+        using Ck = basalt::core::ConversationCheckpoint;
+        const auto same = [](const int32_t* a, size_t n_ids, const int32_t* b) { return std::equal(a, a + n_ids, b); };
+        const auto holds_turn = [&](int side, size_t slot_checkpoints) {
+            std::vector<Ck> chain, kept;
+            for (int t = 0; t < side + 2; ++t) {   // the system prompt, the chat's turn end, the side requests' turn ends
+                Ck c;
+                c.source = t == 0 ? Ck::kRoot : Ck::kTurnEnd;
+                c.ids.assign((size_t) (100 * (t + 1)), 1);
+                chain.push_back(std::move(c));
+            }
+            basalt::program::serve::select_slot_checkpoints(chain, std::vector<int32_t>(5000, 1), same, kept, slot_checkpoints);
+            check(kept.size() == std::min((size_t) side + 2, slot_checkpoints) && kept[0].ids.size() == 100,
+                  "a slot keeps --slot-checkpoints of them, the root first");
+            return kept.size() > 1 && kept[1].ids.size() == 200;
+        };
+        check(holds_turn(1, 3) && !holds_turn(2, 3), "3 checkpoints: the chat's turn end outlives one side request");
+        check(holds_turn(14, 16) && !holds_turn(15, 16), "16 checkpoints: it outlives fourteen");
+        check(!holds_turn(1, 2), "2 checkpoints: the root and the latest turn end alone");
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

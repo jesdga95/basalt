@@ -29,9 +29,9 @@ struct CheckpointBlocks {
     uint64_t pinned = 0;
 };
 inline CheckpointBlocks checkpoint_blocks(uint64_t checkpoint_bytes, const std::vector<uint64_t>& parts, uint64_t limit,
-                                          int64_t prompt_cache, int64_t slots) {
+                                          int64_t prompt_cache, int64_t slots, int64_t slot_checkpoints) {
     CheckpointBlocks b;
-    b.pool = basalt::program::conv_cache::pool_checkpoints(limit, checkpoint_bytes, prompt_cache, slots);
+    b.pool = basalt::program::conv_cache::pool_checkpoints(limit, checkpoint_bytes, prompt_cache, slots, slot_checkpoints);
     if (b.pool == 0) return b;
     b.keep = b.pool + 1;
     for (uint64_t p : parts) b.pinned += p * (uint64_t) b.keep;
@@ -41,9 +41,10 @@ inline CheckpointBlocks checkpoint_blocks(uint64_t checkpoint_bytes, const std::
 /// The checkpoint blocks a serve start locks beyond the load's: it counts the `held` bytes the load reserved in
 /// checkpoints of its own size (`serve_bytes`, a running state with its head) and locks the rest of its pool and the
 /// save's block at that size.  The most it maps: the RAM it finds may hold fewer.
-inline uint64_t checkpoint_topup(uint64_t held, uint64_t serve_bytes, uint64_t limit, int64_t prompt_cache, int64_t slots) {
+inline uint64_t checkpoint_topup(uint64_t held, uint64_t serve_bytes, uint64_t limit, int64_t prompt_cache, int64_t slots,
+                                 int64_t slot_checkpoints) {
     if (serve_bytes == 0) return 0;
-    const size_t pool = basalt::program::conv_cache::pool_checkpoints(limit, serve_bytes, prompt_cache, slots);
+    const size_t pool = basalt::program::conv_cache::pool_checkpoints(limit, serve_bytes, prompt_cache, slots, slot_checkpoints);
     if (pool < 2) return 0;
     const uint64_t have = held / serve_bytes;
     return pool + 1 > have ? (pool + 1 - have) * serve_bytes : 0;

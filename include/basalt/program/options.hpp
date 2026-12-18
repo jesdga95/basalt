@@ -176,6 +176,12 @@ struct CommonOptions {
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = model::flag_default::prompt_cache;
+    /// --serve: the checkpoints a batch slot keeps between its requests: its shortest (the system prompt, which other chats
+    /// share) and its latest turn ends.  A client's side request between two turns of a chat (a guess at the user's next
+    /// message, sent with the chat so far) continues the conversation on a branch the next turn does not take: its turn
+    /// end is the slot's latest, and the next turn resumes from the one before it instead of reading all after the system
+    /// prompt again.
+    int slot_checkpoints = model::flag_default::slot_checkpoints;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;
