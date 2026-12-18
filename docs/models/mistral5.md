@@ -88,7 +88,8 @@ layer on a 32 GB card), placed by the shared expert tier.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
   of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
-  first launch, the prompt products' pools and the graphs.
+  first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
+  after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
 
 ## Chat format
 
