@@ -183,7 +183,8 @@ struct DraftTree {
 /// each node's dots as it expands it. The same tree either way, bit for bit.
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
+                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
+                    const SelectorRows& sel = {});
 
 /// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
 /// in a single kernel launch.

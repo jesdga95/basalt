@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         // the packet of RP rows z falls in; it runs as one block when every row selects its whole prefix
         const int leader = first + (z - first) / RP * RP;
         const int pend = min(leader + RP, first + len);
-        bool all_prefix = true;
+        bool all_prefix = (a.tree_mask == nullptr);
         int max_ids = 0;
         for (int r = leader; r < pend; ++r) {
             const int32_t* st = a.steps + (size_t) r * kStepCount;
@@ -185,13 +185,20 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 qf[k][1] = pack_h2(x1.x, x1.y);
             }
         }
+        const bool row_prefix = (max_ids == __ldg(a.steps + (size_t) r0 * kStepCount + kStepNKv));
+        const int tree_pos0 = a.tree_mask != nullptr ? __ldg(a.steps + kStepPos) : 0;
+        const uint32_t tmask = a.tree_mask != nullptr ? __ldg(a.tree_mask + r0) : 0xffffffffu;
         for (int j = t; j < ntiles * VT; j += NT) {
             const int e = e0 + j;
             int r = -1;
             if (e < max_ids) {
-                const int cell = all_prefix ? e : __ldg(ids + e);
-                const int page = pools.page_table[cell / a.page_size];
-                if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
+                const int cell = (all_prefix || row_prefix) ? e : __ldg(ids + e);
+                const bool masked = a.tree_mask != nullptr && cell >= tree_pos0 &&
+                                    ((tmask >> (cell - tree_pos0)) & 1u) == 0u;
+                if (!masked) {
+                    const int page = pools.page_table[cell / a.page_size];
+                    if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
+                }
             }
             sm.row[j] = r;
         }

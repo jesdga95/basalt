@@ -340,7 +340,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
                      v_.attn_scratch_, v_.attn_, n, cs,
                      gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
-                     attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr, st.kv_rot);
+                     attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr, st.kv_rot,
+                     v_.tree_rec_ ? v_.tree_mask_ : nullptr);
     else
     qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
                           s, v_.attn_scratch_, v_.attn_, n, cs);

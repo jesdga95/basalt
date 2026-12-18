@@ -705,6 +705,8 @@ private:
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
+    bool solo_has_tree_ = false;
+    basalt::kernels::DraftTree solo_tree_{};
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
     bool solo_own_ = false;
@@ -715,6 +717,7 @@ private:
     uint64_t df_settle_failed_gen_ = 0;
     void clear_solo_proposal() {
         solo_n_ = solo_drawn_n_ = 0;
+        solo_has_tree_ = false;
         solo_drawn_slot_ = solo_drawn_anchor_ = -1;
         solo_drawn_pos_ = -1;
     }

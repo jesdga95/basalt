@@ -488,4 +488,69 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
 }
 
+namespace {
+__global__ void compact_qsa_tree_kernel(QsaTreeCompact a) {
+    const int bi = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (bi < a.n_layers) {
+        const int32_t* pt = a.page_table[bi];
+        const int row_bytes = a.kv_mode == 6 ? (a.head_dim / 32) * 18
+                            : a.kv_mode == 1 ? a.head_dim : a.head_dim * 2;
+        const int n_sc = a.head_dim / 64;
+        for (int k = 1; k < a.path_len; ++k) {
+            const int src = a.path[k];
+            if (src != k) {
+                const int64_t c_dst = a.pos0 + k;
+                const int64_t c_src = a.pos0 + src;
+                const int p_dst = pt[c_dst / a.page_size];
+                const int p_src = pt[c_src / a.page_size];
+                if (p_dst >= 0 && p_src >= 0) {
+                    for (int h = 0; h < a.n_kv_heads; ++h) {
+                        const int64_t r_dst = ((int64_t) p_dst * a.n_kv_heads + h) * a.page_size + (c_dst % a.page_size);
+                        const int64_t r_src = ((int64_t) p_src * a.n_kv_heads + h) * a.page_size + (c_src % a.page_size);
+                        for (int i = tid; i < row_bytes; i += blockDim.x) {
+                            a.k_data[bi][r_dst * row_bytes + i] = a.k_data[bi][r_src * row_bytes + i];
+                            a.v_data[bi][r_dst * row_bytes + i] = a.v_data[bi][r_src * row_bytes + i];
+                        }
+                        if (a.kv_mode == 1) {
+                            for (int i = tid; i < n_sc; i += blockDim.x) {
+                                a.k_scale[bi][r_dst * n_sc + i] = a.k_scale[bi][r_src * n_sc + i];
+                                a.v_scale[bi][r_dst * n_sc + i] = a.v_scale[bi][r_src * n_sc + i];
+                            }
+                        }
+                    }
+                }
+                if (a.idx_raw_L != nullptr) {
+                    const size_t base = (size_t) bi * (size_t) a.max_t * (size_t) a.idx_dim;
+                    for (int i = tid; i < a.idx_dim; i += blockDim.x)
+                        a.idx_raw_L[base + (size_t) k * a.idx_dim + i] = a.idx_raw_L[base + (size_t) src * a.idx_dim + i];
+                }
+            }
+            __syncthreads();
+        }
+    } else if (bi == a.n_layers) {
+        for (int k = 1; k < a.path_len; ++k) {
+            const int src = a.path[k];
+            if (src != k) {
+                if (a.pos_k != nullptr) {
+                    for (int h = tid; h < a.n_kv_heads; h += blockDim.x)
+                        a.pos_k[k * a.n_kv_heads + h] = a.pos_k[src * a.n_kv_heads + h];
+                }
+                if (a.df_taps != nullptr && a.df_ld > 0) {
+                    for (int64_t i = tid; i < a.df_ld; i += blockDim.x)
+                        a.df_taps[(size_t) k * a.df_ld + i] = a.df_taps[(size_t) src * a.df_ld + i];
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+}  // namespace
+
+void compact_qsa_tree(const QsaTreeCompact& a, void* stream) {
+    if (a.path_len <= 1) return;
+    compact_qsa_tree_kernel<<<(unsigned) (a.n_layers + 1), 256, 0, (cudaStream_t) stream>>>(a);
+    check("compact_qsa_tree");
+}
+
 }  // namespace basalt::kernels

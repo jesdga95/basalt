@@ -108,6 +108,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         pa.key = ple_side ? v_.ple_key_ : v_.xn_;
         pa.value = ple_side ? v_.ple_val_ : v_.z_;
         pa.history = v_.batch_rec_ ? v_.ple_work_ : ss.ple.hist; pa.segs = v_.batch_rec_ ? v_.segb_ : nullptr;
+        pa.tree_parent = v_.tree_rec_ ? v_.tree_parent_ : nullptr;
         pa.hist_snap = v_.hist_snap_; pa.scratch = v_.ple_win_; pa.T = n;
         try {
             native_ple_window(pa, ss.ple.w, cs);
@@ -162,7 +163,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the recurrence and the output projection, bitwise the kernels it replaces
     bool mid_ok = false;
     MidChainArgs ma;
-    if (dec_hc && read_q8 && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split &&
+    if (dec_hc && read_q8 && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && (!v_.tree_rec_ || n <= 4) && !gs_split &&
         n <= v_.mid_max_t_ && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
         const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
                         *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
@@ -186,9 +187,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.gate = v_.gate_L_ + (size_t) gi * MT * HV; ra.beta = v_.beta_L_ + (size_t) gi * MT * HV; ra.yq = v_.xq_;
             ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
             ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
+            ra.tree_parent = v_.tree_rec_ ? v_.tree_parent_ : nullptr;
             ma.bo = v_.bo_;
             ma.out = mid_chain_out_exact(ma.type_o, ma.wo, (int) ZV, (int) N);
-            ma.in_place = n == 1 && v_.gdn_in_place_;
+            ma.in_place = n == 1 && !v_.tree_rec_ && v_.gdn_in_place_;
             ma.rec_flags = v_.mid_rec_flags_;
             mid_ok = mid_chain_supported(ma);
         }

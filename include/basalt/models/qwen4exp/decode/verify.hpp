@@ -28,6 +28,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -358,6 +359,9 @@ public:
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.  `parts`: 1 launches
     /// the commit graph, 2 advances `ss.ple_prev` (3: both, in that order).
+    bool tree_ok(int64_t pos0, int T) const;
+    void set_solo_tree(const basalt::kernels::DraftTree* tree) { solo_tree_ = tree; }
+    bool compact_accepted_tree(const int* path, int L, const int32_t* tree_tokens, std::string& err);
     bool commit(int n_keep, std::string& err, int parts = 3);
     /// The commit with its graph launched later: `ss.ple_prev` advances now, the graph at commit_flush (the drafter's
     /// launch hook, so the draft's kernels go first), or before anything that needs it (a window, wait_commit, a commit)
@@ -756,10 +760,11 @@ private:
     bool ple_side_[2] = {};          // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_)
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    cudaGraphExec_t exec_tree_[9] = {}, exec_tree_nr_[9] = {};
     cudaGraphExec_t commit_exec_[2] = {};   // the commit by its form: every GDN layer, or the first with the later ones lazy (lazy_on)
     struct SoloGraphs {
-        cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit[2] = {};
-        bool stale[9] = {}, stale_nr[9] = {}, stale_commit[2] = {};   // still pointed at an earlier session
+        cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, exec_tree[9] = {}, exec_tree_nr[9] = {}, commit[2] = {};
+        bool stale[9] = {}, stale_nr[9] = {}, stale_tree[9] = {}, stale_tree_nr[9] = {}, stale_commit[2] = {};
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
     uint64_t bind_tick_ = 0;
@@ -768,12 +773,16 @@ private:
     // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
     // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
     SessionState* home_ss_ = nullptr;
-    bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_[2] = {};
+    bool stale_[9] = {}, stale_nr_[9] = {}, stale_tree_[9] = {}, stale_tree_nr_[9] = {}, stale_commit_[2] = {};
+    bool tree_rec_ = false; int last_tree_snap_ = -1;
+    const basalt::kernels::DraftTree* solo_tree_ = nullptr;
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
+    int32_t *h_tree_par_ = nullptr, *m_tree_par_ = nullptr, *h_tree_dep_ = nullptr, *m_tree_dep_ = nullptr;
+    uint32_t *h_tree_msk_ = nullptr, *m_tree_msk_ = nullptr;
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     // [n_keep, n_keep-1, pos_0 .. pos_{T-1}, the GDN layers' in-place words (GdnCommitLayers::in_place), epoch]
@@ -856,6 +865,9 @@ private:
     void* arena_ = nullptr;
     uint64_t arena_held_ = 0;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
+    int32_t* tree_parent_ = nullptr;
+    uint32_t* tree_mask_ = nullptr;
+    int32_t* tree_depth_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1

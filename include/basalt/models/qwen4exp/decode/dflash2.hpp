@@ -163,6 +163,8 @@ public:
     }
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     bool take(cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
+    bool solo_tree_on() const { return d_tree_ != nullptr && h_tree_ != nullptr; }
+    bool take_tree(cudaStream_t s, kernels::DraftTree& out, std::string& err);
     static bool batch_plan_valid(const int* sess, int count) {
         if (count < 1 || count > kBatchSlots) return false;
         bool seen[kBatchSlots] = {};
@@ -311,6 +313,8 @@ private:
         cudaGraphExec_t exec = nullptr;
         bool tried = false;
     };
+    kernels::DraftTree* d_tree_ = nullptr;
+    kernels::DraftTree* h_tree_ = nullptr;
     std::vector<BatchGraph> batch_graphs_;
     std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
     bool graphs_ = true;

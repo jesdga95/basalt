@@ -124,12 +124,20 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_nr_)
         if (e) cudaGraphExecDestroy(e);
+    for (auto& e : exec_tree_)
+        if (e) cudaGraphExecDestroy(e);
+    for (auto& e : exec_tree_nr_)
+        if (e) cudaGraphExecDestroy(e);
     for (auto& e : commit_exec_)
         if (e) cudaGraphExecDestroy(e);
     for (auto& kv : solo_sets_) {
         for (auto& e : kv.second.exec)
             if (e) cudaGraphExecDestroy(e);
         for (auto& e : kv.second.exec_nr)
+            if (e) cudaGraphExecDestroy(e);
+        for (auto& e : kv.second.exec_tree)
+            if (e) cudaGraphExecDestroy(e);
+        for (auto& e : kv.second.exec_tree_nr)
             if (e) cudaGraphExecDestroy(e);
         for (auto& e : kv.second.commit)
             if (e) cudaGraphExecDestroy(e);
@@ -187,7 +195,7 @@ Verifier::~Verifier() {
         cudaFree(tally_);
     }
     if (arena_) cudaFree(arena_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
+    void* hosts[] = {h_tok_, h_tree_par_, h_tree_msk_, h_tree_dep_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -200,6 +208,10 @@ void Verifier::give_back() {
     for (auto& e : exec_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& e : exec_nr_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : exec_tree_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : exec_tree_nr_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& e : commit_exec_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
@@ -238,7 +250,8 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
                                                 g.dense() ? (uint64_t) g.n_ff : 0);   // a dense feed-forward's down projection reads its width
     Bump b;
     b.base = base;
-    tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
+    tok_ = b.take<int32_t>(T); tree_parent_ = b.take<int32_t>(T); tree_mask_ = b.take<uint32_t>(T); tree_depth_ = b.take<int32_t>(T);
+    step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
     pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T + nG);
     ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
     mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
@@ -390,6 +403,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+              mapped(T * 4, (void**) &h_tree_par_, (void**) &m_tree_par_) &&
+              mapped(T * 4, (void**) &h_tree_msk_, (void**) &m_tree_msk_) &&
+              mapped(T * 4, (void**) &h_tree_dep_, (void**) &m_tree_dep_) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
