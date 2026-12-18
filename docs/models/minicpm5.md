@@ -54,7 +54,7 @@ curl -sS http://127.0.0.1:18957/v1/chat/completions \
     -d '{"model":"minicpm5","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"enable_thinking":false,"max_tokens":32}'
 ```
 
-Set `enable_thinking` to `true` and allow more output tokens for reasoning. The server uses the chat template in the pack. Tool calls use the template’s XML format. Streamed replies emit each call once its arguments are complete. String arguments preserve literal `]]>` by splitting the value across adjacent CDATA sections. Vision is unsupported.
+Set `enable_thinking` to `true` and allow more output tokens for reasoning. The server uses the chat template in the pack. Tool calls use the template’s XML format. Streamed replies emit each call once its arguments are complete. For nullable strings, bare `null` denotes JSON null and `<![CDATA[null]]>` denotes the string `"null"`. String arguments preserve literal `]]>` by splitting the value across adjacent CDATA sections. Vision is unsupported.
 
 ## Benchmark fixtures
 
