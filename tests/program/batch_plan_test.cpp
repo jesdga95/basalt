@@ -215,6 +215,21 @@ void prompt_yield() {
                                [&] { ++windows; return true; }) && windows == 0 && commands.size() == 2,
           "pending control commands retain their place before extra first windows");
 
+    using basalt::program::serve::prompt_first_windows_before_read;
+    constexpr int kNoBeside = (std::numeric_limits<int>::max)();
+    check(prompt_first_windows_before_read(true, 16384, 8192, 16384, kNoBeside),
+          "a multi-chunk between-rounds read gives newly admitted slots their first turn");
+    check(!prompt_first_windows_before_read(true, 16383, 8192, 16384, kNoBeside),
+          "a short one-part read keeps immediate batch admission");
+    check(!prompt_first_windows_before_read(false, 100000, 8192, 16384, kNoBeside),
+          "with no running sibling, no first turn is taken");
+    check(!prompt_first_windows_before_read(true, 100000, 0, 16384, kNoBeside),
+          "a model without between-rounds chunking does not take a fresh first turn");
+    check(!prompt_first_windows_before_read(true, 100000, 4096, 0, 64),
+          "a beside-decode model already overlaps chunk 1 and skips the fresh first turn");
+    check(prompt_first_windows_before_read(true, 8192, 8192, 0, kNoBeside),
+          "without a between_min_rows override, window_rows is the floor");
+
     using basalt::model::prefill_chunk_rows;
     bool same = true;
     for (int n : {65, 4097, 8193, 108691}) {

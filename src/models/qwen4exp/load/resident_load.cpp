@@ -101,6 +101,8 @@ int resident_load(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
+        // Only split stages read FileExpertSource device aliases from another card; single/peer read from the main card.
+        src.set_complement_all_devices(!stages.empty());
         if (o.serve) basalt::platform::stop_memory_watchdog();
         // Peer-exclusive victim quota (see #2339): per layer, reserve eligible eviction victims the prompt
         // backing may not consume, so peer promotions keep a cold, unbacked victim available in each layer.

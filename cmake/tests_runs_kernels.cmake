@@ -115,6 +115,16 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(split_vision_test PROPERTIES TIMEOUT 1200 SKIP_RETURN_CODE 77)
 endif()
 
+# a sampled window queues its head sampling after the host serves its rings: with the stream's queue nearly full, a
+# launch before that blocked in the driver while the window waited for the host (#1806). The test's fill (FILL=1019) is
+# tuned to the ~1021-entry queue measured on Windows; BASALT_WINDOW_FILL sets another driver's
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME window_fill_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/window_fill_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} -- ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(window_fill_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+endif()
+
 # a seeded reply continued in a new run (solo, batch slot, a pass after a thinking budget) draws what one run draws
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME reply_seed_test
@@ -679,6 +689,11 @@ target_link_libraries(qsa_dec_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu
 basalt_gpu_test(NAME qsa_dec_fused_parity COMMAND qsa_dec_fused_parity 20)
 basalt_gpu_test(NAME qsa_dec_fused_fp4_parity COMMAND qsa_dec_fused_parity 20 0 1)
 basalt_gpu_test(NAME qsa_dec_fused_fp4_split_parity COMMAND qsa_dec_fused_parity 20 1 1)
+# the QSA selection front (pair projection + qsa_dec_idx_post) vs the per-projection launches, bitwise
+add_executable(qsa_front_parity tests/models/qwen4exp/kernels/qsa_front_parity.cpp)
+target_include_directories(qsa_front_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_front_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_front_parity COMMAND qsa_front_parity 20)
 add_executable(qsa_seg_parity tests/models/qwen4exp/kernels/qsa_seg_parity.cpp)
 target_include_directories(qsa_seg_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_seg_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

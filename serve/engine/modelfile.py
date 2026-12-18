@@ -2,6 +2,7 @@
 its sections into memory, and the vision programs open the projector inside the file themselves."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import struct
@@ -108,7 +109,14 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     words = with_conversation_dir(list(spec.engine_words), cdir)
     args = ["--model", path]   # settings come from the engine defaults and the server
     args += words
-    cdir.mkdir(parents=True, exist_ok=True)
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        if not isinstance(e, PermissionError) and e.errno != errno.EROFS:
+            raise
+        raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
+                      "Give the server user write access to the cache parent. In a container, check that /data is writable",
+                      str(cdir)) from e
     cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
