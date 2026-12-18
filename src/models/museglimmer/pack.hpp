@@ -1,0 +1,61 @@
+// src/models/museglimmer/pack.hpp - the Muse Glimmer .basalt pack as the loader sees it: geometry from the meta's gguf_kv
+// and the tensor table (tools/convert/checkpoint_museglimmer.py writes it).
+#pragma once
+
+#include "basalt/core/model_file.hpp"
+#include "basalt/models/museglimmer/kernels.hpp"
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace basalt::models::museglimmer {
+
+struct Geometry {
+    int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
+    int n_head = 0, n_kv = 0, hd = 0, window = 0;
+    float rms_eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.f, rope_base = 5e5f, out_mult = 1.f, softcap = 0.f;
+    int image_token = -1;
+    int64_t context_length = 0;
+    std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
+
+    /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
+    LayerShape shape(int l) const {
+        LayerShape s;
+        const bool w = swa[(size_t) l];
+        s.n_head = n_head;
+        s.n_kv = n_kv;
+        s.hd = hd;
+        s.rot = w ? hd / 2 : 0;
+        s.window = w ? window : 0;
+        return s;
+    }
+    /// The vocabulary's rows as the NVFP4 embedding and head hold them (whole 128-row tiles).
+    int64_t vocab_rows() const { return ((int64_t) n_vocab + 127) / 128 * 128; }
+};
+
+struct TensorRef {
+    std::string name;
+    int type = 0;
+    std::vector<uint64_t> shape;     ///< GGUF order, innermost first
+    uint64_t offset = 0;             ///< absolute file offset
+    uint64_t bytes = 0;
+};
+
+struct Pack {
+    core::ModelFile file;
+    Geometry geo;
+    std::map<std::string, TensorRef> tensors;
+
+    const TensorRef* find(const std::string& n) const {
+        auto it = tensors.find(n);
+        return it == tensors.end() ? nullptr : &it->second;
+    }
+};
+
+/// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this
+/// engine does not run.
+bool open_pack(const std::string& path, Pack& p, std::string& err);
+
+}  // namespace basalt::models::museglimmer

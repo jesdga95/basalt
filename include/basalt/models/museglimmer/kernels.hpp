@@ -1,0 +1,157 @@
+// include/basalt/models/museglimmer/kernels.hpp - the Muse Glimmer kernels: the token embedding (an NVFP4 row and its
+// weightless norm), the attention's per-head norms, rotary embedding and cache writes, attention over a sliding window's
+// ring or a global layer's cells with the output gate, and the glue between the products (the post-sublayer norms and
+// residuals, the SwiGLU of the prompt's MLP, the logits' multiplier and softcap).
+//
+// All activations are fp32 rows ([rows][width], row-major) and every pointer is device memory unless a comment says
+// otherwise. A row's result never depends on how many rows share its call or where it sits among them. `stream` may be
+// null (the call then synchronises).
+#pragma once
+
+#include "basalt/model/batch_rows.hpp"
+#include "basalt/kernels/window_segs.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace basalt::models::museglimmer {
+
+constexpr int kRows = 16;          ///< rows of a decode window (one conversation's or a batch's): the products' columns
+constexpr int kBatchRows = 64;     ///< the widest batch window
+/// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
+constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kRows, kBatchRows); }
+constexpr int kHeadDim = 128;      ///< every layer's head width
+constexpr int kMaxHeads = 32;      ///< query heads a layer may have
+constexpr int kMaxGroup = 16;      ///< query heads per key/value head
+
+/// One attention layer's shape as the kernels see it.
+struct LayerShape {
+    int n_head = 0, n_kv = 0, hd = kHeadDim;
+    int rot = 0;                        ///< rotated pairs: dims i and i + hd/2 for i < rot (0: a global layer, no rotation)
+    int window = 0;                     ///< a sliding-window layer's window (a position sees the last `window`); 0: global
+};
+
+/// A layer kind's rotary angles as two tables of (cos, sin) float pairs, [256][hd / 2] for the position's low 8 bits and
+/// [positions / 256][hd / 2] for the rest: the angle of position p and pair i is (p & ~255) f_i + (p & 255) f_i, so its
+/// cos and sin are one product of the two entries (rope_tables).
+struct RopeTab {
+    const float* lo = nullptr;
+    const float* hi = nullptr;
+};
+/// The tables of `positions` positions for head width hd, base `base`, the first `rot` pairs rotated (f_i =
+/// base^(-2i / hd), computed in double): host arrays to upload, lo then hi.
+void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, float* hi);
+inline size_t rope_lo_floats(int hd) { return (size_t) 256 * hd; }
+inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((positions + 255) / 256) * hd; }
+
+/// The cache element type.
+enum class KvType : int { F16 = 0 };
+constexpr int kv_elem_bytes(KvType) { return 2; }
+
+/// One conversation's caches of a layer: [cap][n_kv][hd] each, position p in cell p % cap (a window layer's ring; a global
+/// layer's cap is its context, so the cell is the position).
+struct SegKv {
+    void* k = nullptr;
+    void* v = nullptr;
+    int64_t cap = 0;
+    /// Bytes from one cell to the next in `k` and in `v`: a conversation's caches in one range, a position's cells side by
+    /// side (core::PooledKv::add_cells). 0: [cap][n_kv][hd] alone.
+    int64_t cs = 0, vcs = 0;
+};
+/// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
+/// (0: end to end).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd, int eb) {
+    return cs ? cell * (cs / eb) + (int64_t) h * hd : (cell * n_kv + h) * hd;
+}
+/// The caches of the rows of one call: segment i's rows (at.row0[i]..) take c[i]'s; at.n = 0: every row takes c[0].
+struct KvSegs {
+    basalt::kernels::WindowSegs at;
+    SegKv c[basalt::kernels::kWindowSegsMax];
+};
+
+/// The attention's preparation: per row and head, q and k normed without a weight (q then times q_scale), both rotated
+/// at the row's position, v as projected; k and v written to the row's cache cell.
+struct Prep {
+    const float* q = nullptr;            ///< projection outputs: row r's heads at q + r * ldq (likewise k, v)
+    const float* k = nullptr;
+    const float* v = nullptr;
+    int64_t ldq = 0, ldk = 0, ldv = 0;
+    const int32_t* pos = nullptr;        ///< each row's position [rows]
+    float q_scale = 1.f;                 ///< the queries' factor after their norm (the model's and the softmax's scale)
+    RopeTab rope;
+    float eps = 1e-5f;
+    LayerShape sh;
+    KvType kv_type = KvType::F16;
+    float* q_out = nullptr;              ///< out: [rows][n_head][hd]
+    KvSegs kv;
+};
+void attn_prep(const Prep& p, int rows, void* stream);
+
+/// Attention of each row over its conversation's cells: a window layer's positions (pos - window, pos], a global
+/// layer's [0, pos]; scores q . k (the scale is in q), softmax in fp32; the output times sigmoid(gate). The keys are
+/// split in chunks by the row's own key count (so a row's bits do not depend on the other rows), each chunk a block, the
+/// chunks merged by a second kernel. `max_keys` bounds every row's key count (the launch's grid; a captured window passes
+/// a bound that holds for every replay).
+struct Attn {
+    const float* q = nullptr;            ///< [rows][n_head][hd], prepared
+    const int32_t* pos = nullptr;
+    const float* gate = nullptr;         ///< the gate projection: row r's [n_head * hd] at gate + r * ld_gate
+    int64_t ld_gate = 0;
+    LayerShape sh;
+    KvType kv_type = KvType::F16;
+    KvSegs kv;
+    int64_t max_keys = 0;
+    float* scratch = nullptr;            ///< attn_scratch_floats
+    void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
+};
+size_t attn_scratch_floats(int rows, int n_head, int hd);
+void attn_decode(const Attn& a, int rows, void* stream);
+
+/// The prompt attention: `rows` consecutive positions pos0.. of one conversation, each over the keys attn_decode gives it,
+/// read from the cache (the rows' own keys written by attn_prep first: a window layer's ring holds the window and the
+/// rows), flash style on the fp16 tensor cores (q, k, v and the probabilities rounded to fp16; fp32 products and
+/// softmax), the output times sigmoid(gate). The key tiles sit on a fixed grid of positions, so a row's result does not
+/// depend on the call's other rows.
+struct AttnPrompt {
+    const float* q = nullptr;            ///< [rows][n_head][hd], prepared
+    int64_t pos0 = 0;
+    const float* gate = nullptr;         ///< row r's [n_head * hd] at gate + r * ld_gate
+    int64_t ld_gate = 0;
+    LayerShape sh;
+    KvType kv_type = KvType::F16;
+    SegKv kv;
+    float* out = nullptr;                ///< [rows][n_head][hd]
+};
+void attn_prompt(const AttnPrompt& a, int rows, void* stream);
+
+// ---- glue -------------------------------------------------------------------------------------------------------------
+
+/// out[r] = rms(row tokens[r] of an NVFP4_PLANES table [n_rows][width]) (no weight): the code times its UE4M3 group scale
+/// times *scale (the table's FP32 tensor scale), then the weightless RMS norm (eps).
+/// `norm` false: the rows as the table holds them, without the norm (the drafter's anchor and mask rows).
+void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
+                float* out, void* stream, bool norm = true);
+/// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
+void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
+/// g[r][i] = silu(g[r][i]) * u[r][i], `n` values a row, `ld` apart.
+void swiglu_mul(float* g, const float* u, int rows, int n, int64_t ld, void* stream);
+/// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `next_w`, then the next step's input
+/// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows into `xn`.
+struct FfnEnd {
+    float* x = nullptr;
+    const float* mlp = nullptr;
+    const float* n_post = nullptr;
+    float eps_post = 1e-8f, eps = 1e-5f;
+    const float* next_w = nullptr;
+    void* act = nullptr;
+    float* xn = nullptr;
+};
+void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
+/// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
+/// into the logits (`n` apart).
+void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
+
+}  // namespace basalt::models::museglimmer
