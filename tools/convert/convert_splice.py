@@ -398,6 +398,76 @@ def splice_experts_mxfp8(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
+def splice_experts_jq4(a) -> None:
+    """--splice BASE --experts-jq4 LAYERS --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR, a BF16
+    checkpoint) with the routed experts of LAYERS rounded once from DIR's weights to JQ4_K (--expert-stats weighs the
+    rounding). The other layers' experts keep BASE's bytes; experts, experts.layout and meta.checkpoint.experts follow;
+    every other section is copied byte for byte."""
+    import multiprocessing
+    import checkpoint as C
+    import checkpoint_gemma4 as G4
+    src, out = Path(a.splice), Path(a.out)
+    if not src.is_file():
+        die(f"missing input: {src}")
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    base = ModelFile(str(src), one_file=True)
+    meta = json.loads(base.read("meta"))
+    if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
+        die(f"{src} is no qwen4exp pack")
+    layers = G4.parse_layers(a.experts_jq4)
+    if not layers:
+        die("--experts-jq4 names no layer")
+    try:
+        ck = C.Checkpoint(a.checkpoint)
+        ex = C.ExpertsJq4(ck, layers, base_expert_layout(base.read("experts.layout").decode("utf-8")),
+                          (str(src), base.section("experts")[0]), stats=a.expert_stats)
+    except S.ConvertError as e:
+        die(str(e))
+    old = (meta.get("checkpoint") or {}).get("experts")
+    rec = {"format": "jq4_k" if len(ex.layers) == ex.n_layers else "nvfp4 + jq4_k", "source": "weight (BF16)",
+           "repack": ex.repack_text()}
+    if len(ex.layers) < ex.n_layers and old is not None:
+        rec["other_layers"] = old
+    meta.setdefault("checkpoint", {})["experts"] = rec
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        with multiprocessing.Pool(a.workers) as pool:
+            print("writing sections:", flush=True)
+            for sec in base.names():
+                if sec == "meta":
+                    continue
+                if sec == "experts":
+                    t0 = time.time()
+                    w.add_parts("experts", list(ex.parts(pool)), 16)
+                    if w.entries[-1][2] != ex.total:
+                        die(f"the experts section is {w.entries[-1][2]} bytes, its layout {ex.total}")
+                    job._report("experts", w.entries[-1][2], time.time() - t0)
+                elif sec == "experts.layout":
+                    job.bytes(sec, ex.layout_text())
+                else:
+                    off, size = base.section(sec)
+                    job.file(sec, src, off, size)
+                    if w.entries[-1][3] != base.sections[sec][2]:
+                        die(f"section {sec}: the copy's SHA-256 differs from {src}'s")
+        job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    except S.ConvertError as e:
+        die(str(e))
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
 def splice_mtp(a) -> None:
     """--splice BASE --mtp --checkpoint DIR --out PACK: BASE (a qwen4exp --one-copy pack whose draft layer is its
     checkpoint's mtp.* tensors) with that layer converted again from DIR's mtp.* tensors: mtp/dense, mtp/experts and the

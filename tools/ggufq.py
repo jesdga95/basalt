@@ -41,6 +41,7 @@ class GGMLQuantizationType(IntEnum):
     IQ4_XS = 23
     IQ1_M = 29
     BF16 = 30
+    JQ4_K = 47
 
 
 # (values per block, bytes per block)
@@ -67,6 +68,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.IQ4_XS:  (256, 2 + 2 + QK_K // 2 + QK_K // 64),
     GGMLQuantizationType.IQ1_M:   (256, QK_K // 8 + QK_K // 16 + QK_K // 32),
     GGMLQuantizationType.BF16:    (1, 2),
+    GGMLQuantizationType.JQ4_K:   (256, 2 + 2 + QK_K // 64 + QK_K // 32 + QK_K // 2),
 }
 
 
@@ -1059,6 +1061,32 @@ class IQ4_NL(_Quant, qtype=GGMLQuantizationType.IQ4_NL):
         qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1))
 
         return (d * qs)
+
+
+class JQ4K(_Quant, qtype=GGMLQuantizationType.JQ4_K):
+    kvalues = (-127, -96, -78, -62, -47, -34, -22, -11, -1, 11, 23, 36, 51, 67, 85, 104)
+    phase = 15
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, rest = np.hsplit(blocks, [2])
+        d = d.view(np.float16).astype(np.float32).reshape(n_blocks, 1)
+        extra = rest[:, :2].view(np.uint16).astype(np.int64) >> np.arange(16)   # [n, 16]
+
+        # the 6-bit scales of the 16 sub-blocks: the low 4 bits in scales_l, the top 2 in scales_h
+        lo = (rest[:, 6:14].reshape(n_blocks, 8, 1) >> np.tile(np.uint8([0, 4]), 8).reshape(1, 8, 2)) & 0xF
+        hi = (rest[:, 2:6].reshape(n_blocks, 4, 1) >> np.tile(np.uint8([0, 2, 4, 6]), 4).reshape(1, 4, 4)) & 3
+        ls = (lo.reshape(n_blocks, 16).astype(np.int64) | (hi.reshape(n_blocks, 16).astype(np.int64) << 4)) - 32
+
+        # the codes: byte j of a sub-block pair's 16 bytes carries sub-block 2g's value j (low nibble) and 2g+1's (high)
+        qs = rest[:, 14:].reshape(n_blocks, 8, 1, 16) >> np.tile(np.uint8([0, 4]), 8).reshape(1, 8, 2, 1)
+        codes = (qs & 0xF).reshape(n_blocks, 16, 16)
+
+        values = np.array(cls.kvalues, dtype=np.int64)[codes]
+        ph = ((extra & 1) * cls.phase).reshape(n_blocks, 16, 1)
+        return (d.reshape(n_blocks, 1, 1) * ls[:, :, None] * (values + ph)).astype(np.float32).reshape(n_blocks, cls.block_size)
 
 
 class IQ4_XS(_Quant, qtype=GGMLQuantizationType.IQ4_XS):

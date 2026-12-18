@@ -30,7 +30,7 @@ from arch import REGISTRY, for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
 from quant_codecs import (IQ4_NL_TABLE, Q6K_BLOCK, Q6K_BYTES, _FP8_E4M3_TABLE, _IQ4_NL_LANES,  # noqa: F401
-                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q6_k, q8_0)
+                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, jq4_k, q2_0, q6_k, q8_0)
 
 
 class ConvertError(Exception):
@@ -573,11 +573,13 @@ def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:
 PLE_DIM = 160
 
 
-PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
-PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
+PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34, "jq4_k": 18}   # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
+PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8), "jq4_k": ("JQ4_K", 47)}
 # how each PLE row format is reached from a checkpoint's FP8 codes, as the pack's conversion record states it
 PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
-                  "iq4_nl": "blocks of 32 (signed scale, best of 16 by weighted least squares, ggml quantize_iq4_nl)"}
+                  "iq4_nl": "blocks of 32 (signed scale, best of 16 by weighted least squares, ggml quantize_iq4_nl)",
+                  "jq4_k": "256-value superblocks of row pairs (16-level codebook, one phase bit per 16 values, "
+                           "6-bit scales, weighted least squares, llama.cpp PR #30715)"}
 
 
 def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float) -> bytes:

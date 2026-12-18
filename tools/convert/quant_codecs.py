@@ -375,3 +375,131 @@ def q6_k(x: np.ndarray, chunk: int = 512) -> bytes:
             out[i:i + n, 192:208] = sc.astype(np.int8).view(np.uint8)
             out[i:i + n, 208:210] = d16.view(np.uint8).reshape(n, 2)
     return out.tobytes()
+
+
+# ------------------------------------------------------------------ JQ4_K (type 47)
+JQ4K_TABLE = np.array([-127, -96, -78, -62, -47, -34, -22, -11, -1, 11, 23, 36, 51, 67, 85, 104], np.float32)
+JQ4K_PHASE = 15
+_JQ4K_EPS = np.float32(1e-15)
+
+
+def _jq4k_best_index(x2: np.ndarray, val: np.ndarray) -> np.ndarray:
+    """best_index_int8(16, val, x) vectorised, with x2 = 2x; val sorted, 16 levels: the search tree of
+    quantize_row_jqk_impl's best_index_jqk with index = NULL."""
+    idx = np.zeros(x2.shape, np.int32)
+    step = len(val) // 2
+    while step > 0:
+        j = idx + step
+        idx = np.where(x2 >= (val[j - 1] + val[j]).astype(np.float32), j, idx)
+        step //= 2
+    return idx
+
+
+def _jq4k_fp16_away(d: np.ndarray) -> np.ndarray:
+    """GGML_FP32_TO_FP16, then the bit pattern +1 when the fp16 rounded toward zero: the superblock scale is
+    often subnormal and quantize_row_jqk_impl rounds it away from zero."""
+    h = d.astype(np.float16)
+    hd = h.astype(np.float32)
+    up = (h.view(np.uint16) + np.uint16(1)).view(np.float16).astype(np.float32)
+    return np.where(np.abs(hd) < np.abs(d), up, hd)
+
+
+def jq4_k(x: np.ndarray, weights: np.ndarray | None = None, chunk: int = 8192) -> bytes:
+    """float32 values (a multiple of 256) -> JQ4_K blocks of 144 bytes: fp16 d, u16 phase bits, 6-bit sub-block
+    scales in two planes, 4-bit codes.  Per 256-value superblock, quantize_row_jqk_impl of llama.cpp PR #30715
+    (EAddario, MIT; ggml-quants.c: 16 levels, scales -32..31, step 1, off 0, ntry 7): each 16-value sub-block's
+    scale is the best of 2 phases x 2 endpoints x 15 scale trials under weighted least squares (weights x^2, or
+    `weights` [columns] times sqrt(sigma2 + x^2) when given), the superblock scale is the largest sub-block scale
+    over -32 rounded to fp16 away from zero, the sub-block scales clip to -32..31, the codes are picked against
+    them, and d is refit by one whole-superblock weighted least squares with the codes picked again.  Bounded to
+    `chunk` superblocks at a time."""
+    x = np.asarray(x, dtype=np.float32)
+    if x.size % 256:
+        raise ValueError(f"JQ4_K quantises whole 256-value superblocks, not {x.size} values")
+    if weights is not None:
+        weights = np.asarray(weights, dtype=np.float32).reshape(-1)
+        if weights.size != x.shape[-1]:
+            raise ValueError(f"JQ4_K weights cover {weights.size} columns, the matrix has {x.shape[-1]}")
+    sb = x.reshape(-1, 256)
+    n_sb = sb.shape[0]
+    if n_sb == 0:
+        return b""
+    w = None if weights is None else np.broadcast_to(weights, x.shape).reshape(n_sb, 256)
+    out = np.empty((n_sb, 144), np.uint8)
+    kv = JQ4K_TABLE
+    cb = (kv, (kv + np.float32(JQ4K_PHASE)).astype(np.float32))
+    shift = np.float32(2 * JQ4K_PHASE)   # the search runs on doubled values: x - phase is 2x - 2*phase
+    ar = np.arange(16, dtype=np.uint32)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for i0 in range(0, n_sb, chunk):
+            s = sb[i0:i0 + chunk]
+            n = s.shape[0]
+            X = s.reshape(n * 16, 16)
+            X3 = s.reshape(n, 16, 16)
+            x2 = np.float32(2.0) * X
+            sig2 = (np.float32(2.0) / np.float32(256)) * (X3 * X3).sum(axis=(1, 2))
+            if w is None:
+                W = X * X
+            else:
+                W = w[i0:i0 + chunk].reshape(n * 16, 16) * np.sqrt(sig2.repeat(16)[:, None] + X * X)
+            amax = np.abs(X).max(-1)
+            signed = X[np.arange(n * 16), np.argmax(np.abs(X), axis=1)]
+            zero = amax < _JQ4K_EPS
+            safe_signed = np.where(signed != 0, signed, np.float32(1.0))
+            extra = np.zeros(n * 16, np.int32)
+            best = np.zeros(n * 16, np.float32)
+            dsub = np.zeros(n * 16, np.float32)
+            for p in (0, 1):
+                for isd in (0, 1):
+                    v0 = cb[p][0] if isd == 0 else cb[p][-1]
+                    for itry in range(-7, 8):
+                        iden = (np.float32(itry) + v0) / safe_signed
+                        q = cb[p][_jq4k_best_index(x2 * iden[:, None], cb[p])]
+                        sumqx = (W * q * X).sum(-1)
+                        sumq2 = (W * q * q).sum(-1)
+                        better = (sumq2 > 0) & (sumqx * sumqx > best * sumq2)
+                        safe_q2 = np.where(sumq2 > 0, sumq2, np.float32(1.0))
+                        best = np.where(better, sumqx * sumqx / safe_q2, best)
+                        dsub = np.where(better, sumqx / safe_q2, dsub)
+                        extra = np.where(better, p, extra)
+            scales = np.where(zero, np.float32(0.0), dsub)
+            S = scales.reshape(n, 16)
+            sgn = S[np.arange(n), np.argmax(np.abs(S), axis=1)]
+            d_glob = _jq4k_fp16_away(sgn / np.float32(-32.0))
+            safe_d = np.where(d_glob != 0, d_glob, np.float32(1.0))
+            idg = np.where(d_glob != 0, np.float32(1.0) / safe_d, np.float32(0.0))
+            ls = np.clip(np.rint(idg[:, None] * S), -32.0, 31.0).astype(np.int32)
+            bits = extra.reshape(n, 16) & 1
+            ph = np.where(bits == 1, np.float32(JQ4K_PHASE), np.float32(0.0))
+
+            def codes_for(dsb: np.ndarray) -> np.ndarray:
+                dl = dsb[:, None] * ls.astype(np.float32)
+                safe_dl = np.where(dl != 0, dl, np.float32(1.0))
+                idl = np.where(dl != 0, np.float32(1.0) / safe_dl, np.float32(0.0))
+                xs = x2.reshape(n, 16, 16) * idl[:, :, None]
+                xs = np.where(ph.reshape(n, 16, 1) != 0, xs - shift, xs)
+                return _jq4k_best_index(xs.reshape(n * 16, 16), kv)
+
+            code = codes_for(d_glob)
+            q = (kv[code.reshape(n, 16, 16)] + ph[:, :, None]) * ls.astype(np.float32)[:, :, None]
+            W3 = W.reshape(n, 16, 16)
+            sumqx = (W3 * q * X3).sum((1, 2))
+            sumq2 = (W3 * q * q).sum((1, 2))
+            ok = sumq2 > 0
+            d2 = np.where(ok, sumqx / np.where(ok, sumq2, np.float32(1.0)), d_glob)
+            d2 = d2.astype(np.float16).astype(np.float32)
+            code = codes_for(d2)
+
+            l = (ls + 32).astype(np.uint8)                     # [n, 16] in 0..63
+            d16 = d2.astype(np.float16).reshape(-1).view(np.uint16)
+            ex = (bits.astype(np.uint32) << ar).sum(axis=1).astype(np.uint16).reshape(-1)
+            sl = ((l[:, 0::2] & np.uint8(0xf)) | ((l[:, 1::2] & np.uint8(0xf)) << np.uint8(4))).reshape(-1)
+            hi = l >> np.uint8(4)
+            sh = (hi[:, 0::4] | (hi[:, 1::4] << np.uint8(2)) | (hi[:, 2::4] << np.uint8(4))
+                  | (hi[:, 3::4] << np.uint8(6))).reshape(-1)
+            c2 = code.reshape(n, 8, 2, 16)
+            qs = (c2[:, :, 0, :] | (c2[:, :, 1, :] << np.uint8(4))).reshape(n, 128)
+            out[i0:i0 + n] = np.concatenate(
+                [d16.view(np.uint8).reshape(n, 2), ex.view(np.uint8).reshape(n, 2), sh.reshape(n, 4), sl.reshape(n, 8), qs],
+                axis=1)
+    return out.tobytes()
