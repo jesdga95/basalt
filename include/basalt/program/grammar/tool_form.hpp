@@ -8,6 +8,10 @@ namespace basalt::program::grammar {
 struct ToolForm {
     std::string call_open, call_close;
     std::string fn_open, fn_mid, fn_close;            ///< fn_open NAME fn_mid PARAMETERS fn_close
+    /// Optional: how the template closes a call that writes no parameter, when that is not fn_mid + fn_close
+    /// (DeepSeek's DSML renders `">\n` + no parameter line + `\n</invoke>`). Taken beside fn_close when no
+    /// parameter is required.
+    std::string fn_close_empty;
     std::string param_open, param_mid_text, param_mid_value, param_close;   ///< param_open NAME param_mid_* VALUE param_close
     std::string param_close_text;                     ///< optional close for text/string parameters (defaults to param_close)
     std::string param_sep;                            ///< optional separator between parameters (e.g. "," for Gemma 4)
