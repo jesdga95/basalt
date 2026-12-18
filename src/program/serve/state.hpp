@@ -658,6 +658,9 @@ public:
     int admit_slot{};
     int solo_slot{};
     long long admit_max_new{};
+    // The cells admit_room() backed for the request (n + cap): a respell may grow the prompt not past them, the
+    // read writes K/V up to its length and backs nothing of its own.
+    long long admit_backed{};
     // BGEN ... more=1: the server has another request waiting for admission, so the next round waits for its lines
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};

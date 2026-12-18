@@ -488,6 +488,9 @@ private:
     bool base_ready();
     bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
+    bool cuda_pinned(int layer) const {
+        return layer >= 0 && (size_t) layer < ram_pins_.size() && ram_pins_[(size_t) layer].registered_bytes > 0;
+    }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;
     /// The layer's exact expert bytes: the sum of a v8 layer's per-expert sizes, else the slot size times the count.

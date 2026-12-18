@@ -18,7 +18,10 @@ Flow SessionRequest::admit_room() {
     else r = rt_.pool_back(b, want, b != 0);
     if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
     mark_first_phase(FirstTokenTiming::Kv);
-    if (r.ok()) return Flow::proceed;
+    if (r.ok()) {
+        runtime_.admit_backed = want;
+        return Flow::proceed;
+    }
     if (r.status != basalt::model::Status::Refused) {
         std::printf("ERR %s\n", r.message.c_str());
         return Flow::error;
