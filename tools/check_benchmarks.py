@@ -21,7 +21,7 @@ TEST_TPS = tuple(f"decode_{t}_tps" for t in TESTS)
 TEST_ACCEPT = tuple(f"accept_{t}_pct" for t in TESTS)
 TEST_DRAFT = tuple(f"draft_len_{t}" for t in TESTS)
 OPTIONAL = {"notes", "cpu", "ram_gbps", "engine_args", "engine_version", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
-GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps"}
+GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps", "sm_mhz", "mem_mhz"}
 PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -71,6 +71,9 @@ def check_gpu(g, k, err):
         err(f"gpus[{k}].pcie must look like '5.0 x16'")
     if "h2d_gbps" in g and not is_pos(g["h2d_gbps"]):
         err(f"gpus[{k}].h2d_gbps must be a number > 0")
+    for key in ("sm_mhz", "mem_mhz"):
+        if key in g and (isinstance(g[key], bool) or not isinstance(g[key], int) or g[key] <= 0):
+            err(f"gpus[{k}].{key} must be an integer > 0")
 
 
 def check_row(r, err):
@@ -145,7 +148,7 @@ def check_row(r, err):
 ROW_ORDER = ("submitter", "date", "commit", "engine_version", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
              "quant", "kv", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT,
              "engine_args", "notes")
-GPU_ORDER = ("name", "vram_gib", "power_w", "pcie", "h2d_gbps")
+GPU_ORDER = ("name", "vram_gib", "power_w", "pcie", "h2d_gbps", "sm_mhz", "mem_mhz")
 RUNS_DIR = "runs"
 PRESET_FILE = "preset.json"
 DEFAULT_DIR = "docs/community"

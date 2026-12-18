@@ -396,6 +396,8 @@ class EngineBatch:
                             yield t
                         if yielded_here:
                             continue                            # gave way: retry after the shorter request
+                        if not cont and self._yielded is not None and self._yielded[0] == slot:
+                            self._yielded = None                # gave way, then cancelled: not the next admission's
                         break
                 finally:
                     with self.slot_cv:

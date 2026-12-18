@@ -40,6 +40,7 @@
 #include "iq_kernels_multi.cuh"
 #include "iq_kernels_mma.cuh"
 #include "iq_kernels_down.cuh"
+#include "mxfp4_cpasync.cuh"
 #include "iq_kernels_quant.cuh"
 #include "iq_kernels_launch.cuh"
 
@@ -448,6 +449,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const bool v1 = g_grouped_v1;
     const bool sm90 = sm90_usable((const void*) native_gu_stream_kernel<40, 2>);
     const bool chain = sm90 && g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents (sm_90+)
+    // Small group envelopes favor the cache-resident legacy MXFP4 path. Bound the decision by the host plan's
+    // capacities, including entry capacity so padded small plans with few entries still fall back.
+    const bool mxfp4_cpasync = cap_groups >= 2 && cap_entries >= 8 &&
+                              (cap_groups >= 4 || cap_entries >= 4 * cap_groups);
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
@@ -473,7 +478,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
-#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, !v1, gu_rows2_on() && cap_entries <= 16); break;
+#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, !v1, gu_rows2_on() && cap_entries <= 16, mxfp4_cpasync); break;
         GU_FMTS(GU_CASE)
 #undef GU_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); std::exit(1);
@@ -530,7 +535,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     } else if (sm90 && !v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else switch (L.d_type) {
-#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain); break;
+#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain, mxfp4_cpasync); break;
         D_FMTS(DOWN_CASE)
 #undef DOWN_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: down type %d", L.d_type); std::exit(1);

@@ -532,7 +532,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
 
     if (!load_ram(reads, err)) return false;
     if (homes_.file > 0 && cover_ > 0) {
-        if (!reads_.open(s_.path, s_.fd, err)) return false;
+        // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
+        // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
+        // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
+        // user's to choose, and the reads stay cached and concurrent.
+        const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
+        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);

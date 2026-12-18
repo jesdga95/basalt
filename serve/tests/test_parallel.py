@@ -374,6 +374,68 @@ class PickSlot(unittest.TestCase):
         self.assertFalse(e.slot_cancelled[0])
 
 
+class GiveWayCancel(unittest.TestCase):
+    """A prompt read that gave way and was then cancelled leaves no yield record behind (process_batch.py)."""
+
+    def engine(self, slot_busy, picked, yielded):
+        import queue
+        from serve.engine.process import AdmissionQueue
+
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.ctl = threading.Lock()
+        e.slot_cv = threading.Condition()
+        e.admission = AdmissionQueue()
+        e.slot_ends = 0
+        e.batch = 2
+        e.max_context = 4096
+        e.info = {"slot0_solo": 1}
+        e.gen = 1
+        e.slot_busy = list(slot_busy)
+        e.slot_held = [0, 0]
+        e.slot_epoch = [0, 0]
+        e.slot_used = [1.0, 0.0]
+        e.slot_order = [0, 1]
+        e.slot_owner = {}
+        e.slot_thread = [None, None]
+        e.slot_q = [queue.Queue(), queue.Queue()]
+        e.slot_live = [None, None]
+        e.waiting = 0
+        e.ctl_epoch = 0
+        e._yielded = None
+        self.sent = []
+        e._send = self.sent.append
+        e.alive = lambda: True
+        e.eos_ids = lambda: set()
+        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._meet = lambda handle, born: ([0, 0], set())
+
+        def take_control(cancel, prompt_size, after_epoch=None):
+            e.ctl.acquire()
+            if False:
+                yield None
+            return True
+
+        def control(cancel, on_tok, **kw):
+            e._yielded = yielded              # YIELDED <slot> <tokens> from the engine
+            cancel.set()                      # and the client closed while the read waited to resume
+            e._ctl_result = ("cancel", False)
+            if False:
+                yield None
+
+        e._take_control = take_control
+        e._control = control
+        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None: picked
+        return e
+
+    def test_a_given_way_read_that_is_cancelled_clears_its_yield(self):
+        """The read gave way, the client left: `_yielded` is cleared, so the next admission is its own."""
+        e = self.engine([True, False], 1, (1, 40))
+        cancel = threading.Event()
+        list(e._generate_batched(list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
+        self.assertIsNone(e._yielded, "the cancelled read's yield was left for the next admission")
+        self.assertEqual([x.split()[:2] for x in self.sent if x.startswith("BGEN ")], [["BGEN", "1"]], self.sent)
+
+
 class ParallelCase(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
