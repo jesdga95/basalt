@@ -1,4 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
@@ -129,5 +131,11 @@ double link_gbps(bool reproducible, std::string* how, const std::function<void()
     return basalt::core::device_rates(dev).link_bytes * kCopyShare / 1e9;
 }
 
+bool peer_moe_tail_ok() {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    for (const auto& f : lay.fmt)
+        if (!basalt::kernels::dec_moe_layer_ok(f, true)) return false;
+    return true;
+}
 
 }  // namespace
