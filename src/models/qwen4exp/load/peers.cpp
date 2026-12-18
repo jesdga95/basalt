@@ -28,7 +28,7 @@ bool TierPeers::peer_card(size_t card, int device, std::string& err) {
         auto is_exl3_or_stq = [](int t) {
             return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
         };
-        for (int64_t l = 0; l < in_.n_layers; ++l) {
+        for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
             std::vector<int> gu_types, d_types;
             if (lay.has_per_expert(l)) {
