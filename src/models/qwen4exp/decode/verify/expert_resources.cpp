@@ -11,6 +11,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -65,6 +66,10 @@ bool Verifier::dm_init(std::string& err) {
     const char* why = nullptr;
     bool fine = false;   // the planner is off because nothing needs it
     const bool peers = peer_ != nullptr || !xpeers_.empty();
+    // an EXL3/STQ pack: the float-row layers (CPU warm-up and the peer's EXL3 product)
+    const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
+        return f.gu_act == basalt::kernels::cpu::kNativeActF32;
+    });
     const int64_t layer_end = le_ < 0 ? g.n_layers : le_;
     // a split stage's slot table covers its own cache, and the upload reads every layer's slot ids, so a width the
     // grouped kernels take on one card stays off here. 640-wide layers still join, as they do on a peer.
@@ -86,6 +91,10 @@ bool Verifier::dm_init(std::string& err) {
         // a split stage with no peer keeps the 640-wide tail: its slot table covers its own cache. NVFP4 2048 x 512
         // joins when a peer card is present.
         else if (split && !peers && f.n_ff != 640) why = "an expert format the kernels do not cover";
+        // mixed-rate EXL3/STQ layers (v8 descriptors) have no peer device product yet
+        else if (peers && f.gu_act == basalt::kernels::cpu::kNativeActF32 &&
+                 (lay.has_per_expert(l) || !basalt::kernels::exl3_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)))
+            why = "mixed-rate EXL3/STQ layers stay on the host-planned tail";
     }
     if (why != nullptr) {
         if (fine) basalt::log::info("basalt verify", "the device-planned MoE tail is not needed: %s", why);
@@ -144,6 +153,7 @@ bool Verifier::dm_init(std::string& err) {
     if (!ok) { err = "verify: device-planned MoE buffers"; return false; }
     d->rows_words = (size_t) (T * K * N);
     d->tags = d->wstat == nullptr;
+    d->pexl = float_rows && peers;
     d->shadow0.assign((size_t) LE, INT32_MIN);
     d->shadow1.assign((size_t) LE, -1);
     d->pin_stride = (size_t) LE * 24;   // [res0 | ptab0 | res1 | ptab1] per slot
@@ -153,9 +163,6 @@ bool Verifier::dm_init(std::string& err) {
     }
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
     // the CPU warm-up is for layers with q8 activation rows
-    const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
-        return f.gu_act == basalt::kernels::cpu::kNativeActF32;
-    });
     const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
                           std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
                               return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
@@ -188,7 +195,7 @@ bool Verifier::dm_init(std::string& err) {
             tile_all = dec_moe_peer_tile_ok();
         }
         d->ptile = tile_all;
-        d->pblocks = dec_moe_peer_blocks(d->pq2, d->ptile);
+        d->pblocks = dec_moe_peer_blocks(d->pq2, d->ptile, d->pexl);
         if (d->ptile && !mapped((size_t) d->rings * d->xh_stride, (void**) &d->h_xh, (void**) &d->m_xh)) {
             err = "verify: device-planned MoE f16 rows";
             return false;
@@ -199,14 +206,15 @@ bool Verifier::dm_init(std::string& err) {
              cudaMemset(d->ptab, 0, (size_t) LE * 8) == cudaSuccess &&
              cudaMalloc((void**) &d->lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
              basalt::core::device_copy(d->lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
-             cudaMalloc(&d->pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
-             cudaMemset(d->pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
+             cudaMalloc(&d->pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff, d->pexl)) == cudaSuccess &&
+             cudaMemset(d->pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff, d->pexl)) == cudaSuccess &&
              cudaMalloc((void**) &d->parr, 64) == cudaSuccess;
         d->tag = true;
         for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
         if (!ok) { err = "verify: device-planned MoE peer buffers"; return false; }
         d->shadow1.assign((size_t) LE, INT32_MIN);
-        if (!router_ok || !warm_router(rq_h, rs_h, &d->rq, &d->rs))
+        // the EXL3 peer product runs on float rows: the ring's q8_1 rows are not published, so no L2 warm-up
+        if (!d->pexl && (!router_ok || !warm_router(rq_h, rs_h, &d->rq, &d->rs)))
             basalt::log::warn("basalt verify", "the peer's L2 warm-up is off (a router the predictor does not cover)");
         // further peers: a window, ring and doorbell each; cards that hold several peers split their blocks
         std::vector<int> devs = {d->pdev};
@@ -234,15 +242,15 @@ bool Verifier::dm_init(std::string& err) {
             }
             {
                 const OnDevice onx(x.dev);
-                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2, d->ptile) / sharing(x.dev));
+                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2, d->ptile, d->pexl) / sharing(x.dev));
                 ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
                      basalt::kernels::dec_moe_table_load(x.ps) &&
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
                      cudaMemset(x.ptab, 0, (size_t) LE * 8) == cudaSuccess &&
                      cudaMalloc((void**) &x.lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
                      basalt::core::device_copy(x.lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
-                     cudaMalloc(&x.pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
-                     cudaMemset(x.pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
+                     cudaMalloc(&x.pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff, d->pexl)) == cudaSuccess &&
+                     cudaMemset(x.pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff, d->pexl)) == cudaSuccess &&
                      cudaMalloc((void**) &x.parr, 64) == cudaSuccess;
                 if (ok && router_ok && d->rq != nullptr) (void) warm_router(rq_h, rs_h, &x.rq, &x.rs);
             }

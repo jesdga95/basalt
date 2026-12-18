@@ -67,6 +67,15 @@ constexpr PairRow kPairRows[21] = {
     {0xE2C7FC0Du, 19, 0x8F408FA0, 0x8F118FC9u},   // n64
 };
 __host__ __device__ constexpr PairRow pair_row(int n) { return kPairRows[(n - 24) / 2]; }
+// The row of a rate known only at run time, on the device: the same table, read with constant indices.
+__device__ __forceinline__ PairRow pair_row_dyn(int n) {
+    switch (n) {
+#define X(I) case 24 + 2 * I: return kPairRows[I];
+        X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) X(20)
+#undef X
+        default: return kPairRows[0];
+    }
+}
 __host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
     return p.rot == 19 ? ((p.mask1 >> 16) | (p.mask1 << 16)) : p.mask1;
 }
