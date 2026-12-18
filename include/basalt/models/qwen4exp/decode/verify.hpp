@@ -192,7 +192,8 @@ public:
 
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-              const NativeHead* head, int max_t, std::string& err);
+              const NativeHead* head, int max_t, std::string& err, int max_seg = basalt::kernels::kSegMaxT,
+              int max_solo = basalt::kernels::kVerifySegMaxT);
     /// The device arena init carves for windows of up to max_t rows over a session of `max_cells` cells and `k` routed
     /// experts a token, with a head of this form (null: none) and `n_vocab` rows: what a start sizes its expert cache
     /// beside, and what --gpu-plan counts, from the pack and the flags alone.
@@ -210,7 +211,7 @@ public:
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
-    int solo_max_t() const { return max_t_ < basalt::kernels::kVerifySegMaxT ? max_t_ : basalt::kernels::kVerifySegMaxT; }
+    int solo_max_t() const { return max_t_ < solo_max_t_ ? max_t_ : solo_max_t_; }
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
@@ -714,6 +715,8 @@ private:
     NativeHead::Form head_form_;   // head_'s form, which the arena's layout reads (no head: none of its buffers)
     bool head_on_ = false;
     int max_t_ = 0;
+    int batch_seg_max_ = basalt::kernels::kSegMaxT;   // the widest segment a batch window commits (its slot window, at most kSegMaxT)
+    int solo_max_t_ = basalt::kernels::kVerifySegMaxT;   // the widest solo window (the session's spec, at most kVerifySegMaxT)
     int last_t_ = 0;
     int last_cap_ = 0;   // captured row count of the last batch window (may round up from last_t_)
     int64_t last_pos0_ = 0;
