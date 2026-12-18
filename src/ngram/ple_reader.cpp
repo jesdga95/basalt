@@ -635,7 +635,8 @@ bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->n_rows * (uint64_t) impl_->row_bytes : 0; }
 
-void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count) {
+void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, uint32_t rper,
+                          const uint32_t* rows, size_t count) {
     if (base == nullptr || rows == nullptr || row_bytes == 0 || count == 0) return;
     constexpr size_t kBatch = 256;
     const void* addrs[kBatch];
@@ -643,7 +644,7 @@ void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_byt
     size_t m = 0;
     for (size_t i = 0; i < count; ++i) {
         if (rows[i] >= n_rows) continue;
-        addrs[m] = base + (uint64_t) rows[i] * row_bytes;
+        addrs[m] = base + (uint64_t) (rows[i] / rper) * row_bytes;
         sizes[m] = row_bytes;
         if (++m == kBatch) {
             platform::advise_willneed(addrs, sizes, m);

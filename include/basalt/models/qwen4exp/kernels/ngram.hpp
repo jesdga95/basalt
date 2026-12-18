@@ -6,7 +6,7 @@
 //     with 64-bit multiply/xor and no tensor op at all.  The source computes it on the host
 //     because "ggml has no int64 and no xor".
 //   * `PleTable`  - the row gather.  `per_layer_token_embd.weight` is IQ4_NL in the official pack (a standalone table
-//     may also be Q5_0, Q5_1, Q8_0, BF16 or EXL3 rows) and is NOT IN THE DENSE POOL: it is 51.2e9 elements (28.8 GB) and is
+//     may also be Q5_0, Q5_1, Q8_0, BF16, JQ4_K or EXL3 rows) and is NOT IN THE DENSE POOL: it is 51.2e9 elements (28.8 GB) and is
 //     read straight from the source GGUF section of the model file.
 //
 // THE HASH IS THE ONE PLACE IN THIS MODEL WHERE A WRONG BIT IS SILENTLY PLAUSIBLE.  Every one of its
@@ -120,6 +120,13 @@ int iq4nl_code(int code);
 /// a perfectly plausible embedding of the wrong 160 values.
 void iq4nl_dequant_row(const uint8_t* row, float* out160, int hd = PLE_HEAD_DIM);
 
+/// One 144-byte JQ4_K superblock (llama.cpp PR #30715, EAddario, MIT) -> the `half`-th row of it: `256/hd` rows
+/// share one superblock, row `half` takes the 16-value sub-blocks `[half * hd/16, (half + 1) * hd/16)`.  The
+/// superblock's fp16 scale, phase bits and 6-bit scales are shared by its rows; the codes are split-half like
+/// IQ4_NL's: byte j of a sub-block pair's 16 code bytes carries sub-block 2g's value j (low nibble) and
+/// 2g+1's value j (high nibble).
+void jq4k_dequant_row(const uint8_t* superblock, int half, float* out, int hd);
+
 /// One EXL3 n-gram row (ExLlamaV3's exl3_ngram_trellis) -> 160 floats.  The row is 1 + 10 K little-endian uint16:
 /// an fp16 scale, then a tail-biting ring of 160 steps of K bits, step i in stream bits [i K, (i + 1) K), least
 /// significant bit first.  Step i's 16-bit state has its own K bits lowest and the earlier steps' above them, and
@@ -170,12 +177,13 @@ void ple_gather_set_capture_delay_us(double us);
 /// What a device gather needs of a table held in host memory (PleTable::host_view): the rows, their format, and an
 /// EXL3 table's codebook by byte sum and head biases, so the GPU decodes exactly what `read_row` returns.
 struct PleHostView {
-    const uint8_t* data = nullptr;   ///< row r at data + r * row_bytes
+    const uint8_t* data = nullptr;   ///< row r at data + r * row_bytes (JQ4_K: superblock r / rper)
     const uint8_t* device = nullptr; ///< `data` as a card reads it, when the table's hold registered it with the driver
     uint64_t n_rows = 0;
     uint32_t row_bytes = 0;
     int hd = 0;
-    int fmt = -1;                    ///< 0 IQ4_NL, 1 EXL3, 2 Q8_0 (other formats have no device decode)
+    int fmt = -1;                    ///< 0 IQ4_NL, 1 EXL3, 2 Q8_0, 3 JQ4_K (other formats have no device decode)
+    uint32_t rper = 1;               ///< logical rows per reader row (JQ4_K: 256 / hd; every other format: 1)
     int exl3_k = 0;
     const float* head_bias = nullptr;   ///< EXL3: 16 x hd
     const float* mul1_by_sum = nullptr; ///< EXL3: 1021 values
@@ -239,7 +247,7 @@ public:
     uint64_t rows() const;
     /// Values per row (the table's ne0: n_embd / 16, 160 for Flash-Next); a gathered token is 16 rows of it.
     int head_dim() const;
-    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16" or "EXL3R_<K>".
+    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16", "JQ4_K" or "EXL3R_<K>".
     const char* format() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values

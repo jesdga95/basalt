@@ -277,6 +277,13 @@ if(BUILD_TESTING)
   target_include_directories(ple_q5_1_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(ple_q5_1_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
   basalt_cpu_test(NAME ple_q5_1_parity COMMAND ple_q5_1_parity)
+  # a synthetic JQ4_K PLE table through PleTable: single reads, the batched issue/collect path and the Direct
+  # reader, every element against ggml's reference dequantizer and a hand decode of the superblock's fields
+  # (host, synthetic).  Rows are halves of 256-value superblocks: the reader's rows are superblocks.
+  add_executable(ple_jq4_k_parity tests/kernels/ple_jq4_k_parity.cpp)
+  target_include_directories(ple_jq4_k_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ple_jq4_k_parity PRIVATE model_qwen4exp_kernels kernels core ggml_quants ${_gpu_runtime_target})
+  basalt_cpu_test(NAME ple_jq4_k_parity COMMAND ple_jq4_k_parity)
   # the n-gram table's EXL3 rows (types 180 + K) against the format's decoder, through PleTable (host, synthetic)
   add_executable(exl3_ngram_parity tests/kernels/exl3_ngram_parity.cpp)
   target_include_directories(exl3_ngram_parity PRIVATE ${_gpu_include_directories})

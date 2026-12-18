@@ -12,6 +12,8 @@ namespace basalt::kernels {
 namespace {
 
 __constant__ int8_t kIq4NlDev[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+__constant__ int8_t kJq4KDev[16] = {-127, -96, -78, -62, -47, -34, -22, -11, -1, 11, 23, 36, 51, 67, 85, 104};
+constexpr int kJq4KPhaseDev = 15;
 
 __device__ __forceinline__ int exl3_bytesum_dev(uint32_t state) {
     const uint32_t x = state * 0x83DCD12Du;
@@ -52,7 +54,7 @@ __global__ void __launch_bounds__(PLE_HEAD_DIM) ple_dev_gather_kernel(PleDev d, 
         if ((int) threadIdx.x < hd) o[threadIdx.x] = 0.0f;
         return;
     }
-    const uint16_t* src = (const uint16_t*) (d.rows + (size_t) row * d.row_bytes);
+    const uint16_t* src = (const uint16_t*) (d.rows + (size_t) (row / d.rper) * d.row_bytes);
     for (int i = threadIdx.x; i < (int) d.row_bytes / 2; i += blockDim.x) s_w[i] = src[i];
     __syncthreads();
     const int i = threadIdx.x;
@@ -69,6 +71,18 @@ __global__ void __launch_bounds__(PLE_HEAD_DIM) ple_dev_gather_kernel(PleDev d, 
         const uint8_t* blk = (const uint8_t*) s_w + (size_t) (i / 32) * 34;
         const float sc = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
         o[i] = __fmul_rn((float) (int8_t) blk[2 + i % 32], sc);
+        return;
+    }
+    if (d.fmt == 3) {   // JQ4_K: one 144-byte superblock per d.rper rows, a phase bit per 16-value sub-block
+        const uint8_t* sb = (const uint8_t*) s_w;
+        const int half = (int) (row % d.rper);
+        const int sub = half * (hd / 16) + i / 16, j = i % 16;
+        const float sc = f32_from_f16((uint16_t) (sb[0] | (sb[1] << 8)));
+        const int extra = sb[2] | (sb[3] << 8);
+        const int ls = ((sb[8 + sub / 2] >> 4 * (sub % 2)) & 0xf) | (((sb[4 + sub / 4] >> 2 * (sub % 4)) & 3) << 4);
+        const int ph = (extra >> sub) & 1 ? kJq4KPhaseDev : 0;
+        const uint8_t q = sb[16 + 16 * (sub / 2) + j];
+        o[i] = __fmul_rn(__fmul_rn(sc, (float) (ls - 32)), (float) (kJq4KDev[(q >> 4 * (sub % 2)) & 15] + ph));
         return;
     }
     // EXL3 tail-biting ring: step i's 16-bit state is its own K bits lowest, the earlier steps' above
@@ -138,6 +152,7 @@ const PleDev* ple_dev_get(const PleTable& table, const PleConsts& consts, std::s
     g_dev.rows = (const uint8_t*) dp + ((uintptr_t) v.data - b0);
     g_dev.n_rows = v.n_rows;
     g_dev.row_bytes = v.row_bytes;
+    g_dev.rper = v.rper;
     g_dev.hd = v.hd;
     g_dev.fmt = v.fmt;
     g_dev.exl3_k = v.exl3_k;
