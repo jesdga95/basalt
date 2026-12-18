@@ -6,6 +6,162 @@
 
 namespace native_expert_parity_test {
 
+// The grouped kernel on many groups, as a window has them: 12 experts with weights of their own, ten of them a token's,
+// for 1 to 64 tokens. Each plan runs on the kernels the build picks and on the generic ones, which must give the same
+// bits, and is compared with the CPU tier, which differs by activation rounding only.
+static int check_gateless_groups(cudaStream_t s) {
+    constexpr int64_t GH = 768, GF = 4096;
+    constexpr int NE = 12, K = 10;
+    constexpr float cap = 16.f;
+    const int t39 = GGML_TYPE_MXFP4;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(t39, t39, GH, GF, f, err)) {
+        std::printf("gateless groups: %s\n", err.c_str());
+        return 1;
+    }
+    cpu::native_fmt_gateless(f, cap);
+    auto L = basalt::kernels::native_expert_layout(t39, t39, GH, GF);
+    basalt::kernels::native_expert_gateless(L, cap);
+    const size_t stride = (L.bytes + 255) / 256 * 256;
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd(0.f, 0.05f), xd(0.f, 8.f);
+    const auto* tf = ggml_get_type_traits((ggml_type) t39);
+    std::vector<std::vector<uint8_t>> blobs(NE, std::vector<uint8_t>(f.bytes));
+    std::vector<float> row((size_t) std::max(GH, GF));
+    uint8_t* dblob = nullptr;
+    cudaMalloc((void**) &dblob, stride * NE);
+    for (int b = 0; b < NE; ++b) {
+        for (int64_t r = 0; r < GF; ++r) {
+            for (int64_t i = 0; i < GH; ++i) row[i] = nd(rng);
+            tf->from_float_ref(row.data(), blobs[b].data() + r * f.up_row, GH);
+        }
+        for (int64_t r = 0; r < GH; ++r) {
+            for (int64_t i = 0; i < GF; ++i) row[i] = nd(rng);
+            tf->from_float_ref(row.data(), blobs[b].data() + f.down_off + r * f.d_row, GF);
+        }
+        cudaMemcpy(dblob + stride * b, blobs[b].data(), blobs[b].size(), cudaMemcpyHostToDevice);
+    }
+    int failures = 0;
+    for (int n : {1, 8, 16, 32, 64}) {
+        const int pairs = n * K;
+        std::vector<float> x((size_t) n * GH);
+        for (auto& v : x) v = xd(rng);
+        std::vector<std::vector<int>> by(NE);   // an expert's pairs, token * K + slot
+        for (int t = 0; t < n; ++t) {
+            int perm[NE];
+            for (int i = 0; i < NE; ++i) perm[i] = i;
+            for (int k = 0; k < K; ++k) {
+                std::swap(perm[k], perm[k + (int) (rng() % (uint32_t) (NE - k))]);
+                by[perm[k]].push_back(t * K + k);
+            }
+        }
+        std::vector<unsigned long long> ptr;
+        std::vector<int32_t> start{0}, dst, tok;
+        std::vector<int> expert;
+        for (int e = 0; e < NE; ++e) {
+            if (by[e].empty()) continue;
+            ptr.push_back((unsigned long long) (dblob + stride * e));
+            expert.push_back(e);
+            for (int p : by[e]) {
+                tok.push_back(p / K);
+                dst.push_back(p);
+            }
+            start.push_back((int32_t) tok.size());
+        }
+        const int32_t ng = (int32_t) ptr.size();
+        void *dx, *dxq, *dscr;
+        float* dout;
+        unsigned long long* dptr;
+        int32_t *dstart, *dn, *ddst, *dtok;
+        cudaMalloc(&dx, x.size() * 4);
+        cudaMalloc(&dxq, (size_t) n * GH / 32 * 36);
+        cudaMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(L, pairs));
+        cudaMalloc((void**) &dout, (size_t) pairs * GH * 4);
+        cudaMalloc((void**) &dptr, NE * 8);
+        cudaMalloc((void**) &dstart, (NE + 1) * 4);
+        cudaMalloc((void**) &dn, 4);
+        cudaMalloc((void**) &ddst, pairs * 4);
+        cudaMalloc((void**) &dtok, pairs * 4);
+        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dptr, ptr.data(), ptr.size() * 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(dstart, start.data(), start.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dn, &ng, 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddst, dst.data(), dst.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice);
+        basalt::kernels::quantize_q8_1_rows((const float*) dx, n, GH, dxq, s);
+        const auto run = [&] {
+            basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, NE, pairs, dxq, dscr, dout, s);
+        };
+        std::vector<float> got((size_t) pairs * GH), gen(got.size());
+        run();
+        cudaStreamSynchronize(s);
+        cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
+        basalt::kernels::iq_set_old_kernels(true);
+        run();
+        cudaStreamSynchronize(s);
+        basalt::kernels::iq_set_old_kernels(false);
+        cudaMemcpy(gen.data(), dout, gen.size() * 4, cudaMemcpyDeviceToHost);
+        const bool same = std::memcmp(got.data(), gen.data(), got.size() * 4) == 0;
+        // the CPU tier, an expert's tokens together
+        std::vector<float> ref(got.size());
+        for (size_t g = 0; g < expert.size(); ++g) {
+            const std::vector<int>& ps = by[expert[g]];
+            for (size_t c0 = 0; c0 < ps.size(); c0 += 8) {
+                const int nt = (int) std::min<size_t>(8, ps.size() - c0);
+                std::vector<std::vector<uint8_t>> act(nt, std::vector<uint8_t>(cpu::kNativeActBytes)),
+                    hq(nt, std::vector<uint8_t>(cpu::kNativeHBytes));
+                std::vector<std::vector<float>> ff(nt, std::vector<float>(GF));
+                std::vector<const void*> a(nt), h(nt);
+                std::vector<float*> fp(nt), op(nt);
+                for (int k = 0; k < nt; ++k) {
+                    const int p = ps[c0 + k];
+                    cpu::native_quant_act(f, x.data() + (size_t) (p / K) * GH, act[k].data());
+                    a[k] = act[k].data();
+                    fp[k] = ff[k].data();
+                    op[k] = ref.data() + (size_t) p * GH;
+                }
+                cpu::native_gu_rows(f, blobs[expert[g]].data(), a.data(), nt, fp.data(), 0, (int) GF);
+                for (int k = 0; k < nt; ++k) {
+                    cpu::native_quant_h(f, ff[k].data(), hq[k].data());
+                    h[k] = hq[k].data();
+                }
+                cpu::native_down_rows(f, blobs[expert[g]].data(), h.data(), nt, op.data(), 0, (int) GH);
+            }
+        }
+        const double r = rel(got, ref);
+        // microbench: the plan on the generic kernels (G) and on the build's (N), in the order G N N G
+        float us[4];
+        for (int i = 0; i < 4; ++i) {
+            basalt::kernels::iq_set_old_kernels(i == 0 || i == 3);
+            for (int w = 0; w < 3; ++w) run();
+            cudaStreamSynchronize(s);
+            cudaEvent_t t0, t1;
+            cudaEventCreate(&t0);
+            cudaEventCreate(&t1);
+            cudaEventRecord(t0, s);
+            for (int w = 0; w < 20; ++w) run();
+            cudaEventRecord(t1, s);
+            cudaEventSynchronize(t1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, t0, t1);
+            us[i] = ms * 1e3f / 20;
+            cudaEventDestroy(t0);
+            cudaEventDestroy(t1);
+        }
+        basalt::kernels::iq_set_old_kernels(false);
+        const float g_us = (us[0] + us[3]) / 2, n_us = (us[1] + us[2]) / 2;
+        std::printf("gateless mxfp4 groups, %2d tokens (%2d groups, %3d entries): %s the generic kernels, rel %.2e vs the CPU tier;"
+                    " bench G N N G %.1f %.1f %.1f %.1f us, %+.1f%% (%.0f GB/s)\n",
+                    n, (int) ng, pairs, same ? "bitwise equal to" : "MISMATCH against", r, us[0], us[1], us[2], us[3],
+                    100.0 * (n_us / g_us - 1.0), ng * (double) L.bytes / n_us / 1e3);
+        if (!same || r > 2e-2 || cudaGetLastError() != cudaSuccess) ++failures;
+        for (void* q : {dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok}) cudaFree(q);
+    }
+    cudaFree(dblob);
+    return failures;
+}
+
 int check_gateless(cudaStream_t s) {
     constexpr int64_t GH = 768, GF = 4096;
     constexpr float cap = 16.f;
@@ -151,7 +307,7 @@ int check_gateless(cudaStream_t s) {
         for (void* q : {dblob, dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok})
             cudaFree(q);
     }
-    return failures;
+    return failures + check_gateless_groups(s);
 }
 
 }  // namespace native_expert_parity_test
