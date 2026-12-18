@@ -241,9 +241,94 @@ __device__ __forceinline__ uint32_t order_key(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-// Block per scored row: the top_k threshold by a radix select (8 bits a pass), then the keys above it and the first ties
-// in position order.
+// The top_k keys of a row: the threshold by a radix select (8 bits a pass), then the keys above it and the first ties in
+// position order. A short row is one block's work. A long row among few is split in two stages so that more blocks work
+// on it: each block takes the top_k of its chunk of the row, and one block takes the top_k of those candidates. A key
+// among the row's top_k is among the top_k of its own chunk, and the candidates stay in position order, so both ways give
+// the same keys in the same order.
 constexpr int kTopThreads = 1024;
+constexpr int kTopChunkKeys = 32768;   // the keys of a chunk, at least
+constexpr int kTopMaxChunks = 64;
+
+struct TopShared {
+    uint32_t hist[256];
+    uint32_t prefix, want;
+    int warp_cnt[kTopThreads / 32];
+    int wt[kTopThreads / 32];
+    int base;
+};
+
+// The `take` elements of the n that rank first (a larger key first, the lower index on a tie): out(rank, i) for each, ranks
+// in index order. elem(i, key) gives an element's key, or false for a hole.
+template <class Elem, class Out>
+__device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t take, Elem elem, Out out) {
+    uint32_t pre = 0, mask = 0;
+    uint32_t want = take;   // keys still to take at or below the prefix
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = threadIdx.x; i < 256; i += kTopThreads) sm.hist[i] = 0;
+        __syncthreads();
+        for (int64_t i = threadIdx.x; i < n; i += kTopThreads) {
+            uint32_t k;
+            if (elem(i, k) && (k & mask) == pre) atomicAdd(&sm.hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t acc = 0;
+            int d = 255;
+            for (; d > 0; --d) {
+                if (acc + sm.hist[d] >= want) break;
+                acc += sm.hist[d];
+            }
+            sm.prefix = pre | ((uint32_t) d << shift);
+            sm.want = want - acc;
+        }
+        __syncthreads();
+        pre = sm.prefix;
+        want = sm.want;
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    // pre: the threshold key; want: the ties to take (the lowest indices first)
+    const uint32_t thr = pre;
+    if (threadIdx.x == 0) sm.base = 0;
+    __syncthreads();
+    int ties_taken = 0;   // block-uniform
+    for (int64_t c0 = 0; c0 < n; c0 += kTopThreads) {
+        const int64_t i = c0 + threadIdx.x;
+        uint32_t k = 0;
+        const bool valid = i < n && elem(i, k);
+        const bool above = valid && k > thr, tie = valid && k == thr;
+        // the ties before this one in the chunk
+        const unsigned tb = __ballot_sync(0xffffffffu, tie);
+        const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+        if (lane == 0) sm.wt[w] = __popc(tb);
+        __syncthreads();
+        int before_t = 0, all_t = 0;
+        for (int j = 0; j < kTopThreads / 32; ++j) {
+            if (j < w) before_t += sm.wt[j];
+            all_t += sm.wt[j];
+        }
+        const unsigned lt = (1u << lane) - 1u;
+        const int my_t = ties_taken + before_t + __popc(tb & lt);
+        const bool keep = above || (tie && my_t < (int) want);
+        const unsigned kb = __ballot_sync(0xffffffffu, keep);
+        __syncthreads();
+        if (lane == 0) sm.warp_cnt[w] = __popc(kb);
+        __syncthreads();
+        int before = 0, total = 0;
+        for (int j = 0; j < kTopThreads / 32; ++j) {
+            if (j < w) before += sm.warp_cnt[j];
+            total += sm.warp_cnt[j];
+        }
+        if (keep) out(sm.base + before + __popc(kb & lt), i);
+        ties_taken += all_t;
+        __syncthreads();
+        if (threadIdx.x == 0) sm.base += total;
+        __syncthreads();
+    }
+}
+
+// Block per scored row, the row whole.
 __global__ void __launch_bounds__(kTopThreads) idx_topk_kernel(const float* __restrict__ scores, int64_t ld,
                                                                const int32_t* __restrict__ pos, int top_k,
                                                                int32_t* __restrict__ sel) {
@@ -252,74 +337,54 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_kernel(const float* __re
     const int64_t n = (int64_t) pos[r] + 1;
     if (n <= top_k) return;
     const float* s = scores + (size_t) r * ld;
-    __shared__ uint32_t hist[256];
-    __shared__ uint32_t prefix, want_s;
-    __shared__ int warp_cnt[kTopThreads / 32];
-    __shared__ int base;
-    uint32_t pre = 0, mask = 0;
-    uint32_t want = (uint32_t) top_k;   // keys still to take at or below the prefix
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = threadIdx.x; i < 256; i += kTopThreads) hist[i] = 0;
-        __syncthreads();
-        for (int64_t i = threadIdx.x; i < n; i += kTopThreads) {
-            const uint32_t k = order_key(s[i]);
-            if ((k & mask) == pre) atomicAdd(&hist[(k >> shift) & 255u], 1u);
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            uint32_t acc = 0;
-            int d = 255;
-            for (; d > 0; --d) {
-                if (acc + hist[d] >= want) break;
-                acc += hist[d];
-            }
-            prefix = pre | ((uint32_t) d << shift);
-            want_s = want - acc;
-        }
-        __syncthreads();
-        pre = prefix;
-        want = want_s;
-        mask |= 255u << shift;
-        __syncthreads();
-    }
-    // pre: the threshold key; want: the ties to take (the lowest positions first)
-    const uint32_t thr = pre;
-    if (threadIdx.x == 0) base = 0;
-    __syncthreads();
-    int ties_taken = 0;   // block-uniform
-    for (int64_t c0 = 0; c0 < n; c0 += kTopThreads) {
-        const int64_t i = c0 + threadIdx.x;
-        const uint32_t k = i < n ? order_key(s[i]) : 0u;
-        const bool above = i < n && k > thr, tie = i < n && k == thr;
-        // the ties before this one in the chunk
-        const unsigned tb = __ballot_sync(0xffffffffu, tie);
-        const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-        __shared__ int wt[kTopThreads / 32];
-        if (lane == 0) wt[w] = __popc(tb);
-        __syncthreads();
-        int before_t = 0, all_t = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before_t += wt[j];
-            all_t += wt[j];
-        }
-        const unsigned lt = (1u << lane) - 1u;
-        const int my_t = ties_taken + before_t + __popc(tb & lt);
-        const bool take = above || (tie && my_t < (int) want);
-        const unsigned kb = __ballot_sync(0xffffffffu, take);
-        __syncthreads();
-        if (lane == 0) warp_cnt[w] = __popc(kb);
-        __syncthreads();
-        int before = 0, total = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before += warp_cnt[j];
-            total += warp_cnt[j];
-        }
-        if (take) sel[(size_t) r * top_k + base + before + __popc(kb & lt)] = (int32_t) i;
-        ties_taken += all_t;
-        __syncthreads();
-        if (threadIdx.x == 0) base += total;
-        __syncthreads();
-    }
+    __shared__ TopShared sm;
+    top_select(
+        sm, n, (uint32_t) top_k, [&](int64_t i, uint32_t& k) { k = order_key(s[i]); return true; },
+        [&](int rank, int64_t i) { sel[(size_t) r * top_k + rank] = (int32_t) i; });
+}
+
+// Grid (chunk, row): the top of the chunk's keys, as (key, position) in position order, and how many there are.
+__global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                     const int32_t* __restrict__ pos, int top_k, int chunk,
+                                                                     int chunks, uint64_t* __restrict__ cand,
+                                                                     int* __restrict__ count) {
+    bk::pdl_wait();
+    const int c = blockIdx.x, r = blockIdx.y;
+    const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * chunk;
+    if (n <= top_k || c0 >= n) return;
+    const int64_t m = min((int64_t) chunk, n - c0);
+    const uint32_t take = (uint32_t) min((int64_t) top_k, m);
+    const float* s = scores + (size_t) r * ld + c0;
+    uint64_t* o = cand + ((size_t) r * chunks + c) * top_k;
+    if (threadIdx.x == 0) count[(size_t) r * chunks + c] = (int) take;
+    __shared__ TopShared sm;
+    top_select(
+        sm, m, take, [&](int64_t i, uint32_t& k) { k = order_key(s[i]); return true; },
+        [&](int rank, int64_t i) { o[rank] = ((uint64_t) order_key(s[i]) << 32) | (uint32_t) (c0 + i); });
+}
+
+// Block per scored row: the top_k of the chunks' candidates.
+__global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
+                                                                     int chunks, const uint64_t* __restrict__ cand,
+                                                                     const int* __restrict__ count,
+                                                                     int32_t* __restrict__ sel) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const int64_t n = (int64_t) pos[r] + 1;
+    if (n <= top_k) return;
+    const int used = (int) ((n + chunk - 1) / chunk);
+    const uint64_t* cr = cand + (size_t) r * chunks * top_k;
+    const int* nr = count + (size_t) r * chunks;
+    __shared__ TopShared sm;
+    top_select(
+        sm, (int64_t) used * top_k, (uint32_t) top_k,
+        [&](int64_t i, uint32_t& k) {
+            const int c = (int) (i / top_k), j = (int) (i - (int64_t) c * top_k);
+            if (j >= nr[c]) return false;
+            k = (uint32_t) (cr[i] >> 32);
+            return true;
+        },
+        [&](int rank, int64_t i) { sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu); });
 }
 
 // grid (chunk, row): the chunk's kAttnChunk keys of the row in tiles of kAttnKeys on the BF16 tensor cores, online
@@ -741,11 +806,46 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     check("idx_scores");
 }
 
+static int multiprocessors() {
+    static const int sms = [] {
+        int dev = 0, n = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        return std::max(n, 1);
+    }();
+    return sms;
+}
+
+// The chunks a call's rows are split into: one when the rows already fill the card. Splitting is only chosen when the
+// call's blocks, rows times chunks, fit the card's multiprocessors, so the scratch below bounds every call.
+static int top_chunks(int rows, int64_t max_keys) {
+    const int64_t by_keys = (max_keys + kTopChunkKeys - 1) / kTopChunkKeys;
+    return (int) std::max<int64_t>(1, std::min<int64_t>({by_keys, multiprocessors() / std::max(rows, 1), kTopMaxChunks}));
+}
+
+size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
+    const int64_t by_keys = std::min<int64_t>((max_keys + kTopChunkKeys - 1) / kTopChunkKeys, kTopMaxChunks);
+    if (by_keys < 2) return 0;   // any row count: a batch's segments, fewer rows each, split under its sizing
+    const int64_t blocks = std::min<int64_t>(multiprocessors(), (int64_t) rows * by_keys);
+    return (size_t) blocks * (top_k * sizeof(uint64_t) + sizeof(int)) + 256;
+}
+
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
-              void* stream) {
+              void* scratch, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
-    bk::launch_pdl(idx_topk_kernel, dim3(rows), dim3(kTopThreads), 0, (cudaStream_t) stream, scores, ld, pos, top_k,
-        sel);
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int chunks = top_chunks(rows, max_keys);
+    if (chunks < 2) {
+        bk::launch_pdl(idx_topk_kernel, dim3(rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k, sel);
+    } else {
+        const int chunk = (int) ((((max_keys + chunks - 1) / chunks) + 1023) / 1024 * 1024);
+        auto* cand = static_cast<uint64_t*>(scratch);
+        auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) + (size_t) rows * chunks * top_k * sizeof(uint64_t));
+        bk::launch_pdl(idx_topk_chunk_kernel, dim3((unsigned) chunks, (unsigned) rows), dim3(kTopThreads), 0, st, scores, ld,
+                       pos, top_k, chunk, chunks, cand, count);
+        bk::launch_pdl(idx_topk_merge_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, chunk, chunks,
+                       (const uint64_t*) cand, (const int*) count, sel);
+    }
     check("idx_topk");
 }
 

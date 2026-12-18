@@ -57,6 +57,7 @@ struct Work {
     int pass = 0;                                               // rows an attention pass takes at most
     int32_t* sel = nullptr;                                     // [pass][top_k]
     void* attn_scr = nullptr;
+    void* top_scr = nullptr;
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };
 
