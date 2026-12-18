@@ -34,7 +34,7 @@ Inputs
   --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
                      to NVFP4, projections to Q8_0 (--dense-q6k: Q6_K where rows are whole blocks), the Engram table to
                      E4M3; needs --hf-dir (its tokenizer files must equal the GGUF's); --dfly FILE adds the drafter
-  --verify PACK      read PACK back against its source --gguf (a mistral5 pack: its release, --checkpoint DIR): every section's SHA-256, and every source tensor's
+  --verify PACK      read PACK back against its source --gguf (a mistral5 or museglimmer pack: its release, --checkpoint DIR): every section's SHA-256, and every source tensor's
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
                      A pack made with --nvfp4 is checked by repeating its roundings
   --dspark FILE|DIR  deepseek41 only: the drafter GGUF or the matching release directory with its mtp.* shards
@@ -103,6 +103,11 @@ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint
                      kept bit for bit, 128x128 FP8 dense projections rounded once to Q8_0, embeddings and head BF16,
                      norms / mHC / sinks / routers F32. Attach the bundled DSpark drafter (`model.mtp.*`) afterwards
                      with tools/convert/dspark_ernie55_attach.py --checkpoint DIR --into MODEL.basalt.
+
+From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/checkpoint_museglimmer.py)
+  --checkpoint DIR   meta-models/Muse-Glimmer-1.5-30B-NVFP4: every NVFP4 matrix (projections, embedding, head) keeps its
+                     codes and scales as NVFP4_PLANES, an attention layer's q, gate, k and v as one matrix; norms F32;
+                     tokenizer and metadata from the release's files. The text model only (no vision, no drafter)
 
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
@@ -772,12 +777,16 @@ def main():
         ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
-    if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's release: repeat its conversion
+    if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         if a.out or a.sections_from or a.dspark or a.dflash2:
             ap.error("--verify with --checkpoint takes nothing else but --workers")
-        import verify_mistral5
         try:
-            ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers)
+            if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
+                import verify_museglimmer
+                ok = verify_museglimmer.verify(a.verify, a.checkpoint)
+            else:
+                import verify_mistral5
+                ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
@@ -856,6 +865,12 @@ def main():
                 ap.error("--head goes with a qwen35 checkpoint")
             import checkpoint_gemma4 as G
             G.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
+            if a.drafter or a.head or a.dflash2:
+                ap.error("a Muse Glimmer --checkpoint takes only --out, --name, --workers and --force")
+            import checkpoint_museglimmer as MG
+            MG.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "inkling2_loop":
             if a.drafter or a.head:
