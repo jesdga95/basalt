@@ -42,7 +42,7 @@ struct DevTensor {
     int device = 0;   ///< the CUDA device it was allocated on (gpu-mode split: the card of its layer)
 };
 
-constexpr int kMaxSecondCards = 3;
+constexpr int kMaxSecondCards = 5;
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 128ull << 20;
 constexpr uint64_t kEmbdMapAlign = 64ull << 10;   ///< a file view's offset alignment (a page on every system)
