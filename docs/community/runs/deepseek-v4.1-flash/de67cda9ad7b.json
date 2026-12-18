@@ -32,5 +32,5 @@
   "draft_len_struct": 5.4,
   "draft_len_prose": 1.3,
   "engine_args": "--gpu 0 --max-context 61709 --kv fp8",
-  "notes": "DeepSeek-V4.1-Flash-1214, Unsloth UD-Q2_K_XL converted with --dspark; 256 GB DDR5-5600, 8 channels; limit set by nvidia-smi -pl; at 600 W the card drew 466 W median, 574 W p95"
+  "notes": "DeepSeek-V4.1-Flash-1214, Unsloth UD-Q2_K_XL converted with --dspark; 256 GB DDR5-5600, 8 channels; limit set by nvidia-smi -pl; in a separate 600 W run the card drew 466 W median, 574 W p95"
 }
