@@ -109,7 +109,8 @@ struct MqaArgs {
     float scale = 0.044194174f;                        ///< 512^-0.5
     const int32_t* pos = nullptr;                      ///< [T] absolute positions (inverse RoPE)
     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
-    float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied
+    float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied (may be null if xq_out set)
+    void* xq_out = nullptr;                            ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
 };
 
 /// Floats of workspace sparse_mqa needs.
@@ -141,7 +142,8 @@ struct MqaBatchArgs {
     const float* sinks = nullptr;                      ///< [64]
     const int32_t* qpos = nullptr;                     ///< [n_rows] absolute positions (inverse RoPE)
     RopeTable rope;
-    float* out = nullptr;                              ///< [n_rows][64][512]
+    float* out = nullptr;                              ///< [n_rows][64][512] (may be null if xq_out set)
+    void* xq_out = nullptr;                            ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
     MqaBatchSeg seg[kAttnMaxRows];
     uint8_t row_seg[kAttnMaxRows] = {};
     uint8_t row_local[kAttnMaxRows] = {};
@@ -167,5 +169,8 @@ size_t attn_out_scratch_floats(int n_tokens);
 /// `oa_scratch`: attn_out_scratch_floats.
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
               float* out, void* stream);
+/// Same as attn_out when `attn_q8` already holds the Q8_1 rows of `attn` (may alias `xq_scratch`).
+void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
+                 float* out, void* stream);
 
 }  // namespace basalt::models::deepseek41
