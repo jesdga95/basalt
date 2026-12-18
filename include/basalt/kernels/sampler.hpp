@@ -64,6 +64,12 @@ struct SamplerParams {
     uint64_t seed = 0;           // drives Philox, which is counter-based on (seed, token index)
     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
     const int32_t* row_offsets = nullptr;   // optional device array [n_tokens] of draw offsets (tree depth) instead of row index
+    // The wide path only (a list longer than 64): optional device arrays [n_tokens] giving each row its own Philox seed and
+    // absolute draw index, so rows of different requests sample in one call. A row t then draws Philox(row_seeds[t],
+    // row_counters[t]) exactly as the one-row call with that seed and counter does; null (the default) leaves `seed`, `counter`
+    // and `row_offsets` as before. Give both or neither; every other field is shared by the rows.
+    const uint64_t* row_seeds = nullptr;
+    const uint64_t* row_counters = nullptr;
     bool greedy = false;
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
     const uint32_t* allow_mask = nullptr;   // optional device bitmask [(n_vocab + 31) / 32]: bit (v & 31) of word (v >> 5) == 0 bans (-inf)
