@@ -64,10 +64,14 @@ void Session::draft_rows(int rows, int n) {
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
-        mx8(w, m_.head(), w.hn, rows, b.logits);
-        bk::sample_tokens(b.logits, rows, g_.n_vocab, nullptr, 0, greedy, pick, stream_);
-        bk::row_logprobs(b.logits, rows, g_.n_vocab, pick, 0, b.dr.lp + (size_t) j * S * bk::kLogprobStride, b.dr.lp_scr,
-                         stream_);
+        const Mx8& head = m_.draft_head();
+        mx8(w, head, w.hn, rows, b.logits);
+        float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
+        if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
+            continue;
+        if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");
+        bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
+        bk::row_logprobs(b.logits, rows, (int) head.rows, pick, 0, lp, b.dr.lp_scr, stream_);
     }
 }
 
@@ -130,7 +134,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         Drafts& d = on[(size_t) r]->ds_;
         cudaMemcpy2DAsync(d.io_h + kMaxDrafts + 1, 4, b.dr.io + (size_t) (kMaxDrafts + 1) * S + r, (size_t) S * 4, 4,
                           (size_t) d.pending, cudaMemcpyDeviceToHost, stream_);
-        cudaMemcpy2DAsync(d.lp_h, bk::kLogprobStride * 4, b.dr.lp + (size_t) r * bk::kLogprobStride,
+        cudaMemcpy2DAsync(d.lp_h, bk::kLogprobStride * 4, b.dr.lp + (size_t) r * (m_.draft_map() ? 1 : bk::kLogprobStride),
                           (size_t) S * bk::kLogprobStride * 4, bk::kLogprobStride * 4, (size_t) d.pending, cudaMemcpyDeviceToHost,
                           stream_);
     }
