@@ -62,14 +62,26 @@ bool Session::ensure_tier(std::string& err) {
     const int card = card_;
     Hy4Model::SharedTier& shared = m_.shared_tier(card);
     constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+    const int rows = m_.batch_rows();
     if (!shared.tier) {
-        const int rows = m_.batch_rows();
         if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_latent * 4, kMapped) != cudaSuccess) ||
             (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) rows * kMaxUsed * g_.n_latent * 4, kMapped) != cudaSuccess)) {
             cudaGetLastError();
             err = "cannot allocate the pinned expert staging";
             return false;
         }
+    }
+    // Establish both mappings before the tier spends the available pin budget.
+    // A failed map must leave tier_ empty so a retry cannot skip setup.
+    const auto map = [&](void** dst, void* host, const char* name) {
+        const auto status = cudaHostGetDevicePointer(dst, host, 0);
+        if (status == cudaSuccess) return true;
+        err = std::string("cannot map the expert ") + name + ": " + cudaGetErrorString(status);
+        return false;
+    };
+    if (!map((void**) &d_rows_, shared.h_rows, "rows") || !map((void**) &d_x_, shared.h_x, "inputs"))
+        return false;
+    if (!shared.tier) {
         core::PeerExperts::set_capacity((int64_t) rows * g_.n_used);   // a batch window's entries on a second card
         auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card));
         const core::ExpertTier::Reserve r = tier_reserve();
@@ -86,11 +98,6 @@ bool Session::ensure_tier(std::string& err) {
     tier_ = shared.tier;
     h_x_ = shared.h_x;
     h_rows_ = shared.h_rows;
-    if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &d_x_, h_x_, 0) != cudaSuccess) {
-        err = "cannot map the expert rows";
-        return false;
-    }
     return true;
 }
 
