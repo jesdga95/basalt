@@ -4,9 +4,10 @@
 //   1. the wide residual: stream_step (write, reads, q8_1 codes); the glue: relu2, relu2_q8_1, latent_combine, mtp_concat
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise),
 //      gdp_gate_norm
-//   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
+//   3. the sparse MQA: kv_store (FP8, int8, NVFP4) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
+#include "nvfp4_reference.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -675,6 +676,7 @@ int main(int argc, char** argv) {
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_topk_split();
+        test_sdsa(KvFmt::Nvfp4);
         test_vision();
         test_head_screen();
         if (do_bench) {

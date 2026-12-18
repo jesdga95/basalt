@@ -16,7 +16,7 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Vision tower, merger, adapter | BF16 as stored |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
-| Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
+| Attention cache | FP8 (E4M3) or int8, 528 bytes per position and layer, with BF16 for MTP. Optional `--kv nvfp4` uses Hadamard-rotated E2M1 keys and values with one E4M3 scale per 16 channels, 288 bytes including scales, also for MTP. The FP8 indexer stays at 132 bytes in every mode. |
 
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
