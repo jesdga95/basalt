@@ -25,6 +25,7 @@
     X(0, cublasSetWorkspace_v2, (cublasHandle_t handle, void* workspace, size_t workspaceSizeInBytes),                    \
       (handle, workspace, workspaceSizeInBytes))                                                                          \
     X(0, cublasSetMathMode, (cublasHandle_t handle, cublasMath_t mode), (handle, mode))                                   \
+    X(0, cublasSetPointerMode_v2, (cublasHandle_t handle, cublasPointerMode_t mode), (handle, mode))                      \
     X(0, cublasSgemm_v2,                                                                                                  \
       (cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,                    \
        const float* alpha, const float* A, int lda, const float* B, int ldb, const float* beta, float* C, int ldc),       \

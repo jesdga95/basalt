@@ -2,16 +2,22 @@
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/model/beside.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "models/museglimmer/model.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
+#include <string>
+
+#include <cublas_v2.h>
 
 namespace basalt::models::museglimmer {
 
 namespace wg = basalt::kernels::wgemm;
+namespace bk = basalt::kernels;
 namespace fp4d = basalt::prefill::fp4_dense;
 
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
@@ -36,11 +42,9 @@ void PromptPath::layout(Carve& c, const Geometry& g) {
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, F)));
     gs_ = c.take<float>(C);
     act_ = c.take<uint16_t>(C * std::max(E, qd));
-    size_t part = 0, tick = 0;
-    window_workspace(g, part, tick);
-    const size_t groups = (C + wg::kRows - 1) / wg::kRows;
-    wpart_n_ = part * groups, wtick_n_ = tick * groups;
-    wpart_ = c.take<float>(wpart_n_), wtick_ = c.take<int32_t>(wtick_n_);
+    wb_ = c.take<uint16_t>(std::max((2 * qd + 2 * kd) * E, E * qd));
+    blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+    zero_ = c.take<float>(1);
 }
 
 uint64_t PromptPath::bytes(const Geometry& g) {
@@ -56,6 +60,7 @@ PromptPath::~PromptPath() {
     if (beside_) cudaStreamDestroy(beside_);
     if (staged_) cudaEventDestroy(staged_);
     if (io_h_) cudaFreeHost(io_h_);
+    if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (base_) cudaFree(base_);
 }
 
@@ -86,7 +91,15 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m.geo());
-    cudaMemset(wtick_, 0, wtick_n_ * sizeof(int32_t));
+    cudaMemset(zero_, 0, sizeof(float));
+    cublasHandle_t h = nullptr;
+    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+        err = "cannot open cuBLAS for the prompt path";
+        return false;
+    }
+    blas_ = h;
+    cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
     return true;
 }
 
@@ -107,22 +120,24 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     forward(rows, pos0, pos, caches, st, paced);
 }
 
-// The chunk's layers: the decode forward's products (window_gemm, the release's NVFP4 weights against bf16 rows) over all
-// the chunk's rows in one call a product, so a row's products are those decode gives it.
+// The chunk's layers. The attention's products are A16: the release's NVFP4 weights against the bf16 rows decode packs,
+// on the BF16 tensor cores (cuBLAS, FP32 accumulation) from the matrix's values written out as bf16 for the call (exact),
+// its tensor scale applied to the sums.
 void PromptPath::forward(int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                           bool paced) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
-    wg::Workspace ws;
-    ws.partial = wpart_, ws.tickets = wtick_, ws.partial_floats = wpart_n_, ws.tickets_n = wtick_n_;
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
     auto product = [&](const Mat& w, float* y, int64_t ld, const void* act) {
-        wg::Call c;
-        c.fmt = wg::Format::Nvfp4;
-        c.K = w.K;
-        c.m[0] = {w.w, w.rows, w.scale, y, ld};
-        wg::gemm(c, act, rows, ws, st);
+        bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+        const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.scale, wb_, CUDA_R_16BF,
+                                              (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
+                                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
     };
     wg::norm_pack(x_, m.layer(0).attn_norm, g.rms_eps, E, rows, act_, nullptr, st);
     constexpr int kSlice = 4;
