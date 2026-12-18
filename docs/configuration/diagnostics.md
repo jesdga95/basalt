@@ -3,6 +3,29 @@
 Flags for measuring, debugging and testing the engine. All are off by default and are not settings.
 Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `basalt-bench`.
 
+## A native crash in the Python server
+
+Check which process exited. If stderr shows `Fatal Python error` and frames from
+`serve.server`, save the traceback from the server. The server enables Python's
+`faulthandler` at import. A failing allocation in the tokenizer may be where the
+allocator detected damage from an earlier write. An instrumented engine binary
+cannot check the separate Python process's heap.
+
+For a short reproduction from a Linux checkout, use the same Python environment,
+engine and configuration as the failing run. Start the server with CPython's
+debug allocator and allocation traces enabled.
+
+```sh
+PYTHONMALLOC=debug PYTHONTRACEMALLOC=5 python -m serve.server --engine-bin bin/basalt --config basalt_config.json
+```
+
+Replay a synthetic request with the same image count, approximate token count and
+concurrency. Compare it with a text-only request and a single client. Save the first
+allocator diagnostic, Python version, package versions and server revision. Tracing adds
+memory and CPU overhead. The checks only cover Python-managed allocations and cannot
+rule out errors in native libraries. Keep core dumps private because they can contain
+credentials and prompt data. Review any backtraces for sensitive values before sharing.
+
 ## One-shot generation
 
 <!-- flag rows: engine -->
