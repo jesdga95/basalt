@@ -6,21 +6,30 @@
 // Clamped to the largest finite half, such a block gives an approximate product instead of NaN, and the values are held to the int8 range they then exceed. Every block that was finite before is stored bit for
 // bit as before: values in (65504, 65520) round to 65504 anyway, and a finite block's |x / d| is at most 127. A NaN
 // stays NaN (the comparisons are false for it), so DBG_NAN still sees one.
+//
+// The clamp itself is host and device (F16_HD): the precise quantizer in native_precise.hpp calls it from CPU
+// translation units too, so the CUDA-only helpers below stay behind __CUDACC__ and the header includes nothing a
+// host compiler lacks.
 #pragma once
 
-#include <cuda_fp16.h>
-
-#include <cstdint>
-
 #include "basalt/kernels/f16_bits.hpp"
+
+#if defined(__CUDACC__)
+#include <cuda_fp16.h>
+#endif
+
+#include <cmath>
+#include <cstdint>
 
 namespace basalt::kernels {
 
 constexpr float kHalfMax = 65504.0f;
 
-__device__ __forceinline__ float q8_1_finite(const float v) {
+F16_HD inline float q8_1_finite(const float v) {
     return fabsf(v) > kHalfMax ? copysignf(kHalfMax, v) : v;
 }
+
+#if defined(__CUDACC__)
 
 /// The INT8 KV group's quantization arithmetic, shared by every writer (kv_q8.cu's append, the prefill append and the
 /// fused decode writer): the scale is held to the finite half range, and the code cap keeps every dequantized value a
@@ -48,5 +57,6 @@ __device__ __forceinline__ int8_t q8_1_quant(const float xi, const float d, cons
 __device__ __forceinline__ half2 q8_1_ds(const float d, const float sum) {
     return make_half2(__float2half(q8_1_finite(d)), __float2half(q8_1_finite(sum)));
 }
+#endif  // __CUDACC__
 
 }  // namespace basalt::kernels

@@ -24,11 +24,19 @@ bool embed_type_supported(int ggml_type) noexcept;
 size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 
 /// q8_1 blocks for `n_rows` rows of `n_cols` floats (n_cols a multiple of 32): y is n_rows * n_cols/32 blocks.
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
+/// `precise`: the pinned decode arithmetic (native_precise.hpp) - round-to-nearest-even codes against div.rn(1, d),
+/// a NaN guard, the d and sum halves through f16_from_f32 - instead of the legacy roundf(xi / d) and __float2half.
+/// Only the routed-expert decode path sets it; every other caller keeps the default and its bits unchanged.
+void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream, bool precise = false);
+/// The card's own quantizer's precise counterpart (native_quantize_q8_1 in native_mmvq.hpp, a fast-math translation
+/// unit that cannot host the pinned arithmetic): the same shape - `ncols` columns of `n_in` floats, n_in a multiple of
+/// 32, quantized as one vector - with the pinned block arithmetic.  Defined here so the bits live in a non-fast-math
+/// unit; the legacy native_quantize_q8_1 stays for the models that use it.
+void native_quantize_q8_1_precise(const float* x, void* x_q8_1, int n_in, int ncols, void* stream);
 /// quantize_q8_1_rows that also copies `n_words` 32-bit words from `src` to `dst` in the same launch.  Every pointer
 /// may be mapped host memory: the card's SMs read it, so a copy queued on the card's copy engines does not delay it.
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
-                             int n_words, void* stream);
+                             int n_words, void* stream, bool precise = false);
 
 /// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
@@ -70,6 +78,11 @@ struct NativeExpertLayout {
     /// > 0: no gate rows (native_expert_gateless): the blob is [up rows | down rows] and h = relu(c tanh(u / c))^2 with
     /// c = relu2_cap (not with the other activations).
     float relu2_cap = 0.0f;
+    /// The pinned decode arithmetic (native_precise.hpp): the activation blocks - the token's q8_1 input and the
+    /// squared-ReLU hidden - are formed by the precise quantizer and the precise relu2, so the CPU pool, the card's GPU
+    /// and a peer card produce the same bits and expert placement is numerically invisible.  native_expert_gateless sets
+    /// it; same_kernels compares it, so a layout that asks for it never runs beside one that does not.
+    bool act_precise = false;
 };
 /// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
 /// relu(cap tanh(u / cap))^2.

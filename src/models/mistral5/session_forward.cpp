@@ -200,13 +200,18 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 // A window's experts: the card's from the tier's table, those off it rung through the doorbell (merged by moe_finish).
 void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring) {
     const int LT = g_.n_latent, k = g_.n_used;
-    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
+    // the layout first: its act_precise flag (native_expert_gateless) picks the pinned token quantizer below, so the
+    // input blocks, the experts' relu2 blocks and the peer card's and the CPU pool's agree bit for bit
+    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+    bk::native_expert_gateless(L, g_.clamp);
+    if (L.act_precise)
+        bk::native_quantize_q8_1_precise(w.lat, w.exq, LT, rows, stream_);
+    else
+        bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     if (off) ex.ring(mw.layer, rows, w.lat, w.ids, stream_);
     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
-    bk::native_expert_gateless(L, g_.clamp);
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
                               w.ex_scr, w.ex_rows, stream_);

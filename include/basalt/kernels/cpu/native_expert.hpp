@@ -48,6 +48,10 @@ struct NativeFmt {
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
     bool gelu = false;                  ///< the GELU gate (swiglu.hpp); the caller sets it
     float relu2_cap = 0.f;              ///< > 0: no gate rows, h = relu(c tanh(u / c))^2 (native_fmt_gateless)
+    bool act_precise = false;           ///< the pinned decode arithmetic (native_precise.hpp): canonical Q8_0
+                                        ///< activations, the pinned relu2 and the lane-strided MXFP4 row dots, so a
+                                        ///< gateless expert's CPU bits equal the card's grouped kernels'.  Set by
+                                        ///< native_fmt_gateless, like the GPU layout's act_precise
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for

@@ -5,6 +5,7 @@
 #include "iq_kernels_formats.cuh"
 
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/native_precise.hpp"
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
@@ -55,6 +56,50 @@ __global__ void quantize_q8_1_copy_kernel(const float* __restrict__ x, block_q8_
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     q8_1_store(x[i], y, i);
+}
+
+// ---------------------------------------------------------------- the precise q8_1 block (Mistral-5's decode path)
+// The same warp shape as q8_1_store - one value per lane, the fmaxf amax fold and the xor-butterfly sum over the
+// block's 32 values - but the scale, the codes and the stored bits are the pinned ones (basalt/kernels/native_precise.hpp):
+// d = q8_1_finite(div.rn(amax, 127)) with the codes formed against div.rn(1, d) by round-to-nearest-even and a NaN
+// guard, and every stored half (d and the sum) through f16_from_f32 rather than __float2half.  The amax fold and the
+// sum butterfly are already the canonical order (fmaxf is order-free; the xor butterfly's lane 0 is the scalar tree's
+// s[0]), so only the arithmetic that differs from q8_1_store changes here.  This translation unit carries no
+// --use_fast_math, so the _rn intrinsics below are the IEEE results they name.
+__device__ __forceinline__ void q8_1_store_precise(const float xi, block_q8_1* __restrict__ y, const long long i) {
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const precise_q8_scale sc = precise_q8_d(amax);
+    const int8_t q = precise_q8_code(xi, sc.id);
+    const long long ib = i / 32, iqs = i % 32;
+    y[ib].qs[iqs] = q;
+    if (iqs == 0) {
+        const uint16_t sbits = f16_from_f32(q8_1_finite(sum));
+        y[ib].ds = __halves2half2(__ushort_as_half(sc.bits), __ushort_as_half(sbits));
+    }
+}
+
+__global__ void quantize_q8_1_precise_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    q8_1_store_precise(x[i], y, i);
+}
+
+__global__ void quantize_q8_1_precise_copy_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n,
+                                                  unsigned qblocks, const uint32_t* __restrict__ src,
+                                                  uint32_t* __restrict__ dst, int n_words) {
+    if (blockIdx.x >= qblocks) {
+        const int w = (int) (blockIdx.x - qblocks) * blockDim.x + threadIdx.x;
+        if (w < n_words) dst[w] = src[w];
+        return;
+    }
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    q8_1_store_precise(x[i], y, i);
 }
 
 // swiglu_entries_kernel and quantize_q8_1_kernel in one pass, over the call's own entries only:
