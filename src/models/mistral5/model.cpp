@@ -507,6 +507,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     return true;
 }
 
+uint64_t Mistral5Model::caches_held() const {
+    const std::lock_guard<std::mutex> lk(kv_pool_.mu);
+    return kv_pool_.pool.budget() - kv_pool_.pool.free();
+}
+
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))

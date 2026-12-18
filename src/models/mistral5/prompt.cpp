@@ -334,7 +334,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
     core::ExpertTier* tier = m_.tier();
-    if (!tier->reclaim(err, true)) return false;
+    if (!tier->reclaim(err, true, m_.caches_held())) return false;
     tier->grow();
     if (!m_.experts()->prompt_begin(st, err)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;

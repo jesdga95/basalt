@@ -248,7 +248,10 @@ public:
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
     /// copied before it returns. Homes stay.
     void lend_all();
-    bool reclaim(std::string& err, bool restore = false);
+    ///
+    /// `held_by_caches`: the bytes the model's caches hold from the card; a take-back that falls short by no more than that
+    /// is logged as information, not as a warning (the caches grew into the room the lend gave up).
+    bool reclaim(std::string& err, bool restore = false, uint64_t held_by_caches = 0);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,

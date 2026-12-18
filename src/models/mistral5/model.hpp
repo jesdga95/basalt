@@ -143,6 +143,9 @@ public:
     bool shared_init(std::string& err);
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
+    /// The bytes the sessions' caches hold from the pool (cells and slot state): what a take-back that falls short may be
+    /// short by (ExpertTier::reclaim).
+    uint64_t caches_held() const;
     int reserve_mib() const { return reserve_mib_; }
 
 private:
