@@ -283,6 +283,26 @@ int main() {
         t0.reset();
     }
 
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+    // 5. A settle synchronization failure quarantines the tier instead of being cleared by the next wait.
+    {
+        core::ExpertTier tier(make_spec(0, /*keep_homes=*/false, "settle-quarantine"));
+        CHECK(open_with_ext(tier, 0, /*keep_homes=*/false));
+        tier.settle();
+        CHECK(tier.usable());
+        fail_bulk_sync = true;
+        tier.settle();
+        CHECK(!fail_bulk_sync);
+        CHECK(!tier.usable());
+        int32_t id = 0;
+        core::ExpertTier::Lookup lk;
+        CHECK(!tier.lookup(0, &id, 1, lk, err));
+        tier.settle();
+        CHECK(!tier.usable());
+        CHECK(!tier.lookup(0, &id, 1, lk, err));
+    }
+#endif
+
     cudaFreeHost(h_rows);
     platform::close_fd(fd);
     std::printf("expert_tier_grow_test: %s\n", g_fail ? "FAILED" : "ok");

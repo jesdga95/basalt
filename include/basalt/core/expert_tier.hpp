@@ -276,6 +276,8 @@ public:
     bool recall_pending() const { return recalled(); }
     /// The identities in each layer's restore queue, in restore order.
     std::vector<std::vector<int32_t>> recall_snapshot() const { return recall_; }
+    /// False after a copy, read or synchronization failure that could not be recovered safely.
+    bool usable() const { return !tier_failed_; }
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
 

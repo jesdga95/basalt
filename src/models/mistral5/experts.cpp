@@ -226,7 +226,12 @@ struct TierExperts::Impl {
 
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err) {
-        return tier->settle() && place(stream, err);
+        const bool settled = tier->settle();
+        if (!settled || !tier->usable()) {
+            if (err.empty()) err = "mistral5: the VRAM expert tier is not usable";
+            return false;
+        }
+        return place(stream, err);
     }
 
     // The pending window's choices through the tier's lookups and promotions (their copies wait for the next window's

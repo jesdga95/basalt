@@ -118,22 +118,22 @@ bool ExpertTier::land_all() {
 
 bool ExpertTier::settle() {
     if (tier_failed_) return false;
-    bool ok = true;
     std::string err;
     if (!await_reads(err)) {
         basalt::log::error(s_.area.c_str(), "%s", err.c_str());
-        ok = false;
+        tier_failed_ = true;
+        return false;
     }
-    if (!land_all()) ok = false;
+    if (!land_all()) return false;
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
              {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
         if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier settle %s sync: %s", name, cudaGetErrorString(ce));
-            ok = false;
+            tier_failed_ = true;
+            return false;
         }
     }
-    if (!ok) tier_failed_ = true;
-    return ok;
+    return true;
 }
 
 void ExpertTier::begin_token(int n_tokens) {
