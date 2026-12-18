@@ -94,6 +94,10 @@ public:
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Mx8& head() const { return head_; }
+    /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
+    /// (draft_map null).
+    const Mx8& draft_head() const { return dmap_ ? dhead_ : head_; }
+    const int32_t* draft_map() const { return dmap_; }
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
@@ -137,6 +141,7 @@ private:
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
+    bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
@@ -150,6 +155,8 @@ private:
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_;
+    Mx8 dhead_;
+    int32_t* dmap_ = nullptr;
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
@@ -170,6 +177,8 @@ private:
     mutable core::SharedKvPool kv_pool_;
 };
 
+/// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
+std::string& draft_vocab_file();
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -61,10 +62,16 @@ void Session::draft_chain(int n) {
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
-        mx8(w, m_.head(), w.hn, 1, ds_.logits);
-        bk::sample_tokens(ds_.logits, 1, g_.n_vocab, nullptr, 0, greedy, ds_.io + kMaxDrafts + 1 + j, stream_);
-        bk::row_logprobs(ds_.logits, 1, g_.n_vocab, ds_.io + kMaxDrafts + 1 + j, 0, ds_.lp + (size_t) j * bk::kLogprobStride,
-                         ds_.lp_scr, stream_);
+        const Mx8& head = m_.draft_head();
+        mx8(w, head, w.hn, 1, ds_.logits);
+        int32_t* pick = ds_.io + kMaxDrafts + 1 + j;
+        float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
+        // the subset's pick, its probability there and its token in one launch; else the whole head's pick and log probability
+        if (m_.draft_map() && bk::sample_greedy_top_prob(ds_.logits, 1, (int) head.rows, m_.draft_map(), pick, lp, stream_))
+            continue;
+        if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");
+        bk::sample_tokens(ds_.logits, 1, (int) head.rows, nullptr, 0, greedy, pick, stream_);
+        bk::row_logprobs(ds_.logits, 1, (int) head.rows, pick, 0, lp, ds_.lp_scr, stream_);
     }
 }
 
@@ -115,7 +122,8 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
-        conf[i] = std::exp(ds_.lp_h[(size_t) i * bk::kLogprobStride]);
+        const float v = ds_.lp_h[(size_t) i * bk::kLogprobStride];
+        conf[i] = m_.draft_map() ? v : std::exp(v);   // a subset's probability, else a log probability
     }
     ds_.pending = 0;
     return {};

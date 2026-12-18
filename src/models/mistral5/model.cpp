@@ -12,12 +12,14 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/spec/draft_vocab.hpp"
 
 #include <cuda_runtime.h>
 
@@ -61,6 +63,46 @@ Mistral5Model::~Mistral5Model() {
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
 
 bool Mistral5Model::experts_off() const { return experts_ && experts_->off_card(); }
+
+std::string& draft_vocab_file() {
+    static std::string path;
+    return path;
+}
+
+// The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
+// leaves the whole head. The list's leading multiple of 16 tokens (the most used first) get their rows on the card, gathered
+// from the head at attach.
+bool Mistral5Model::draft_vocab(std::string& err) {
+    std::string path = draft_vocab_file();
+    const bool given = !path.empty();
+    if (path == "none") return true;
+    if (!given) path = platform::install_root() + "/data/draft-vocab/mistral5-mtp.txt";
+    const int V = (int) pack_.geo.n_vocab;
+    std::vector<int32_t> ids;
+    std::string note;
+    if (const std::string e = spec::read_draft_vocab(path, given, V, V, 16, ids, note); !e.empty()) {
+        err = "--draft-vocab " + path + ": " + e;
+        return false;
+    }
+    if (ids.empty()) {
+        basalt::log::info("basalt mistral5", "draft head: the whole vocabulary%s%s", note.empty() ? "" : " (the list is ",
+                          note.empty() ? "" : (note + ")").c_str());
+        return true;
+    }
+    ids.resize(ids.size() / 16 * 16);
+    const int64_t n = (int64_t) ids.size(), K = head_.K;
+    auto* w = static_cast<uint8_t*>(device_buf(mx8_bytes(n, K)));
+    auto* map = static_cast<int32_t*>(device_buf((uint64_t) n * 4));
+    if (!w || !map || cudaMemcpy(map, ids.data(), (size_t) n * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "out of device memory for the draft head";
+        return false;
+    }
+    dhead_ = {w, n, K};
+    dmap_ = map;
+    basalt::log::info("basalt mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
+                      (double) mx8_bytes(n, K) / 1048576.0);
+    return true;
+}
 
 void* Mistral5Model::device_buf(uint64_t bytes) {
     void* p = nullptr;
@@ -271,6 +313,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail(err);
         mtp_ = true;
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        if (!draft_vocab(err)) return fail(err);
     }
     for (const ExpertLayer& el : pack_.experts)
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
@@ -391,6 +434,10 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
     (void) req;
+    if (dmap_) {   // the head's rows are on the card now
+        kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+    }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);
