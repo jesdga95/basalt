@@ -1,0 +1,321 @@
+"""The Manage page's backend: the catalog's merge and marking, the download job (resume, sha256, cancel, the parts of a
+multi-file pack) and the config writes (register, save, the refusals), through the real HTTP routes."""
+import hashlib
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+from serve import manage
+from serve.handler import serve
+from serve.router import Router
+from serve.startup import Shared
+
+
+def hf_rows(repo, files):
+    """The API answers _hf_json would give for an author listing and a tree of one repo."""
+    owner = repo.split("/")[0]
+    def fake(path):
+        if path.startswith(f"/models?author="):
+            return [{"id": repo}]
+        out = []
+        for name, size, oid in files:
+            out.append({"path": name, "size": size, "lfs": {"size": size, "oid": oid}})
+        return out
+    return fake
+
+
+class Catalog_test(unittest.TestCase):
+    def test_packs_are_listed_with_their_parts_and_the_official_name(self):
+        official = [{"id": "Qwen4-35B-A3B", "name": "Qwen4 35B A3B", "type": "moe", "maxContext": 1048576,
+                     "input": ["text", "image"], "pack": "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"}]
+        files = [("Qwen4-35B-A3B-NVFP4.basalt", 10, "a" * 64),
+                 ("DeepSeek-01.basalt", 7, "b" * 64), ("DeepSeek-02.basalt", 9, "c" * 64)]
+        with mock.patch.object(manage, "MODELS_JSON", Path("/nonexistent")), \
+             mock.patch.object(manage, "_hf_json", hf_rows("jesdga/Qwen4-35B-A3B-Basalt", files)):
+            with tempfile.TemporaryDirectory() as d:
+                c = manage.Catalog(lambda: {}, Path(d))
+                r = c.rows()
+        names = [p["file"] for p in r["packs"]]
+        self.assertIn("Qwen4-35B-A3B-NVFP4.basalt", names)
+        parts = next(p for p in r["packs"] if p["file"] == "DeepSeek-01.basalt")
+        self.assertEqual([f["name"] for f in parts["files"]], ["DeepSeek-01.basalt", "DeepSeek-02.basalt"])
+        self.assertEqual(parts["bytes"], 16)
+        single = next(p for p in r["packs"] if p["file"] == "Qwen4-35B-A3B-NVFP4.basalt")
+        self.assertFalse(single["official"])                     # no models.json: every pack is community
+        self.assertEqual(single["model_id"], "")
+        self.assertFalse(single["installed"])
+
+    def test_official_metadata_and_installed_state_are_merged_in(self):
+        official = [{"id": "Qwen4-35B-A3B", "name": "Qwen4 35B A3B", "maxContext": 1048576,
+                     "input": ["text"], "pack": "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"}]
+        files = [("Qwen4-35B-A3B-NVFP4.basalt", 10, "a" * 64)]
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d)
+            (here / "Qwen4-35B-A3B-NVFP4.basalt").write_bytes(b"x")
+            (here / "models.json").write_text(json.dumps({"models": official}))
+            configured = lambda: {str(here / "Qwen4-35B-A3B-NVFP4.basalt"): "qwen4"}
+            with mock.patch.object(manage, "MODELS_JSON", here / "models.json"), \
+                 mock.patch.object(manage, "_hf_json", hf_rows("jesdga/Qwen4-35B-A3B-Basalt", files)):
+                r = manage.Catalog(configured, here).rows()
+        p = r["packs"][0]
+        self.assertTrue(p["official"])
+        self.assertEqual(p["model"], "Qwen4 35B A3B")
+        self.assertEqual(p["max_context"], 1048576)
+        self.assertTrue(p["installed"])
+        self.assertEqual(p["alias"], "qwen4")
+
+
+class Range_server(ThreadingHTTPServer):
+    """A file server with Range support, standing in for the Hugging Face CDN: one blob per path."""
+
+    def __init__(self, blobs):
+        self.blobs = blobs                                 # {path: bytes}
+        super().__init__(("127.0.0.1", 0), Range_handler)
+
+
+class Range_handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        blob = self.server.blobs.get(self.path)
+        if blob is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        start = 0
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            start = int(rng[6:].split("-")[0])
+        part = blob[start:]
+        self.send_response(206 if start else 200)
+        self.send_header("Content-Length", str(len(part)))
+        if start:
+            self.send_header("Content-Range", f"bytes {start}-{len(blob) - 1}/{len(blob)}")
+        self.end_headers()
+        self.wfile.write(part)
+
+
+class Pull_test(unittest.TestCase):
+    def setUp(self):
+        self.blob = bytes(range(256)) * 64                    # 16 KiB with a known sha256
+        self.oid = hashlib.sha256(self.blob).hexdigest()
+        self.httpd = Range_server({"/pack.basalt": self.blob})
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+
+    def pull(self, d, files=None, oid=None, size=None):
+        files = files or [("pack.basalt", self.blob)]
+        for name, blob in files:
+            self.httpd.blobs[f"/{name}"] = blob
+        rows = [{"repo": "o/r", "name": name, "size": len(blob) if size is None else size,
+                 "sha256": hashlib.sha256(blob).hexdigest() if oid is None else oid,
+                 "url": f"{self.base}/{name}"}
+                for name, blob in files]
+        job = manage.Pull(rows, Path(d))
+        for _ in range(400):
+            if job.state in ("success", "error", "cancelled"):
+                return job
+            import time; time.sleep(0.02)
+        return job
+
+    def test_a_download_lands_verified_and_the_part_is_gone(self):
+        with tempfile.TemporaryDirectory() as d:
+            job = self.pull(d)
+            self.assertEqual(job.state, "success", job.error)
+            self.assertTrue((Path(d) / "pack.basalt").read_bytes() == self.blob)
+            self.assertFalse((Path(d) / ".pack.basalt.part").exists())
+
+    def test_a_wrong_sha256_is_refused_and_leaves_nothing_behind(self):
+        with tempfile.TemporaryDirectory() as d:
+            job = self.pull(d, oid="0" * 64)
+            self.assertEqual(job.state, "error")
+            self.assertIn("sha256", job.error)
+            self.assertFalse((Path(d) / ".pack.basalt.part").exists())
+
+    def test_a_partial_part_is_resumed_through_the_range(self):
+        with tempfile.TemporaryDirectory() as d:
+            part = Path(d) / ".pack.basalt.part"
+            part.write_bytes(self.blob[:1000])
+            job = self.pull(d)
+            self.assertEqual(job.state, "success", job.error)
+            self.assertTrue((Path(d) / "pack.basalt").read_bytes() == self.blob)
+
+    def test_an_oversized_part_starts_over(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / ".pack.basalt.part").write_bytes(b"z" * (len(self.blob) + 5))
+            job = self.pull(d)
+            self.assertEqual(job.state, "success", job.error)
+            self.assertTrue((Path(d) / "pack.basalt").read_bytes() == self.blob)
+
+    def test_the_parts_of_a_pack_download_in_order(self):
+        other = b"second-part-bytes"
+        with tempfile.TemporaryDirectory() as d:
+            job = self.pull(d, files=[("big-01.basalt", self.blob), ("big-02.basalt", other)])
+            self.assertEqual(job.state, "success", job.error)
+            self.assertTrue((Path(d) / "big-01.basalt").read_bytes() == self.blob)
+            self.assertTrue((Path(d) / "big-02.basalt").read_bytes() == other)
+
+    def test_no_space_starts_nowhere(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(manage.psutil, "disk_usage", lambda _: mock.Mock(free=0)):
+                job = self.pull(d)
+            self.assertEqual(job.state, "error")
+            self.assertIn("free", job.error)
+
+
+CONFIG = {"version": 2,
+          "server": {},
+          "engine": {},
+          "models": [{"model": "models/first.basalt", "alias": "first", "max-context": 8192}]}
+
+
+class Config_test(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.here = Path(self.dir.name)
+        self.cfg = self.here / "basalt_config.json"
+        self.cfg.write_text(json.dumps(CONFIG, indent=2, sort_keys=True) + "\n")
+        (self.here / "models").mkdir()
+        (self.here / "models" / "pack.basalt").write_bytes(b"pack")
+
+    def read(self):
+        return json.loads(self.cfg.read_text())
+
+    def test_register_appends_a_validated_entry_with_a_backup(self):
+        out = manage_config_register(str(self.cfg), "pack.basalt", str(self.here / "models"), None, {"kv": "int8"})
+        self.assertEqual(out["status"], "registered")
+        models = self.read()["models"]
+        self.assertEqual(len(models), 2)
+        self.assertEqual(models[1]["alias"], "pack")
+        self.assertEqual(models[1]["kv"], "int8")
+        self.assertTrue(models[1]["model"].endswith("models" + os.sep + "pack.basalt"))
+        self.assertTrue(Path(out["backup"]).exists())
+
+    def test_register_refuses_a_taken_alias_and_a_bad_setting(self):
+        with self.assertRaises(ValueError):
+            manage_config_register(str(self.cfg), "pack.basalt", str(self.here / "models"), "first", None)
+        with self.assertRaises(ValueError):                      # a server option is not a model entry's key
+            manage_config_register(str(self.cfg), "pack.basalt", str(self.here / "models"), None,
+                                   {"totals-reset": True})
+        self.assertEqual(len(self.read()["models"]), 1)          # a refused register writes nothing
+
+    def test_a_taken_alias_falls_back_to_a_series_name(self):
+        out = manage_config_register(str(self.cfg), "pack.basalt", str(self.here / "models"), None, None)
+        self.assertEqual(out["alias"], "pack")
+        manage_config_register(str(self.cfg), "pack.basalt", str(self.here / "models"), None, None)
+        self.assertEqual(self.read()["models"][-1]["alias"], "pack-2")
+
+    def test_save_validates_names_what_changed_and_keeps_a_backup(self):
+        raw = json.loads(self.cfg.read_text())
+        raw["models"][0]["max-context"] = 262144
+        out = manage_config_save(str(self.cfg), raw)
+        self.assertEqual(out["changed"], ["models[0].max-context"])
+        self.assertEqual(self.read()["models"][0]["max-context"], 262144)
+        self.assertTrue(Path(out["backup"]).exists())
+
+    def test_a_broken_candidate_is_refused_with_the_file_untouched(self):
+        raw = json.loads(self.cfg.read_text())
+        raw["version"] = 3
+        with self.assertRaises(ValueError):
+            manage_config_save(str(self.cfg), raw)
+        self.assertEqual(self.read()["version"], 2)
+        raw = json.loads(self.cfg.read_text())
+        raw["models"][0]["totals-reset"] = True                  # a server option is not a model entry's key
+        with self.assertRaises(ValueError):
+            manage_config_save(str(self.cfg), raw)
+        self.assertNotIn("totals-reset", self.read()["models"][0])
+
+    def test_a_save_that_changes_nothing_says_so(self):
+        raw = json.loads(self.cfg.read_text())
+        out = manage_config_save(str(self.cfg), raw)
+        self.assertEqual(out["changed"], [])
+        self.assertFalse(list(self.here.glob("basalt_config.json.bak-*")))
+
+
+def manage_config_register(cfg, file, models_dir, alias, settings):
+    from serve.manage_config import register
+    return register(cfg, file, models_dir, alias, settings, None)
+
+
+def manage_config_save(cfg, raw):
+    from serve.manage_config import save
+    return save(cfg, raw, None)
+
+
+class Routes_test(unittest.TestCase):
+    """The routes over a real server: auth and origin gates, the refusals, and the page path."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.here = Path(self.dir.name)
+        cfg = self.here / "basalt_config.json"
+        cfg.write_text(json.dumps(CONFIG, indent=2, sort_keys=True) + "\n")
+        (self.here / "models").mkdir()
+        shared = Shared(None)
+        shared.manage = manage.Manage(self.here / "models", str(cfg), None)
+        self.router = Router([], shared=shared)
+        self.httpd = serve(self.router, host="127.0.0.1", port=0)
+        self.addCleanup(self.httpd.shutdown)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def get(self, path, headers=None):
+        return urllib.request.urlopen(urllib.request.Request(self.base + path, headers=headers or {}))
+
+    def post(self, path, body=None, content_type="application/json", origin=None):
+        data = json.dumps(body or {}).encode()
+        headers = {"Content-Type": content_type}
+        if origin:
+            headers["Origin"] = origin
+        return urllib.request.urlopen(urllib.request.Request(self.base + path, data=data, headers=headers))
+
+    def test_the_manage_path_serves_the_shell(self):
+        with self.get("/manage") as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn(b"view-manage", r.read())
+
+    def test_the_catalog_answers_with_the_hub(self):
+        with mock.patch.object(manage, "_hf_json", side_effect=OSError("no network")):
+            with self.get("/api/manage/catalog") as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(json.load(r)["packs"], [])
+
+    def test_the_packs_routes_are_gated_like_the_other_controls(self):
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.post("/api/manage/pull", {"repo": "o/r", "files": ["x.basalt"]}, content_type="text/plain")
+        self.assertEqual(e.exception.code, 415)                  # _own_page: JSON bodies only
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.post("/api/manage/register", {"file": "x.basalt"}, origin="http://evil.example")
+        self.assertEqual(e.exception.code, 403)                  # a foreign page may not control the server
+
+    def test_a_pull_the_catalog_does_not_know_is_refused(self):
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.post("/api/manage/pull", {"repo": "no-such/repo", "files": ["x.basalt"]})
+        self.assertEqual(e.exception.code, 400)
+
+    def test_the_status_route_says_when_nothing_downloads(self):
+        with self.get("/api/manage/pull/status") as r:
+            self.assertEqual(json.load(r), {"job": None})
+
+    def test_register_and_config_read_the_running_config(self):
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.post("/api/manage/register", {"file": "../escape.basalt"})
+        self.assertEqual(e.exception.code, 400)
+        with self.get("/api/manage/config") as r:
+            body = json.load(r)
+        self.assertEqual(body["path"], str((self.here / "basalt_config.json").resolve()))
+        self.assertEqual(body["config"]["models"][0]["alias"], "first")
+
+
+if __name__ == "__main__":
+    unittest.main()
