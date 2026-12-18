@@ -495,11 +495,12 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
 // layer by layer) of every segment's first row are dealt out in one sequence, so the blocks stay few however many segments
 // the window has and leave the rest of the device to the work that runs beside the commit.  A block takes every
 // gridDim.x-th item of that sequence and loads its next item while the current one runs.
+template <int MAXT>
 struct SegCommitItem {
     int r = 0, i = 0, n = 0;
     bool state = false;
     GdnCommitLayers a;
-    CommitPre<kSegMaxT> p;   // a segment keeps at most kSegMaxT rows
+    CommitPre<MAXT> p;   // a segment keeps at most kSegMaxT rows; an eight-row window keeps half the rows
 };
 
 __device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s, const SegRow& r) {
@@ -526,17 +527,19 @@ __device__ __forceinline__ void seg_commit_settle(const GdnCommitSeg& s, int per
     }
 }
 
-__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem& it) {
+template <int MAXT>
+__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem<MAXT>& it) {
     const SegRow row = s.rows[it.r];
     it.a = seg_commit_args(s, row);
-    it.n = min(row.n_keep, kVerifySegMaxT);
+    it.n = min(row.n_keep, MAXT);
     it.state = it.i % per_layer < per_state;
     if (it.state) commit_pre_load(it.a, per_layer, it.n, it.i, it.p);
 }
 
+template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
     const int per_state = s.h_v * (S / 32), per_layer = per_state + conv_blocks, per_row = per_layer * s.n_layers;
-    SegCommitItem cur, nxt;
+    SegCommitItem<MAXT> cur, nxt;
     cur.r = 0;
     cur.i = (int) blockIdx.x;
     seg_commit_settle(s, per_state, per_layer, per_row, cur.r, cur.i);
