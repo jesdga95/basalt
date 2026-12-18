@@ -49,6 +49,7 @@ private:
 
     struct Card {
         int device = -1;
+        bool supported = false;
         int sub_rows = 0;
         cudaStream_t st = nullptr;
         cudaEvent_t done = nullptr;

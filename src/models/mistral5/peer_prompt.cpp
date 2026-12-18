@@ -52,9 +52,21 @@ bool PeerPrompt::init(std::string& err) {
     const auto& peers = tier->peers();
     cards_.resize(peers.size());
     bool ok = true;
+    bool any_supported = false;
     for (size_t i = 0; i < peers.size() && ok; ++i) {
         Card& c = cards_[i];
         c.device = peers[i]->device();
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, c.device);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, c.device);
+        if (major < 12) {
+            basalt::log::info("basalt mistral5",
+                              "peer prompt: skipping GPU %d (sm_%d%d < sm_120); keeping host staging for its layers",
+                              c.device, major, minor);
+            continue;
+        }
+        c.supported = true;
+        any_supported = true;
         cudaSetDevice(c.device);
         ok = cudaStreamCreateWithFlags(&c.st, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&c.done, cudaEventDisableTiming) == cudaSuccess;
@@ -64,7 +76,7 @@ bool PeerPrompt::init(std::string& err) {
         err = "cannot create peer prompt streams/events";
         return false;
     }
-    eligible_ = true;
+    eligible_ = any_supported;
     return true;
 }
 
@@ -146,7 +158,7 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
     int total_peer_experts = 0;
     for (int l = 0; l < NL; ++l) {
         const int ci = tier->peer_card_index(l);
-        if (ci < 0 || (size_t) ci >= cards_.size()) continue;
+        if (ci < 0 || (size_t) ci >= cards_.size() || !cards_[(size_t) ci].supported) continue;
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
             if (!src.dev && src.peer) {
@@ -164,8 +176,11 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
     }
 
     int min_sub = kMaxSubRows;
+    int active_cards = 0;
     for (size_t ci = 0; ci < cards_.size(); ++ci) {
         Card& c = cards_[ci];
+        if (!c.supported) continue;
+        ++active_cards;
         cudaSetDevice(c.device);
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
@@ -239,8 +254,8 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
 
     rows_ = rows;
     active_ = true;
-    basalt::log::info("basalt mistral5", "peer prompt offload active (%zu peer cards, %d experts, sub_rows=%d)",
-                      cards_.size(), total_peer_experts, min_sub);
+    basalt::log::info("basalt mistral5", "peer prompt offload active (%d/%zu peer cards, %d experts, sub_rows=%d)",
+                      active_cards, cards_.size(), total_peer_experts, min_sub);
     return true;
 }
 
