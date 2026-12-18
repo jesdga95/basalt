@@ -136,20 +136,42 @@ __global__ void add_kernel(const float* __restrict__ a, const float* __restrict_
         y[i] = a[i] + b[i];
 }
 
+// A row's routed outputs combined: the slots' weighted sum, then normed. A thread owns up to kLatentCols columns, loads
+// every slot's value of them before summing in slot order, and keeps the sums in registers across the block's reduction,
+// so a row is one round of loads and not a chain of them.
+constexpr int kLatentCols = 4, kLatentSlots = 16;
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
                                                                    float eps, float* __restrict__ out) {
     const int r = blockIdx.x;
-    float* o = out + (size_t) r * width;
-    float ss = 0.f;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
-        float v = 0.f;
-        for (int j = 0; j < k; ++j) v += w[(size_t) r * k + j] * e[((size_t) r * k + j) * width + i];
-        o[i] = v;
-        ss += v * v;
+    const float* er = e + (size_t) r * k * width;
+    float wv[kLatentSlots], ev[kLatentCols][kLatentSlots], nv[kLatentCols];
+#pragma unroll
+    for (int j = 0; j < kLatentSlots; ++j) wv[j] = j < k ? w[(size_t) r * k + j] : 0.f;
+#pragma unroll
+    for (int c = 0; c < kLatentCols; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        nv[c] = i < width ? norm[i] : 0.f;
+#pragma unroll
+        for (int j = 0; j < kLatentSlots; ++j) ev[c][j] = (j < k && i < width) ? er[(size_t) j * width + i] : 0.f;
+    }
+    float v[kLatentCols], ss = 0.f;
+#pragma unroll
+    for (int c = 0; c < kLatentCols; ++c) {
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < kLatentSlots; ++j)
+            if (j < k) s += wv[j] * ev[c][j];
+        v[c] = s;
+        if (threadIdx.x + c * kThreads < width) ss += s * s;
     }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
-    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
+    float* o = out + (size_t) r * width;
+#pragma unroll
+    for (int c = 0; c < kLatentCols; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        if (i < width) o[i] = v[c] * inv * nv[c];
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -432,6 +454,10 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream) {
     if (rows <= 0) return;
+    if (k > kLatentSlots || width > kLatentCols * kThreads)
+        throw std::invalid_argument("mistral5 latent_combine: " + std::to_string(k) + " slots of " + std::to_string(width) +
+                                    " exceed the kernel's " + std::to_string(kLatentSlots) + " of " +
+                                    std::to_string(kLatentCols * kThreads));
     latent_combine_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, w, k, width, norm, eps, out);
     check("latent_combine");
 }

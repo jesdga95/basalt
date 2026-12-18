@@ -200,6 +200,26 @@ void test_residual() {
     }
     expect(rel_err(host(d_lc, lc.size()), lc, 1e-2) < 1e-4, "latent_combine");
 
+    // the ends of the kernel's shape: a width that is not a multiple of the block, the most columns and slots, a single
+    // slot of a few columns
+    for (const auto [K2, L2] : {std::pair<int, int>{3, 1000}, {16, 1024}, {1, 5}}) {
+        auto e2 = rnd((size_t) R * K2 * L2, -1, 1, 11), w2 = rnd((size_t) R * K2, 0, 1, 12), n2 = rnd(L2, 0.5f, 1.5f, 13);
+        float *d_e2 = dev(e2), *d_w2 = dev(w2), *d_n2 = dev(n2), *d_o2 = zeros<float>((size_t) R * L2);
+        latent_combine(d_e2, d_w2, R, K2, L2, d_n2, eps, d_o2, nullptr);
+        std::vector<double> ref((size_t) R * L2);
+        for (int r = 0; r < R; ++r) {
+            double ss = 0;
+            for (int i = 0; i < L2; ++i) {
+                double v = 0;
+                for (int j = 0; j < K2; ++j) v += (double) w2[(size_t) r * K2 + j] * e2[((size_t) r * K2 + j) * L2 + i];
+                ref[(size_t) r * L2 + i] = v;
+                ss += v * v;
+            }
+            for (int i = 0; i < L2; ++i) ref[(size_t) r * L2 + i] *= n2[i] / std::sqrt(ss / L2 + eps);
+        }
+        expect(rel_err(host(d_o2, ref.size()), ref, 1e-2) < 1e-4, "latent_combine at the ends of its shape");
+    }
+
     // mtp_concat
     auto he = rnd((size_t) R * W, -1, 1, 11), hh = rnd((size_t) R * W, -3, 3, 12);
     float *d_he = dev(he), *d_hh = dev(hh), *d_cat = zeros<float>((size_t) R * 2 * W);
