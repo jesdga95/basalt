@@ -38,8 +38,8 @@ using namespace exl3_reference;
 namespace {
 constexpr double kRelTol = 1e-3;
 constexpr double kRowTol = 1e-2;   // per output row, against the mean magnitude of its token's output where smaller
-constexpr cpu::Exl3Isa kIsas[] = {cpu::Exl3Isa::scalar, cpu::Exl3Isa::avx2};
-constexpr int kNIsa = (int) std::size(kIsas);
+constexpr cpu::Exl3Isa kIsas[] = {cpu::Exl3Isa::scalar, cpu::Exl3Isa::avx2, cpu::Exl3Isa::neon};
+constexpr int kNIsa = 4;  // Arrays below are indexed by Exl3Isa values.
 
 struct Err { double max_abs = 0, rel = 0, row = 0; };
 // a holds whole tokens of `row_len` outputs; row is the worst |a - b| / max(|b|, the token's mean |b|) of any output
