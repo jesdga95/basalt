@@ -82,9 +82,11 @@ constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pair
 /// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false);
-/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`.
+/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`. With
+/// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
-               int width, MoeBell* bell, const uint32_t* seq, void* stream);
+               int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
+               size_t warm_bytes = 0);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 

@@ -401,6 +401,7 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
 // ---- the experts off the card
 
 constexpr int kRingThreads = 256;
+constexpr int kWarmBlocks = 64;   // a merge's L2-warming blocks
 
 __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
                                                                 const unsigned long long* __restrict__ tab,
@@ -444,9 +445,20 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
 __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* __restrict__ ids,
                                                                  const unsigned long long* __restrict__ tab,
                                                                  const float* host_rows, float* __restrict__ out, int width,
-                                                                 MoeBell* bell, const uint32_t* seq) {
+                                                                 MoeBell* bell, const uint32_t* seq, int n,
+                                                                 const char* warm, size_t warm_bytes) {
     namespace bk = basalt::kernels;
-    const int p = blockIdx.x, e = ids[p];
+    const int p = blockIdx.x;
+    if (p >= n) {   // a warming block: the next weights into L2 while a pair waits on the host
+        int off = 0;
+        for (int i = threadIdx.x; i < n; i += kRingThreads) off |= ids[i] >= 0 && !tab[ids[i]];
+        if (!__syncthreads_or(off)) return;
+        const size_t lines = warm_bytes / 128, per = (lines + gridDim.x - n - 1) / (gridDim.x - n);
+        const size_t l0 = (size_t) (p - n) * per, l1 = l0 + per < lines ? l0 + per : lines;
+        for (size_t l = l0 + threadIdx.x; l < l1; l += kRingThreads) asm volatile("prefetch.global.L2 [%0];" ::"l"(warm + l * 128));
+        return;
+    }
+    const int e = ids[p];
     if (e < 0 || tab[e]) return;
     __shared__ uint32_t taken;
     if (threadIdx.x == 0) taken = bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
@@ -523,10 +535,11 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 }
 
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
-               int width, MoeBell* bell, const uint32_t* seq, void* stream) {
+               int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm, size_t warm_bytes) {
     if (rows <= 0) return;
-    moe_merge_kernel<<<(unsigned) (rows * k), kRingThreads, 0, (cudaStream_t) stream>>>(ids, tab, host_rows, out, width, bell,
-                                                                                        seq);
+    const int n = rows * k, warmers = warm && warm_bytes ? kWarmBlocks : 0;
+    moe_merge_kernel<<<(unsigned) (n + warmers), kRingThreads, 0, (cudaStream_t) stream>>>(
+        ids, tab, host_rows, out, width, bell, seq, n, static_cast<const char*>(warm), warm_bytes);
     check("moe_merge");
 }
 

@@ -241,9 +241,12 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     }
 }
 
-void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
+// `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
+void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    if (!prompt_rows(rows) && ring && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
+    if (!prompt_rows(rows) && ring && m_.experts()->off_card())
+        m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_, warm ? warm->w : nullptr,
+                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
@@ -304,7 +307,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
     };
-    for (const BlockWeights& b : m_.blocks()) {
+    const auto& blocks = m_.blocks();
+    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+        const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             if (prompt_rows(rows)) {
@@ -342,7 +347,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
         if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
-        moe_finish(w, b.moe, rows, true, w.routed);
+        const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
+        const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
+        moe_finish(w, b.moe, rows, true, w.routed, warm);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
