@@ -420,7 +420,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
-    if (!open_tier(req, tier_need, free_b, reads, err)) return fail(err);
+    if (!open_tier(req, need, tier_need, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
@@ -435,9 +435,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
 
 // The tier: copies of the experts on the card beside what the context needs (every expert in RAM where it holds them),
 // which a long prompt and SLEEP give back.
-bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads,
+bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t copy_need, core::LoadPlan& reads,
                               std::string& err) {
-    (void) free_b;
     const Geometry& g = pack_.geo;
     uint64_t slot = 0;
     for (const ExpertLayer& el : pack_.experts) slot = std::max(slot, (el.blob_bytes + 255) / 256 * 256);
@@ -497,7 +496,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
-    res.copies = res.homes = need;
+    // Fixed homes cannot lend their slots as the context grows. A frozen tier cannot shrink either.
+    res.copies = req.diag_tier_frozen ? need : copy_need;
+    res.homes = need;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
     res.modules = std::min<uint64_t>(need, kModuleRoom);

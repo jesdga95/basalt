@@ -157,7 +157,7 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool draft_vocab(std::string& err);
-    bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
+    bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t copy_need, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;

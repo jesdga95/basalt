@@ -87,7 +87,8 @@ layer on a 32 GB card), placed by the shared expert tier.
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. The start sizes the copies
-  beside the cells of the first 65,536 positions; the cells past them map as the conversation grows and take copies when the
+  beside the cells of the first 65,536 positions when the tier can lend copies. Fixed homes keep room for the full context.
+  Later cells map as the conversation grows and take copies when the
   card is short, and the copies come back when the conversation is trimmed. A short conversation keeps nearly all its copies
   at any `--max-context`; once all the cells of 1,048,576 positions are mapped the card holds 209 of 512 experts a layer
   where it held 270 at 16,384.
