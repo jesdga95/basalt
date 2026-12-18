@@ -133,8 +133,11 @@ double link_gbps(bool reproducible, std::string* how, const std::function<void()
 
 bool peer_moe_tail_ok() {
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    for (const auto& f : lay.fmt)
+    for (size_t l = 0; l < lay.fmt.size(); ++l) {
+        const auto& f = lay.fmt[l];
         if (!basalt::kernels::dec_moe_layer_ok(f, true)) return false;
+        if (f.gu_act == basalt::kernels::cpu::kNativeActF32 && lay.has_per_expert((int) l)) return false;   // mixed-rate layers stay host-planned
+    }
     return true;
 }
 
