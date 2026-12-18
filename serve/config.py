@@ -671,6 +671,12 @@ SAMPLING_NAMES = {"temperature": "temp", "presence_penalty": "pres", "frequency_
 SAMPLING_OFF = {"min_p": 0, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1, "top_k": -1}
 
 
+def unfiltered_penalty(defaults: dict) -> bool:
+    return (defaults.get("repetition_penalty", 1) > 1 and defaults.get("penalty_last_n", 64) > 0
+            and defaults.get("temperature", 1) > 0 and defaults.get("top_k", 0) <= 0
+            and defaults.get("top_p", 1) == 1 and defaults.get("min_p", 0) == 0)
+
+
 def sampling_items(effective: dict) -> list[str]:
     """The effective sampling defaults as items, leaving out those that change nothing."""
     return [f"{SAMPLING_NAMES.get(k, k)}={v}" for k, v in effective.items()

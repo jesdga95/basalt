@@ -4,6 +4,10 @@ A request's sampling fields win. A field it leaves out takes the server option o
 default, then the engine's. A greedy request (`temperature` 0) takes no penalty from those defaults, only its own. `/props`
 reports what is in effect. An out-of-range value is a 400 that names the field.
 
+If sampled replies drift into unrelated languages or incoherent text after raising `repetition_penalty`, try
+`top_p=0.95` or `top_k=40`. Penalizing recent tokens leaves more probability for unlikely tokens. The server warns
+when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_p` off. Request overrides still win.
+
 | Field | Type, values | What it does |
 | --- | --- | --- |
 | `temperature` | number >= 0 | `0` is greedy. Greedy requests stay exact under every other setting. |
