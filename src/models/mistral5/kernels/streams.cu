@@ -39,10 +39,8 @@ struct StepArgs {
 __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_kernel(const StepArgs a) {
     __shared__ float2 part[kThreads / 32];
     __shared__ float2 slice_sum;
-    bk::pdl_wait();
     const int r = blockIdx.y, W = a.width, n = W / kSplit, base = blockIdx.x * n;
-    float* x = a.streams + (size_t) r * kStreams * W;
-    float v[kStreams][kPer];
+    // the sublayers' gates and norms are weights: in registers before the wait, during the previous kernel's tail
     float wr[kStreams], ret[kStreams];
     if (a.write) {
 #pragma unroll
@@ -51,6 +49,18 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
             ret[s] = 1.0f - a.max_forget * sigmoidf(-a.retain[s]);
         }
     }
+    float f[2][kStreams], nrm[2][kPer];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
+#pragma unroll
+        for (int k = 0; k < kPer; ++k)
+            nrm[j][k] = j < a.reads && threadIdx.x + k * kThreads < n ? a.read[j].norm[base + threadIdx.x + k * kThreads] : 0.f;
+    }
+    bk::pdl_wait();
+    float* x = a.streams + (size_t) r * kStreams * W;
+    float v[kStreams][kPer];
 #pragma unroll
     for (int k = 0; k < kPer; ++k) {
         const int i = base + threadIdx.x + k * kThreads;
@@ -72,11 +82,6 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
     }
     bk::pdl_launch_dependents();
     if (a.reads == 0) return;   // every block of the cluster returns here: no cluster barrier below is waited for
-    float f[2][kStreams];
-#pragma unroll
-    for (int j = 0; j < 2; ++j)
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
     float o[2][kPer], ss[2] = {0.f, 0.f};
 #pragma unroll
     for (int k = 0; k < kPer; ++k) {
@@ -121,7 +126,7 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
         for (int k = 0; k < kPer; ++k) {
             if (threadIdx.x + k * kThreads >= n) break;
             const int i = base + threadIdx.x + k * kThreads;
-            const float y = o[j][k] * inv[j] * rd.norm[i];
+            const float y = o[j][k] * inv[j] * nrm[j][k];
             rd.out[(size_t) r * W + i] = y;
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
         }
