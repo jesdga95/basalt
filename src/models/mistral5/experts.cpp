@@ -148,6 +148,13 @@ struct TierExperts::Impl {
     }
 
     void serve() {
+        // Stay off the main device: switching away from it can block behind a launch waiting for our merge.
+        if (auto* peer = tier->peer()) {
+            if (const cudaError_t ce = cudaSetDevice(peer->device()); ce != cudaSuccess) {
+                fail(std::string("selecting the peer: ") + cudaGetErrorString(ce));
+                return;
+            }
+        }
         std::atomic_ref<uint32_t> ring(bell->ring), ticket(bell->ticket), fin(bell->done);
         auto busy = std::chrono::steady_clock::now();
         uint32_t seen = wakes.load(std::memory_order_relaxed), spins = 0;
