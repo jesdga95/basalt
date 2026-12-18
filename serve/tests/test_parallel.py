@@ -374,6 +374,68 @@ class PickSlot(unittest.TestCase):
         self.assertFalse(e.slot_cancelled[0])
 
 
+class GiveWayCancel(unittest.TestCase):
+    """A prompt read that gave way and was then cancelled leaves no yield record behind (process_batch.py)."""
+
+    def engine(self, slot_busy, picked, yielded):
+        import queue
+        from serve.engine.process import AdmissionQueue
+
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.ctl = threading.Lock()
+        e.slot_cv = threading.Condition()
+        e.admission = AdmissionQueue()
+        e.slot_ends = 0
+        e.batch = 2
+        e.max_context = 4096
+        e.info = {"slot0_solo": 1}
+        e.gen = 1
+        e.slot_busy = list(slot_busy)
+        e.slot_held = [0, 0]
+        e.slot_epoch = [0, 0]
+        e.slot_used = [1.0, 0.0]
+        e.slot_order = [0, 1]
+        e.slot_owner = {}
+        e.slot_thread = [None, None]
+        e.slot_q = [queue.Queue(), queue.Queue()]
+        e.slot_live = [None, None]
+        e.waiting = 0
+        e.ctl_epoch = 0
+        e._yielded = None
+        self.sent = []
+        e._send = self.sent.append
+        e.alive = lambda: True
+        e.eos_ids = lambda: set()
+        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._meet = lambda handle, born: ([0, 0], set())
+
+        def take_control(cancel, prompt_size, after_epoch=None):
+            e.ctl.acquire()
+            if False:
+                yield None
+            return True
+
+        def control(cancel, on_tok, **kw):
+            e._yielded = yielded              # YIELDED <slot> <tokens> from the engine
+            cancel.set()                      # and the client closed while the read waited to resume
+            e._ctl_result = ("cancel", False)
+            if False:
+                yield None
+
+        e._take_control = take_control
+        e._control = control
+        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None: picked
+        return e
+
+    def test_a_given_way_read_that_is_cancelled_clears_its_yield(self):
+        """The read gave way, the client left: `_yielded` is cleared, so the next admission is its own."""
+        e = self.engine([True, False], 1, (1, 40))
+        cancel = threading.Event()
+        list(e._generate_batched(list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
+        self.assertIsNone(e._yielded, "the cancelled read's yield was left for the next admission")
+        self.assertEqual([x.split()[:2] for x in self.sent if x.startswith("BGEN ")], [["BGEN", "1"]], self.sent)
+
+
 class ParallelCase(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
@@ -661,6 +723,67 @@ class ParallelService(ParallelCase):
         self.assertGreaterEqual(len(yields), 1)
         self.assertLessEqual(len(yields), ProcessEngine.YIELDS_MAX, yields)
         self.assertFalse(any(self.engine.slot_busy))
+
+    def test_a_read_that_gave_way_finishes_before_another_long_one_starts(self):
+        """Two long prompts and short ones: each short one interrupts the read that runs, and the second long read
+        starts once the first has ended."""
+        self.start(4, nopp=True)
+        first, second = "aaaa " * 600, "bbbb " * 700
+        out, errors = {}, []
+
+        def go(t):
+            try:
+                out[t] = self.chat(t, max_tokens=16)["choices"][0]["message"]["content"]
+            except Exception as e:   # noqa: BLE001 - reported below
+                errors.append(e)
+        threads = []
+        for t, delay in ((first, 0.0), (second, 0.2), ("short one", 0.2), ("short two", 0.4)):
+            time.sleep(delay)
+            threads.append(threading.Thread(target=go, args=(t,)))
+            threads[-1].start()
+        for th in threads:
+            th.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(out.values()), ["ok, done."] * 4)
+        log = self.log.read_text().splitlines()
+        self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
+        longs = [n for n in (int(x.split()[2]) for x in log if x.startswith("BGEN")) if n > 1000]
+        self.assertEqual(longs, sorted(longs), log)     # every run of the first (shorter) one, then the second's
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def control_order(self, waiters):
+        """`waiters`: (name, prompt length, gave way); all wait for the control lines -> the order they get them in"""
+        e, order = self.engine, []
+
+        def take(name, plen, gave_way):
+            for _ in e._take_control(threading.Event(), plen, after_epoch=e.ctl_epoch if gave_way else None):
+                pass
+            order.append(name)
+            e._release_control()
+        threads = [threading.Thread(target=take, args=w) for w in waiters]
+        with e.ctl:
+            for th in threads:
+                th.start()
+            deadline = time.time() + 10
+            while len(e.wait_lens) < len(waiters) and time.time() < deadline:
+                time.sleep(0.01)
+        for th in threads:
+            th.join(20)
+        self.assertFalse(any(th.is_alive() for th in threads))
+        self.assertEqual((e.waiting, e.wait_lens), (0, []))
+        return order
+
+    def test_a_read_that_gave_way_is_passed_only_by_much_shorter_ones(self):
+        self.start(2)
+        self.assertEqual(self.control_order([("long", 3000, False), ("gave way", 2800, True), ("short", 100, False)]),
+                         ["short", "gave way", "long"])
+        # the short request it gave way to has left: it does not wait for the long one instead
+        self.assertEqual(self.control_order([("long", 3000, False), ("gave way", 2800, True)]), ["gave way", "long"])
+        # more than half its length: it waits for the read
+        self.assertEqual(self.control_order([("medium", 1500, False), ("gave way", 2800, True)]), ["gave way", "medium"])
+        # a longer read that gave way lets one under half its length pass, also when that one gave way itself
+        self.assertEqual(self.control_order([("gave way", 2800, True), ("half", 1200, True), ("new", 1300, False)]),
+                         ["half", "new", "gave way"])
 
     def test_a_request_waiting_for_a_slot_leaves_the_control_lines(self):
         """Every slot is taken: the request waits for one without holding the control lines (a read that gave way

@@ -160,12 +160,21 @@ def request_timings(prompt_tokens: int, generated: int, last: dict, *, windows: 
     cache_n = int(last.get("reused") or 0)
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), float(last.get("decode_ms") or 0)
     decoded = int(last.get("generated") or generated)          # the engine's count gives the rate
+    read_ms = float(last["read_ms"]) if last.get("read_ms") is not None else None   # the engine's net read, or none
+    # the rate's numerator: the tokens read by exactly the runs whose times sum into read_ms — the merged request
+    # figure (`read_n`), or, in a line no merge touched, the last run's own `prompt_read`, which pairs with its
+    # own `read_ms`.  Zero tokens or zero ms report their figures but never a rate; nothing reported, no figures.
+    read_n = int(last["read_n"]) if last.get("read_n") is not None else int(last.get("prompt_read") or 0)
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+            # the net read only when the engine reported it, over the tokens those same runs read (never the reused ones)
+            **({"read_ms": round(read_ms, 1),
+                "read_per_second": round(read_n / (read_ms / 1000), 1) if read_n and read_ms > 0 else None}
+               if read_ms is not None else {}),
             **({"decode_windows": windows, "decode_window_tokens": window_tokens} if windows else {}),
             # draft counts only when reported
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}

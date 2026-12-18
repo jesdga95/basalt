@@ -7,18 +7,22 @@ Several models share one server. A request's `model` field picks one, and one is
 ```json
 {
   "version": 2,
-  "engine": { "conversation-cache-disk-mib": 32768, "idle-sleep": 300, "vram-reserve-mib": 500 },
+  "engine": { "conversation-cache-disk-mib": 32768, "conversation-cache-disk-queue-mib": 16384,
+              "idle-sleep": 300, "vram-reserve-mib": 500 },
   "models": [
     { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144, "max-running": 4,
       "vision": "dynamic" },
-    { "alias": "DeepSeek", "model": "deepseek.basalt", "gpu": "all", "gpu-mode": "peer", "max-context": 1048576, "vision": "dynamic" }
+    { "alias": "DeepSeek", "model": "deepseek.basalt", "gpu": "all", "gpu-mode": "peer", "max-context": 1048576, "vision": "dynamic",
+      "conversation-cache-disk-queue-mib": 4096 }
   ],
   "server": { "host": "127.0.0.1", "port": 8080 }
 }
 ```
 
 - `models`: each entry has a `model` (relative to the file) and an optional `alias`, the name the API reports.
-- `engine`: applies to every model that takes it. An entry's own value wins.
+- `engine`: applies to every model that takes it. An entry's own value wins. Here both models have a 32 GiB disk
+  budget. Flash Next inherits the 16 GiB [write queue](../running.md#conversations-on-disk---conversation-cache-disk-mib)
+  limit and DeepSeek overrides it with 4 GiB.
 - `server`: shared by the whole server: `host`, `port`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
   `image-url-host`, `image-dir`, `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`,
   `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`.

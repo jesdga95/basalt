@@ -18,6 +18,7 @@ import re
 from serve import frontend
 from serve.frontend import Event, ToolCall
 from serve.models import Dialect
+from serve.prompt import PromptText
 
 BOS = "<bos>"                           # the template's bos_token: the prompt opens with it
 CHANNEL = "<|channel>"
@@ -147,17 +148,21 @@ def _value(s: str, i: int):
 
 
 class Gemma4Parser:
-    """Incremental parser of the model's text. `state` is "reasoning", "content" or "call"; text is held back while it
+    """Incremental parser of the model's text. `state` is "between" before an optional thought channel, "reasoning",
+    "content" or "call"; text is held back while it
     may still be the start of a marker. A call's arguments are streamed as JSON, a string value as it arrives and any
     other value once it is whole; a call that stops making sense is closed without a "tool_call" and its text is
     dropped up to its end."""
 
-    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True,
+                 reply_opens_think: bool = False):
         self.state = "reasoning" if thinking else "content"
+        if thinking and reply_opens_think:
+            self.state = "between"
         self.buf = ""
         self.stream_tools = stream_tools
         self.calls = bool(tools)        # no tools offered (none in the request, or tool_choice "none"): no calls
-        self.fresh = thinking           # the thinking's own opening may still arrive (a prompt may have written it)
+        self.fresh = self.state == "reasoning"   # the thinking's own opening may still arrive
         self.sub = "name"               # inside a call: name | key | value | string | after | tail | skip
         self.call: ToolCall | None = None
         self.args: dict = {}
@@ -188,6 +193,16 @@ class Gemma4Parser:
         self.sub = "skip"
 
     # ------------------------------------------------------------------ text outside a call
+    def _between(self) -> bool:
+        if self.buf.startswith(HEAD):
+            self.buf = self.buf[len(HEAD):]
+            self.state = "reasoning"
+        elif HEAD.startswith(self.buf):
+            return False
+        else:
+            self.state = "content"
+        return True
+
     def _reasoning(self, out: list) -> bool:
         if self.fresh:
             if self.buf.startswith(HEAD):
@@ -367,7 +382,9 @@ class Gemma4Parser:
         self.buf += delta
         out: list[Event] = []
         while True:
-            if self.state == "reasoning":
+            if self.state == "between":
+                more = self._between()
+            elif self.state == "reasoning":
                 more = self._reasoning(out)
             elif self.state == "content":
                 more = self._content(out)
@@ -435,6 +452,7 @@ class Gemma4(Dialect):
     name = "gemma4"
     stop_texts = (END_TURN, EOS, RESPONSE)  # the turn's end, the end of text, and the wait for the calls' results
     reasoning_close = CLOSE
+    grammar_bans_thinking = True        # with thinking off the prompt holds the empty channel; forbid reopening it
     call_newlines = 0                   # a call follows the thinking's close or the answer directly
     image_pad = IMAGE_PAD
     image_start = IMAGE
@@ -464,6 +482,19 @@ class Gemma4(Dialect):
 
     def parser(self, thinking, tools, stream_tools=True):
         return Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+
+    def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
+        if thinking and isinstance(grammar, dict) and grammar.get("kind") in ("json_schema", "json_object"):
+            # In a fresh turn the model may open a thought channel or answer directly. After a tool result the
+            # template has already written HEAD, so even a JSON-looking first token is reasoning until CLOSE.
+            if isinstance(prompt, PromptText):
+                prefilled = prompt.text.endswith(HEAD)
+            else:
+                opening = tokenizer.encode(HEAD, parse_special=True)
+                prefilled = list(prompt[-len(opening):]) == opening
+            return Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools,
+                                reply_opens_think=not prefilled)
+        return self.parser(thinking, tools, stream_tools=stream_tools)
 
     def literal_tags(self, controls):
         own = {tok: chr(MARK0 + k) for k, tok in enumerate(OWN_TOKENS)}
