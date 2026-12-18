@@ -80,6 +80,7 @@ const char* name_of(int t) {
         case 13: return "Q5_K";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
+        case 47: return "JQ4_K";
         default: return "?";
     }
 }
@@ -632,6 +633,22 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         }
         std::printf("   GB/s (new):%s\n", gbs.c_str());
     }
+    // Qwen4's expert shape: 2048 x 512, JQ4_K on both sides (256-value superblocks)
+    for (auto [gu, dt] : {std::pair<int, int>{47, 47}}) {
+        std::printf("%-8s/%-5s grouped, 16 groups of m entries, 2048 x 512:", name_of(gu), name_of(dt));
+        std::string gbs;
+        for (int m : {1, 2, 3, 4, 8}) {
+            Grouped G(gu, dt, 2048, 512, std::vector<int>(16, m), 8, rng);
+            float us[2];
+            for (int old = 1; old >= 0; --old)
+                us[old] = 1e3f * time_ms(s, 50, [&] { G.run(old != 0, s); });
+            std::printf("  m=%d: %.1f/%.1f", m, us[1], us[0]);
+            char b[32];
+            std::snprintf(b, sizeof b, " %.0f", 16.0 * (double) G.L.bytes / (us[0] * 1e3));
+            gbs += b;
+        }
+        std::printf("   GB/s (new):%s\n", gbs.c_str());
+    }
     // the UD file's real expert pairs at its real shape 5120 x 2304 (GB/s as in the loop above)
     for (auto [gu, dt] : {std::pair<int, int>{16, 39}, {17, 39}, {22, 39}, {18, 21}}) {
         std::printf("%-8s/%-5s grouped, 16 groups of m entries, 5120 x 2304:", name_of(gu), name_of(dt));
@@ -902,7 +919,7 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
-    for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 39, 40, 12, 13, 7, 8}) {
+    for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 39, 40, 12, 13, 7, 8, 47}) {
         check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
         check_mmvq(t, 1024, 5, s, rng);
     }
@@ -915,6 +932,9 @@ int main(int argc, char** argv) {
         check_grouped(gu, dt, 2560, 640, s, rng);
         check_grouped(gu, dt, 1024, 512, s, rng);
     }
+    check_grouped(47, 47, 2048, 512, s, rng);    // JQ4_K at Qwen4's shape: 256-value superblocks both sides
+    check_grouped(47, 47, 1024, 512, s, rng);
+    check_grouped_ref(47, 47, 2048, 512, s, rng);
     check_grouped(40, 40, 2560, 640, s, rng);                               // NVFP4: its own pair, with the scale tail
     check_grouped(40, 40, 1024, 512, s, rng);
     for (int gu : {16, 18}) check_grouped(gu, 39, 2560, 640, s, rng);       // MXFP4 down at the small n_ff

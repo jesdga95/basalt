@@ -86,7 +86,7 @@ bool read_pack_expert_layout(const std::string& path, PackExpertLayout& L);
 bool read_pack_expert(const std::string& path, int layer, int e, const cpu::NativeFmt& f, std::vector<uint8_t>& out);
 int check_q5_1_min(cudaStream_t s);
 int check_bf16_embd(cudaStream_t s);
-int check_cpu_pair(int gu, int dn, int seed);
+int check_cpu_pair(int gu, int dn, int seed, int64_t hs = H, int64_t fs = FF);
 int check_q6k_embd(cudaStream_t s);
 int check_q8_embd_hot(cudaStream_t s);
 int check_q8k_quant();

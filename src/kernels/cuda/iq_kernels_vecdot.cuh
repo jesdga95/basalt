@@ -62,6 +62,11 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
     }
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
 }
+// JQ4_K: the table's levels as bytes, one per 4-bit code (llama.cpp PR #30715, EAddario, MIT)
+__device__ __forceinline__ int get_int_from_table_u8(const int& q, const int8_t* table) {
+    return ((table[(q >>  0) & 0xFF]) & 0xFF)        | (((table[(q >>  8) & 0xFF]) & 0xFF) <<  8) |
+           (((table[(q >> 16) & 0xFF]) & 0xFF) << 16) | (((table[(q >> 24) & 0xFF]) & 0xFF) << 24);
+}
 #define ggml_cuda_dp4a(a, b, c) DP4A((a), (b), (c))
 
 // ---------------------------------------------------------------- the dot products (vecdotq.cuh)
@@ -338,6 +343,41 @@ __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vb
     const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
     sumi *= ls - 32;
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs / 4].ds);
+    return d * sumi;
+}
+
+// ---------------------------------------------------------------- JQ4_K experts
+// JQ4_K gate/up and down: llama.cpp PR #30715's vec_dot_jq4_k_q8_1 (VDR 4: one call covers two 16-value
+// sub-blocks against one q8_1 block), the phase folded as ph * sumy.  sizeof(block_jq4_k) is 144 and its qs
+// offset 16, so the weight words are 4-byte aligned.
+__device__ __forceinline__ float vec_dot_jq4_k_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                    const int& kbx, const int& iqs) {
+    const block_jq4_k* bq4 = (const block_jq4_k*) vbq + kbx;
+
+    const int g  = iqs / 4;
+    const int hs = bq4->scales_h[g / 2] >> 4 * (g % 2);   // the group's two 2-bit scale halves
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 2; ++l) {
+        const int ib = 2 * g + l;
+        const int ls = (((bq4->scales_l[g] >> 4 * l) & 0xF) | (((hs >> 2 * l) & 3) << 4)) - 32;
+        const int ph = (bq4->extra >> ib) & 1 ? JQ4K_PHASE : 0;
+
+        int sumq = 0;
+        int sumy = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q = (get_int_b4(bq4->qs, 4 * g + j) >> 4 * l) & 0x0F0F0F0F;
+            const int u = get_int_b4(bq8_1[g].qs, 4 * l + j);
+
+            sumq = ggml_cuda_dp4a(get_int_from_table_u8(q, kvalues_jq4k), u, sumq);
+            sumy = ggml_cuda_dp4a(0x01010101, u, sumy);
+        }
+        sumi += ls * (sumq + ph * sumy);
+    }
+
+    const float d = __half2float(bq4->d) * __low2float(bq8_1[g].ds);
     return d * sumi;
 }
 

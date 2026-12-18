@@ -416,6 +416,28 @@ __device__ void dq_mxfp8(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
+// JQ4_K (llama.cpp PR #30715, EAddario, MIT): thread tid takes sub-block tid/2's half tid%2, 8 values each.
+template<typename dst_t>
+__device__ void dq_jq4_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_jq4_k* x = (const block_jq4_k*) vx + ibs;
+
+    const int ib = tid / 2;
+    const int j0 = 8 * (tid % 2);
+    const int g  = ib / 2;
+
+    const int hb = x->scales_h[ib / 4];
+    const int ls = (((x->scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf) | (((hb >> 2 * (ib % 4)) & 3) << 4)) - 32;
+    const int ph = (x->extra >> ib) & 1 ? JQ4K_PHASE : 0;
+    const float dl = __half2float(x->d) * ls;
+
+    const uint8_t* qs = x->qs + 16 * g + j0;
+    dst_t* y = yy + 16 * ib + j0;
+    for (int j = 0; j < 8; ++j) {
+        const int q = (qs[j] >> 4 * (ib % 2)) & 0xf;
+        y[j] = cvt<dst_t>(dl * (kvalues_jq4k[q] + ph));
+    }
+}
+
 // Every type below must also be in is_iq() (BF16 and Q6_K: embed_type_supported): the host entry points refuse the others,
 // so the default is unreachable.
 template<typename dst_t>
@@ -423,6 +445,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
     switch (ty) {
         case 40: dq_nvfp4(vx, ibs, y, tid, s); break;
         case 46: dq_mxfp8(vx, ibs, y, tid); break;
+        case 47: dq_jq4_k(vx, ibs, y, tid); break;
         case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
         case 17: dq_iq2_xs(vx, ibs, y, tid); break;
         case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
