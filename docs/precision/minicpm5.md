@@ -9,7 +9,7 @@ The target and DSpark share a cache format. Each layer stores two 128-channel he
 | Target (28) | 3584 MiB | 1848 MiB |
 | Target and DSpark (33) | 4224 MiB | 2178 MiB |
 
-The [replay test](../models/minicpm5.md#check-session-replay) checks exact equality within each format. INT8 can change logits and draft acceptance.
+The [replay test](../models/minicpm5.md#parity) checks exact equality within each format. INT8 can change logits and draft acceptance.
 
 ## INT8 against FP16 KV
 

@@ -121,7 +121,6 @@ public:
         lookups.assign(n_.begin(), n_.end());
         std::fill(n_.begin(), n_.end(), 0u);
     }
-    /// Keep physical layer indices for counting, but emit only routed layers in the map.
     template<class Routed, class Home>
     void take_routed(std::vector<uint8_t>& homes, std::vector<uint32_t>& lookups, Routed routed, Home home) {
         homes.clear();
