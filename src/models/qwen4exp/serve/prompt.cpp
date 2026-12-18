@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../load/split_budget.hpp"
@@ -352,7 +353,16 @@ int Engine::init_prompt() {
     if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);
     if (peer.valid()) {
         if (!sp.set_peer(&peer, err)) {   // the routed-only chunks' rows, up to kPeerSlowRows
-            basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
+            // EXL3/STQ packs have no MMQ prompt plan, so the peer takes no prompt share
+            bool exl3 = false;
+            for (const auto& f : basalt::kernels::cpu::expert_layout().fmt)
+                if (basalt::kernels::cpu::exl3_supported(f.gu_type) || basalt::kernels::cpu::stq_pair_supported(f.gu_type))
+                    exl3 = true;
+            if (exl3)
+                basalt::log::warn("basalt serve", "EXL3/STQ experts: the prompt path stays on the primary GPU, which "
+                                     "computes the peer's experts from their blobs");
+            else
+                basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
             err.clear();
         }
         split_peer_rows = sp.peer_routed_rows_max();
