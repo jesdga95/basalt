@@ -233,9 +233,9 @@ drafter.help = "a pack with an MTP and a block drafter: dmtp (the MTP's first to
 drafter.doc = {type = "`dmtp`, `dflash2`, `mtp`", default = "`dmtp` on one card or beside a peer when the pack has its section, else `dflash2`", text = "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split."}
 dmtp-weights.flag = {value = "FORMAT", type = "choice", choices = ["bf16", "nvfp4"], default = "nvfp4", error = "--dmtp-weights: bf16 or nvfp4", models = ["qwen4exp"]}
 dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)"
-draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2"]}
-draft-vocab.help = "the token list the DFlash 2 drafter scores (default: the model's list shipped in\ndata/draft-vocab; none = the whole vocabulary)"
-draft-vocab.doc = {type = "file or `none`", default = "the shipped `data/draft-vocab/inkling2-dflash2.txt`", text = "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."}
+draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2", "qwen4exp"]}
+draft-vocab.help = "the token list the drafter's head scores instead of the model's own: a text\nlist of ids where the engine ships one (none = every token), else int32 ids as\nthe converter's --draft-vocab takes them, in place of the pack's list (a\ndrafter whose head scores the whole vocabulary refuses it)"
+draft-vocab.doc = {type = "file or `none`", default = "Inkling 2 Mini: the shipped `data/draft-vocab/inkling2-dflash2.txt`; Qwen4-35B-A3B: the pack's", text = "The token list the drafter's head scores. Inkling 2 Mini: a text list of ids, `none` scores the whole vocabulary. Qwen4-35B-A3B: int32 ids (the converter's `--draft-vocab` form, checked at start) in place of the pack's `mtp/draft_vocab`; a head that scores the whole vocabulary refuses it. [drafting](../models/qwen4-35b-a3b.md#drafting)"}
 draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
 draft-experts.help = "a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\nthe N most routed by the shipped ranking takes 32, 64, 96 or 128 (default {default}; 0 = all);\none that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\ndefault and any negative N: sized by the card's free VRAM)"
 draft-experts.doc = {type = "DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128", default = "DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM", text = "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."}
@@ -320,8 +320,8 @@ trace-gap-ms.flag = {value = "MS", eq = true, type = "custom"}
 trace-gap-ms.help = "a decode gap of MS ms or more dumps the flight recorder too, at\nmost once a minute (serve path)"
 trace-gap-ms.doc = {binary = "serve", text = "A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute."}
 decode-timing.flag = {models = ["qwen4exp"]}
-decode-timing.help = "decode windows, host phases and adaptive swap bytes (serve path)"
-decode-timing.doc = {binary = "serve", text = "Qwen4: decode windows, host phases and adaptive swap bytes."}
+decode-timing.help = "decode windows, host phases, adaptive swap bytes and the time to the\nfirst token by phase (serve path)"
+decode-timing.doc = {binary = "serve", text = "Qwen4: decode windows, host phases, adaptive swap bytes and the time to the first token by phase."}
 draft-log.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next"]}
 draft-log.help = "one line per decode window for draft-policy study"
 draft-log.doc = {binary = "serve", text = "One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window)."}
@@ -370,7 +370,7 @@ adapt-decay.help = "factor the routing counts are multiplied by after each round
 adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
 prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp"]}
 prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
-prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Flash-Next only. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
+prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
 adapt-swaps.flag = {value = "N", type = "int", default = 96, models = ["qwen4exp"]}
 adapt-swaps.help = "most experts a round swaps into the main GPU (default {default}; 0 = off). On a\nserver without a layer split, a round after one that found twice as many\nmisses swaps four times as many, and the RAM copy keeps 4 N free places"
 adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}
@@ -385,16 +385,16 @@ pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cor
 pool-affinity.help = "Which cores size the worker pool (workers are not pinned): all (one\nworker per physical core), auto (hybrid CPUs: the P-cores minus the\nhost's, plus the E-cores) or p-cores (the P-cores minus the host's).\nAuto when not set."
 mmap-experts.flag = {models = ["qwen4exp"]}
 mmap-experts.help = "opt OUT of the default resident RAM copy, back to a file mapping.\nThe A/B arm: the mmap's rate depends on the OS page cache holding\nthe experts, so cold and warm runs differ."
-mmap-experts.doc = {type = "switch", default = "off", text = "Flash-Next only. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
+mmap-experts.doc = {type = "switch", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
 shared-expert-arena.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
 shared-expert-arena.help = "back the resident arena with one MAP_SHARED file.\nPut this file on /dev/shm, not ordinary SSD storage.\nA small header binds an existing backing file to the same model."
-shared-expert-arena.doc = {type = "file path", default = "off", text = "Flash-Next only. One shared file for the resident arena across processes (put it on `/dev/shm`)."}
+shared-expert-arena.doc = {type = "file path", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`)."}
 resident-cpu-experts.flag = {models = ["qwen4exp"]}
 resident-cpu-experts.help = "with mmap and a static profile, keep the experts the GPU cache does not\nhold resident in ordinary RAM (and the prompt path's lend region as far as\nRAM allows); adaptive swaps exchange them, so none is read from the file again."
-resident-cpu-experts.doc = {type = "switch", default = "off (implied by `resident-experts`)", text = "Flash-Next only. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."}
+resident-cpu-experts.doc = {type = "switch", default = "off (implied by `resident-experts`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."}
 resident-experts.flag = {models = ["qwen4exp"]}
 resident-experts.help = "(the default with an expert profile) the low-RAM resident mode: --mmap-experts --resident-cpu-experts\nwith the copy page-locked when possible, the RAM floor left free (see\ndocs/running.md, Memory floors), plain mmap if it does not fit.  Same answers as --mmap-experts for the same placement.\nThe copy leaves --ram-reserve-mib free beside what the engine takes after it,\nand the OS file cache's floor while some experts stay in the file."
-resident-experts.doc = {type = "switch", default = "on with a profile", text = "Flash-Next only. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short."}
+resident-experts.doc = {type = "switch", default = "on with a profile", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short."}
 resident-budget-gib.flag = {value = "N", type = "custom"}
 resident-budget-gib.help = "the resident mode with at most N GiB of experts in RAM (hottest first;\nauto when not set: what fits);\na budget that would leave less than the RAM floor free is refused, naming\nthe largest safe value."
 resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}

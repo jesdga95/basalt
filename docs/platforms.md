@@ -75,6 +75,26 @@ tier. A pack is read where it lies, so the packs go on `/models` and the config 
 `basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
 The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
 
+The server runs as `basalt` (uid and gid 1000), which owns `/data` and nothing else, and writes only to `/data` and `/tmp`, so the
+image runs with a read-only root. `/data` has to be writable by uid 1000 in the container, a folder Docker created or an older
+image wrote included: `sudo chown -R 1000:1000 appdata/basalt` once. A daemon with `userns-remap` runs uid 1000 as the remap
+range's start plus 1000 on the host (`grep dockremap /etc/subuid`), so chown to that uid instead. With rootless Docker or Podman,
+run the chown in the container:
+`docker run --rm --user 0 --entrypoint chown -v "$PWD/appdata/basalt:/data" basalt -R 1000:1000 /data`. With Podman,
+`--userns=keep-id:uid=1000,gid=1000` instead keeps a folder its user owns writable.
+A hardened run adds a read-only root, no capabilities, a process limit, one card, read-only models and the key from a file:
+
+```sh
+docker run -d --name basalt --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=0 \
+    --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048 \
+    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" -v "$PWD/secrets:/run/secrets:ro" \
+    -p 127.0.0.1:8080:8080 basalt --api-key-file /run/secrets/api_key
+```
+
+The key is in `secrets/api_key`, readable by uid 1000. The folder is mounted rather than the file, since a runtime may not
+create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool runs one per physical
+core: raise it on a machine with very many cores.
+
 Benchmark and quality numbers describe native runs, not the container.
 
 ## Platform code

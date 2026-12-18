@@ -153,6 +153,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core
         return false;
     }
     (void) shed_park_pool();
+    (void) conversations->take_freed();
     basalt::platform::release_free_heap();
     if (capture_admit(need, floor, &why)) return true;
     // Physical-pressure eviction can also drop idle slots, but never the retained reuse buffers.
@@ -163,6 +164,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
         [&] {
+            (void) conversations->take_freed();
             basalt::platform::release_free_heap();
             return capture_admit(need, floor);
         },
@@ -249,7 +251,16 @@ int Runtime::next_line_within(std::string& out, int ms) {
 bool Runtime::halted() {
     if (stop_req.load() || stdin_lost.load()) return true;
     if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
-    ram_stop.store(true);
+    std::lock_guard<std::mutex> lock(ram_stop_mu);
+    if (!ram_stop_reason.empty()) return true;
+    uint64_t avail = 0, floor = 0;
+    basalt::platform::MemoryStalls stalls;
+    if (basalt::platform::ram_guard_level(&avail, &floor, &stalls) != basalt::platform::RamLevel::Critical) return false;
+    const uint64_t footprint = (uint64_t) basalt::platform::process_memory().footprint_mib << 20;
+    const uint64_t own = ready_footprint > 0 && footprint > ready_footprint ? footprint - ready_footprint : 0;
+    const uint64_t drop = ready_avail > avail ? ready_avail - avail : 0;
+    ram_stop_reason = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
+                                                         stalls, drop > own ? drop - own : 0, own);
     return true;
 }
 
@@ -477,9 +488,10 @@ int Runtime::init_protocol() {
         in_cv.notify_one();
     });
 
-    // a request also stops when the RAM guard judges the RAM critical; `ram_stop` keeps that it did, so the request
-    // ends on an error instead of a cancel
-    ram_stop.store(false);
+    {
+        std::lock_guard<std::mutex> lock(ram_stop_mu);
+        ram_stop_reason.clear();
+    }
 
     after_input_start();
     return 0;
