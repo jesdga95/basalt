@@ -145,7 +145,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
-    _conv_cfg: dict = {}                 # the cache's configured tiers, 0 = off: the page's own figure of them
 
     @cached_property
     def _run(self) -> EngineRun:
@@ -291,7 +290,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
         self.model_path = flag_value(args, "--model") or ""
         self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
-        self._conv_cfg = conversation_config(args)  # the tiers it was started with: 0 = that tier off, kept across restarts
         self.log_path = log
 
         # Waiters and their locks belong to the server, including across failed launch attempts.
@@ -324,7 +322,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def _start(self, *, lazy=False):
         engine_bin, args, cwd, log, env = self.spawn
         with self.slot_cv:
-            self._run = EngineRun(ended=True, conversation=self._conv_cfg)   # the tiers stay on the page across a restart
+            self._run = EngineRun(ended=True)
             self.batch = 0
         self.unloaded = lazy
         self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
@@ -337,6 +335,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         with self._slot_drafts_lock:
             self.slot_drafts = {}
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
+        self.conv_cfg = conversation_config(args)   # the tiers' configured sizes: 0 = that tier off; the panel reads them under the engine's figures
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
         if lazy:
@@ -929,6 +928,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     if self.proc is proc:
                         self.proc = None
                         self.ended = True
-                self.progress, self.last, self.conversation, self.conversation_totals = None, {}, dict(self._conv_cfg), None
+                self.progress, self.last, self.conversation, self.conversation_totals = None, {}, {}, None
         if not exited and self.proc is proc:
             raise EngineStuck("the engine is still releasing GPU/RAM; retry unloading after it exits")
