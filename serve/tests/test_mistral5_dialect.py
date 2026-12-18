@@ -22,6 +22,20 @@ cases = {
    '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST][THINK]T[/THINK][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]'),
  "effort_max": (dict(messages=[{"role": "user", "content": "x"}], reasoning_effort="max"), '<s>[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]x[/INST]'),
  "parts": (dict(messages=[{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]), '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]ab[/INST]'),
+ # consecutive messages of one role are one turn, their texts a blank line apart (an empty one adds nothing)
+ "users_join": (dict(messages=[{"role": "user", "content": "x"}, {"role": "user", "content": "y"}, {"role": "user", "content": "z"}]),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x\n\ny\n\nz[/INST]'),
+ "users_parts": (dict(messages=[{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}, {"role": "user", "content": ""},
+    {"role": "user", "content": "c"}, {"role": "user", "content": [{"type": "text", "text": "d"}]}]),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]ab\n\nc\n\nd[/INST]'),
+ "users_after_results": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "ok", "tool_calls": [tc("a","f","{}")]},
+    {"role": "tool", "content": "r"}, {"role": "user", "content": "y"}, {"role": "user", "content": "z"}], tools=[tool]),
+   '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]ok[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS][INST]y\n\nz[/INST]'),
+ "assistants_join": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "a "}, {"role": "assistant", "content": "b "}, {"role": "user", "content": "y"}]),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]a \n\nb</s>[INST]y[/INST]'),
+ "assistants_calls": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "a"},
+    {"role": "assistant", "content": "b", "tool_calls": [tc("a","f","{}"), tc("b","f","{\"a\": 1}")]}, {"role": "tool", "content": "r1"}, {"role": "tool", "content": "r2"}], tools=[tool]),
+   '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]a\n\nb[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]'),
 }
 
 
@@ -41,6 +55,20 @@ class RenderTests(unittest.TestCase):
             kw = dict(kw)
             with self.subTest(name):
                 self.assertEqual(t.render(kw.pop("messages"), **kw), want)
+
+    def test_thinking_of_a_joined_reply_stays_ahead_of_its_own_text(self):
+        out = Mistral5Template().render([{"role": "user", "content": "x"},
+                                         {"role": "assistant", "content": "A1", "reasoning_content": "T1"},
+                                         {"role": "assistant", "content": "A2", "reasoning_content": "T2"},
+                                         {"role": "assistant", "content": "A3"}])
+        self.assertTrue(out.endswith("[INST]x[/INST][THINK]T1[/THINK]A1[THINK]T2[/THINK]A2\n\nA3</s>"))
+
+    def test_a_picture_between_user_messages_takes_no_blank_line(self):
+        picture = {"type": "image"}
+        out = Mistral5Template().render([{"role": "user", "content": [{"type": "text", "text": "a"}, picture]},
+                                         {"role": "user", "content": "b"},
+                                         {"role": "user", "content": [picture, {"type": "text", "text": "c"}]}])
+        self.assertTrue(out.endswith("[INST]a[IMG]b[IMG]c[/INST]"))
 
     def test_thinking_off_asks_for_low(self):
         out = Mistral5Template().render([{"role": "user", "content": "x"}], enable_thinking=False)
