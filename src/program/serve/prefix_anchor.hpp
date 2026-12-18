@@ -83,14 +83,33 @@ inline int64_t respell_cap(int64_t grown, int64_t n, int64_t want, int64_t ctx, 
     return clip && want == ctx - 8 - n ? room : 0;
 }
 
+/// The tokens the prompt grows to when the candidate's held ids stand for them: the held span, then the prompt's
+/// own tokens from the boundary.
+inline int64_t respell_grown(const HeldMeet& candidate, int64_t n) { return candidate.held + n - candidate.resume; }
+
+/// Why a candidate cannot stand as the respell: `Shorter` - a longer or equal spelling already stands;
+/// `PastMedia` - the media starts inside the span; `NoRoom` - the context leaves the answer no room; `PastCells` -
+/// the cells run out. The cells are judged last, so `PastCells` is the cells alone - the read writes K/V up to the
+/// grown length and backs nothing of its own.
+enum class RespellRefusal { Eligible, Shorter, PastMedia, NoRoom, PastCells };
+
+inline RespellRefusal respell_refusal(const HeldMeet& candidate, const HeldMeet& best, int64_t n, int64_t want,
+                                      int64_t ctx, bool clip, int64_t first_image, int64_t backed) {
+    if (candidate.held <= best.held) return RespellRefusal::Shorter;
+    if (first_image >= 0 && candidate.resume > first_image) return RespellRefusal::PastMedia;
+    const int64_t grown = respell_grown(candidate, n);
+    if (!respell_cap(grown, n, want, ctx, clip)) return RespellRefusal::NoRoom;
+    if (grown > backed) return RespellRefusal::PastCells;
+    return RespellRefusal::Eligible;
+}
+
 // Keep the longest eligible spelling and its answer cap together. An ineligible longer prefix cannot hide a shorter one.
 inline bool respell_offer(const HeldMeet& candidate, int64_t n, int64_t want, int64_t ctx, bool clip,
-                         int64_t first_image, HeldMeet& best, int64_t& best_cap) {
-    if (candidate.held <= best.held || (first_image >= 0 && candidate.resume > first_image)) return false;
-    const int64_t cap = respell_cap(candidate.held + n - candidate.resume, n, want, ctx, clip);
-    if (!cap) return false;
+                         int64_t first_image, int64_t backed, HeldMeet& best, int64_t& best_cap) {
+    if (respell_refusal(candidate, best, n, want, ctx, clip, first_image, backed) != RespellRefusal::Eligible)
+        return false;
     best = candidate;
-    best_cap = cap;
+    best_cap = respell_cap(respell_grown(candidate, n), n, want, ctx, clip);
     return true;
 }
 
