@@ -1,8 +1,8 @@
 """PyTorch (CPU, float32) reference forward of Mistral 5 Nano: the parity oracle for the engine's mistral5 port.
 
-The formulas are those of Mistral's reference implementation (github.com/mistral/Mistral5-NemoChonk-Preview, Apache-2.0,
-vllm/models/mistral/mistral_large5 and vllm/model_executor/models/pixtral.py), written as plain torch ops: wide residual
-streams, gated DeltaProduct mixers, sparse MQA with its FP8 indexer and FP8 KV rows, the shortcut latent MoE, the MTP
+The formulas are those of Mistral's reference implementation (github.com/mistral/Mistral5-NemoChonk-Preview, Apache-2.0 code; the weights have their own license,
+vllm/models/mistral/mistral_large5 and vllm/model_executor/models/pixtral.py), written as plain torch ops: wide
+residual streams, gated DeltaProduct mixers, sparse MQA with its FP8 indexer and FP8 KV rows, the shortcut latent MoE, the MTP
 block and the Pixtral encoder. The streams and every activation stay float32.
 
 Weights come from a .basalt pack (`--pack`: the engine's own weights, MXFP8 dequantized) or from the release itself

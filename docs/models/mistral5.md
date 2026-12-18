@@ -1,8 +1,9 @@
 # Mistral 5 Nano
 
 Mistral's **Mistral 5 Nano Preview** ([Hugging Face](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
-Apache-2.0 preview weights): 95B parameters, about 7B active a token, text and images. Runs with the same command as any
-model: `basalt serve PACK`. What it supports next to the others: [models](index.md).
+under the Mistral 5 Ecosystem Open-Weight License, a modified MIT: see the checkpoint's `LICENSE.md` for its commercial
+terms): 95B parameters, about 7B active a token, text and images. Runs with the same command as any model:
+`basalt serve PACK`. What it supports next to the others: [models](index.md).
 
 ## Pack
 
