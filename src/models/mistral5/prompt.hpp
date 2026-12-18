@@ -34,9 +34,8 @@ struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
-    /// Their bytes (each buffer allocated on its own): moe_sort walks every choice, so its scratch is sized for all
-    /// `choices` (rows * n_used of the call) even when max_pairs is fewer.
-    static uint64_t bytes(const Geometry& g, int64_t max_pairs, int64_t choices);
+    /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
+    static size_t hidden_bytes(const Geometry& g, int rows);
 };
 
 /// The routed experts of `rows` rows' choices ids [rows][n_used] (a negative id: a pair another card computes, left out)
