@@ -192,3 +192,48 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/handoff.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 prefill_stq cublas_library ${_gpu_runtime_target})
+
+# The Turing (sm_75) two-card tensor-parallel engine for Qwen4-35B-A3B (the sFNX split engine's Qwen4 geometry, with the
+# sm_75 kernels and NVLink/CUDA P2P path): a separate executable because its kernels are compiled for sm_75 rather than
+# this build's Blackwell architecture.  Off by default; BASALT_TP2=ON builds bin/basalt-tp2.
+if(BASALT_TP2)
+  find_package(Threads REQUIRED)
+  set(_tp2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4exp/tp2)
+  set(_tp2_engine
+    ${_tp2}/src/gguf.cpp ${_tp2}/src/model.cpp ${_tp2}/src/store.cpp ${_tp2}/src/moe_mma.cu ${_tp2}/src/engine.cu
+    ${_tp2}/src/engine_common.cu ${_tp2}/src/prefill.cu ${_tp2}/src/session.cpp ${_tp2}/src/batch.cpp
+    ${_tp2}/tools/sfnx.cpp)
+  set_source_files_properties(${_tp2}/src/gguf.cpp ${_tp2}/src/model.cpp ${_tp2}/src/store.cpp ${_tp2}/src/session.cpp
+                              ${_tp2}/src/batch.cpp ${_tp2}/tools/sfnx.cpp PROPERTIES LANGUAGE CUDA)
+  set(_tp2_parts "")
+  foreach(_p RANGE 0 8)
+    set(_f ${CMAKE_CURRENT_BINARY_DIR}/tp2_kernels_p${_p}.cu)
+    file(GENERATE OUTPUT ${_f} CONTENT "#define FNX_KPART ${_p}\n#include \"${_tp2}/src/kernels.cu\"\n")
+    list(APPEND _tp2_parts ${_f})
+  endforeach()
+  add_library(tp2_grammar STATIC
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/grammar.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/grammar_mask.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/grammar_parse.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/guard.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/json_schema.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert_pattern.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert_rules.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert_visit.cpp)
+  target_include_directories(tp2_grammar PUBLIC ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/program/grammar)
+  set_target_properties(tp2_grammar PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+  add_executable(basalt-tp2 ${_tp2_engine} ${_tp2_parts})
+  target_include_directories(basalt-tp2 PRIVATE ${_tp2}/src ${_tp2}/tools ${_tp2} ${CMAKE_SOURCE_DIR}/include ${CUDAToolkit_INCLUDE_DIRS})
+  target_compile_definitions(basalt-tp2 PRIVATE FNX_NCARD=2 FNX_ARCH=75 FNX_27B=0 FNX_Q4LITE=1 FNX_HOSTRING=0
+                             FNX_PF_JOB=64 FNX_DIR="${_tp2}")
+  target_compile_options(basalt-tp2 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>)
+  set_target_properties(basalt-tp2 PROPERTIES CUDA_ARCHITECTURES "75-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+                        CXX_STANDARD 17)
+  target_link_libraries(basalt-tp2 PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver CUDA::cudart Threads::Threads tp2_grammar)
+  basalt_ship_to_bin(basalt-tp2)
+endif()

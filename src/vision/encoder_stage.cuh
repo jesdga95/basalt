@@ -73,6 +73,19 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
     auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
         const auto* t = m.need(n, type, count, er);
         if (!t) { ok = false; return; }
+        #if defined(BASALT_VISION_SM75)
+                    if (type == 30 && esize == 2) {   // the pack stores the projector's matrices as BF16; sm_75 reads F16
+                        const uint16_t* src = (const uint16_t*) t->data;
+                        uint16_t* dst = (uint16_t*) (image + off);
+                        for (int64_t i = 0; i < count; ++i) {
+                            const uint32_t u = (uint32_t) src[i] << 16;
+                            float f;
+                            std::memcpy(&f, &u, 4);
+                            dst[i] = __half_as_ushort(__float2half_rn(f));
+                        }
+                        return;
+                    }
+        #endif
         std::memcpy(image + off, t->data, (size_t) count * esize);
     };
     auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
@@ -176,6 +189,19 @@ inline bool CudaEncoder::Impl::stage_cls(const Mmproj& m, bool pinned, std::stri
     auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
         const auto* t = m.need(n, type, count, er);
         if (!t) { ok = false; return; }
+        #if defined(BASALT_VISION_SM75)
+                    if (type == 30 && esize == 2) {   // the pack stores the projector's matrices as BF16; sm_75 reads F16
+                        const uint16_t* src = (const uint16_t*) t->data;
+                        uint16_t* dst = (uint16_t*) (image + off);
+                        for (int64_t i = 0; i < count; ++i) {
+                            const uint32_t u = (uint32_t) src[i] << 16;
+                            float f;
+                            std::memcpy(&f, &u, 4);
+                            dst[i] = __half_as_ushort(__float2half_rn(f));
+                        }
+                        return;
+                    }
+        #endif
         std::memcpy(image + off, t->data, (size_t) count * esize);
     };
     auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
@@ -256,6 +282,19 @@ inline bool CudaEncoder::Impl::stage_pool(const Mmproj& m, bool pinned, std::str
     auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
         const auto* t = m.need(n, type, count, er);
         if (!t) { ok = false; return; }
+        #if defined(BASALT_VISION_SM75)
+                    if (type == 30 && esize == 2) {   // the pack stores the projector's matrices as BF16; sm_75 reads F16
+                        const uint16_t* src = (const uint16_t*) t->data;
+                        uint16_t* dst = (uint16_t*) (image + off);
+                        for (int64_t i = 0; i < count; ++i) {
+                            const uint32_t u = (uint32_t) src[i] << 16;
+                            float f;
+                            std::memcpy(&f, &u, 4);
+                            dst[i] = __half_as_ushort(__float2half_rn(f));
+                        }
+                        return;
+                    }
+        #endif
         std::memcpy(image + off, t->data, (size_t) count * esize);
     };
     auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };

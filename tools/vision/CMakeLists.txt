@@ -96,6 +96,26 @@ add_executable(basalt-vision vision.cpp)
 target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)
 target_link_libraries(basalt-vision PRIVATE vision_cuda)
 basalt_ship_to_bin(basalt-vision)
+if(BASALT_TP2)
+  # The sm_75 (Turing) build: the same encoder on F16 tensor cores, which those cards have; the pack's BF16
+  # projector matrices are converted on the way to the device.
+  add_library(vision_cuda_sm75 STATIC
+    ${VISION_ROOT}/src/vision/encoder_cuda.cu
+    ${VISION_ROOT}/src/vision/encoder_region.cpp
+    ${VISION_ROOT}/src/vision/vision_kernels.cu)
+  target_include_directories(vision_cuda_sm75 PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)
+  target_compile_definitions(vision_cuda_sm75 PUBLIC BASALT_VISION_SM75=1)
+  set_target_properties(vision_cuda_sm75 PROPERTIES CUDA_ARCHITECTURES "75-real")
+  target_link_libraries(vision_cuda_sm75 PUBLIC vision_core CUDA::cudart_static cublas_library)
+  add_executable(basalt-vision-tp2 vision.cpp)
+  target_compile_definitions(basalt-vision-tp2 PRIVATE BASALT_VISION_CUDA)
+  target_link_libraries(basalt-vision-tp2 PRIVATE vision_cuda_sm75)
+  basalt_ship_to_bin(basalt-vision-tp2)
+  if(MSVC)
+    target_link_options(basalt-vision-tp2 PRIVATE "/MANIFEST:EMBED"
+                        "/MANIFESTINPUT:${VISION_ROOT}/src/platform/basalt.exe.manifest")
+  endif()
+endif()
 # The image and projector paths arrive on the command line, so this program needs the same manifest as the engine:
 # UTF-8 as the process code page and long paths. Built here directly rather than through the root project's helper,
 # because this project also configures on its own.
