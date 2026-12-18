@@ -160,21 +160,29 @@ std::string Session::info_words() const {
                    program::spill_words({});   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
 }
 
-// A dense pack's weights as the server's map: each layer's projection bytes, all on the one card (a pack with routed
-// experts has none: its tier is the expert map's business).
+// Each dense layer's projection bytes on its owning card. Routed packs report their expert map instead.
 bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     const std::vector<uint64_t>& bytes = m_.layer_bytes();
     if (m_.tier() != nullptr || bytes.empty()) return false;
     total = 0;
     for (const uint64_t b : bytes) total += (int64_t) b;
-    core::weight_map_build(bytes, std::vector<uint8_t>(bytes.size(), (uint8_t) core::ExpertHome::Vram), homes, routed);
+    std::vector<uint8_t> home(bytes.size(), (uint8_t) core::ExpertHome::Vram);
+    if (m_.split() && !m_.split_on_one_card())
+        std::fill(home.begin() + m_.cut(), home.end(), (uint8_t) core::ExpertHome::Peer);
+    core::weight_map_build(bytes, home, homes, routed);
     return true;
 }
 
-// SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
-// driver.
+// SLEEP / WAKE: the driver moves the weights. Drain the streams before returning control to it.
 model::Result Session::set_low_memory(bool, int64_t&) {
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
+    const core::OnDevice main(m_.card_device(0));
+    const cudaError_t head = cudaStreamSynchronize(main_stream_);
+    cudaError_t body = cudaSuccess;
+    if (m_.split()) {
+        const core::OnDevice second(m_.card_device(1));
+        body = cudaStreamSynchronize(second_stream_);
+    }
+    if (head != cudaSuccess || body != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
     return {};
 }
 

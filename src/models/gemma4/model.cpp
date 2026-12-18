@@ -243,7 +243,7 @@ model::SplitSpec Gemma4Model::split_spec(const model::GpuCards& cards) const {
     };
     model::SplitSpec spec = make_spec(false);
     model::SplitCut cut = model::split_cut(cards, spec);
-    if (!cut.error.empty() && g.moe() && (automatic || (cards.diag_cut > 0 && !cards.diag_same))) {
+    if (!cut.error.empty() && g.moe() && automatic) {
         spec = make_spec(true);
         cut = model::split_cut(cards, spec);
         if (cut.error.empty()) basalt::log::info("basalt gemma4", "layer split: retry with RAM expert room");
