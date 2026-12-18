@@ -7,6 +7,7 @@
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/route_report.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -263,10 +264,12 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     }
     const bool seg = s_.lend_segment > 0 && homes_.main == 0 && nb > 0 && core::vmm::supported();
     if (seg) {
+        // The arena's tail goes first, so a lend takes the deepest slot of every layer in turn: the layers with the most
+        // copies give up the most, down to a common level. The experts off the card then stay as even across the layers
+        // as the copies allow, and a prompt's staging (two layers of the most off the card) stays small.
         std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
-            const int la = layer_of[(size_t) a], lb = layer_of[(size_t) b];
-            const int64_t x = (2 * k_of[(size_t) a] + 1) * base_n(lb), y = (2 * k_of[(size_t) b] + 1) * base_n(la);
-            return x != y ? x < y : la < lb;
+            const int64_t ka = k_of[(size_t) a], kb = k_of[(size_t) b];
+            return ka != kb ? ka < kb : layer_of[(size_t) a] < layer_of[(size_t) b];
         });
         phys_.resize((size_t) nb);
         for (int64_t i = 0; i < nb; ++i) phys_[(size_t) order[(size_t) i]] = (int32_t) i;
@@ -747,6 +750,11 @@ void ExpertTier::report(const char* tag) const {
                  100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_,
                  100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
                  100.0 * (double) bus_share_[1].load(std::memory_order_relaxed));
+    if (const kernels::cpu::ExpertPool* pl = pool(); pl && pl->multi_bytes > 0) {
+        const double ms = pl->ms_multi_gu + pl->ms_multi_down;
+        basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
+                          (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
+    }
     if (reads_.is_open())
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");

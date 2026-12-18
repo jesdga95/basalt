@@ -1,12 +1,19 @@
 # Mistral 5 Nano
 
 Mistral's **Mistral 5 Nano Preview** ([Hugging Face](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
-Apache-2.0 preview weights): 95B parameters, about 7B active a token, text and images. Runs with the same command as any
-model: `basalt serve PACK`. What it supports next to the others: [models](index.md).
+under the Mistral 5 Ecosystem Open-Weight License, a modified MIT: see the checkpoint's `LICENSE.md` for its commercial
+terms): 95B parameters, about 7B active a token, text and images. Runs with the same command as any model:
+`basalt serve PACK`. What it supports next to the others: [models](index.md).
 
 ## Pack
 
-Built from Mistral's consolidated release (`consolidated-*.safetensors`, `params.json`, `tekken.json`):
+The pack is [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) on Hugging Face:
+
+```sh
+hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+```
+
+Or build it yourself from Mistral's consolidated release (`consolidated-*.safetensors`, `params.json`, `tekken.json`):
 
 ```sh
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./Mistral-5-Nano-Preview
@@ -52,8 +59,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 32 rows runs in chunks of up to 2,048 rows. The MXFP8 projections are W8A8 products on
-  the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
+- **Prompt:** a read longer than 32 rows runs in chunks of up to 16,384 rows (in steps of 512, narrower when the card is
+  short of room). The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
 - **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
@@ -71,10 +78,13 @@ layer on a 32 GB card), placed by the shared expert tier.
   the card in place of the ones it stopped using.
 - **Prompt:** a chunk reads every expert on the card: each layer's RAM experts are copied to a staging on the card two
   layers ahead of the products. The chunk's buffers and the staging borrow part of the copies while a prompt is read and
-  give them back before the conversation decodes.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer keeps one FP8 row of 528
-  bytes and one indexer row of 132 bytes a position, about 5.3 KB a position in all. 262,144 positions take about 1.4 GB.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8.
+  give them back before the conversation decodes. If even a 512-row chunk cannot fit, the engine returns the borrowed
+  memory and reads the remaining text or image rows in smaller decode windows. This is slower and logs a warning.
+- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
+  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
+  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
+  of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs.
 
@@ -83,14 +93,76 @@ layer on a 32 GB card), placed by the shared expert tier.
 The v15 Mistral format: `[SYSTEM_PROMPT]`, the tools as JSON in `[AVAILABLE_TOOLS]` and the reasoning effort in
 `[MODEL_SETTINGS]` before the first user turn, `[INST]` user turns, the reply's reasoning between `[THINK]` and `[/THINK]`,
 tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS]`. Earlier replies keep their reasoning.
+Consecutive user messages are one `[INST]` turn and consecutive assistant messages one reply, their texts a blank line
+apart.
 
 - Reasoning effort: `low`, `high` (the default) and `max`. `minimal` is `low`, `medium` is `high`, `xhigh` is `max`. The
   model always reasons first; `none` asks for `low`.
-- Images: `--vision dynamic` reads them on the main card, borrowing part of the copies while a picture is encoded.
+- Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
+  `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
+  call for the model; `none` leaves the tools out of the prompt.
+- Stops: `</s>` ends a reply. Sampling options are the server's (`temperature`, `top_p`, `min_p`, `seed`, penalties, `logit_bias`,
+  `stop`); greedy is `temperature` 0.
+
+## Vision
+
+`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (3.1 GiB) staged in
+page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back
+when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
+gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
+pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
+
+Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
+answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two
+turns later; decode speed after the pictures is within a few percent of what it was before them. `tools/mistral5_vision_gate.py`
+runs them against a server; the encoder's rows against a float32 reference of the tower
+([precision](../precision/mistral5.md#where-each-stage-rounds)) with `tools/mistral5_vision_parity.py`.
+
+## Long prompts
+
+A passphrase hidden in numbered filler text and asked for at the end came back exactly at about 100K, 250K and 1,035,000
+tokens of prompt (at 10%, 50% and 90% of the filler at the first two, 30% at the last), greedy, with `--max-context` set to the
+length. `tools/mistral5_long_gate.py` runs it against a server. The DeltaProduct layers carry no cache that grows with the
+context, and each sparse attention layer reads its best 2,048 keys, so a long read costs the cells above and a prompt-read
+rate that falls with the length.
+
+## Two cards
+
+`--gpu-mode peer` puts the experts' blocks of layers on up to three peer cards beside the main one; the speed tables below
+use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a fifth card is refused.
+A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
+both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
+peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 
 ## Flags
 
-- `--max-context N`: default 32,768, up to 1,048,576.
+- `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+
+## Speed
+
+`basalt-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
+two runs). RTX 5090 at 400 W alone, and with an RTX 5060 Ti at 180 W as a peer (`--gpu 0,1 --gpu-mode peer`).
+Decode, tok/s (the fixtures are `conv`, `struct` and `prose`):
+
+| Cards | Drafter | Conversation | Structured output | Prose |
+| --- | --- | ---: | ---: | ---: |
+| 5090 | off (`--spec 0`) | 204 | 203 | 203 |
+| 5090 | MTP (`--spec 4`, the default) | 283 | 447 | 268 |
+| 5090 + 5060 Ti | off (`--spec 0`) | 215 | 207 | 215 |
+| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 302 | 435 | 302 |
+
+Prompt read, tok/s (the same tool and flags, `-p 16384` and `-p 65536`):
+
+| Cards | 16K tokens | 64K tokens |
+| --- | ---: | ---: |
+| 5090 | 11,620 | 11,956 |
+| 5090 + 5060 Ti | 11,588 | 11,991 |
+
+The second card raises decode; the prompt read is the same within the run-to-run spread, and the drafted conversation rows move
+about 5% between two runs.
+
+The 5060 Ti alone (`--gpu 1`, same flags) decodes 65 / 67 / 65 tok/s without the drafter and 80 / 143 / 79 with it, and reads a
+16K prompt at 3,899 tok/s.

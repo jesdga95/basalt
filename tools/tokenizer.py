@@ -244,7 +244,10 @@ class Tokenizer:
                     heapq.heappush(heap, (r2, p, parts[p], parts[i]))
         return [s for s in parts if s is not None]
 
-    PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered; bounds the memo's memory
+    PIECE_CACHE_MAX = 200_000
+    # Runs of letters or whitespace can span the request. Bound both the retained
+    # string and its token list (at most four byte tokens per character).
+    PIECE_CACHE_CHARS = 128
 
     def _split(self, text: str) -> list[str]:
         if len(self._res) == 1:
@@ -272,11 +275,12 @@ class Tokenizer:
         cache = self.__dict__.setdefault("_piece_ids", {})
         for piece in self._split(text):
             got = cache.get(piece)
-            if got is None and self.sentencepiece:
+            if got is not None:
+                out.extend(got)
+                continue
+            if self.sentencepiece:
                 got = [self.ids[t] for t in self._bpe(self._spm_symbols(piece))]
-                if len(cache) < self.PIECE_CACHE_MAX:
-                    cache[piece] = got
-            if got is None:
+            else:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 got = []
                 whole = self.ids.get(mapped) if self.ignore_merges else None
@@ -287,8 +291,8 @@ class Tokenizer:
                     if i is None:
                         raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                     got.append(i)
-                if len(cache) < self.PIECE_CACHE_MAX:
-                    cache[piece] = got
+            if len(piece) <= self.PIECE_CACHE_CHARS and len(cache) < self.PIECE_CACHE_MAX:
+                cache[piece] = got
             out.extend(got)
         return out
 

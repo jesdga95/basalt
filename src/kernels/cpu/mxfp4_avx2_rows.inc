@@ -309,6 +309,60 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
 
 }  // namespace
 
+// Four blocks make eight consecutive warp lanes. Keep both halves separate through
+// the scale and FMA, then fold offsets 16, 8 and (in hsum8) 4, 2, 1 as on the GPU.
+template<int NT>
+static void precise_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+    const block_q8_0* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
+    TokBuf* tb = tok_buf();
+    prep_tokens<NT>(y, n / 64, tb);
+    const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
+    const __m256i shift = _mm256_load_si256((const __m256i*) kNibbleShift);
+    for (int r = r0; r < r1; ++r) {
+        const auto* x = (const block_mxfp4*) (w + (size_t) r * row_bytes);
+        __m256 acc[NT][4] = {};
+        for (int b = 0; b < n / 32; b += 4) {
+            __m256i q[4];
+            for (int j = 0; j < 4; ++j) q[j] = decode_blk(x + b + j, values, _mm256_set1_epi8(15), shift);
+            const auto* lut = kE8m0Lut.v;
+            const __m128 d = _mm_setr_ps(lut[x[b].e], lut[x[b+1].e], lut[x[b+2].e], lut[x[b+3].e]);
+            for (int t = 0; t < NT; ++t) {
+                const int i = b / 2 * NT + t;
+                __m256i p[4];
+                for (int j = 0; j < 4; ++j) {
+                    const TokBlk& a = (j & 1 ? tb->odd : tb->even)[i + (j / 2) * NT];
+#if BASALT_MXFP4_VNNI
+                    p[j] = _mm256_dpbusd_avx_epi32(a.seed, q[j], a.y);
+#else
+                    p[j] = _mm256_add_epi32(a.seed, _mm256_madd_epi16(_mm256_maddubs_epi16(q[j], a.y), _mm256_set1_epi16(1)));
+#endif
+                }
+                const __m256i ab = _mm256_hadd_epi32(p[0], p[1]), cd = _mm256_hadd_epi32(p[2], p[3]);
+                const __m256i sums = _mm256_add_epi32(_mm256_permute2x128_si256(ab, cd, 0x20),
+                                                      _mm256_permute2x128_si256(ab, cd, 0x31));
+                const __m128 scale = _mm_mul_ps(d, _mm_setr_ps(tb->d_even[i], tb->d_odd[i], tb->d_even[i+NT], tb->d_odd[i+NT]));
+                const __m256 ds = _mm256_set_m128(_mm_unpackhi_ps(scale, scale), _mm_unpacklo_ps(scale, scale));
+                __m256& lane = acc[t][(b / 4) & 3];
+                lane = _mm256_fmadd_ps(ds, _mm256_cvtepi32_ps(sums), lane);
+            }
+        }
+        for (int t = 0; t < NT; ++t)
+            out[t][r] = hsum8(_mm256_add_ps(_mm256_add_ps(acc[t][0], acc[t][2]), _mm256_add_ps(acc[t][1], acc[t][3])));
+    }
+}
+
+void BASALT_MXFP4_EXPORT(mxfp4_256_precise)(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                              float* const* out, int r0, int r1) {
+    for (int t = 0; t < nt; t += 3) {
+        switch (nt - t) {
+            case 1: precise_rows<1>(w, row_bytes, n, act + t, out + t, r0, r1); break;
+            case 2: precise_rows<2>(w, row_bytes, n, act + t, out + t, r0, r1); break;
+            default: precise_rows<3>(w, row_bytes, n, act + t, out + t, r0, r1); break;
+        }
+    }
+}
+
 void BASALT_MXFP4_EXPORT(mxfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                                             const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
