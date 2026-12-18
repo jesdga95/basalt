@@ -16,7 +16,7 @@ from pathlib import Path
 
 from serve.util.atomic_file import create_temp_file
 
-TOTALS_KEYS = ("requests", "prompt", "reused", "written", "prompt_ms", "decode_ms")
+TOTALS_KEYS = ("requests", "prompt", "reused", "written", "prompt_ms", "decode_ms", "energy_j")
 
 
 def totals_path_of(given: str, config: str | None) -> str | None:

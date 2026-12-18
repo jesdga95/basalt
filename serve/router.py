@@ -44,6 +44,7 @@ from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
 from serve.startup import READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
+from serve.util.energy import EnergyMeter
 
 from serve.router_queue import (FAILED, GRANTED, LEFT, POOL_PREFIX_LIMIT, WAITING,
                                 RouterQueue, Turn)
@@ -97,6 +98,7 @@ class Router(RouterQueue, RouterStatus):
         self.queue: collections.deque[Turn] = collections.deque()
         self.running = 0                                # granted requests that have not left
         self.swap = None                                # the swap under way: {"svc", "from", "victims", "phase", "since"}
+        self.energy = EnergyMeter(self)                 # each sample's GPU joules, split across the running requests
         self._unloading = None                          # active service being unloaded; holds its new turns and swaps
         self._sleep_control = False                     # reject arrivals during an external ownership transition
         self.paused = False                             # POST /pause: new requests are refused until POST /wake
@@ -659,7 +661,7 @@ class Router(RouterQueue, RouterStatus):
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             sampler = Telemetry(extra=self.telemetry_extra, active_cards=self.telemetry_cards,
-                                tick=lambda: note_peaks(self))
+                                tick=self.telemetry_tick)
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
 
@@ -669,6 +671,11 @@ class Router(RouterQueue, RouterStatus):
                        if not svc.loading and svc.loaded() and not getattr(svc.engine, "asleep", False)
                        and not getattr(svc.engine, "unloaded", False)
                        for i in (getattr(svc, "gpu_indices", None) or [0])})
+
+    def telemetry_tick(self) -> None:
+        """What every hardware sample leaves behind: the high-water marks and the GPU energy the sample measured."""
+        note_peaks(self)
+        self.energy.tick()
 
     def telemetry_extra(self) -> dict:
         """The speeds the hardware history records: the shown model's, summed with every other loaded model's."""
