@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine.mock import MockEngine
-from serve.engine.process import ProcessEngine, conversation_config, conversation_facts
+from serve.engine.process import ProcessEngine, conversation_facts
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service import Service
@@ -57,10 +57,6 @@ for raw in sys.stdin:
 '''
 
 
-# what an engine started with no cache flags reports: the RAM tier off by default, the disk tier off, 4 slots
-CFG = conversation_config([])
-
-
 class Lifetime(unittest.TestCase):
     def start(self, log):
         d = tempfile.TemporaryDirectory()
@@ -75,7 +71,6 @@ class Lifetime(unittest.TestCase):
         return engine
 
     def wait(self, engine, want):
-        want = {**CFG, **want}
         for _ in range(100):
             if engine.conversation == want:
                 return
@@ -88,11 +83,11 @@ class Lifetime(unittest.TestCase):
 
     def test_a_conv_line_feeds_the_figures_and_unloading_clears_them(self):
         engine = self.start(log=True)
-        self.assertEqual(engine.conversation, CFG)
+        self.assertEqual(engine.conversation, {})
         self.park(engine)
         self.wait(engine, {"parked": 6, "bytes": 13314398618, "evictions": 3})
         engine.unload()
-        self.assertEqual(engine.conversation, CFG)
+        self.assertEqual(engine.conversation, {})
 
     def test_the_figures_come_the_same_without_a_log_file(self):
         engine = self.start(log=False)
