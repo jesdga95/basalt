@@ -99,6 +99,7 @@
     "repetition-penalty": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
     "penalty-last-n": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
     "seed": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
+    "no-think-sampling": {"anyOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "number"}}], "description": "Sampling defaults for a request with thinking off, over the entry's `temperature` and the rest. See [sampling](sampling.md#thinking-off)."},
     "min-free-vram-mib": {"type": ["string", "number"], "description": "Load an unloaded model only when this much VRAM is free; else 503."},
     "reasoning-effort": {"type": ["string", "number"], "description": "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."},
     "reasoning-budget-tokens": {"type": ["string", "number"], "description": "Thinking budget for requests that name none. A request's own value wins."},

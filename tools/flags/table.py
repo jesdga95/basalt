@@ -14,7 +14,7 @@ TYPES = {
     "bench": {"string", "int", "choice", "custom"},
     "launcher": {"string"},
     "server": {"int", "float", "lower", "sampling", "running-count", "kv-pool", "vision", "image-url-host", "budget",
-               "answer-room", "cost", "video-tokens"},
+               "answer-room", "cost", "video-tokens", "no-think-sampling"},
 }
 FLAG_KEYS = {
     "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
