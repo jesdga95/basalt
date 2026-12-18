@@ -96,16 +96,27 @@ __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict
     }
 }
 
+constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
+
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
                                                                    float eps, float* __restrict__ out) {
     bk::pdl_wait();
     const int r = blockIdx.x;
     float* o = out + (size_t) r * width;
+    // the slots' loads unrolled (k <= kMaxSlots), so they are in flight together; the sum keeps its slot order
+    float wj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
     float ss = 0.f;
     for (int i = threadIdx.x; i < width; i += kThreads) {
+        float ev[kMaxSlots];
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
         float v = 0.f;
-        for (int j = 0; j < k; ++j) v += w[(size_t) r * k + j] * e[((size_t) r * k + j) * width + i];
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            if (j < k) v += wj[j] * ev[j];
         o[i] = v;
         ss += v * v;
     }
@@ -476,6 +487,7 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream) {
     if (rows <= 0) return;
+    if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine: more than 16 slots a row");
     bk::launch_pdl(latent_combine_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
         eps, out);
     check("latent_combine");
