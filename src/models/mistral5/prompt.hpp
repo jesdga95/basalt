@@ -140,6 +140,7 @@ private:
         uint64_t bytes;
         const uint8_t* peer = nullptr;
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
+        bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
@@ -158,6 +159,12 @@ private:
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     bool hold_ = false;
+    // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
+    std::vector<void*> batch_dst_;
+    std::vector<const void*> batch_src_;
+    std::vector<size_t> batch_len_;
+    bool batch_ok_[2] = {true, true};                // [0 out to the bounce, 1 in to the staging] the runtime took a batched copy
+    void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
 };
 
 }  // namespace basalt::models::mistral5
