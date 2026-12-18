@@ -188,6 +188,9 @@ public:
     PleTable(const PleTable&) = delete;
     PleTable& operator=(const PleTable&) = delete;
 
+    /// Returns the raw byte length of `per_layer_token_embd.weight` in `gguf_path`, or 0 when unreadable or unrecognized.
+    static uint64_t table_bytes(const std::string& gguf_path);
+
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
 
