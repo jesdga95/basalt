@@ -33,7 +33,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   itself reads the FP8 key and value rows.
 - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
-  and at any window width.
+  and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
+  holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
@@ -48,7 +49,7 @@ by greedy decoding with the model thinking: Mistral's template has no setting th
 reasoning effort `low`, and the assistant rows include the `[THINK]` blocks. Token caps are four times the other models', and 359
 of the conversations ended on their own. Because of the thinking, these numbers are not directly comparable with other models'.
 
-The pack scores through the decode path that serves requests, on one RTX 5090 with `--kv fp8` (the default):
+The pack scores through the decode path that serves requests (`--spec 0`), on one RTX 5090 with `--kv fp8` (the default):
 
 | Kind | KLD mean |
 | --- | ---: |
@@ -58,9 +59,9 @@ The pack scores through the decode path that serves requests, on one RTX 5090 wi
 | reasoning | 0.0019 |
 | tools | 0.0040 |
 | long | 0.0100 |
-| **all** | **0.00602 ± 0.00016** |
+| **all** | **0.00600 ± 0.00016** |
 
-Over the whole suite: top-1 agreement **97.31%**, PPL ratio **1.0054**. The error bar is the conversation bootstrap of the
+Over the whole suite: top-1 agreement **97.33%**, PPL ratio **1.0054**. The error bar is the conversation bootstrap of the
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
