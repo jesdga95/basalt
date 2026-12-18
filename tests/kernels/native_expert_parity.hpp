@@ -45,6 +45,15 @@ inline double maxabs(const std::vector<float>& a, const std::vector<float>& b) {
     return m;
 }
 
+inline double maxrel(const std::vector<float>& a, const std::vector<float>& b) {
+    double m = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double r = std::fabs((double) a[i] - b[i]) / (std::fabs((double) b[i]) + 1e-30);
+        m = std::max(m, r);
+    }
+    return m;
+}
+
 
 constexpr int NT = 3, E = 7;
 constexpr int64_t H = 2560, FF = 640;
@@ -93,5 +102,6 @@ int check_q8k_quant();
 int check_mxfp4(int gu, int seed);
 int check_gemma4(cudaStream_t s);
 int check_gateless(cudaStream_t s);
+int check_gateless_precise(cudaStream_t s);
 
 }  // namespace native_expert_parity_test

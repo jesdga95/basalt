@@ -11,6 +11,7 @@
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "basalt/kernels/cpu/native_precise_rows.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/log.hpp"
@@ -100,6 +101,11 @@ void mxfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const
 void mxfp4_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("mxfp4_512_down_rows");
 }
+void native_mxfp4_rows_precise_avx512(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("native_mxfp4_rows_precise_avx512");
+}
+void quantize_q8_0_precise_avx512(const float*, void*, int64_t) { absent("quantize_q8_0_precise_avx512"); }
+void relu2_pinned_avx512(float*, int, float) { absent("relu2_pinned_avx512"); }
 
 void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_gu_rows");

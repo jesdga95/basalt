@@ -271,6 +271,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 // a second card's still come (its doorbell visit costs no CPU pool).
 void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring) {
     const int LT = g_.n_latent, k = g_.n_used;
+    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+    bk::native_expert_gateless(L, g_.clamp);
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     if (off) ex.ring(mw.layer, rows, w.lat, w.ids, stream_);
@@ -278,10 +280,9 @@ void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring)
         cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);
         if (ex.peer()) ex.ring_peer(mw.layer, rows, w.lat, w.ids, stream_);
     }
-    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
+    // Ring first so the CPU and peer can start while the card prepares the same input blocks.
+    bk::native_quantize_q8_1_precise(w.lat, w.exq, LT, rows, stream_);
     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
-    bk::native_expert_gateless(L, g_.clamp);
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
                               w.ex_scr, w.ex_rows, stream_);

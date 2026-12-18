@@ -13,8 +13,10 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_neon.hpp"
+#include "basalt/kernels/cpu/native_precise_rows.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/kernels/native_precise.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include "basalt/ggml/ggml.h"
@@ -318,6 +320,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 
 void native_fmt_gateless(NativeFmt& f, float cap) {
     f.relu2_cap = cap;
+    f.act_precise = true;   // the card's gateless decode runs the pinned arithmetic (its layout's act_precise)
     f.up_off = 0;
     f.down_off = f.up_row * (size_t) f.n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) f.n_embd + f.tail;
@@ -348,11 +351,24 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
     traits(act_type)->from_float(x, dst, n);
 }
 
+void quantize_q8_0_precise_dispatch(const float* x, void* dst, int64_t n) {
+    static const bool avx512 = cpu_avx512_ok();
+    if (avx512) quantize_q8_0_precise_avx512(x, dst, n);
+#if defined(__x86_64__) || defined(_M_X64)
+    else if (cpu_avx2_ok()) quantize_q8_0_precise_avx2(x, dst, n);
+#endif
+    else quantize_q8_0_precise(x, dst, n);
+}
+
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels
         std::memcpy(dst, x, f.act_bytes);
+        return;
+    }
+    if (f.act_precise && f.gu_act == GGML_TYPE_Q8_0) {   // the card's precise q8_1 blocks, minus the unread sum field
+        quantize_q8_0_precise_dispatch(x, dst, f.n_embd);
         return;
     }
     quantize_act(f.gu_act, x, dst, f.n_embd);
@@ -367,7 +383,12 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         thread_local std::vector<float> hk;
         hk.assign((size_t) f.n_ffk, 0.f);
         std::memcpy(hk.data(), h, (size_t) f.n_ff * sizeof(float));
-        quantize_act(f.d_act, hk.data(), dst, f.n_ffk);
+        if (f.act_precise && f.d_act == GGML_TYPE_Q8_0) quantize_q8_0_precise_dispatch(hk.data(), dst, f.n_ffk);
+        else quantize_act(f.d_act, hk.data(), dst, f.n_ffk);
+        return;
+    }
+    if (f.act_precise && f.d_act == GGML_TYPE_Q8_0) {
+        quantize_q8_0_precise_dispatch(h, dst, f.n_ff);
         return;
     }
     quantize_act(f.d_act, h, dst, f.n_ff);
@@ -387,11 +408,24 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
-        for (int t = 0; t < nt; ++t)
-            for (int r = r0; r < r1; ++r) {
-                const float v = std::max(c * std::tanh(ff[t][r] / c), 0.f);
-                ff[t][r] = v * v;
+        if (f.act_precise) {   // the card's fused relu2: the pinned tanh, the ternary clamp pinning +-0 and NaN to +0
+            if (cpu_avx512_ok()) {
+                for (int t = 0; t < nt; ++t) relu2_pinned_avx512(ff[t] + r0, r1 - r0, c);
+#if defined(__x86_64__) || defined(_M_X64)
+            } else if (cpu_avx2_ok()) {
+                for (int t = 0; t < nt; ++t) relu2_pinned_avx2(ff[t] + r0, r1 - r0, c);
+#endif
+            } else {
+                for (int t = 0; t < nt; ++t)
+                    for (int r = r0; r < r1; ++r) ff[t][r] = basalt::kernels::relu2_pinned(ff[t][r], c);
             }
+        } else {
+            for (int t = 0; t < nt; ++t)
+                for (int r = r0; r < r1; ++r) {
+                    const float v = std::max(c * std::tanh(ff[t][r] / c), 0.f);
+                    ff[t][r] = v * v;
+                }
+        }
         return;
     }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
@@ -529,6 +563,19 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     const int n = (int) f.n_ff;
+    // A precise gateless layer's MXFP4 rows (gate/up through here too: native_gu_rows' gateless branch reuses this
+    // entry with u.n_ff = n_embd): the card's row_dot_multi<39> bit for bit, against the precise Q8_0 activations.
+    if (f.act_precise && f.d_type == GGML_TYPE_MXFP4 && f.d_act == GGML_TYPE_Q8_0 && n % 32 == 0) {
+        if (avx512 && n % 256 == 0 && n <= 4096)
+            native_mxfp4_rows_precise_avx512(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+#if defined(__x86_64__) || defined(_M_X64)
+        else if (avx2 && n % 256 == 0 && n <= 4096)
+            (avxvnni ? mxfp4_256_precise_vnni : mxfp4_256_precise_base)(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+#endif
+        else
+            native_mxfp4_rows_precise(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
     if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);

@@ -22,8 +22,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
   scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations in
-  the shared CPU kernels. The card and the CPU sum the same product in a different order, so a greedy reply can depend on which
-  experts sit where.
+  the shared CPU kernels. Gateless routed experts use matching activation rounding, squared ReLU and MXFP4 reductions
+  in the CPU pool, on the main card and on peer cards.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
   fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
@@ -34,7 +34,7 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
-  holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
+  can hold a different number of experts per layer than a drafting start.
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
@@ -67,6 +67,21 @@ scales) is the format the model was trained in.
 
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
+
+### Routed expert arithmetic
+
+The paired decode comparison used the same assistant reference, all 417 conversations and 491,059 scored rows.
+The main card held 225 copies per layer with all 512 homes in RAM and promotion disabled. The table gives one
+standard error from 2,000 conversation bootstrap samples. The last column uses the same samples for both builds.
+
+| Metric | Previous (`72a72749b`) | Matched rounding (`8f37dc75d`) | Change ± paired error |
+| --- | ---: | ---: | ---: |
+| Mean KLD | 0.006006 ± 0.000159 | 0.005993 ± 0.000159 | −0.000013 ± 0.000020 |
+| Top-1 agreement | 97.2753% ± 0.0584 | 97.3044% ± 0.0599 | +0.0291 ± 0.0186 percentage points |
+| PPL ratio | 1.005271 ± 0.000206 | 1.005323 ± 0.000191 | +0.000052 ± 0.000097 |
+
+The KLD and perplexity changes are smaller than their paired errors. The top-1 estimate increased.
+This comparison used FP8 KV on one card. It does not measure peer placement or int8 KV.
 
 ## Reproduce
 

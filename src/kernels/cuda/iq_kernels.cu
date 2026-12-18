@@ -188,20 +188,45 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
     }
 }
 
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream, bool precise) {
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
-    quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    if (precise)
+        quantize_q8_1_precise_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            x, (block_q8_1*) y, n);
+    else
+        quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("quantize_q8_1_rows");
 }
 
+void native_quantize_q8_1_precise(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
+    // the card quantizer's shape check, restated here: n_in a positive multiple of 32 (every block stays inside one
+    // column), ncols at least one.  The values quantize as one vector of n_in * ncols, exactly as native_quantize_q8_1.
+    if (n_in <= 0 || n_in % 32 != 0) {
+        basalt::log::error("basalt", "native_quantize_q8_1_precise: n_in %d must be a positive multiple of 32", n_in);
+        std::exit(1);
+    }
+    if (ncols < 1) {
+        basalt::log::error("basalt", "native_quantize_q8_1_precise: ncols %d", ncols);
+        std::exit(1);
+    }
+    const long long n = (long long) n_in * ncols;
+    quantize_q8_1_precise_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        x, (block_q8_1*) x_q8_1, n);
+    check("native_quantize_q8_1_precise");
+}
+
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
-                             int n_words, void* stream) {
+                             int n_words, void* stream, bool precise) {
     const long long n = (long long) n_rows * n_cols;
     const unsigned qblocks = (unsigned) ((n + 255) / 256), cblocks = (unsigned) ((n_words + 255) / 256);
     if (qblocks + cblocks == 0) return;
-    quantize_q8_1_copy_kernel<<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
-        x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
+    if (precise)
+        quantize_q8_1_precise_copy_kernel<<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+            x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
+    else
+        quantize_q8_1_copy_kernel<<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+            x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
     check("quantize_q8_1_rows_copy");
 }
 
@@ -319,6 +344,8 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 
 void native_expert_gateless(NativeExpertLayout& L, float cap) {
     L.relu2_cap = cap;
+    L.act_precise = true;   // the gateless experts are Mistral-5's routed decode path: the pinned arithmetic, so the
+                            // CPU pool, the card and a peer card agree bit for bit (see NativeExpertLayout::act_precise)
     L.up_off = 0;
     L.down_off = (size_t) L.n_ff * L.up_row;
     L.bytes = L.down_off + (size_t) L.n_embd * L.d_row + cpu::native_scale_bytes(L.gu_type, L.d_type);
@@ -433,7 +460,10 @@ __global__ void __launch_bounds__(256) gelu_q8_1_entries_kernel(const float* __r
 
 // A gateless expert's squared ReLU, then the q8_1 blocks: entry e's up rows [0, n_ff / 2) are in gate, the rest in up
 // (each [entries][n_ff / 2], the gate/up kernels run over the rows as two halves); h = relu(cap tanh(u / cap))^2 in fp32.
-template<bool PDL>
+// PRECISE: the pinned decode arithmetic (native_precise.hpp) - the two-branch tanh, the ternary clamp that pins the
+// +-0 and NaN cases to +0, and the precise q8_1 block - so a peer card's h bits equal the CPU pool's exactly.  The
+// legacy instantiation (PRECISE = false) is the original code, instruction for instruction.
+template<bool PDL, bool PRECISE = false>
 __global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                                                  const int32_t* __restrict__ grp_start,
                                                                  const int32_t* __restrict__ n_groups, int n_ff, float cap,
@@ -447,8 +477,14 @@ __global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __
         const long long e = i / n_ff;
         const int c = (int) (i - e * n_ff);
         const float u = c < half ? gate[e * half + c] : up[e * half + c - half];
-        const float r = fmaxf(cap * tanhf(u / cap), 0.0f);
-        q8_1_store(__fmul_rn(r, r), hq, i);
+        if constexpr (PRECISE) {
+            const float v = precise_mul(cap, tanh_pinned(precise_div(u, cap)));
+            const float r = v > 0.0f ? v : 0.0f;   // not fmaxf: the +-0 and NaN cases pin to +0
+            q8_1_store_precise(precise_mul(r, r), hq, i);
+        } else {
+            const float r = fmaxf(cap * tanhf(u / cap), 0.0f);
+            q8_1_store(__fmul_rn(r, r), hq, i);
+        }
     }
 }
 
@@ -536,11 +572,16 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const bool sw_v1 = v1;
     if constexpr (ACT == Act::Relu2) {
         if (chain)
-            launch_dependent(relu2_q8_1_entries_kernel<true>, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
-                             (const float*) up, grp_start, n_groups, (int) L.n_ff, L.relu2_cap, hq);
+            launch_dependent(L.act_precise ? relu2_q8_1_entries_kernel<true, true>
+                                           : relu2_q8_1_entries_kernel<true, false>,
+                             dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate, (const float*) up, grp_start,
+                             n_groups, (int) L.n_ff, L.relu2_cap, hq);
+        else if (L.act_precise)
+            relu2_q8_1_entries_kernel<false, true><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
+                gate, up, grp_start, n_groups, (int) L.n_ff, L.relu2_cap, hq);
         else
-            relu2_q8_1_entries_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
-                                                                                           (int) L.n_ff, L.relu2_cap, hq);
+            relu2_q8_1_entries_kernel<false, false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
+                gate, up, grp_start, n_groups, (int) L.n_ff, L.relu2_cap, hq);
     } else if constexpr (ACT == Act::Gelu) {
         if (chain)
             launch_dependent(gelu_q8_1_entries_kernel<true>, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
