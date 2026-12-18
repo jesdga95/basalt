@@ -388,17 +388,17 @@ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uin
     check("gdn_ab_multi");
 }
 
-// A window of more rows than a segment takes runs in tiles of kVerifySegMaxT rows (each row's dots are its own, so a
-// row's bits do not depend on the tile).
+// A window of more rows than a tile runs in tiles of tile_rows rows (each row's dots are its own, so a row's bits do
+// not depend on the tile).
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
-    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
+                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream, int tile_rows) {
+    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT || tile_rows < 1 || tile_rows > kVerifySegMaxT) {
         basalt::log::error("basalt", "gdn_ab_multi: invalid arguments");
         std::exit(1);
     }
-    for (int t0 = 0; t0 < n_tok; t0 += kVerifySegMaxT)
+    for (int t0 = 0; t0 < n_tok; t0 += tile_rows)
         gdn_ab_multi_tile(x + (size_t) t0 * n_embd, w_alpha, w_beta, dt, ssm_a, gate + (size_t) t0 * h_v,
-                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(kVerifySegMaxT, n_tok - t0), stream);
+                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(tile_rows, n_tok - t0), stream);
 }
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
