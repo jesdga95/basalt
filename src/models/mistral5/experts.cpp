@@ -277,6 +277,7 @@ struct TierExperts::Impl {
         if (incremental) seen_res = res;
         else remember();
         residency.commit(tab_n(), next_on_card);
+        off = !residency.all_on_card;
         tables = true;
         return true;
     }
@@ -419,12 +420,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         return nullptr;
     }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
-    p.off = true;
-    if (p.off) {
-        p.server = std::thread([&p] { p.serve(); });
+    p.server = std::thread([&p] { p.serve(); });
+    if (!p.off)
+        basalt::log::info("basalt mistral5", "experts: all on the card (doorbell standby)");
+    else
         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
                           tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
-    }
     return out;
 }
 
@@ -436,8 +437,8 @@ int32_t* TierExperts::choices(int l, int rows) const { return impl_->d_log + (si
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft) {
     Impl& p = *impl_;
-    if (!p.off) return true;
     if (failed(err)) return false;
+    if (!p.off && p.tables) return true;
     p.wake();
     // The drafter uses the final layer. Only earlier layers promote experts, within their own
     // slots. With its table still current, leave those copies in flight until the next window.
@@ -532,7 +533,6 @@ void TierExperts::settle_rows(int row0, int kept) {
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
-    if (!p.off) return true;
     if (failed(err)) return false;
     return p.ready(stream, err) && p.learn(err);
 }
