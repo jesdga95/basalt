@@ -2,6 +2,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_tier.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -115,8 +116,32 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
+    // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends for the encode
+    // and maps again after it (idea from #3055 by fortun8te)
     std::string err;
-    if (!enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err)) return {model::Status::Error, "mistral5: " + err};
+    core::ExpertTier* tier = m_.tier();
+    const uint64_t room = enc.region_bytes();
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    const bool lend = tier && free_b < tier->free_floor() + room;
+    if (lend) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
+            cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
+        tier->settle();
+        if (!tier->lend(room))
+            return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
+                                              " MiB)"};
+    }
+    const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
+    if (lend) {
+        std::string rerr;
+        if (!tier->reclaim(rerr, true)) return {model::Status::Error, "mistral5: " + rerr};
+        tier->grow();
+        if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + rerr};
+    }
+    if (!encoded) return {model::Status::Error, "mistral5: " + err};
     grid = {};
     return {};
 }
