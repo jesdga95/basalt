@@ -1,4 +1,5 @@
 #include "memory_plan.hpp"
+#include "../../program/serve/state.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/on_device.hpp"
@@ -8,6 +9,11 @@
 #include <algorithm>
 
 namespace basalt::models::minicpm5 {
+
+int64_t Sizing::history_width(int64_t ctx) {
+    // Each row is padded to the requested penalty window even for a short context.
+    return std::max<int64_t>(program::serve::Runtime::kPenaltyWindowCap, ctx);
+}
 
 size_t Sizing::partial_floats(int64_t ctx) const {
     // Split-K, attention and routed outputs use the same storage at different points on one stream.
@@ -56,7 +62,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
     }
     p.context = ask.context;
     p.longest = MaxContext;
-    p.experts_total = (Layers - 1) * Experts;
+    p.experts_total = spec.n_layers * Experts;
     p.experts_total_bytes = spec.range.bytes;
     p.host.pinned = plan.size.pinned;
     p.host.available = ask.host_available;
@@ -78,6 +84,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
     t.top_k = spec.top_k;
     t.copies = plan.reserve.copies;
     t.keep_homes = spec.keep_homes;
+    t.resident_budget = spec.resident_budget;
+    t.diag_tier_ram = spec.diag_tier_ram;
     t.homes = plan.reserve.homes;
     t.modules = plan.reserve.modules;
     t.vram_floor = c.reserve;
@@ -89,7 +97,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
     t.host_buffers = p.host.pinned + core::pin_tracking_bytes(p.host.pinned);
     t.host_available = available > t.host_buffers ? available - t.host_buffers : 0;
     t.ram_reserve = platform::ram_reserve();
-    model::plan_tier_card(c, t, Layers - 1, "minicpm5: insufficient space for the expert tier", p);
+    model::plan_tier_card(c, t, spec.n_layers, "minicpm5: insufficient space for the expert tier", p);
 } catch (const std::exception& e) {
     p.reason = std::string("minicpm5: ") + e.what();
 }

@@ -22,8 +22,9 @@ template<int N> void Model::tiles(int bank, int n, const Groups<N>& plan) {
     kernels::moe::down_tile(experts, tile, hidden, workspace.partial, stream);
 }
 
-template<int N> void Model::routed(int layer, int n, Groups<N>* plans) {
-    const Layer& l = layers[layer];
+template<int N> void Model::routed(int block, int n, Groups<N>* plans) {
+    const Layer& l = layers[block];
+    const int layer = block - 1;
     kernels::RouterArgs args;
     args.n_expert = Experts;
     args.n_embd = H;

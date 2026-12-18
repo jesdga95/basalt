@@ -80,15 +80,17 @@ TierFit plan_tier(const TierAsk& a) {
     }
     // the RAM tier: its places above the reserve and the spare each layer keeps; the machine's room decides homes or copies
     uint64_t tier_reserve = a.ram_reserve;
+    const bool ram_given = a.resident_budget > 0 || a.diag_tier_ram >= 0;
     const auto ram_slots = [&] {
         const uint64_t places = core::ram_tier_room(a.host_available, tier_reserve, true) / f.one_each_ram;
-        return (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
+        const int slots = (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
+        return core::policy::ram_slots(slots, a.n_expert, f.one_each_ram, a.resident_budget, a.diag_tier_ram);
     };
     const uint64_t whole = core::ram_tier_room(a.host_total > a.host_buffers ? a.host_total - a.host_buffers : 0, a.ram_reserve, true);
     const uint64_t cap_places = whole / f.one_each_ram;
-    const int ram_cap = a.keep_homes ? 0 : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    const int ram_cap = a.keep_homes ? 0 : ram_given ? -1 : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
-    if (h.file > 0) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
+    if (h.file > 0 && !ram_given) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
         core::FileCache cache;
         for (uint64_t b : a.blob) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) a.n_expert * b);
         tier_reserve = a.ram_reserve + core::file_cache_keep(a.host_available, a.ram_reserve, true,

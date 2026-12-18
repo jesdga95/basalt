@@ -121,7 +121,7 @@ Result Session::decode_window(const model::DecodeRequest& r) try {
     if (n < 1 || n > max_window()) return error("invalid decode window");
     if (auto result = validate(r.pos, r.tokens, n); !result.ok()) return result;
     const int len = r.history ? r.history_len : 0;
-    if (len < 0 || len > m.capacity) return error("invalid history length");
+    if (len < 0 || len > Sizing::history_width(m.capacity)) return error("invalid history length");
     reset_prefix((int) r.pos);
     m.forward(r.tokens, n, (int) r.pos, true);
     valid = (int) r.pos + n;

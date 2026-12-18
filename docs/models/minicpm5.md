@@ -18,7 +18,7 @@ Layer 0 has a dense SwiGLU. Layers 1 through 27 each have 160 routed experts and
 
 Use [`--gpu-plan`](../configuration/gpus.md#what-fits-the-plans-memory-section) to estimate the largest context for FP16 and INT8 KV.
 The loader reserves the full requested context, including five additional KV layers when DSpark is active.
-The GPU holds as many routed experts as fit beside that context. RAM holds the remaining experts when space permits. A shorter context can therefore reduce RAM use while GPU memory stays nearly full. The server reports weight placement and KV separately. Neither line measures process memory.
+The GPU holds as many routed experts as fit beside that context, with a minimum of one per routed layer. An explicit `--expert-cache` is divided across the 27 routed layers. RAM holds the remaining experts when space permits. A shorter context can therefore reduce RAM use while GPU memory stays nearly full. The server reports weight placement and KV separately. Neither line measures process memory.
 The plan assumes the host can pin the lookup tables. If pinning fails, the loader checks the context again with those tables in VRAM.
 
 Set `--max-context` in tokens (up to 524288, subject to VRAM) and choose `--kv fp16` or experimental `--kv int8`. The engine allocates the entire cache at startup. See [cache precision](../precision/minicpm5.md).

@@ -269,10 +269,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const uint64_t cold_ram_total = (any_per_expert && dev_homes > 0) ? cold_ram_bytes(dev_homes) : 0;
         const uint64_t ram_avail = ram_avail_for(avail, main_homes);
         int slots = (int) std::min<uint64_t>(places_in(ram_avail, dev_homes, cold_ram_total), (uint64_t) n_expert_);
+        if (!any_per_expert)
+            return core::policy::ram_slots(slots, n_expert_, one_each_ram, s_.resident_budget, s_.diag_tier_ram);
         if (s_.resident_budget > 0) {
             uint64_t b_slots = s_.resident_budget / one_each_ram;
-            if (any_per_expert && s_.resident_budget >= compact_ram_total) b_slots = (uint64_t) n_expert_;
-            else if (any_per_expert && dev_homes > 0 && s_.resident_budget >= cold_ram_total)
+            if (s_.resident_budget >= compact_ram_total) b_slots = (uint64_t) n_expert_;
+            else if (dev_homes > 0 && s_.resident_budget >= cold_ram_total)
                 b_slots = std::max(b_slots, (uint64_t) (n_expert_ - dev_homes));
             slots = std::min(slots, (int) std::min<uint64_t>(b_slots, (uint64_t) n_expert_));
         }
