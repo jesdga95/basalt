@@ -497,6 +497,20 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.assertIn("custom-9", owners)
         self.assertIn("custom-10", owners)
 
+    def test_raw_completions_honor_opencode_session_pinning(self):
+        self.start(3)
+
+        def complete(prompt):
+            req = urllib.request.Request(self.base + "/v1/completions",
+                                         data=json.dumps({"prompt": prompt, "max_tokens": 64}).encode(),
+                                         headers={"Content-Type": "application/json", "x-session-id": "parent",
+                                                  "x-opencode-session-id": "worker", "x-session-conversations": "1"})
+            with urllib.request.urlopen(req, timeout=30) as response:
+                return json.load(response)
+        self.together([lambda: complete("alpha " * 10), lambda: complete("beta " * 14)])
+        self.assertEqual(len(self.slots_of("worker")), 1)
+        self.assertFalse(self.slots_of("parent"))
+
     def test_x_session_conversations_1_pins_session_to_one_slot(self):
         self.start(3)
         h = {"x-session-id": "pi-1", "x-session-conversations": "1"}
