@@ -7,6 +7,7 @@ from serve.api.responses import error_body as responses_error_body
 from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
 from serve.config_edit import Conflict
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
+from serve import manage_config
 from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
 from serve.security import may_save, on_this_machine, own_page
@@ -250,6 +251,43 @@ def page_routes(router, shared):
             print(f"[server] {done['file']}: edited in the console, the file before is {done['backup']} (used at the next start)",
                   flush=True)
             self._json(200, done)
+
+        def _manage_get(self, path: str) -> None:
+            """The Manage page's reads: the pack catalog, the download job's snapshot and the config as it stands."""
+            m = getattr(shared, "manage", None)
+            if m is None:
+                return self._json(409, {"error": {"message": "the Manage page is not available on this server"}})
+            try:
+                if path == "/api/manage/catalog":
+                    return self._json(200, m.catalog.rows())
+                if path == "/api/manage/pull/status":
+                    return self._json(200, {"job": m.puller.snapshot()})
+                if path == "/api/manage/config":
+                    return self._json(200, {**manage_config.view(m.config_path),
+                                            "models_dir": str(m.models_dir),
+                                            "restart": "every setting here applies when the server restarts"})
+            except ValueError as e:
+                return self._json(400, {"error": {"message": str(e)}})
+
+        def _manage_post(self, path: str, req: dict) -> None:
+            """The Manage page's writes: start or cancel a download, register a pack, save a settings edit. Each one
+            is validated the way the server itself would read it; a refusal names what the server would say at start."""
+            m = getattr(shared, "manage", None)
+            if m is None:
+                return self._json(409, {"error": {"message": "the Manage page is not available on this server"}})
+            try:
+                if path == "/api/manage/pull":
+                    return self._json(200, m.puller.start(req.get("repo"), req.get("files")))
+                if path == "/api/manage/pull/cancel":
+                    return self._json(200, {"status": "cancelled" if m.puller.cancel() else "idle"})
+                if path == "/api/manage/register":
+                    return self._json(200, manage_config.register(
+                        m.config_path, req.get("file"), str(m.models_dir), req.get("alias"), req.get("settings"),
+                        m.engine_bin))
+                if path == "/api/manage/config":
+                    return self._json(200, manage_config.save(m.config_path, req.get("config"), m.engine_bin))
+            except ValueError as e:
+                return self._json(400, {"error": {"message": str(e)}})
 
         def _unsupported(self, family: str) -> None:
             """The 501 for an OpenAI family this server does not implement, naming what it does serve."""

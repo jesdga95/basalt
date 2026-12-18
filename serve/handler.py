@@ -77,6 +77,10 @@ OWN_PAGE_ROUTES = {
     "/models/unload": "the model can be loaded or unloaded",
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
+    "/api/manage/pull": "model packs can be downloaded",
+    "/api/manage/pull/cancel": "a download can be cancelled",
+    "/api/manage/register": "a downloaded pack can be registered",
+    "/api/manage/config": "the configuration can be changed",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
@@ -107,11 +111,13 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 # page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
 # checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
 WEB_PATHS = frozenset({
-    "", "/api-monitor", "/status",
+    "", "/api-monitor", "/manage", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
     "/api/config/merge", "/api/config/save",
+    "/api/manage/catalog", "/api/manage/config", "/api/manage/pull", "/api/manage/pull/cancel",
+    "/api/manage/pull/status", "/api/manage/register",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -451,7 +457,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
-            if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
+            if path in ("", "/api-monitor", "/manage"):     # one shell serves every view; it is inert without the data, so it needs no key
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 if api_script:                              # split ports: before any script, where the client APIs are
                     body = body.replace(b"<script", api_script + b"<script", 1)
@@ -496,6 +502,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             elif path in ("/api/docs/search", "/api/docs/read", "/api/salty/config"):
                 if self._authorized():
                     self._salty(path)
+            elif path in ("/api/manage/catalog", "/api/manage/config", "/api/manage/pull/status"):
+                if self._authorized():
+                    self._manage_get(path)
             elif path == "/api/logs":
                 if self._authorized():
                     self._logs()
@@ -743,6 +752,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         shown.totals_since = time.time()
                         shown._save_totals()
                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
+                    return
+                if path in ("/api/manage/pull", "/api/manage/pull/cancel", "/api/manage/register",
+                            "/api/manage/config"):
+                    self._manage_post(path, req)
                     return
                 if path == "/v1/answer_now":
                     rid = req.get("request_id")
