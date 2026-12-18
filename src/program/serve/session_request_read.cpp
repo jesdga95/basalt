@@ -13,9 +13,11 @@ Flow SessionRequest::admit_room() {
     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
     basalt::model::Result r;
+    mark_first_phase(FirstTokenTiming::Other);
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
     else r = rt_.pool_back(b, want, b != 0);
     if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
+    mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) return Flow::proceed;
     if (r.status != basalt::model::Status::Refused) {
         std::printf("ERR %s\n", r.message.c_str());
@@ -106,9 +108,11 @@ Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before the parked read.
     if (at == read_from && resumed_partial && rt_.session().prefill_yieldable()) {
+        mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
                                   [&] { return rt_.prompt_window_ready(); },
                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
+        mark_first_phase(FirstTokenTiming::Slots);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
     }
     if (at == read_from)
@@ -162,7 +166,9 @@ Flow SessionRequest::read_to(int64_t to) {
         return Flow::quit;
     };
     // the read's buffers in memory of its own: idle conversations leave VRAM for them first
+    mark_first_phase(FirstTokenTiming::Other);
     if (at < to && !rt_.pool_yield_read(rt_.active_slot(), n - at)) return Flow::error;
+    mark_first_phase(FirstTokenTiming::Park);
     bool after_image = false;
     const bool mixed_capable = rt_.session().prefill_mixed_images();
     const int64_t mixed_target = rt_.session().prefill_mixed_chunk_rows() > 0
@@ -229,12 +235,16 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.stop = [this] { return runtime_.halted(); };
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                mark_first_phase(FirstTokenTiming::Other);
                 r = rt_.session().prefill_chunk(pr);
+                mark_first_phase(FirstTokenTiming::Read);
             }
             if (!runtime_.halted()) at = end;
         } else if (image) {
             const Block& b = blocks_[next_block_++];
+            mark_first_phase(FirstTokenTiming::Other);
             r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
+            mark_first_phase(FirstTokenTiming::Read);
             at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
@@ -294,7 +304,9 @@ Flow SessionRequest::read_to(int64_t to) {
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                mark_first_phase(FirstTokenTiming::Other);
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
+                mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
@@ -311,9 +323,11 @@ Flow SessionRequest::read_to(int64_t to) {
                 if (r.ok() && grid > 0 && at < text_end &&
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
+                    mark_first_phase(FirstTokenTiming::Other);
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
+                    mark_first_phase(FirstTokenTiming::Slots);
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
                     continue;   // the synchronized chunk already reported its progress
                 }
@@ -350,12 +364,14 @@ Flow SessionRequest::read_to(int64_t to) {
         // The full projected block has landed. Keep the image and its state together.
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
+    mark_first_phase(FirstTokenTiming::Other);
     if (part_checkpoint(to) &&
         !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
     if (part_checkpoint(to) && to == turn_at && to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, to);
+    mark_first_phase(FirstTokenTiming::Checkpoint);
     if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;
 }
@@ -484,7 +500,9 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
     basalt::model::ModelSession* s = &rt_.session();
     // Return any open prompt-path cache loan before running verifier windows (mirrors slot_read's read_window path),
     // so folded prompt tail tokens run with the full resident expert cache instead of spilling to the doorbell graph.
+    mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
+    mark_first_phase(FirstTokenTiming::PromptEnd);
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);
         basalt::model::DecodeRequest d;
@@ -492,8 +510,12 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         d.n_tokens = keep;
         d.pos = at;
         d.next_token = &pick;
+        mark_first_phase(FirstTokenTiming::Other);
         basalt::model::Result r = s->decode_window(d);
+        mark_first_phase(FirstTokenTiming::Windows);
+        if (first_token_timing) ++first_token_timing->windows;
         if (r.ok()) r = s->decode_kept(&s, &keep, 1);
+        mark_first_phase(FirstTokenTiming::Commit);
         if (!r.ok()) {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
