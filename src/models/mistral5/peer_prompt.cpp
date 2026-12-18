@@ -12,7 +12,6 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 
 namespace basalt::models::mistral5 {
 
@@ -39,7 +38,6 @@ PeerPrompt::~PeerPrompt() {
 }
 
 bool PeerPrompt::init(std::string& err) {
-    if (const char* v = std::getenv("BASALT_MISTRAL5_PEER_PREFILL"); v && v[0] == '0' && v[1] == '\0') return true;
     core::ExpertTier* tier = m_.tier();
     if (!tier || tier->peers().empty() || tier->peer_homes() <= 0) return true;
 
