@@ -421,7 +421,7 @@ window.BASALT_LOCALES.ko = {
   "requests.thCache": "캐시",
   "requests.thDraft": "초안",
   "requests.thExperts": "전문가",
-  "requests.thEnergy": "에너지 kWh",
+  "requests.thEnergy": "에너지 Wh",
   "requests.thPrefill": "프리필",
   "requests.thPrompt": "프롬프트",
   "requests.thTtft": "TTFT",

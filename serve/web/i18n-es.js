@@ -421,7 +421,7 @@ window.BASALT_LOCALES.es = {
   "requests.thCache": "Caché",
   "requests.thDraft": "Borrador",
   "requests.thExperts": "Expertos",
-  "requests.thEnergy": "Energía kWh",
+  "requests.thEnergy": "Energía Wh",
   "requests.thPrefill": "Prefill",
   "requests.thPrompt": "Prompt",
   "requests.thTtft": "TTFT",

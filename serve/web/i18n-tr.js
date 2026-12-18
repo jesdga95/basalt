@@ -421,7 +421,7 @@ window.BASALT_LOCALES.tr = {
   "requests.thCache": "Önbellek",
   "requests.thDraft": "Taslak",
   "requests.thExperts": "Uzmanlar",
-  "requests.thEnergy": "Enerji kWh",
+  "requests.thEnergy": "Enerji Wh",
   "requests.thPrefill": "Prefill",
   "requests.thPrompt": "Prompt",
   "requests.thTtft": "TTFT",

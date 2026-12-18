@@ -418,7 +418,7 @@ window.BASALT_LOCALES.ru = {
   "requests.thCache": "Кеш",
   "requests.thDraft": "Черновик",
   "requests.thExperts": "Эксперты",
-  "requests.thEnergy": "Энергия кВт·ч",
+  "requests.thEnergy": "Энергия Вт·ч",
   "requests.thPrefill": "Префилл",
   "requests.thPrompt": "Промпт",
   "requests.thTtft": "TTFT",

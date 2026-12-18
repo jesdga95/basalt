@@ -421,7 +421,7 @@ window.BASALT_LOCALES.en = {
   "requests.thCache": "Cache",
   "requests.thDraft": "Draft",
   "requests.thExperts": "Experts",
-  "requests.thEnergy": "Energy kWh",
+  "requests.thEnergy": "Energy Wh",
   "requests.thPrefill": "Prefill",
   "requests.thPrompt": "Prompt",
   "requests.thTtft": "TTFT",

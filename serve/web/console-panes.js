@@ -152,8 +152,9 @@ function drawSlots(all, allSeries, reqs, total, pool) {
   html($("#p-slots"), `<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
 }
 
-// a request's or the server's GPU energy, in kWh: the figures are small and the totals are not, so the digits follow
-// the size (a request is thousandths of a kWh, a month of a server is whole kWh)
+// GPU energy, in the unit that fits the figure: a request is tenths of a Wh (three digits of it is plenty, and in
+// kWh it would be a row of leading zeros), while the server's lifetime total runs to whole kWh over a month
+const wh = j => !num(j) ? "-" : String(+(j / 3600).toPrecision(3));
 const kwh = j => !num(j) ? "-" : (() => {
   const k = j / 3.6e6;
   return k >= 10 ? k.toFixed(2) : k >= 1 ? k.toFixed(3) : k >= 0.01 ? k.toFixed(4) : k.toFixed(6);
@@ -192,7 +193,7 @@ function requestsPane(live, reqs, multi) {
         + (many ? `<td class="dim">${esc(r.model || "-")}</td>` : "")
         + (multi ? `<td class="dim">${num(r.slot) ? esc(BTI18N.t('requests.slotLabel', { n: r.slot + 1 })) : "-"}</td>` : "")
         + `<td>${r.live ? "-" : esc(ep(r.path))}</td><td class="r">${num(r.dur) ? esc(BTI18N.t('ui.seconds', { n: r.dur.toFixed(1) })) : "-"}</td>${before(r.r)}<td class="r">${num(r.out) ? kn(r.out) : "-"}</td><td class="r">${num(r.tps) ? r.tps.toFixed(1) : "-"}</td>`
-        + (energy ? td(r.r && num(r.r.energy_j) ? kwh(r.r.energy_j) : "-") : "") + `${after(r.r)}</tr>`;
+        + (energy ? td(r.r && num(r.r.energy_j) ? wh(r.r.energy_j) : "-") : "") + `${after(r.r)}</tr>`;
     }).join("") + `</tbody></table>`;
 }
 const mss = s => `${Math.floor(s / 60)}:${p2(Math.floor(s % 60))}`;
@@ -232,7 +233,7 @@ function lastList(reqs, best) {
     + kv(esc(BTI18N.t('requests.prompt')), r && num(r.prompt_tokens) ? num(r.prompt_ms) ? esc(BTI18N.t('requests.promptTokensTimed', { tokens: fmt(r.prompt_tokens), seconds: (r.prompt_ms / 1000).toFixed(2) })) : esc(BTI18N.t('requests.promptTokensPlain', { tokens: fmt(r.prompt_tokens) })) : "-")
     + kv(esc(BTI18N.t('requests.prefixCacheHit')), r && r.prompt_tokens > 0 && num(r.reused) ? `${Math.round(r.reused / r.prompt_tokens * 100)}%` : "-")
     + kv(esc(BTI18N.t('requests.decode')), r && num(r.decode_tok_s) ? `${r.decode_tok_s.toFixed(1)} tok/s` : "-")
-    + kv(esc(BTI18N.t('requests.energy')), r && num(r.energy_j) ? `${kwh(r.energy_j)} <span class="u">kWh</span>` : "-") + `</dl>`
+    + kv(esc(BTI18N.t('requests.energy')), r && num(r.energy_j) ? `${wh(r.energy_j)} <span class="u">Wh</span>` : "-") + `</dl>`
     + `<h3>${esc(BTI18N.t('requests.bestSinceStarted'))}</h3><dl class="kv">`
     + (bd ? `<div title="${esc(BTI18N.t('requests.bestDecodeTitle', { id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }))}"><dt>${esc(BTI18N.t('requests.decode'))}</dt><dd>${fmt(bd.tok_s, 1)} tok/s</dd></div>` : kv(BTI18N.t('requests.decode'), "-"))
     + (bp ? `<div title="${esc(BTI18N.t('requests.bestPrefillTitle', { id: bp.id, tokens: fmt(bp.read_tokens), time: clock(bp.time * 1000) }) + (bp.recent ? `, ${esc(BTI18N.t('requests.fastestRecent'))}` : ""))}"><dt>${esc(BTI18N.t('requests.prefill'))}</dt><dd>${fmt(bp.tok_s)} tok/s</dd></div>` : kv(BTI18N.t('requests.prefill'), "-")) + `</dl>`;

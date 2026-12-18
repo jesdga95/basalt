@@ -421,7 +421,7 @@ window.BASALT_LOCALES.zh = {
   "requests.thCache": "缓存",
   "requests.thDraft": "草稿",
   "requests.thExperts": "专家",
-  "requests.thEnergy": "能耗 kWh",
+  "requests.thEnergy": "能耗 Wh",
   "requests.thPrefill": "预填充",
   "requests.thPrompt": "提示词",
   "requests.thTtft": "TTFT",
