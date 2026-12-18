@@ -98,13 +98,16 @@ class Parser(unittest.TestCase):
 
     def test_boolean_schema_parameter_parses_cleanly(self):
         tools = [
+            {"name": "empty", "parameters": {"type": "object", "properties": {"raw": {}}}},
+            {"name": "disabled", "parameters": {"type": "object", "properties": {"raw": False}}},
             {"name": "direct", "parameters": {"type": "object", "properties": {"raw": True}}},
             {"name": "via_ref", "parameters": {
                 "type": "object", "properties": {},
                 "oneOf": [{"type": "object", "properties": {"flag": {"$ref": "#/$defs/a~1b"}}}],
                 "$defs": {"a/b": True}}},
         ]
-        for fn, key, val in (("direct", "raw", "hello"), ("via_ref", "flag", "42")):
+        for fn, key, val in (("empty", "raw", "42"), ("disabled", "raw", "42"),
+                             ("direct", "raw", "hello"), ("via_ref", "flag", "42")):
             text = call(fn, **{key: val})
             for cuts in ((), range(1, len(text))):
                 _, _, calls, streamed = parse(text, thinking=False, tools=tools, cuts=cuts)
