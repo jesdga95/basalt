@@ -300,8 +300,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                            batch_scratch_bytes(g, want) + vision_room
                                      : one + vision_room;
     if (slots_ > 1)
-        basalt::log::info("basalt mistral5", "%d sessions: %llu MiB each beside %llu MiB of window records for %llu of them, %llu MiB in all",
-                          slots_, (unsigned long long) ((one - records) >> 20), (unsigned long long) (records >> 20),
+        basalt::log::info("basalt mistral5", "%d sessions: %llu MiB each, %llu MiB of window records for %llu of them, %llu MiB including shared buffers",
+                          slots_, (unsigned long long) ((one - records - graphs) >> 20), (unsigned long long) (records >> 20),
                           (unsigned long long) rec_slots, (unsigned long long) (need >> 20));
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)

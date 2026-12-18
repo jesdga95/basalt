@@ -62,9 +62,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64. With several slots decoding
   together, the engine batches one row per slot without drafting. Each row reads and writes its own slot's caches and
   DeltaProduct state. A lone slot can still draft. Every slot reserves its own caches for `--max-context` positions,
-  so more slots leave fewer experts on the card. The records a draft window needs to keep only some of its rows
-  (about 57 MiB a slot) are kept for every slot when the drafter is on, and for two slots otherwise. Moving experts
-  between the card and the CPU can change rounding and the tokens picked, even with greedy sampling.
+  so more slots leave fewer experts on the card. With several slots, the engine allocates records for partially
+  accepted windows on demand (about 58 MiB per slot). It budgets for every slot when drafting and two slots otherwise.
+  Moving experts between the card and the CPU can change rounding and the tokens picked, even with greedy sampling.
 
 ## Memory
 
