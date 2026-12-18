@@ -135,6 +135,9 @@ public:
     cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
     /// What a running session takes from the pool at least (set by each session made).
     void set_least(uint64_t bytes) { least_ = bytes; }
+    uint64_t pool_spare() const { return pool_spare_; }
+    uint64_t elastic_room_bytes() const { return elastic_room_bytes_; }
+    int64_t elastic_room_tokens() const { return elastic_room_tokens_; }
     /// The full layers' bytes of one position.
     uint64_t position_bytes() const;
 
@@ -145,6 +148,7 @@ private:
     void refill();
     mutable PromptPath* prompt_ = nullptr;
     bool parked_ = false;
+    bool vis_lent_ = false;
     uint64_t card_spare_ = 0;   ///< the free VRAM the plan keeps beside the caches
     ExpertRoom expert_room() const;
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
@@ -152,7 +156,8 @@ private:
     int64_t kv_floor_ = 0;   // --kv-pool: the tokens held from start (core::kKvFloorFull: every slot at the whole context)
     core::SharedKvPool kv_pool_;
     cudaStream_t clear_stream_ = nullptr;
-    uint64_t least_ = 0, pool_spare_ = 0, floor_extra_ = 0;   // floor_extra_: the held floor beyond one conversation
+    uint64_t least_ = 0, pool_spare_ = 0, floor_bytes_ = 0, floor_extra_ = 0, elastic_room_bytes_ = 0;   // floor_extra_: the held floor beyond one conversation
+    int64_t elastic_room_tokens_ = 0;
     core::KvFloorShape floor_shape_;   // the floor the start holds (kv_floor_shape)
     uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;
