@@ -350,8 +350,13 @@ void test_mixed_union_and_param_close_exclusion() {
         CHECK(c && call_ok(c, ds_wrap("f", ds_param("p", false, R"("main")"))));
         CHECK(c && !call_ok(c, ds_wrap("f", ds_param("p", false, R"("gamma")"))));
         CHECK(c && !call_ok(c, ds_wrap("f", ds_param("p", true, "gamma"))));
-        auto e = tool(R"({"type":"string","allOf":[]})");                                // an empty allOf checks nothing
-        CHECK(!e || !call_ok(e, ds_wrap("f", ds_param("p", true, "main"))));
+        // inside a union it stays a JSON value too, as the parser decodes that branch
+        auto u = tool(R"({"anyOf":[{"type":"string","allOf":[{"pattern":"^[a-z]+$"}]},{"type":"object"}]})");
+        CHECK(u && call_ok(u, ds_wrap("f", ds_param("p", false, R"("main")"))));
+        CHECK(u && !call_ok(u, ds_wrap("f", ds_param("p", true, "main"))));
+        CHECK(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"type":"string","allOf":[]}},"required":["p"]}}])",
+                             ToolGrammarOptions{}, err).empty() &&
+              err.find("must not be empty") != std::string::npos);                       // an empty allOf is a schema error
     }
 
     // Exact #1194 shape (Claude Code SendMessage): anyOf [string, anyOf [objects]]
