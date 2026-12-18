@@ -62,7 +62,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Memory
 
-The projections, the head and the caches sit on the main card; the embedding stays in RAM. Every routed expert has its
+The projections and the head sit on the main card. The caches also live there by default. The embedding stays in RAM. Every routed expert has its
 home in page-locked RAM; the card holds copies of as many as its free memory takes beside the caches (about 270 of 512 a
 layer on a 32 GB card), placed by the shared expert tier.
 
@@ -75,6 +75,11 @@ layer on a 32 GB card), placed by the shared expert tier.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer keeps one FP8 row of 528
   bytes and one indexer row of 132 bytes a position, about 5.3 KB a position in all. 262,144 positions take about 1.4 GB.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8.
+- **KV streaming** with `--kv-resident N` keeps the first N positions of each attention layer on the card and the
+  rest in page-locked RAM. All index keys stay on the card. Each position beyond N frees 4,224 bytes of device memory
+  across eight layers, plus 1,024 bytes for the BF16 draft layer when enabled, and uses the same amount of RAM.
+  Decode reads only selected rows across the bus, which can slow it down. Long prompt chunks copy the visible
+  rows from RAM once per layer into a shared temporary buffer of up to 528 bytes per offloaded position.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs.
 
@@ -93,4 +98,6 @@ tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS
 - `--max-context N`: default 32,768, up to 1,048,576.
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
+- `--kv-resident N` keeps N positions on the card for either KV format. Zero (default) or N at least the context
+  size keeps the entire cache on the card.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).

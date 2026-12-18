@@ -14,6 +14,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
+#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -153,6 +154,15 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    int64_t keys, float* out) {
     sdsa_keys(w, s, c, x, rows, pos, false);
+    // Decode reads just the selected rows. For a long prompt chunk, copy the visible tail once for all
+    // passes, after this layer's stores on the same stream. The next layer reuses the buffer.
+    SdsaCache read = c;
+    const int64_t tail = w.prompt_end - c.resident;
+    if (c.tail && w.kv_stage && tail > 0 && tail <= (int64_t) rows * g_.top_k) {
+        if (cudaMemcpyAsync(w.kv_stage, c.tail, (size_t) tail * kv_row_bytes(c.fmt), cudaMemcpyDefault, stream_) != cudaSuccess)
+            throw std::runtime_error("cannot stage the KV tail");
+        read.tail = w.kv_stage;
+    }
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
@@ -162,7 +172,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, c, keys, w.scores, keys,
                    stream_);
         idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, stream_);
-        sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys, w.attn_scr,
+        sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, read, keys, w.attn_scr,
                     w.att + (size_t) r0 * qd, stream_);
     }
     mx8(w, s.out, w.att, rows, out);

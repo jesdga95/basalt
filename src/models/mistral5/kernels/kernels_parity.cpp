@@ -297,6 +297,11 @@ void test_gdp() {
 // ---- 3. the sparse MQA ------------------------------------------------------------------------------------------------
 // The value of element i of part (0 key, 1 value) of a host copy of a cache row.
 double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
+    if (f == KvFmt::Bf16) {
+        uint16_t v;
+        std::memcpy(&v, row + 2 * (part * kSdsaHeadDim + i), 2);
+        return bf16(v);
+    }
     float s;
     std::memcpy(&s, row + 2 * kSdsaHeadDim + 4 * (part * 2 + (i >> 7)), 4);
     const uint8_t c = row[part * 256 + i];
@@ -304,42 +309,44 @@ double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
 }
 
 void test_sdsa(KvFmt fmt) {
-    const char* tag = fmt == KvFmt::Fp8 ? "fp8" : "int8";
-    const int P = 300, heads = 16, D = kSdsaHeadDim, topk = 64, R = 6;
+    const char* tag = fmt == KvFmt::Fp8 ? "fp8" : fmt == KvFmt::Int8 ? "int8" : "bf16";
+    const int N = 4096, heads = 16, D = kSdsaHeadDim, topk = 2048, R = 6, split = 63;
     const int64_t ld = 2 * D + 32;
-    auto kv = rnd((size_t) P * ld, -3, 3, 41);
-    std::vector<int32_t> pos(P);
+    auto kv = rnd((size_t) N * ld, -3, 3, 41);
+    std::vector<int32_t> pos(N);
     std::iota(pos.begin(), pos.end(), 0);
     SdsaCache c;
     c.fmt = fmt;
-    c.kv = zeros<uint8_t>((size_t) P * kv_row_bytes(fmt));
-    c.idx = zeros<uint8_t>((size_t) P * kIdxRowBytes);
+    c.kv = zeros<uint8_t>((size_t) N * kv_row_bytes(fmt));
+    c.idx = zeros<uint8_t>((size_t) N * kIdxRowBytes);
     float* d_kv = dev(kv);
     int32_t* d_pos = dev(pos);
-    kv_store(d_kv, d_kv + D, ld, d_pos, P, c, nullptr);
-    const auto rows = host(c.kv, (size_t) P * kv_row_bytes(fmt));
-    double qerr = 0;
-    for (int p = 0; p < P; ++p)
+    kv_store(d_kv, d_kv + D, ld, d_pos, N, c, nullptr);
+    const auto rows = host(c.kv, (size_t) N * kv_row_bytes(fmt));
+    double qerr = 0, qrel = 0;
+    for (int p = 0; p < N; ++p)
         for (int part = 0; part < 2; ++part)
             for (int i = 0; i < D; ++i) {
                 const double ref = kv[(size_t) p * ld + part * D + i];
-                qerr = std::max(qerr, std::fabs(kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt) - ref));
+                const double err = std::fabs(kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt) - ref);
+                qerr = std::max(qerr, err);
+                qrel = std::max(qrel, err / (std::fabs(ref) + 1.0));
             }
-    std::printf("kv_store %s: max |stored - value| %.4f\n", tag, qerr);
+    std::printf("kv_store %s: max abs %.4g rel %.4g\n", tag, qerr, qrel);
     expect(qerr < (fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
 
-    // rows at the last positions, a selection of every other key for the rows past top_k
-    std::vector<int32_t> qpos = {3, 63, 64, 150, 298, 299};
+    // Dense rows on either side of the split and sparse rows reading both sides.
+    std::vector<int32_t> qpos = {3, split - 1, split, topk - 1, topk, N - 1};
     auto q = rnd((size_t) R * heads * D, -1, 1, 42);
     std::vector<int32_t> sel((size_t) R * topk, 0);
     for (int r = 0; r < R; ++r)
-        for (int j = 0; j < topk; ++j) sel[(size_t) r * topk + j] = std::min(j * 2, qpos[r]);
+        for (int j = 0; j < topk; ++j) sel[(size_t) r * topk + j] = qpos[r] == N - 1 ? 2 * j : j + 1;
     float* d_q = dev(q);
     int32_t *d_qp = dev(qpos), *d_sel = dev(sel);
     const float scale = 1.0f / 16.0f;
-    void* scr = zeros<uint8_t>(attn_scratch_bytes(R, heads, topk, P));
+    void* scr = zeros<uint8_t>(attn_scratch_bytes(R, heads, topk, N));
     float* d_o = zeros<float>((size_t) R * heads * D);
-    sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, P, scr, d_o, nullptr);
+    sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, N, scr, d_o, nullptr);
     const auto o = host(d_o, (size_t) R * heads * D);
     std::vector<double> oref(o.size());
     for (int r = 0; r < R; ++r) {
@@ -368,20 +375,64 @@ void test_sdsa(KvFmt fmt) {
     }
     // the query rounds to BF16 and each probability x value scale to BF16: a few parts in a thousand of the values' scale
     const double aerr = rel_err(o, oref, 1.0);
-    std::printf("sdsa_attend %s: max rel err %.2e\n", tag, aerr);
+    double aabs = 0;
+    for (size_t i = 0; i < o.size(); ++i) aabs = std::max(aabs, std::fabs(o[i] - oref[i]));
+    std::printf("sdsa_attend %s: max abs %.4g rel %.4g\n", tag, aabs, aerr);
+    expect(aerr < 0.01, "sdsa_attend vs CPU");
     // each row alone: the same bits
     bool same = true;
     for (int r = 0; r < R; ++r) {
         sdsa_attend(d_q + (size_t) r * heads * D, (int64_t) heads * D, d_qp + r, d_sel + (size_t) r * topk, 1, heads, topk,
-                    scale, c, P, scr, d_o, nullptr);
+                    scale, c, N, scr, d_o, nullptr);
         const auto one = host(d_o, (size_t) heads * D);
         same = same && std::equal(one.begin(), one.end(), o.begin() + (size_t) r * heads * D);
     }
     expect(same, "sdsa_attend row alone is bitwise the window");
 
+    // Stores straddling an unaligned split, then direct and prompt-staged reads of the same bytes.
+    const size_t rb = kv_row_bytes(fmt), prefix = split * rb, tail = (N - split) * rb;
+    uint8_t* h = nullptr;
+    SdsaCache streamed = c;
+    streamed.resident = split;
+    if (cudaHostAlloc(&h, tail, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &streamed.tail, h, 0) != cudaSuccess) {
+        expect(false, "map KV tail");
+    } else {
+        streamed.kv = zeros<uint8_t>(prefix);
+        kv_store(d_kv, d_kv + D, ld, d_pos, N, streamed, nullptr);
+        const auto first = host(streamed.kv, prefix);
+        expect(std::memcmp(first.data(), rows.data(), prefix) == 0 && std::memcmp(h, rows.data() + prefix, tail) == 0,
+               "streamed KV bytes match resident");
+        auto attend = [&](const SdsaCache& cache, int r, int n) {
+            sdsa_attend(d_q + (size_t) r * heads * D, (int64_t) heads * D, d_qp + r, d_sel + (size_t) r * topk, n,
+                        heads, topk, scale, cache, N, scr, d_o, nullptr);
+        };
+        auto check_rows = [&](const SdsaCache& cache, int r, int n) {
+            attend(cache, r, n);
+            const auto got = host(d_o, (size_t) n * heads * D);
+            expect(std::memcmp(got.data(), o.data() + (size_t) r * heads * D, got.size() * sizeof(float)) == 0,
+                   "streamed attention matches resident");
+        };
+        check_rows(streamed, 0, R);
+        for (int r = 0; r < R; ++r) check_rows(streamed, r, 1);
+        for (const SdsaCache& cache : {c, streamed}) {
+            const double us = time_us([&] { kv_store(d_kv, d_kv + D, ld, d_pos, N, cache, nullptr); });
+            const double one = time_us([&] { attend(cache, R - 1, 1); });
+            std::printf("bench %s %s: kv_store %d rows %.2f us %.2f GB/s, sdsa_attend 1 x %d keys %.2f us %.2f GB/s\n",
+                        tag, cache.tail ? "streamed" : "resident", N, us, N * (2 * D * sizeof(float) + rb) / (1e3 * us),
+                        topk, one, topk * rb / (1e3 * one));
+        }
+        streamed.tail = zeros<uint8_t>(tail);
+        cudaMemcpy(streamed.tail, h, tail, cudaMemcpyHostToDevice);
+        check_rows(streamed, 0, R);
+        cudaFree(streamed.tail);
+        cudaFree(streamed.kv);
+    }
+    if (h) cudaFreeHost(h);
+
     // the indexer: keys and queries prepared, scores against FP64 over the stored codes, the top-k of those scores
     if (fmt == KvFmt::Fp8) {
-        const int ih = 4, itop = 32;
+        const int P = 300, ih = 4, itop = 32;
         auto kw = rnd((size_t) P * (kIdxDim + ih), -2, 2, 43), kn = rnd(kIdxDim, 0.5f, 1.5f, 44), kb = rnd(kIdxDim, -0.1f, 0.1f, 45);
         auto iq = rnd((size_t) P * ih * kIdxDim, -2, 2, 46);
         float *d_kw = dev(kw), *d_kn = dev(kn), *d_kb = dev(kb), *d_iq = dev(iq);
@@ -552,6 +603,7 @@ int main() {
         test_gdp();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
+        test_sdsa(KvFmt::Bf16);
         test_vision();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

@@ -93,6 +93,7 @@ public:
     const Mx8& head() const { return head_; }
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
+    int64_t resident() const { return resident_; }
     KvFmt kv_fmt() const { return kv_; }
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
@@ -132,7 +133,7 @@ private:
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
-    int64_t ctx_ = kDefaultContext;
+    int64_t ctx_ = kDefaultContext, resident_ = 0;
     int reserve_mib_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
@@ -146,6 +147,6 @@ private:
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes a session takes for `context` positions beside the weights: its caches, its states and its scratch.
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
+uint64_t session_bytes(const Geometry& g, int64_t context, int64_t resident, KvFmt kv, bool mtp);
 
 }  // namespace basalt::models::mistral5

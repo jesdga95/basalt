@@ -45,6 +45,8 @@ struct Work {
     unsigned long long* ex_ptr = nullptr;
     int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
     void* ex_scr = nullptr;
+    uint8_t* kv_stage = nullptr;                                // one layer's tail, prompt only
+    int64_t prompt_end = 0;                                     // positions visible through this chunk
     float* scores = nullptr;                                    // score_cap floats: a pass's rows of scores
     int64_t score_cap = 0;
     int pass = 0;                                               // rows an attention pass takes at most

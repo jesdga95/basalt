@@ -283,13 +283,21 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
-    const uint64_t need = session_bytes(g, want, kv_, mtp_) + vision_room;
+    if (req.kv_resident < 0) return fail("--kv-resident must be >= 0");
+    resident_ = req.kv_resident > 0 ? std::min(req.kv_resident, want) : want;
+    const uint64_t need = session_bytes(g, want, resident_, kv_, mtp_) + vision_room;
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
-                                                            " MiB available; lower --max-context or use --kv int8")};
+                                                            " MiB available; lower --max-context or set --kv-resident")};
     ctx_ = want;
+    if (resident_ < want) {
+        const size_t bytes = (size_t) (want - resident_) * (g.sdsa_layers() * kv_row_bytes(kv_) +
+                                                          (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0));
+        basalt::log::info("basalt mistral5", "KV streaming: first %lld positions on the card, %.2f GiB in pinned RAM",
+                          (long long) resident_, (double) bytes / (double) kGiB);
+    }
     if (!open_tier(req, need, free_b, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
