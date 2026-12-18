@@ -348,6 +348,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
 }
 
 void ConversationStore::writer() {
+    // Let demand reads (including PLE on the same drive) go first.
+    platform::idle_thread_io();
     for (;;) {
         std::shared_ptr<Job> job;
         // one write at a time: a write() holds the files until it has finished, and one that waits goes first
