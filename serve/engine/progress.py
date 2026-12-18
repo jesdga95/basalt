@@ -408,7 +408,7 @@ class LoadBars:
             want = self.total or self.rows.get(self.WEIGHTS, {}).get("plan", 0)
             if done > 0 and done >= want:                  # a failed start is reported elsewhere
                 split = self.split(done)
-                self.out.write(tagged("loaded", f"weights {done / 2**30:.1f}GiB {time.time() - self.t0:.1f}s"
+                self.out.write(tagged("loaded", f"{done / 2**30:.1f}GiB {time.time() - self.t0:.1f}s"
                                                 + (f"  {split}" if split else "")) + "\n")
             for line in self.kv_lines():
                 self.out.write(line + "\n")

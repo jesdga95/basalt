@@ -55,7 +55,7 @@ class BusyHeartbeat(unittest.TestCase):
         self.assertTrue(any(" MB/s" in l for l in rows), cap)
         self.assertGreaterEqual(len(idle), 1, cap)
         self.assertEqual(len(fin), 1, cap)
-        self.assertIn(f"loaded   weights {TOTAL / 2**30:.1f}GiB", fin[0])
+        self.assertIn(f"loaded   {TOTAL / 2**30:.1f}GiB", fin[0])
 
     def test_off_a_terminal_stages_print_their_own_totals_and_heartbeats_name_no_stage(self):
         card, ram = 3 * 2**30, 9 * 2**30
@@ -89,7 +89,7 @@ class BusyHeartbeat(unittest.TestCase):
         self.assertGreaterEqual(len(rows), 2, cap)
         self.assertFalse(any("weights:" in l for l in rows), cap)   # a sample of the whole load names no stage
         fin, = [l for l in lines if l.startswith("[server] loaded")]
-        self.assertRegex(fin, r"loaded   weights 12\.0GiB \d+\.\ds  cuda0=3\.0GiB ram=9\.0GiB$")
+        self.assertRegex(fin, r"loaded   12\.0GiB \d+\.\ds  cuda0=3\.0GiB ram=9\.0GiB$")
 
     def test_on_a_terminal_the_heartbeat_adds_no_rows(self):
         with tempfile.TemporaryDirectory() as d:

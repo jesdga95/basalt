@@ -37,51 +37,9 @@ With `--spec 0` or `--spec 1` the engine skips the drafter weights and its five 
 Each prompt includes one BOS token and the assistant header with thinking disabled. The 40,000-character prefill
 document encodes to 15,459 tokens at the default prefill depth.
 
-### Decode and memory measurement
+### KV cache precision
 
-The measurements below used a separate local fixture without the initial BOS token. Use fresh measurements
-with the standard fixtures for comparisons.
-
-On 2026-12-17, an RTX 5060 Laptop (8 GiB, 50 W limit) ran the NVFP4 DSpark pack with an 8192-token FP16 context, 13 CPU workers, automatic expert placement, and prompt lookup disabled. The `conv` fixture was run in ABBA order (`--spec 0`, `8`, `8`, `0`) for each seed. These are single-request server-path decode results, in tokens/s:
-
-| Seed | `--spec 0` | `--spec 8` |
-| --- | --- | --- |
-| 42 | 77.8, 77.1 | 82.4, 89.0 |
-| 43 | 76.3, 76.4 | 97.7, 83.8 |
-| 44 | 75.6, 75.4 | 89.9, 87.2 |
-
-The arithmetic means are 76.4 and 88.3 tokens/s, a 15.6% gain for this fixture. The range with DSpark was 82.4–97.7 tokens/s; acceptance and generated lengths varied, and adaptive placement can change sampled output even with the same seed. These measurements do not establish a gain across other prompts. Automatic placement allocated 2800 expert slots without DSpark and 2604 with it.
-
-Before the change to GPU expert homes, separate runs of the same fixture and settings, sampled approximately every 0.5 seconds, recorded the following maximum process memory values. RSS was read from `ps` and GPU process memory from `nvidia-smi`. These are sampled maxima across startup and generation, not guaranteed instantaneous peaks; RSS can include resident file-backed pages and is not total system RAM use. They are not from the twelve speed runs above.
-
-| Mode | Process RSS | Process VRAM |
-| --- | ---: | ---: |
-| `--spec 0` | 7641 MiB (7.46 GiB) | 7442 MiB (7.27 GiB) |
-| `--spec 8` | 8215 MiB (8.02 GiB) | 7416 MiB (7.24 GiB) |
-
-The engine reported 7335 MiB for its RAM expert allocation; this is a component, not additional to process RSS. The VRAM totals reflect automatic placement, so their difference is not the drafter's isolated memory cost.
-
-The speed runs used the local optimized engine from revision `0c5543c066a61fa8f1d63fb5ce89c9f92bfc6161` (the engine identifies its build as `3daf98dacc-dirty`). Engine SHA-256: `32406e3a0d9e384d54de3e817c7c2dde4b4ef9103b90bfcf2c8fefaa696dcb00`; pack SHA-256: `70bf53f364ce3df25ccedb462f5446ab0d9745ee659bbc2890a1f1f08e19d354`; fixture SHA-256: `428a3d845ad9c1ca737039b4aac3e84a92318d41866072e06028fc0f168a64e7`. Local raw JSON, logs, and memory samples are in `build/cpm5-speed/auto-precision/`.
-
-```sh
-bin/basalt-bench --engine build/cpm5-speed/chain/opt --model build/cpm5-dspark.basalt \
-    --fixtures build/cpm5-speed/fixtures --seed SEED -t conv -o json --no-windows \
-    -- --max-context 8192 --spec SPEC --suffix-draft 0 --pool-workers 13
-```
-
-### INT8 at 128K
-
-Set `--max-context` in tokens (up to 524288, subject to VRAM) and choose `--kv fp16` or experimental `--kv int8`. The engine allocates the entire cache at startup. The console shows its size on the GPU alongside expert placement and draft acceptance. See [cache precision](../precision/minicpm5.md).
-
-With the full expert set in RAM, one cold run on the same RTX 5060 Laptop (50 W reported by basalt-bench) used the same pack and fixture with automatic placement. The 131072-token limit reserved 2178 MiB of KV, leaving 1428 expert slots. The short prompt did not fill the context.
-
-```sh
-bin/basalt-bench --engine bin/basalt --model build/cpm5-dspark.basalt \
-    --fixtures build/cpm5-speed/fixtures --seed 42 -t conv -o json --no-windows \
-    -- --kv int8 --max-context 131072 --spec 8 --suffix-draft 0 --pool-workers 13
-```
-
-Decode produced 1200 tokens in 16.467 s (72.9 tokens/s). The target accepted 638 of 953 drafts (66.9%), giving 562 passes (34.1 passes/s, 29.3 ms/pass). Sampled process maxima at roughly 0.5 s intervals were 8215 MiB RSS and 7420 MiB VRAM. The change in expert placement precludes a precision-only speed comparison. Local output is in `build/cpm5-speed/int8-128k-dspark/` (engine `0c5543c066-dirty`, SHA-256 `b2e81cb9faf672a8afc06649139689c876bfd056a1c3dbe6591a16bb50dec7b7`).
+Set `--max-context` in tokens (up to 524288, subject to VRAM) and choose `--kv fp16` or experimental `--kv int8`. The engine allocates the entire cache at startup. See [cache precision](../precision/minicpm5.md).
 
 ## Run text chat
 
