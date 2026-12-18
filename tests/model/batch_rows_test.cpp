@@ -42,13 +42,18 @@ int main() {
     check(batch_window_rows(0, 8, 256) == 8, "no slots count as one");
 
     namespace q = basalt::kernels;
-    // a batch of two or more slots steps by a segment; one slot is the window it serves (spec rows, as on main)
+    // a batch of two or more slots runs each slot's window (spec rows, capped at a segment for the segmented kernels);
+    // one slot is the window it serves (spec rows, as on main)
     bool batch_ok = true, grow_ok = true;
     for (int n = 2; n <= 64; ++n) {
-        batch_ok = batch_ok && q::verify_window_rows(n, 5) == basalt::model::batch_window_rows(n, q::kSegMaxT, q::kVerifyMaxT);
+        batch_ok = batch_ok && q::verify_window_rows(n, 5) ==
+                                 basalt::model::batch_window_rows(n, std::min(5, q::kSegMaxT), q::kVerifyMaxT);
         grow_ok = grow_ok && q::verify_window_rows(n, 5) >= q::verify_window_rows(n - 1, 5);
     }
-    check(batch_ok && grow_ok, "qwen4exp: two or more slots step by a segment");
+    check(batch_ok && grow_ok, "qwen4exp: two or more slots use each slot's spec rows capped at a segment");
+    check(q::verify_window_rows(2, 8) == 16 && q::verify_window_rows(8, 8) == 64,
+          "qwen4exp: default spec 8 batch rows are slots x 8, as on main");
+    check(q::verify_window_rows(8, 16) == 128, "qwen4exp: wide spec 16 batch rows cap a slot at kSegMaxT");
     check(q::verify_window_rows(1, 5) == 5 && q::verify_window_rows(0, 5) == 5,
       "qwen4exp: one slot (and a solo verifier) keeps --spec, not a segment");
     namespace ds = basalt::models::deepseek41;

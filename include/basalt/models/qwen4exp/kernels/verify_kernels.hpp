@@ -47,13 +47,15 @@ inline constexpr int kVerifyDmMaxRows = 32;
 /// rows of a window route to into several groups of one blob.
 inline constexpr int kGroupMaxEntries = 8;
 static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels");
-/// The rows a verifier's windows take for `slots` slots: the shared batch-window rows of a whole segment a slot (the
-/// segmented kernels hold kSegMaxT rows), up to kVerifyMaxT (no slots: a solo verifier, `spec` rows); never fewer
-/// than `spec` or 2.  A batch's total may sit above kSegMaxT; one slot's window may not.
+/// The rows a verifier's windows take for `slots` slots: the shared batch-window rows of a slot's window (`spec`,
+/// at most kSegMaxT for the segmented kernels), up to kVerifyMaxT (no slots: a solo verifier, `spec` rows); never
+/// fewer than `spec` or 2.  A batch's total may sit above kSegMaxT; one slot's window may not.
 inline int verify_window_rows(int slots, int spec) {
-    // a batch window's total may sit above one segment (the segmented kernels hold kSegMaxT rows a segment); one slot's
-    // window is its own (spec) rows, as on main, so the default path's windows never leave the fused ceilings
-    const int r = slots > 1 ? basalt::model::batch_window_rows(slots, kSegMaxT, kVerifyMaxT) : 0;
+    // a batch window's total may sit above one segment (the segmented kernels hold kSegMaxT rows a segment); each
+    // slot's window is its own (spec) rows, capped at kSegMaxT for the segmented kernels, so the default spec 8
+    // batch arena is slots x 8 rows as on main
+    const int per_slot = spec < 1 ? 1 : (spec > kSegMaxT ? kSegMaxT : spec);
+    const int r = slots > 1 ? basalt::model::batch_window_rows(slots, per_slot, kVerifyMaxT) : 0;
     return r > spec ? (r > 2 ? r : 2) : (spec > 2 ? spec : 2);
 }
 static_assert(kVerifyMaxT <= kDecBatchRows, "a batch window fits the batched GDN calls");
@@ -128,7 +130,8 @@ void ple_hist_gather(float* work, float* const* slots, const SegRow* rows, int64
 void ple_hist_scatter(float* const* slots, const float* work, const SegRow* rows, int64_t n, int n_rows, void* stream);
 /// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
+                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream,
+                  int tile_rows = basalt::kernels::kVerifySegMaxT);
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
