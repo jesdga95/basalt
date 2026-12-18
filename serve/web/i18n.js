@@ -27,7 +27,7 @@
 'use strict';
 (function () {
   var locales = window.BASALT_LOCALES || {};
-  var tags = { en: 'en-US', ar: 'ar-u-nu-latn', es: 'es-ES', hu: 'hu-HU', it: 'it-IT', ko: 'ko-KR', ru: 'ru-RU', tr: 'tr-TR', zh: 'zh-CN' };
+  var tags = { en: 'en-US', ar: 'ar-u-nu-latn', es: 'es-ES', fr: 'fr-FR', hu: 'hu-HU', it: 'it-IT', ko: 'ko-KR', ru: 'ru-RU', tr: 'tr-TR', zh: 'zh-CN' };
   // right-to-left languages: <html dir> follows the language, and the page's stylesheet mirrors its layout under [dir="rtl"]
   var rtl = { ar: true };
   var stored = localStorage.getItem('basalt-lang');
