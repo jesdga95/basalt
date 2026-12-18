@@ -268,6 +268,12 @@ RAM copy of the experts stay (a dense model has no cache to give back first: the
 free RAM with 8 GiB to spare. `--idle-unload` ends the process instead. With several models loaded at once, each sleeps or
 unloads after its own idle time.
 
+For a desktop that must release VRAM even when RAM is full, set both timers.
+For example, `--idle-sleep 300 --idle-unload 600` tries to sleep at five minutes
+and unloads at ten minutes of uninterrupted inactivity, even if sleep succeeded.
+A RAM refusal leaves the unload timer running. After unload, the next request
+reloads the pack from storage. In-memory conversations can be lost.
+
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
 ### External GPU ownership: `POST /sleep` and `POST /wake`
