@@ -103,7 +103,9 @@ The corpus builder and role masks use the checkpoint's `model_type` from `config
   A tool call ends with `<|im_end|>` and the canned response forms a tool turn.
 - MiniCPM5 uses the checkpoint template with thinking disabled and one BOS. Scoring includes generated function calls
   and the assistant's stop token (`<|im_end|>` or `</s>`). The empty think block and tool results belong to the prompt.
-  Verify vLLM support for the checkpoint revision and router before generating a BF16 reference.
+  Either stop allows the next turn. The generator inserts the dataset tool result at most once, after the server
+  parser recognizes a complete call to a declared function. It does not execute tools or verify the arguments against
+  the dataset response. Verify vLLM support for the checkpoint revision and router before generating a BF16 reference.
 
 A Qwen4 checkpoint needs a vLLM with Qwen4 support (vLLM PR #71659 or later),
 run with `VLLM_ENABLE_V1_MULTIPROCESSING=0` (CUDA is already initialized when its engine process would be forked).

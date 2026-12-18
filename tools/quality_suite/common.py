@@ -96,6 +96,21 @@ def qwen4_roles(ids, S, assistant_id):
     return roles
 
 
+def chatml_next(c, g, stops, has_call, next_turn):
+    """Continue after a generated turn, using the dataset's tool result at most once."""
+    if not g or g[-1] not in stops:
+        c["done"] = True
+    elif has_call(g[:-1], c.get("tools")):
+        if c.get("tool_resp") is None: c["done"] = True; return
+        c["ids"] += next_turn("tool", c["tool_resp"])
+        c["tool_resp"] = None; c["max_tokens"] = 400
+    elif c["nuser"] < len(c["users"]):
+        u = c["users"][c["nuser"]]; c["nuser"] += 1
+        c["ids"] += next_turn("user", u)
+    else:
+        c["done"] = True
+
+
 class MiniCPM5Chat:
     """Thinking off. Keep the template's single BOS and append subsequent turns after the generated stop."""
 
@@ -103,7 +118,6 @@ class MiniCPM5Chat:
         self.tok = tok
         self.end = tok.convert_tokens_to_ids("<|im_end|>")
         self.stops = [self.end, tok.eos_token_id]
-        self.call = tok.convert_tokens_to_ids("<function")
         self.header = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n", add_special_tokens=False)
 
     def prompt_ids(self, messages, tools=None):
@@ -118,7 +132,19 @@ class MiniCPM5Chat:
         turn = self.prompt_ids([{"role": role, "content": content}])
         return self.tok.encode("\n", add_special_tokens=False) + turn[1:]
 
+    def has_call(self, ids, tools):
+        if not tools:
+            return False
+        from serve.models.minicpm5 import MiniCPM5
+        functions = [tool["function"] for tool in tools]
+        names = {fn["name"] for fn in functions}
+        parser = MiniCPM5().parser(False, functions)
+        events = list(parser.feed(self.tok.decode(ids, skip_special_tokens=False))) + parser.finish()
+        return any(event.kind == "tool_call" and event.call.name in names for event in events)
+
     def roles(self, ids):
+        if isinstance(ids, np.ndarray):
+            ids = ids.tolist()
         roles = np.full(len(ids), ROLE_OTHER, dtype=np.uint8)
         if ids and ids[0] == self.tok.bos_token_id:
             roles[0] = 0

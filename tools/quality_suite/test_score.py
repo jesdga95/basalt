@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 from safetensors.numpy import load_file, save_file
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import score  # noqa: E402
@@ -316,8 +317,29 @@ class RolesTest(unittest.TestCase):
         roles = common.chat_roles("minicpm5", tok)
         for reply in ([60, 1], [60, 130073], [60]):
             ids = hello + call + turn + reply
+            self.assertEqual(roles(np.asarray(ids)).tolist(), roles(ids).tolist())
             self.assertEqual(roles(ids).tolist(), [0] + [2] * (len(hello) - 1) + [1] * len(call)
                              + [2] * len(turn) + [1] * len(reply))
+
+    def test_minicpm5_continuation(self):
+        tok = Mock(eos_token_id=1)
+        tok.convert_tokens_to_ids.return_value = 130073
+        chat = common.MiniCPM5Chat(tok)
+        for stop in chat.stops:
+            for text, role in [('mention <function', 'user'), ('<function name="run">', 'user'),
+                               ('<function name="other"></function>', 'user'),
+                               ('<function name="run"></function>', 'tool')]:
+                tok.decode.return_value = text
+                c = dict(ids=[], users=['first', 'second'], nuser=1, tools=[{'function': {'name': 'run'}}],
+                         tool_resp='42', done=False)
+                append = Mock(return_value=[7])
+                common.chatml_next(c, [18, stop], chat.stops, chat.has_call, append)
+                append.assert_called_once_with(role, '42' if role == 'tool' else 'second')
+                self.assertFalse(c['done'])
+                if role == 'tool':
+                    common.chatml_next(c, [18, stop], chat.stops, chat.has_call, append)
+                    self.assertTrue(c['done'])
+                    append.assert_called_once()
 
     def test_smoke_slice(self):
         off = np.cumsum([0] + [100] * 41 + [6000])             # 42 conversations, the last one long
