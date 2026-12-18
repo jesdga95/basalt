@@ -88,7 +88,6 @@ private:
     void* sort_scr_ = nullptr;
     int32_t *bounds_ = nullptr, *tok_ = nullptr, *dst_ = nullptr, *exp_ = nullptr, *blk_ = nullptr;
     void *xq_lat_ = nullptr, *xq_h_ = nullptr;
-    float* h_ = nullptr;                             // [rows_ * k][n_ff_exp]
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
