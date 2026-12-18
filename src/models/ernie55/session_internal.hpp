@@ -273,6 +273,7 @@ struct PromptBufs {
     std::vector<void*> host_owned;
 
     void release() {
+        if (stq_dq_stream) cudaStreamSynchronize(stq_dq_stream);
         for (int i = 0; i < 2; ++i) {
             if (stage[i].copied) { cudaEventDestroy(stage[i].copied); stage[i].copied = nullptr; }
             if (stage[i].done) { cudaEventDestroy(stage[i].done); stage[i].done = nullptr; }

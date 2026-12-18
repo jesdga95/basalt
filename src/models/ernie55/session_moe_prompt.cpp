@@ -134,11 +134,12 @@ bool ErnieSession::moe_prompt_stq(int l, int moe_l, int T, const float* x_lat, c
                                                            L, kStqFusedRows, peer_f16_ok, main_work, main_bytes,
                                                            p_items, r_items);
             if (split.pull_from_peer > 0) {
-                used.insert(used.end(), peer_list.begin(), peer_list.begin() + (ptrdiff_t) split.pull_from_peer);
-                peer_list.erase(peer_list.begin(), peer_list.begin() + (ptrdiff_t) split.pull_from_peer);
+                used.insert(used.end(), peer_list.begin(), peer_list.begin() + (std::ptrdiff_t) split.pull_from_peer);
+                peer_list.erase(peer_list.begin(), peer_list.begin() + (std::ptrdiff_t) split.pull_from_peer);
             }
-            peer_list.insert(peer_list.end(), ram_elig.begin(), ram_elig.begin() + (ptrdiff_t) split.give_from_ram);
-            used.insert(used.end(), ram_elig.begin() + (ptrdiff_t) split.give_from_ram, ram_elig.end());
+            peer_list.insert(peer_list.end(), ram_elig.begin(),
+                             ram_elig.begin() + (std::ptrdiff_t) split.give_from_ram);
+            used.insert(used.end(), ram_elig.begin() + (std::ptrdiff_t) split.give_from_ram, ram_elig.end());
         } else {
             used.insert(used.end(), ram_list.begin(), ram_list.end());
         }
@@ -261,6 +262,11 @@ bool ErnieSession::moe_prompt_stq(int l, int moe_l, int T, const float* x_lat, c
                     ++n_prompt_bus_;
                 } else if (ae.src.peer) {
                     core::PeerExperts* pe = tier->peer_for(moe_l);
+                    if (!pe) {
+                        err = "ernie55: missing peer tier for STQ expert " + std::to_string(e) + " of layer " +
+                              std::to_string(l);
+                        return false;
+                    }
                     cudaMemcpyPeerAsync(B.blobs, dev_, ae.src.peer, pe->device(), bsz, copy_stream_);
                     ++n_prompt_bus_;
                 } else {

@@ -3,7 +3,6 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
-#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/ernie55/context_policy.hpp"
 #include "models/ernie55/pack.hpp"
@@ -356,14 +355,29 @@ int main(int argc, char** argv) {
             "e 1 2 196 200 196 4096\n"
             "e 1 3 192 196 192 3072\n";
         expect(!parse_experts_layout(v8_mix_expert, g, 20000, out, err), "v8 mixed PAIR1+EXL3 expert rejected");
-        if constexpr (basalt::platform::kX86) {
-            // ERNIE-5.5 2048x2048 PAIR1 native_fmt layout check (x86-64 only; Arm64 has no NEON EXL3/PAIR1 kernels)
+        // ERNIE-5.5 2048x2048 PAIR1 native_fmt layout check (x86-64 and Arm64 NEON)
+        {
             basalt::kernels::cpu::NativeFmt nf;
             std::string nerr;
             expect(basalt::kernels::cpu::native_fmt(200, 200, 2048, 2048, nf, nerr),
                    "ERNIE 2048x2048 PAIR1 n=40 native_fmt succeeds");
             // 3 matrices * (128x128 tiles) * 80 B/tile + 6 * 2048 * 2 B vectors = 3,932,160 + 24,576 = 3,956,736 B
             expect(nf.bytes == 3956736u, "ERNIE 2048x2048 PAIR1 n=40 exact blob size");
+        }
+        // STQ peer prefill geometry-derived reserve check
+        {
+            StqPeerPlanDims sp;
+            sp.n_embd = 2048;
+            sp.n_ff = 2048;
+            sp.max_tokens = 32768;
+            sp.max_rows = 327680;
+            sp.max_blob_bytes = 3956736u;
+            const uint64_t r = stq_peer_reserve_bytes(sp);
+            expect(r > stq_peer_footprint(sp, kStqPeerMinChunkRows) + kStqPeerSlackBytes,
+                   "stq_peer_reserve_bytes covers min chunk + slack");
+            StqPeerPlanDims bad = sp;
+            bad.n_embd = 0;
+            expect(stq_peer_reserve_bytes(bad) == 0, "stq_peer_reserve_bytes returns 0 on invalid dims");
         }
     }
 
@@ -385,6 +399,17 @@ int main(int argc, char** argv) {
         expect(s_give.give_from_ram > 0 && s_give.give_from_ram < ram_heavy.size(),
                "main-heavy split hands RAM experts to peer");
         expect(s_give.pull_from_peer == 0, "main-heavy split pulls no peer experts");
+
+        // Asymmetric weak peer (1/4 compute) receives strictly fewer RAM experts than symmetric peer
+        const StqPeerSplit s_asym =
+            plan_stq_peer_split(link, link, rows, rows * 0.25, 4096, 2048, 24, true, 2000.0, 0.0, peer_light, ram_heavy);
+        expect(s_asym.give_from_ram < s_give.give_from_ram,
+               "asymmetric weak peer takes fewer RAM experts than symmetric peer");
+        // Zero/unmeasured rates must return safe no-op split
+        const StqPeerSplit s_zero =
+            plan_stq_peer_split(0.0, link, rows, rows, 4096, 2048, 24, false, 2000.0, 0.0, peer_light, ram_heavy);
+        expect(s_zero.pull_from_peer == 0 && s_zero.give_from_ram == 0 && !s_zero.peer_f16_ok,
+               "zero rate returns safe empty split");
     }
 
     // Optional real-pack check when invoked with a pack path

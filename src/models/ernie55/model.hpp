@@ -102,6 +102,7 @@ public:
     }
     size_t expert_stride() const;
     bool has_stq_layers() const;
+    bool all_stq_layers() const;
     core::LoadPlan* planning() const { return planning_; }
 
     struct SharedTier {

@@ -25,9 +25,9 @@ namespace {
 
 using basalt::core::OnDevice;
 
-constexpr int kFusedRows = 24;    // experts with at most this many rows run fused exl3_expert_grouped
-constexpr int64_t kChunkCandidates[3] = {2048, 1024, 512};
-constexpr uint64_t kSlackBytes = 64ull << 20;   // headroom for streams, events and driver overhead
+constexpr int kFusedRows = kStqPeerFusedRows;
+constexpr int64_t kChunkCandidates[4] = {2048, 1024, 512, kStqPeerMinChunkRows};
+constexpr uint64_t kSlackBytes = kStqPeerSlackBytes;
 
 struct alignas(32) FusedPlan {
     unsigned long long ptr;
@@ -37,23 +37,21 @@ struct alignas(32) FusedPlan {
 
 constexpr size_t kFusedPlanBytes = 2 * sizeof(FusedPlan);
 
+StqPeerPlanDims to_plan_dims(const StqPeerPrefill::Dims& d) {
+    StqPeerPlanDims p;
+    p.n_embd = d.n_embd;
+    p.n_ff = d.n_ff;
+    p.max_tokens = d.max_tokens;
+    p.max_rows = d.max_rows;
+    p.max_blob_bytes = d.max_blob_bytes;
+    p.fused_scratch_bytes =
+        (d.n_embd > 0 && d.n_ff > 0) ? (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, d.n_embd, d.n_ff) : 0;
+    p.fused_plan_bytes = kFusedPlanBytes;
+    return p;
+}
+
 uint64_t footprint(const StqPeerPrefill::Dims& d, int64_t chunk_rows) {
-    const int64_t cr = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, std::max<int64_t>(d.max_rows, 1)));
-    const int64_t n = d.n_embd, ff = d.n_ff;
-    uint64_t b = 0;
-    b += (uint64_t) d.max_tokens * (uint64_t) n * 4;                                  // d_x_
-    b += (uint64_t) d.max_rows * 4;                                                   // d_tok_
-    b += (uint64_t) cr * 4;                                                           // d_ident_
-    b += (uint64_t) cr * (uint64_t) n * 2;                                            // d_xq1_
-    b += (uint64_t) cr * (uint64_t) ff * 2;                                           // d_xq2_
-    b += (uint64_t) cr * 2 * (uint64_t) ff * 4;                                       // d_gu_
-    b += 2 * (uint64_t) d.max_blob_bytes;                                             // d_blob_[2]
-    b += 2 * 2 * (uint64_t) ff * (uint64_t) n * 2;                                    // dq_gu_[2]
-    b += 2 * (uint64_t) n * (uint64_t) ff * 2;                                        // dq_dn_[2]
-    b += 2 * (uint64_t) cr * (uint64_t) n * 4;                                        // d_out_[2]
-    b += (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff);    // d_fused_scr_
-    b += kFusedPlanBytes;                                                             // d_fused_plan_[2]
-    return b;
+    return stq_peer_footprint(to_plan_dims(d), chunk_rows);
 }
 
 }  // namespace
@@ -153,6 +151,12 @@ struct StqPeerPrefill::Impl {
         }
         if (main_device == peer_device) {
             err = "ernie55: stq peer prefill: main and peer device are the same";
+            return false;
+        }
+        int peer_major = 0;
+        if (cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, peer_device) != cudaSuccess ||
+            peer_major < 12) {
+            err = "ernie55: stq peer prefill: peer card requires sm_120+ (ernie55 ops kernels)";
             return false;
         }
         size_t free_b = 0, total_b = 0;
@@ -585,6 +589,10 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float gate_softcap, 
     lk.unlock();
     m->cv.notify_one();
     return true;
+}
+
+uint64_t StqPeerPrefill::min_reserve_bytes(const Dims& d) {
+    return stq_peer_reserve_bytes(to_plan_dims(d));
 }
 
 bool StqPeerPrefill::join(void* main_stream, std::string& err) {

@@ -118,6 +118,47 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
     return out;
 }
 
+constexpr int kStqPeerFusedRows = 24;
+constexpr int64_t kStqPeerMinChunkRows = 256;
+constexpr uint64_t kStqPeerSlackBytes = 64ull << 20;       // streams, events and driver headroom checked in open()
+constexpr uint64_t kStqPeerTierSlackBytes = 64ull << 20;   // peer slot/scratch allocation granularity between plan and open()
+
+struct StqPeerPlanDims {
+    int64_t n_embd = 0, n_ff = 0;
+    int64_t max_tokens = 0, max_rows = 0;
+    uint64_t max_blob_bytes = 0;
+    uint64_t fused_scratch_bytes = 0;
+    uint64_t fused_plan_bytes = 0;
+};
+
+/// Exact peer-device buffer footprint of StqPeerPrefill for one `chunk_rows` candidate (clamped to `max_rows`).
+inline uint64_t stq_peer_footprint(const StqPeerPlanDims& d, int64_t chunk_rows) {
+    if (d.n_embd <= 0 || d.n_ff <= 0 || d.max_tokens <= 0 || d.max_rows <= 0) return 0;
+    const int64_t cr = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, d.max_rows));
+    const uint64_t n = (uint64_t) d.n_embd, ff = (uint64_t) d.n_ff;
+    uint64_t b = 0;
+    b += (uint64_t) d.max_tokens * n * 4;     // d_x_
+    b += (uint64_t) d.max_rows * 4;           // d_tok_
+    b += (uint64_t) cr * 4;                   // d_ident_
+    b += (uint64_t) cr * n * 2;               // d_xq1_
+    b += (uint64_t) cr * ff * 2;              // d_xq2_
+    b += (uint64_t) cr * 2 * ff * 4;          // d_gu_
+    b += 2 * d.max_blob_bytes;                // d_blob_[2]
+    b += 2 * 2 * ff * n * 2;                  // dq_gu_[2]
+    b += 2 * n * ff * 2;                      // dq_dn_[2]
+    b += 2 * (uint64_t) cr * n * 4;           // d_out_[2]
+    b += d.fused_scratch_bytes;               // d_fused_scr_
+    b += d.fused_plan_bytes;                  // d_fused_plan_[2]
+    return b;
+}
+
+/// Peer VRAM ExpertTier must hold back beside peer-reserve-mib so StqPeerPrefill::open() fits at least its smallest
+/// chunk candidate (`kStqPeerMinChunkRows`) plus runtime slack after peer slot and scratch allocations.
+inline uint64_t stq_peer_reserve_bytes(const StqPeerPlanDims& d) {
+    const uint64_t fp = stq_peer_footprint(d, kStqPeerMinChunkRows);
+    return fp > 0 ? fp + kStqPeerSlackBytes + kStqPeerTierSlackBytes : 0;
+}
+
 class StqPeerPrefill {
 public:
     struct Dims {
@@ -146,7 +187,11 @@ public:
     StqPeerPrefill(const StqPeerPrefill&) = delete;
     StqPeerPrefill& operator=(const StqPeerPrefill&) = delete;
 
-    /// Picks the largest chunk_rows in {2048, 1024, 512} (clamped to max_rows) whose exact buffer footprint plus
+    /// Peer VRAM ExpertTier must hold back beside peer-reserve-mib so open() can fit at least its smallest chunk
+    /// candidate plus runtime slack after peer slot/scratch allocation overhead (0 on invalid dimensions).
+    static uint64_t min_reserve_bytes(const Dims& d);
+
+    /// Picks the largest chunk_rows in {2048, 1024, 512, 256} (clamped to max_rows) whose exact buffer footprint plus
     /// 64 MiB fits in the peer's free VRAM beside d.peer_reserve_bytes.
     bool open(const Dims& d, std::string& err);
     void close();

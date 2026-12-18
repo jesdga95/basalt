@@ -16,6 +16,7 @@
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "models/ernie55/stq_peer_prefill.hpp"
 
 #include <cuda_runtime.h>
 
@@ -126,6 +127,16 @@ bool ErnieModel::has_stq_layers() const {
     return false;
 }
 
+bool ErnieModel::all_stq_layers() const {
+    bool any = false;
+    for (const ExpertLayer& el : pack_.experts) {
+        if (!el.present) continue;
+        any = true;
+        if (!kernels::cpu::exl3_supported(el.gu_type) && !kernels::cpu::stq_pair_supported(el.gu_type)) return false;
+    }
+    return any;
+}
+
 core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     const Geometry& g = pack_.geo;
     const int lo = tier_lo(card), n = tier_n(card);
@@ -204,7 +215,24 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
         s.layer_weights.assign(kLayerSlotWeights + (lo - g.n_dense), kLayerSlotWeights + (lo - g.n_dense) + n);
     s.share_max_tokens = 32768;
     s.share_stride = expert_stride();
-    if (has_stq_layers() && s.share_max_tokens > 0) s.peer_prefill_reserve_bytes = 448ull << 20;
+    if (has_stq_layers() && s.share_max_tokens > 0) {
+        uint64_t max_stq_blob = 0;
+        for (const auto& tl : s.layers) {
+            const bool layer_stq =
+                kernels::cpu::exl3_supported(tl.gu_type) || kernels::cpu::stq_pair_supported(tl.gu_type) ||
+                kernels::cpu::exl3_supported(tl.d_type) || kernels::cpu::stq_pair_supported(tl.d_type);
+            if (!layer_stq) continue;
+            max_stq_blob = std::max(max_stq_blob, tl.blob_bytes);
+            for (uint64_t b : tl.expert_bytes) max_stq_blob = std::max(max_stq_blob, b);
+        }
+        StqPeerPrefill::Dims sp;
+        sp.n_embd = g.n_latent;
+        sp.n_ff = g.n_ff_exp;
+        sp.max_tokens = s.share_max_tokens;
+        sp.max_rows = (int64_t) s.share_max_tokens * g.n_used;
+        sp.max_blob_bytes = max_stq_blob;
+        s.peer_prefill_reserve_bytes = StqPeerPrefill::min_reserve_bytes(sp);
+    }
     s.lend_segment = kExpertLendSegment;
     s.fetch_scratch = 24;   // non-evicting PCIe fetch scratch (24 x 6.38 MiB = 153 MiB/card): fetches cold RAM misses without thrashing LRU
     if (dspark_ && card == 0) {   // the drafter's host RAM counts once, on the card whose tier gives it the pool
