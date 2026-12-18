@@ -24,6 +24,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/expert_spill.hpp"
+#include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/prompt.hpp"
 
@@ -65,6 +66,8 @@ struct Shared {
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
     model::BatchShared batch;
+    DraftScratch draft;                                                  // with a drafter (drafter.hpp)
+    cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::vector<void*> bufs;
@@ -82,8 +85,8 @@ public:
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
     /// The drafter's view of the target's states: tap j (0..kTaps-1) is the residual after layer kTapLayers[j], `rows`
-    /// fp32 rows of n_embd at `x`. A no-op until the model holds a drafter.
-    void drafter_tap(int j, const float* x, int rows) { (void) j, (void) x, (void) rows; }
+    /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
+    void drafter_tap(int j, const float* x, int rows);
 
     int batch_rows() const override { return sh_->R; }
 
@@ -115,7 +118,11 @@ public:
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
-    bool copy_drafts() const override { return false; }
+    // prompt lookup and grammar drafts: any window's rows verify alike
+    bool copy_drafts() const override { return max_window() > 1; }
+    // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
 
     // ---- conversations: the global layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
@@ -157,6 +164,9 @@ private:
     void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st);
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
+    // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
+    void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
+    void draft_reset(int64_t pos);
 
     MuseGlimmerModel& m_;
     const Geometry& g_;
@@ -183,6 +193,7 @@ private:
     int history_len_ = 0;
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
+    std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
 };
 
 }  // namespace basalt::models::museglimmer

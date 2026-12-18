@@ -6,6 +6,7 @@
 namespace basalt::models::museglimmer {
 
 Shared::~Shared() {
+    if (draft_done) cudaEventDestroy(draft_done);
     for (void* p : bufs) cudaFree(p);
 }
 
@@ -25,6 +26,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a) {
     s.hraw = f(R * g.vocab_rows());
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
+    if (g.draft.layers > 0) lay_draft(s.draft, g, R, a);
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
@@ -35,11 +37,24 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a) {
     }
 }
 
-// A session's own buffers beside the pool: the picks and the logprobs' rows.
+// A session's own buffers beside the pool: the picks and the logprobs' rows; with a drafter, its rings and drafts.
 template <class A>
-void lay_own(int32_t*& pick, float*& lp, const Geometry& g, A&& a) {
+void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& a) {
     pick = (int32_t*) a(4 * 32);
     lp = (float*) a((bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4);
+    const DraftGeometry& d = g.draft;
+    if (!ds || d.layers == 0) return;
+    ds->cells = draft_ring_cells(d);
+    const size_t ring = (size_t) ds->cells * d.n_kv * d.hd * 2;
+    ds->dk.assign((size_t) d.layers, nullptr);
+    ds->dv.assign((size_t) d.layers, nullptr);
+    for (int l = 0; l < d.layers; ++l) {
+        ds->dk[(size_t) l] = (uint16_t*) a(ring);
+        ds->dv[(size_t) l] = (uint16_t*) a(ring);
+    }
+    ds->anchor = (int32_t*) a(4);
+    ds->ids = (int32_t*) a(kRows * 4);
+    ds->conf = (float*) a(kRows * 4);
 }
 
 }  // namespace
@@ -60,7 +75,8 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g));
     int32_t* pick = nullptr;
     float* lp = nullptr;
-    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, g, count);
+    DraftState ds;
+    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, &ds, g, count);
     return sum;
 }
 
@@ -78,6 +94,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     };
     lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+    if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the forward's scratch";
@@ -140,7 +157,19 @@ bool Session::init(std::string& err) {
     logits_ = (float*) fixed;
     pooled_.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
     m_.set_least(pooled_.least_backing());
-    lay_own(pick_, lp_, g_, [&](size_t bytes) { return alloc(bytes, ok); });
+    if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
+    lay_own(pick_, lp_, ds_.get(), g_, [&](size_t bytes) { return alloc(bytes, ok); });
+    if (ds_ && ok) {   // the rings start empty; the drafts' and the commits' pinned staging
+        for (size_t l = 0; l < ds_->dk.size(); ++l)
+            if (cudaMemset(ds_->dk[l], 0, (size_t) ds_->cells * g_.draft.n_kv * g_.draft.hd * 2) != cudaSuccess ||
+                cudaMemset(ds_->dv[l], 0, (size_t) ds_->cells * g_.draft.n_kv * g_.draft.hd * 2) != cudaSuccess)
+                ok = false;
+        for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
+                            {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12}}) {
+            if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
+            else if (ok) pinned_.push_back(*p);
+        }
+    }
     draws_.init((int) g_.n_vocab, [this](size_t bytes) {
         bool took = true;
         void* p = alloc(bytes, took);

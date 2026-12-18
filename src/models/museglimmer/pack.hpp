@@ -12,6 +12,15 @@
 
 namespace basalt::models::museglimmer {
 
+/// The DFlash 2 drafter's shape (meta.gguf_kv museglimmer.dflash.*, checkpoint_museglimmer_drafter.py); layers 0: the pack
+/// has none.
+struct DraftGeometry {
+    int layers = 0, block = 0, mask_id = 0, n_head = 0, n_kv = 0, hd = 0, n_ff = 0, window = 0;
+    int conv_kernel = 0, conv_group = 0, rank = 0, top_k = 0;
+    float eps = 1e-5f, rope_base = 0.f;
+    std::vector<int> targets;   ///< the target layers whose outputs it reads, in its fc's order
+};
+
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;
@@ -19,6 +28,7 @@ struct Geometry {
     int image_token = -1;
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
+    DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
     LayerShape shape(int l) const {

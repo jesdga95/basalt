@@ -42,9 +42,10 @@ void PromptPath::layout(Carve& c, const Geometry& g) {
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, F)));
     gs_ = c.take<float>(C);
     act_ = c.take<uint16_t>(C * std::max(E, qd));
-    wb_ = c.take<uint16_t>(std::max((2 * qd + 2 * kd) * E, E * qd));
+    wb_ = c.take<uint16_t>(std::max({(2 * qd + 2 * kd) * E, E * qd, g.draft.layers > 0 ? E * E : 0}));   // the drafter's fc blocks [E][E]
     blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
     zero_ = c.take<float>(1);
+    if (g.draft.layers > 0) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
 }
 
 uint64_t PromptPath::bytes(const Geometry& g) {
@@ -60,6 +61,7 @@ PromptPath::~PromptPath() {
     if (beside_) cudaStreamDestroy(beside_);
     if (staged_) cudaEventDestroy(staged_);
     if (io_h_) cudaFreeHost(io_h_);
+    if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (base_) cudaFree(base_);
 }
@@ -67,6 +69,7 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
+        (m.geo().draft.layers > 0 && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -123,22 +126,24 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 // The chunk's layers. The attention's products are A16: the release's NVFP4 weights against the bf16 rows decode packs,
 // on the BF16 tensor cores (cuBLAS, FP32 accumulation) from the matrix's values written out as bf16 for the call (exact),
 // its tensor scale applied to the sums.
+void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.scale, wb_, CUDA_R_16BF,
+                                          (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
+}
+
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
                          cudaStream_t st, bool paced) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
-    const cublasHandle_t h = (cublasHandle_t) blas_;
-    cublasSetStream(h, st);
-    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
-    auto product = [&](const Mat& w, float* y, int64_t ld, const void* act) {
-        bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
-        const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.scale, wb_, CUDA_R_16BF,
-                                              (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
-                                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
-    };
+    auto product = [&](const Mat& w, float* y, int64_t ld, const void* act) { this->product(w, y, ld, act, rows, st); };
     if (l0 == 0) wg::norm_pack(x_, m.layer(0).attn_norm, g.rms_eps, E, rows, act_, nullptr, st);
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
@@ -175,7 +180,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (l + 1 < g.n_layers) fe.next_w = m.layer(l + 1).attn_norm, fe.act = act_;
         ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j)
-            if (kTapLayers[j] == l) drafter_tap(j, x_, rows);
+            if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }
