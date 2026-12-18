@@ -18,6 +18,8 @@ public:
         }
         return argv_[++i_];
     }
+    /// The argument being read (lets a custom flag inspect `--flag=VALUE`).
+    const char* current() const { return i_ >= 0 && i_ < argc_ ? argv_[i_] : ""; }
     /// The next argument, for a flag whose value is optional, or null; take() consumes it.
     const char* peek() const { return i_ + 1 < argc_ ? argv_[i_ + 1] : nullptr; }
     void take() { ++i_; }

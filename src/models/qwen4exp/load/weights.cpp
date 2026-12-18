@@ -220,6 +220,12 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
             return 2;
         }
+    } else if (o.decensor.active()) {
+        std::string ce;
+        if (!cli::load_decensor_vector(o, *context.model_file, g, cvec_summary, ce)) {
+            basalt::log::error("basalt generate", "decensor: %s", ce.c_str());
+            return 2;
+        }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
