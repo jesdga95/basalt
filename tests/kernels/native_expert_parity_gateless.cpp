@@ -92,8 +92,8 @@ int check_gateless(cudaStream_t s) {
             differ += std::memcmp(one.data(), got_c.data() + k * GH, GH * 4) != 0;
         }
         const double r = rel(got_c, ref);
-        std::printf("gateless mxfp4 cpu: rel %.2e vs float (%d of %lld inner values past the cap); a token alone: %s\n", r,
-                    capped, (long long) (NT * GF), differ ? "MISMATCH" : "bitwise equal");
+        std::printf("gateless mxfp4 cpu: rel %.2e, max abs %.3e, max rel %.3e vs float (%d of %lld inner values past the cap); a token alone: %s\n", r,
+                    maxabs(got_c, ref), maxrel(got_c, ref), capped, (long long) (NT * GF), differ ? "MISMATCH" : "bitwise equal");
         if (r > 2e-2 || differ) ++failures;
     }
     // (c) the GPU: one group holding the NT entries, then each entry alone
@@ -138,7 +138,8 @@ int check_gateless(cudaStream_t s) {
             same = same && std::memcmp(alone.data(), got_g.data() + k * GH, GH * 4) == 0;
         }
         const double r = rel(got_g, ref);
-        std::printf("gateless mxfp4 gpu: rel %.2e vs float, %.2e vs the CPU; a token alone: %s\n", r, rel(got_g, got_c),
+        std::printf("gateless mxfp4 gpu: rel %.2e, max abs %.3e, max rel %.3e vs float; vs CPU rel %.2e, max abs %.3e, max rel %.3e; a token alone: %s\n",
+                    r, maxabs(got_g, ref), maxrel(got_g, ref), rel(got_g, got_c), maxabs(got_g, got_c), maxrel(got_g, got_c),
                     same ? "bitwise equal" : "MISMATCH");
         if (r > 2e-2 || !same || cudaGetLastError() != cudaSuccess) ++failures;
         // microbench: one window token through the expert

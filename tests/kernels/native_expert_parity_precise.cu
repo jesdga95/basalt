@@ -1030,6 +1030,25 @@ int check_precise_rows_avx_oracle() {
                                     nt, t, r);
                         ++failures;
                     }
+            for (int t = 0; t < nt; ++t) {
+                const void* one_act[1] = {ap[t]};
+                float single_ref[rows_n], single_got[rows_n];
+                float* one_ref[1] = {single_ref};
+                float* one_got[1] = {single_got};
+                cpu::native_mxfp4_rows_precise(w.data(), row_bytes, n, one_act, 1, one_ref, 0, rows_n);
+                cpu::native_mxfp4_rows_precise_avx512(w.data(), row_bytes, n, one_act, 1, one_got, 0, rows_n);
+                for (int r = 0; r < rows_n; ++r) {
+                    const bool scalar_same = std::memcmp(&single_ref[r], &ref[t][r], 4) == 0 ||
+                                             (nan_bits(single_ref[r]) && nan_bits(ref[t][r]));
+                    const bool avx_same = std::memcmp(&single_got[r], &got[t][r], 4) == 0 ||
+                                          (nan_bits(single_got[r]) && nan_bits(got[t][r]));
+                    if (!scalar_same || !avx_same) {
+                        std::printf("FAIL precise avx512 rows: batch-dependent output (n %d, nt %d, token %d, row %d)\n",
+                                    n, nt, t, r);
+                        ++failures;
+                    }
+                }
+            }
         }
     }
     if (!failures)
