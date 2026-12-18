@@ -418,6 +418,31 @@ int main() {
         expect(image_lend_keep(one, 200 * M, one) == one && image_lend_keep(one, 900 * M, one) == one, "lend: one slot");
         expect(image_lend_keep(two, 500 * M, two) == two, "lend: two slots, below the keep");
     }
+    {   // cold-peer no-dup deduplication: peer takes the cold tail of spill.ram, main copies take the hot head with zero overlap
+        const int ne = 8;
+        const std::vector<std::pair<int32_t, int32_t>> ram = {{0, 1}, {1, 2}, {0, 3}, {2, 4}, {1, 5}, {2, 6}};
+        const size_t n_ram = ram.size();
+        // offer order is coldest-first (reverse of ram): first 2 offered go to peer -> {2, 6} and {1, 5}
+        expect(peer_ram_index(n_ram, 0) == 5 && peer_ram_index(n_ram, 1) == 4 && peer_ram_index(n_ram, 5) == 0,
+               "peer dedup: peer_ram_index maps offer order to coldest tail of spill.ram");
+        std::vector<uint8_t> peer_held(3 * ne, 0);
+        for (size_t i = 0; i < 2; ++i) {
+            const auto& [l, e] = ram[peer_ram_index(n_ram, i)];
+            peer_held[(size_t) l * ne + (size_t) e] = 1;
+        }
+        std::vector<uint8_t> has_copy(3 * ne, 0);
+        has_copy[(size_t) ram[0].first * ne + (size_t) ram[0].second] = 1;   // hottest already copied on main
+        const std::vector<size_t> cands = filter_copy_candidates(
+            ram, (size_t) ne,
+            [&](size_t pair) { return has_copy[pair] != 0; },
+            [&](int32_t l, int32_t e) { return peer_held[(size_t) l * ne + (size_t) e] != 0; });
+        const std::vector<size_t> want = {
+            (size_t) ram[1].first * ne + (size_t) ram[1].second,
+            (size_t) ram[2].first * ne + (size_t) ram[2].second,
+            (size_t) ram[3].first * ne + (size_t) ram[3].second,
+        };
+        expect(cands == want, "peer dedup: copy_candidates excludes both existing copies and peer-held experts");
+    }
     if (failures) return 1;
     std::printf("spill plan: ok\n");
     return 0;

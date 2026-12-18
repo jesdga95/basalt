@@ -91,6 +91,9 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/elementwise.cu
     src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
+    src/kernels/cuda/expert_plan.cu        # moe_sort: peer prefill routing sort
+    src/models/inkling2/kernels/prompt_ops.cu  # remap_ids: peer prefill expert remap
+    src/models/inkling2/kernels/ops.cu         # moe_combine: peer prefill expert combine
     PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
 endif()
 

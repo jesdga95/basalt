@@ -343,6 +343,10 @@ void InklingModel::compute_prefill_arena_() {
     arena_layer_ = 0;
     if (!has_spill_) return;
     const Geometry& g = pack_.geo;
+    int peer_major = 0;
+    const bool peer_sm120 = !peer_ ||
+                            (cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, peer_->device()) == cudaSuccess &&
+                             peer_major >= 12);
     const prefill::ShareRates r = peer_rates();
     const std::vector<int64_t> est = estimated_expert_rows(kPromptChunk, g.n_used, g.n_expert);
     int64_t pairs = 0;
@@ -351,6 +355,11 @@ void InklingModel::compute_prefill_arena_() {
     for (int l = 0; l < g.n_layers; ++l) {
         if (spill_.n_spill[(size_t) l] == 0) continue;   // no spill: the arena holds nothing for this layer
         if (peer_n(l) == 0) continue;                   // no second-card experts: nothing to fill
+        const LayerWeights& w = layers_[(size_t) l];
+        if (!peer_sm120 && (w.gu_type == GGML_TYPE_MXFP8 || w.d_type == GGML_TYPE_MXFP8)) {
+            arena_layer_ |= 1ull << l;   // peer lacks sm_120 MXFP8 prefill kernels: host arena serves the layer on main
+            continue;
+        }
         std::vector<uint8_t> held((size_t) g.n_expert, 0);
         for (int e = 0; e < g.n_expert; ++e) held[(size_t) e] = peer_held(l, e) ? 1 : 0;
         std::vector<int64_t> ram_rows;
@@ -440,7 +449,11 @@ void InklingModel::fill_prefill_arena() {
 model::PeerSpec InklingModel::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
-    for (const auto& [l, e] : spill_.ram) s.unit.push_back((layers_[(size_t) l].expert_stride + 255) / 256 * 256);
+    const size_t n_ram = spill_.ram.size();
+    for (size_t i = 0; i < n_ram; ++i) {
+        const int l = spill_.ram[peer_ram_index(n_ram, i)].first;
+        s.unit.push_back((layers_[(size_t) l].expert_stride + 255) / 256 * 256);
+    }
     s.reserve = prompt_bytes(pack_.geo) + kPeerSpare;
     return s;
 }
@@ -450,10 +463,12 @@ bool InklingModel::peer_place(const model::PeerPlacement& p, std::string& err) {
     const int ne = g.n_expert;
     std::vector<uint8_t> mine((size_t) g.n_layers * ne, 0);
     peer_n_.assign((size_t) g.n_layers, 0);
-    for (size_t i = 0; i < spill_.ram.size(); ++i)
+    const size_t n_ram = spill_.ram.size();
+    for (size_t i = 0; i < n_ram; ++i)
         if (p.owner[i] >= 1) {
-            mine[(size_t) spill_.ram[i].first * ne + spill_.ram[i].second] = 1;
-            ++peer_n_[(size_t) spill_.ram[i].first];
+            const auto& [pl, pe] = spill_.ram[peer_ram_index(n_ram, i)];
+            mine[(size_t) pl * ne + pe] = 1;
+            ++peer_n_[(size_t) pl];
         }
     // the slots: layer by layer, the layer's experts in expert order, then a zeroed guard (the products read past the last
     // expert's down rows, as kSlotGuard says)
@@ -685,13 +700,10 @@ void InklingModel::sync_room() {
 }
 
 std::vector<size_t> InklingModel::copy_candidates() const {
-    const size_t ne = geo().n_expert;
-    std::vector<size_t> pairs;
-    for (const auto& [l, e] : spill_.ram) {
-        const size_t pair = (size_t) l * ne + e;
-        if (!copy_[pair]) pairs.push_back(pair);
-    }
-    return pairs;
+    return filter_copy_candidates(
+        spill_.ram, (size_t) geo().n_expert,
+        [&](size_t pair) { return copy_[pair] != nullptr; },
+        [&](int32_t l, int32_t e) { return peer_held(l, e); });
 }
 
 void InklingModel::learn(const std::vector<uint32_t>& lookups, int64_t rows) { heat_.learn(lookups, rows); }

@@ -113,6 +113,11 @@ bool Prompt::init(std::string& err) {
             err = "cannot create the prompt path's events";
             return false;
         }
+    int peer_major = 0;
+    if (m_.peer_device() >= 0 &&
+        cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, m_.peer_device()) == cudaSuccess) {
+        peer_sm120_ = peer_major >= 12;
+    }
     for (int i = lanes() - 1; i >= 0; --i) {   // the first card's last: it stays current
         cur_ = i;
         lane_[i].device = lane_device(i);
@@ -352,6 +357,8 @@ void Prompt::quiet_error(const char* what) noexcept {
 
 // The current card's chunk buffers and products.
 bool Prompt::init_lane(std::string& err) {
+    lane().cc_major = 0;
+    (void) cudaDeviceGetAttribute(&lane().cc_major, cudaDevAttrComputeCapabilityMajor, lane().device);
     const bool has_tap = cur_ == 0 && m_.dspark() != nullptr;
     Carve c;
     carve(c, b(), g_, chunk_, has_tap);

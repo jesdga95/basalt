@@ -56,7 +56,7 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // on two cards (a gpu-mode) a prompt reads alone (Session::prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
-    program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
+    program::GpuModes gpu_modes() const override { return {2, 2, 0, true}; }   // peer_ada: expert_plan, prompt_ops, ops build for peer arch
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { inkling2::plan_memory(ask, out); }
 
     // --kv: the attention caches; --spec, --draft-log: drafter windows

@@ -101,6 +101,23 @@ inline int64_t kept_positions(int64_t need, int64_t step, int64_t base, int64_t 
     return std::min(context, std::max(base, (need + step - 1) / step * step));
 }
 
+/// Maps a peer deal offer index into `SpillPlan::ram` in reverse (coldest first), so the peer card takes the cold
+/// tail while the main card's elastic copy tier covers the hot head without duplicating experts across both cards.
+inline size_t peer_ram_index(size_t n_ram, size_t offer_i) { return n_ram - 1 - offer_i; }
+
+/// The `(layer, expert)` flat indices in `ram` eligible for main-card elastic copies: neither already copied on the
+/// main card (`has_copy(pair)`) nor held on the peer card (`is_peer(l, e)`).
+template <class HasCopy, class IsPeer>
+inline std::vector<size_t> filter_copy_candidates(const std::vector<std::pair<int32_t, int32_t>>& ram, size_t n_expert,
+                                                  HasCopy&& has_copy, IsPeer&& is_peer) {
+    std::vector<size_t> pairs;
+    for (const auto& [l, e] : ram) {
+        const size_t pair = (size_t) l * n_expert + (size_t) e;
+        if (!has_copy(pair) && !is_peer(l, e)) pairs.push_back(pair);
+    }
+    return pairs;
+}
+
 /// Whether a prompt that resumes past position 0 trims caches backing `backed` positions down to `keep`: only when that
 /// gives back at least half of them. A conversation's own turns only go deeper, so this is a compacted conversation or
 /// another one on a shared prefix; a switch between conversations costs at most one trim and one regrow, each a move of
