@@ -216,7 +216,7 @@ private:
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window);
+    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,

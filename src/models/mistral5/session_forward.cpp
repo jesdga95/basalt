@@ -306,7 +306,7 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -321,7 +321,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         pend = {};
     };
     const auto& blocks = m_.blocks();
-    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+    const size_t first = only_block < 0 ? 0 : (size_t) only_block;
+    const size_t end = only_block < 0 ? blocks.size() : first + 1;
+    for (size_t bi = first; bi < end; ++bi) {
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
@@ -364,6 +366,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b.moe, rows, true, w.routed, warm);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+    }
+    if (only_block >= 0) {
+        step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
+        return;
     }
     step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows

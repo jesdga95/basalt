@@ -29,6 +29,9 @@ constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
+// A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
+uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
+
 }  // namespace
 
 static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
@@ -114,13 +117,13 @@ bool PromptPath::init(std::string& err) {
 // The bytes of the buffers alloc_all takes (the staging apart).
 uint64_t PromptPath::work_bytes(int rows) const {
     const Geometry& g = m_.geo();
-    const int64_t R = rows, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
+    const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     Work w;
     uint64_t sum = 0;
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
     sum += mx::act_bytes(R, wide);
-    sum += 16 + ExpertBufs::bytes(g, std::max(P, (int64_t) (g.n_ff + F - 1) / F * R), P);   // its H planes hold an MLP's too
+    sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
@@ -129,18 +132,17 @@ uint64_t PromptPath::work_bytes(int rows) const {
 
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
-    const int64_t R = rows_, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
+    const int64_t R = rows_, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
     xq_ = a(mx::act_bytes(R, wide));
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
-    const int64_t PH = std::max(P, (int64_t) (g.n_ff + F - 1) / F * R);   // the H planes hold an MLP's [R][n_ff] too
-    eb_.sort_scr = a(bk::moe_sort_scratch((int) PH, g.n_expert));
+    eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    eb_.tok = (int32_t*) a((size_t) PH * 4), eb_.dst = (int32_t*) a((size_t) PH * 4), eb_.exp = (int32_t*) a((size_t) PH * 4);
-    eb_.xq_h = a(mx::act_bytes(PH, F));
+    eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
+    eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -163,6 +165,14 @@ void PromptPath::free_all() {
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
+    pass_streams_.clear();
+    pass_io_.clear();
+    hold_ = false;
+}
+
+void PromptPath::use(int s) {
+    w_->streams = pass_streams_[(size_t) s];
+    w_->io = pass_io_[(size_t) s];
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
@@ -229,6 +239,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         tier->settle();
         most = most_off();
     }
+    // Keep the single-chunk row boundaries. Changing the width can change the products' rounding.
+    // Use only the remaining room for extra streams, without another lend or a smaller chunk.
+    int pass = 1;
+    if (most > 0 && rows_ < want) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            err = "cannot query free memory for prompt passes";
+            return false;
+        }
+        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
+        const uint64_t spare = free_b > need ? free_b - need : 0;
+        pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
+                                        (uint64_t) ((rows + rows_ - 1) / rows_)});
+    }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     cudaError_t status = alloc_all();
     stage_n_ = most;
@@ -244,6 +268,24 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
         return false;
     }
+    pass_streams_.assign(1, w_->streams);
+    pass_io_.assign(1, w_->io);
+    for (int s = 1; s < pass; ++s) {
+        bool ok = true;
+        float* sb = (float*) core::device_take(bufs_, (size_t) rows_ * kStreams * g.n_embd * 4, ok);
+        int32_t* io = ok ? (int32_t*) core::device_take(bufs_, (size_t) 2 * rows_ * 4, ok) : nullptr;
+        if (!ok) {   // fewer chunks a pass: those that fit
+            if (cudaGetLastError() == cudaErrorMemoryAllocation) break;
+            free_all();
+            err = "cannot allocate the prompt pass";
+            return false;
+        }
+        pass_streams_.push_back(sb);
+        pass_io_.push_back(io);
+    }
+    if (pass_cap() > 1)
+        basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
+                          "pass)", pass_cap(), rows_);
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     ram_.assign((size_t) NL, {});
@@ -428,10 +470,8 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
-uint64_t ExpertBufs::bytes(const Geometry& g, int64_t max_pairs, int64_t choices) {
-    const int64_t P = max_pairs;
-    return bk::moe_sort_scratch((int) std::max(P, choices), g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 +
-           mx::act_bytes(P, g.n_ff_exp) + 6 * 256;   // and the allocations' alignment
+size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
+    return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
 }
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
@@ -482,7 +522,7 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st);
-    if (staging_) {   // the buffer is free for the layer after the next
+    if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
     }

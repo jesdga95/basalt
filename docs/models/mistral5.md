@@ -59,8 +59,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 32 rows runs in chunks of up to 16,384 rows (in steps of 512, narrower when the card is
-  short of room). The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
+- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+  of up to 16,384 rows. When a full chunk cannot fit, smaller chunks can share a pass. Each layer stages its experts
+  once for the pass while each chunk keeps its own residual streams and positions.
+  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
 - **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
@@ -77,7 +79,8 @@ layer on a 32 GB card), placed by the shared expert tier.
   CPU pool through mapped memory while the card computes its own. Experts a conversation keeps routing to are copied to
   the card in place of the ones it stopped using.
 - **Prompt:** a chunk reads every expert on the card: each layer's RAM experts are copied to a staging on the card two
-  layers ahead of the products. The chunk's buffers and the staging borrow part of the copies while a prompt is read and
+  layers ahead of the products. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and sparse
+  attention share scratch because only one runs in each block. The buffers and staging borrow part of the copies and
   give them back before the conversation decodes. If even a 512-row chunk cannot fit, the engine returns the borrowed
   memory and reads the remaining text or image rows in smaller decode windows. This is slower and logs a warning.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
@@ -86,7 +89,8 @@ layer on a 32 GB card), placed by the shared expert tier.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
   of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
-  first launch, the prompt products' pools and the graphs.
+  first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
+  after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
 
 ## Chat format
 
