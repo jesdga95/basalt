@@ -59,11 +59,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
   rows beside it: drafting gives plain decoding's tokens.
-- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64. The running slots' one-row windows
-  run as one batch: the projections and the experts read their weights once for all the rows, and each row reads and
-  writes its own slot's caches and DeltaProduct state, so a slot's tokens are the same alone or beside others. A round
-  of several slots takes one row a slot (no drafts); a lone slot drafts as before. Every slot holds its own caches for
-  `--max-context` positions, so more slots leave fewer experts on the card.
+- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64. With several slots decoding
+  together, the engine batches one row per slot without drafting. Each row reads and writes its own slot's caches and
+  DeltaProduct state. A lone slot can still draft. Every slot reserves its own caches for `--max-context` positions,
+  so more slots leave fewer experts on the card. Moving experts between the card and the CPU can change rounding
+  and the tokens picked, even with greedy sampling.
 
 ## Memory
 
