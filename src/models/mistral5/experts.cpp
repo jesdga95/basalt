@@ -40,6 +40,8 @@ struct TierExperts::Impl {
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
+    std::vector<uint32_t> seen_at;   // [expert] the pass of learn() that last saw it among a layer's picks
+    uint32_t seen_pass = 0;
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
     // mapped: the bell, the experts' inputs [kRows][width], the choices [kMoePairs], the host's rows [kMoePairs][width]
     MoeBell* bell = nullptr;
@@ -201,14 +203,24 @@ struct TierExperts::Impl {
         const int n = log_rows * k;
         tier->begin_token(log_rows);
         int32_t uniq[kMoePairs];
+        if (seen_at.size() < (size_t) n_expert) seen_at.assign((size_t) n_expert, 0u);
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
             const int32_t* ids = h_log + (size_t) l * kMoePairs;
             int nu = 0;
+            if (++seen_pass == 0) {   // the counter wrapped: no stamp is older than this pass
+                std::fill(seen_at.begin(), seen_at.end(), 0u);
+                seen_pass = 1;
+            }
             for (int i = 0; i < n; ++i) {
                 const int32_t e = ids[i];
                 if (e < 0) continue;
                 bool seen = false;
-                for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
+                if (e < n_expert) {   // the distinct picks in the order they first appear, one stamp a pick
+                    seen = seen_at[(size_t) e] == seen_pass;
+                    seen_at[(size_t) e] = seen_pass;
+                } else {
+                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
+                }
                 if (!seen) uniq[nu++] = e;
             }
             if (nu == 0) continue;
