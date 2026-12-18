@@ -182,7 +182,9 @@ int main() {
         BatchCheck out;
         const Result r = run(Mode::Sound, out, 64);
         check(r.ok(), "64-row: the check runs");
-        check(contains(out.report, "total rows: 64"), "64-row: one full-width call is reported");
+        const auto wide = out.report.find("total rows:");
+        check(contains(out.report, "total rows: 64") && wide == out.report.rfind("total rows:"),
+              "64-row: only the full-width call reports a row total");
         check(out.differ == 0 && out.control_differ == 0, "64-row: solo, company and control agree");
     }
     {

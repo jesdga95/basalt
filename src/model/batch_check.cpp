@@ -239,8 +239,10 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
                     line += std::string("(DIFFERS: ") + (picks[k] != w.picks ? "picks" : "logits only") + ")";
                 }
             }
-            if (vs_alone) out.report += line + " (total rows: " + std::to_string(total_rows) + ")" +
-                                       (bad ? ": DIFFERS\n" : ": identical\n");
+            if (vs_alone) {
+                if (c.round == steps) line += " (total rows: " + std::to_string(total_rows) + ")";
+                out.report += line + (bad ? ": DIFFERS\n" : ": identical\n");
+            }
         }
         return {};
     };
