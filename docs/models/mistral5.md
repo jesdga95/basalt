@@ -72,9 +72,11 @@ layer on a 32 GB card), placed by the shared expert tier.
 - **Prompt:** a chunk reads every expert on the card: each layer's RAM experts are copied to a staging on the card two
   layers ahead of the products. The chunk's buffers and the staging borrow part of the copies while a prompt is read and
   give them back before the conversation decodes.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer keeps one FP8 row of 528
-  bytes and one indexer row of 132 bytes a position, about 5.3 KB a position in all. 262,144 positions take about 1.4 GB.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8.
+- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
+  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
+  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
+  of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs.
 
@@ -86,11 +88,46 @@ tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS
 
 - Reasoning effort: `low`, `high` (the default) and `max`. `minimal` is `low`, `medium` is `high`, `xhigh` is `max`. The
   model always reasons first; `none` asks for `low`.
-- Images: `--vision dynamic` reads them on the main card, borrowing part of the copies while a picture is encoded.
+- Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
+  `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
+  call for the model; `none` leaves the tools out of the prompt.
+- Stops: `</s>` ends a reply. Sampling options are the server's (`temperature`, `top_p`, `min_p`, `seed`, penalties, `logit_bias`,
+  `stop`); greedy is `temperature` 0.
+
+## Vision
+
+`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (3.1 GiB) staged in
+page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back
+when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
+gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
+pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
+
+Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
+answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two
+turns later; decode speed after the pictures is within a few percent of what it was before them. `tools/mistral5_vision_gate.py`
+runs them against a server; the encoder's rows against a float32 reference of the tower
+([precision](../precision/mistral5.md#where-each-stage-rounds)) with `tools/mistral5_vision_parity.py`.
+
+## Long prompts
+
+A passphrase hidden in numbered filler text and asked for at the end came back exactly at about 100K, 250K and 1,035,000
+tokens of prompt (at 10%, 50% and 90% of the filler at the first two, 30% at the last), greedy, with `--max-context` set to the
+length. `tools/mistral5_long_gate.py` runs it against a server. The DeltaProduct layers carry no cache that grows with the
+context, and each sparse attention layer reads its best 2,048 keys, so a long read costs the cells above and a prompt-read
+rate that falls with the length.
+
+## Two cards
+
+`--gpu-mode peer` puts a second card's share of the experts on it; a layer split
+(`--gpu-mode split`) is not available, and a start that asks for it or for a third card is refused.
 
 ## Flags
 
-- `--max-context N`: default 32,768, up to 1,048,576.
+- `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+
+## Speed
+
+To be measured.
