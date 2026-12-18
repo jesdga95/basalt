@@ -37,6 +37,7 @@ class Shared:
         self.config_editor = None                     # the changes the console's Salty may propose to it (config_edit)
         self.config_text = None                       # the same file as text, for the console's config editor (config_text)
         self.build: dict | None = None                # the engine binary's {"version", "commit"} (--version); None: unknown
+        self.manage = None                            # serve/manage.py's hub: the Manage page's catalog and downloads
 
 
 @dataclass
