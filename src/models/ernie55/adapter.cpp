@@ -62,7 +62,7 @@ public:
     }
 
     PreTokenizer pretokenizer() const override { return {"ernie55", pretok_ernie55}; }
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0}; }
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { ErnieModel::plan_memory(ask, out); }
     int max_slots() const override { return 1; }   // one slot: no slot flags
 

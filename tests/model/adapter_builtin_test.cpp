@@ -207,6 +207,7 @@ int main(int argc, char** argv) {
         check(rf.think_open == "<ernie:think>" && rf.think_close == "</ernie:think>" &&
                   rf.header.empty() && rf.answer_open.empty(),
               "ernie55 reply_form uses <ernie:think> / </ernie:think>");
+        check(e->gpu_modes().peer_ada, "ernie55 takes an older peer card (sm_89)");
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;
