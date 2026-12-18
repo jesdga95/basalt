@@ -3,6 +3,7 @@
 // radix top-k.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "nvfp4_reference.hpp"
 
 #include <cuda_runtime.h>
 
@@ -310,7 +311,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
     void* d_q8_fused = zeros<uint8_t>(q8_bytes);
     void* d_q8_ref = zeros<uint8_t>(q8_bytes);
 
-    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16, KvFmt::Nvfp4}) {
         SdsaCache cache{};
         cache.fmt = fmt;
         cache.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
@@ -424,6 +425,12 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             if (fmt == KvFmt::Bf16) {
                 const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
                 for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
+            } else if (fmt == KvFmt::Nvfp4) {
+                for (int d = 0; d < kSdsaHeadDim; ++d) {
+                    const uint8_t b = row[part * 128 + d / 2];
+                    out_v[d] = e2m1((d & 1) ? b >> 4 : b & 15) * host_e4m3(row[256 + part * 16 + d / 16]);
+                }
+                hadamard256(out_v);
             } else {
                 const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
                 for (int d = 0; d < kSdsaHeadDim; ++d) {
@@ -531,14 +538,19 @@ void run_microbenches(cudaStream_t st) {
           [&] { idx_topk(d_sc, n_keys, d_pos8k, 4, kTop, 8192, d_sel, d_top_scr, st); });
     bench("idx_topk rows=4 keys=65536", 100, 4.0 * 65536 * 4 * 2,
           [&] { idx_topk(d_sc, n_keys, d_pos, 4, kTop, 65536, d_sel, d_top_scr, st); });
-    bench("sdsa_attend_q8_1 rows=1 nk=2048 fp8", 100, 2048.0 * kv_row_bytes(KvFmt::Fp8),
-          [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 1, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_q8, st); });
-    bench("sdsa_attend_q8_1 rows=4 nk=2048 fp8", 100, 4.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8),
-          [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 4, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_q8, st); });
-    bench("sdsa_attend rows=128 nk=2048 fp8", 50, 128.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8),
-          [&] { sdsa_attend(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_out, st); });
-    bench("sdsa_attend_rows rows=128 nk=2048 fp8", 50, 128.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8),
-          [&] { sdsa_attend_rows(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, d_out, st); });
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Nvfp4}) {
+        cache.fmt = fmt;
+        const double bytes = kTop * kv_row_bytes(fmt);
+        const std::string tag = fmt == KvFmt::Fp8 ? " fp8" : " nvfp4";
+        bench(("sdsa_attend_q8_1 rows=1 nk=2048" + tag).c_str(), 100, bytes,
+              [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 1, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_q8, st); });
+        bench(("sdsa_attend_q8_1 rows=4 nk=2048" + tag).c_str(), 100, 4.0 * bytes,
+              [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 4, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_q8, st); });
+        bench(("sdsa_attend rows=128 nk=2048" + tag).c_str(), 50, 128.0 * bytes,
+              [&] { sdsa_attend(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_out, st); });
+        bench(("sdsa_attend_rows rows=128 nk=2048" + tag).c_str(), 50, 128.0 * bytes,
+              [&] { sdsa_attend_rows(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, d_out, st); });
+    }
 
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);

@@ -87,11 +87,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
-  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
-  of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
+- **Context:** the DeltaProduct state has a fixed size. Each sparse attention layer keeps a 528-byte FP8 row per
+  position by default. `--kv int8` uses the same space. With either setting the optional MTP block keeps a 1,024-byte
+  BF16 row. `--kv nvfp4` rotates keys and values with a Hadamard transform and stores each layer's row, including
+  MTP, in 288 bytes. Every format also keeps a 132-byte FP8 indexer row per layer, padded to 144 bytes in the pool.
+  A smaller cache leaves room for more expert copies. See [precision](../precision/mistral5.md) for the quality cost.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -147,7 +147,7 @@ peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
-- `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv fp8|int8|nvfp4` selects the attention cache format (default fp8).
 
 ## Speed
 

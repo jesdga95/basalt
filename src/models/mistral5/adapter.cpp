@@ -67,7 +67,7 @@ public:
     // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
-    model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}, {"nvfp4"}}; }
     // --draft-vocab: the MTP head's tokens
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id != model::Flag::draft_vocab) return false;
