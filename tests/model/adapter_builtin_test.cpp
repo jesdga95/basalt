@@ -260,12 +260,43 @@ int main(int argc, char** argv) {
             check(state.accept(R"(<function name="run"><param name="x">null</param><param name="y"><![CDATA[null]]></param></function>)") &&
                   state.accepting(), "nullable additional text");
         } else check(false, "compile nullable additional text");
+        const auto constrained = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"run","parameters":{"type":"object","properties":{)"
+            R"("index":{"type":"string","maxLength":10},"end":{"type":"string","pattern":"^.{3}$","maxLength":3},)"
+            R"("accent":{"type":"string","pattern":"^[é]+$","minLength":2,"maxLength":3},)"
+            R"("nested":{"type":"array","items":{"type":"string","pattern":"^[é-ë]+$"}},)"
+            R"("time":{"type":"string","format":"time","maxLength":9},)"
+            R"("limited":{"type":"string","pattern":"^\\d+$","maxLength":2},)"
+            R"("literal":{"type":"string","pattern":"^\\]\\]>$"},)"
+            R"("fallback":{"type":"string","pattern":"\\d+"}}}}])", gr::ToolGrammarOptions{}, err), err);
+        check(bool(constrained), "compile combined text constraints");
+        if (constrained) {
+            auto accepts = [&](const std::string& key, const std::string& payload) {
+                gr::GrammarState state(constrained);
+                return state.accept(R"(<function name="run"><param name=")" + key + "\">" + payload +
+                                    "</param></function>") && state.accepting();
+            };
+            check(accepts("index", "x[0]") && accepts("index", "]]]]x]]") && !accepts("index", "x]]>") &&
+                  accepts("index", "<![CDATA[x[0]]]>") && !accepts("index", "<![CDATA[x]]>y]]>"), "partial delimiter");
+            check(accepts("end", "<![CDATA[]]]]><![CDATA[>]]>") && !accepts("end", "<![CDATA[x]]]]><![CDATA[>]]>") &&
+                  !accepts("end", "<![CDATA[]]]]><![CDATA[y]]>"), "count escaped delimiter as decoded text");
+            check(accepts("accent", "éé") && accepts("accent", "<![CDATA[ééé]]>") &&
+                  !accepts("accent", "é") && !accepts("accent", "éééé") && !accepts("accent", "ee"), "Unicode length");
+            check(accepts("nested", R"(["éêë"])") && !accepts("nested", R"(["è"])"), "Unicode class range");
+            check(accepts("time", "12:34:56Z") && !accepts("time", "12:34:56.123Z") &&
+                  !accepts("time", "99:34:56Z"), "bounded time");
+            check(accepts("limited", "ab") && !accepts("limited", "abc"), "fallback retains length constraint");
+            check(accepts("literal", "<![CDATA[]]]]><![CDATA[>]]>") && !accepts("literal", "]]>") &&
+                  !accepts("literal", "abc"), "escaped delimiter matches literal pattern");
+            check(accepts("fallback", "abc") && accepts("fallback", "<![CDATA[<&]]>") &&
+                  !accepts("fallback", "<![CDATA[x]]>y]]>"), "unsupported pattern preserves framing");
+        }
         const auto typed = gr::Grammar::parse(gr::tool_call_gbnf(
             R"([{"name":"run","parameters":{"type":"object","properties":{"code":{"type":"string"},)"
             R"("opt":{"type":["string","null"]},"alt":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
             R"("fixed":{"type":"string","const":"a&b"},)"
             R"("upper":{"type":"string","pattern":"^[A-Z]+$"},"short":{"type":"string","minLength":2,"maxLength":3},)"
-            R"("day":{"type":"string","format":"date"},"slug":{"type":"array","items":{"type":"string","pattern":"^[a-z\\-]+$"}},)"
+            R"("day":{"type":"string","format":"date","maxLength":10},"slug":{"type":"array","items":{"type":"string","pattern":"^[a-z\\-]+$"}},)"
             R"("ids":{"type":"array","items":{"type":"string","pattern":"^[A-Z]+$"}},)"
             R"("tags":{"type":"array","items":{"type":"string","pattern":"^.+$"}},)"
             R"("obj":{"type":"object","properties":{"key":{"type":"string","pattern":"^[^-Z]+$"}}},)"
