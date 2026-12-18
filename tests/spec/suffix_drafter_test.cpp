@@ -1,23 +1,8 @@
-// tests/spec/suffix_drafter_test.cpp - suffix-lookup drafter tests and an offline simulation.
-//
-//   suffix_drafter_test                      unit tests
-//   suffix_drafter_test --simulate [--k K] FILE.ids ...
-//
-// The simulation replays text as if a model had produced it: each step drafts up to K tokens, accepts the
-// prefix that matches the true next tokens, and commits that prefix plus one model token (the verify pass's
-// bonus). tokens/step is the lookup drafter's ceiling speedup on that text when a K+1-token verify costs the same
-// as a 1-token step. Two regimes per file:
-//   continue  history = first half of the prompt; generate its second half (natural continuation)
-//   copy      history = the whole prompt; generate its middle third again (output quoting input: edits)
-// No model runs; this measures the drafter on text, not on the model's own outputs.
+// tests/spec/suffix_drafter_test.cpp - suffix-lookup drafter unit tests.
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
-#include <string>
 #include <vector>
 
 using basalt::spec::SuffixDrafter;
@@ -26,38 +11,6 @@ namespace {
 int g_fail = 0;
 void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++g_fail; }
-}
-
-std::vector<int32_t> read_ids(const char* path) {
-    std::ifstream f(path);
-    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    for (char& c : text) if (c == ',') c = ' ';
-    std::istringstream in(text);
-    std::vector<int32_t> ids;
-    for (int32_t v; in >> v;) ids.push_back(v);
-    return ids;
-}
-
-struct Sim { long steps = 0, tokens = 0, proposals = 0, accepted = 0; };
-
-Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& target, int K) {
-    SuffixDrafter d(3, 32, history.size() + target.size() + 16);
-    d.append(history.data(), history.size());
-    Sim s;
-    std::vector<int32_t> draft(K);
-    size_t i = 0;
-    while (i < target.size()) {
-        const int n = d.propose(K, draft.data());
-        int a = 0;
-        while (a < n && i + a < target.size() && draft[a] == target[i + a]) ++a;
-        if (n > 0) { ++s.proposals; s.accepted += a; }
-        const size_t commit = std::min(target.size() - i, (size_t) a + 1);
-        d.append(&target[i], commit);
-        i += commit;
-        s.tokens += (long) commit;
-        ++s.steps;
-    }
-    return s;
 }
 
 void unit_tests() {

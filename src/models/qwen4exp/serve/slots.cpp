@@ -221,20 +221,28 @@ void Engine::room_take() {
                           (long long) xcache.slots());
 }
 
-// the most VRAM any one side's device is short of for slot b's grow (each device has its own room, so the sides do not add up)
+// the most VRAM any one side's device is short of for slot b's grow and any evicted expert-cache tail
+// (each device has its own room, so the sides do not add up)
 uint64_t Engine::slot_room_wanted(int b, int64_t positions) {
     if (kv_floor <= 0) return 0;
     uint64_t want = 0;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         const KvSide sd = kv_side(k);
         basalt::core::SessionState& u = stage_state((size_t) k, b);
-        if (o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) continue;   // no grow is due (slot_kv_back)
-        const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
-        const int64_t add = kv_fresh_bytes(sd, u, cells);   // (a held floor's free pages need no room)
-        if (add <= 0) continue;
+        int64_t add = 0;
+        if (o.batch <= 0 || cells_needed(u, positions) > basalt::core::session_kv_cells(u)) {
+            const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
+            add = std::max<int64_t>(0, kv_fresh_bytes(sd, u, cells));   // (a held floor's free pages need no room)
+        }
+        const int64_t unmapped =
+            sd.cache->segmented() && sd.cache->mapped_bytes() < sd.cache->full_bytes() && !sd.evicted->empty()
+                ? (int64_t) (sd.cache->full_bytes() - sd.cache->mapped_bytes())
+                : 0;
+        const int64_t need = add + unmapped;
+        if (need <= 0) continue;
         const basalt::core::OnDevice on(sd.dev);
         const int64_t room = room_above_reserve(k);
-        if (add > room) want = std::max<uint64_t>(want, (uint64_t) (add - room));
+        if (need > room) want = std::max<uint64_t>(want, (uint64_t) (need - room));
     }
     return want;
 }
