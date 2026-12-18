@@ -832,7 +832,13 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             }
             body = req_rule[((size_t) 1 << n) - 1] + " ";
         }
-        if (extra) {
+        if (sections) {
+            // Each declared XML parameter maps to one argument. Keep optional ones in declaration order
+            // so they occur at most once, with undeclared names allowed between them.
+            const std::string extras = extra ? make_extra_param() + "* " : "";
+            body += extras;
+            for (const auto& item : opt_items) body += "(" + item + " " + extras + ")? ";
+        } else if (extra) {
             const std::string ep = make_extra_param();
             // The optional parameters and the undeclared ones in any order, as with a separator: the undeclared name
             // excludes the declared names, so an optional parameter after an undeclared one had no rule left.

@@ -10,6 +10,8 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
     std::string sub_pattern = pattern.substr(1, pattern.length() - 2);
     std::unordered_map<std::string, std::string> sub_rule_ids;
 
+    const bool delimited = excl_tag_pts.size() == 1;
+    const std::string excluded = delimited ? class_hex_escape(excl_tag_pts.front()) + R"("\\\x00-\x1f)" : "";
     size_t i = 0;
     size_t length = sub_pattern.length();
     int paren_depth = 0;
@@ -25,6 +27,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
 
         auto get_dot = [&]() {
             std::string rule;
+            if (delimited) return add_rule("dot", "[^" + excluded + "]");
             if (dotall) {
                 rule = "[\\U00000000-\\U0010FFFF]";
             } else {
@@ -125,6 +128,27 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 if (i >= length) throw invalid_pattern("unterminated character class");
                 square_brackets += ']';
                 i++;
+                if (delimited) {
+                    // Positive ranges must be safe throughout. A negated class can exclude the framing
+                    // character and JSON metacharacters directly.
+                    if (square_brackets[1] == '^') {
+                        // A leading '-' is literal until another class member precedes it.
+                        if (square_brackets[2] == '-') square_brackets.insert(2, "\\");
+                        square_brackets.insert(2, excluded);
+                    } else {
+                        for (size_t j = 1; j + 1 < square_brackets.size(); ++j) {
+                            const unsigned char lo = square_brackets[j];
+                            unsigned char hi = lo;
+                            if (j + 3 < square_brackets.size() && square_brackets[j + 1] == '-') {
+                                j += 2;
+                                hi = square_brackets[j];
+                            }
+                            const auto spans = [&](uint32_t cp) { return lo <= cp && cp <= hi; };
+                            if (lo < 32 || hi >= 128 || hi < lo || spans('"') || spans('\\') || spans(excl_tag_pts.front()))
+                                throw unsupported_pattern("unsafe character class");
+                        }
+                    }
+                }
                 seq.emplace_back(square_brackets, false);
                 last_quantified = false;
             } else if (c == '|') {
@@ -229,6 +253,11 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                     }
                     atom = clen == 1 ? gbnf_escape_ctl(std::string(1, c)) : sub_pattern.substr(i, clen);
                     i += clen;
+                }
+                if (delimited) {
+                    if (atom.find('\\') != std::string::npos) throw unsupported_pattern("escaped JSON literal");
+                    if (atom == cpt_to_utf8(excl_tag_pts.front()))
+                        atom = "\\\\u00" + class_hex_escape(excl_tag_pts.front()).substr(2);
                 }
                 seq.emplace_back(std::move(atom), true);
                 last_quantified = false;

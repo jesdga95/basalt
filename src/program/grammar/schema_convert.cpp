@@ -159,15 +159,15 @@ std::string SchemaConverter::Impl::generate_union_rule(const std::string& name, 
 }
 
 std::string SchemaConverter::Impl::visit_pattern(const std::string& pattern, const std::string& name) {
-    if (excl_tag_pts.size() == 1) {
-        errors.push_back("cannot safely constrain a pattern inside a delimited JSON parameter");
-        return "";
-    }
     auto rules_snapshot = rules;
     try {
         return pattern_to_rule(pattern, name);
     } catch (const unsupported_pattern& err) {
         rules = std::move(rules_snapshot);
+        if (excl_tag_pts.size() == 1) {
+            errors.push_back("unsupported pattern in a delimited JSON parameter: " + std::string(err.what()));
+            return "";
+        }
         warnings.push_back("pattern " + pattern + " is not supported (" + err.what() + "), accepting any string");
         return add_rule(name, prim("string"));
     } catch (const invalid_pattern& err) {

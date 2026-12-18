@@ -256,6 +256,9 @@ int main(int argc, char** argv) {
             R"([{"name":"run","parameters":{"type":"object","properties":{"code":{"type":"string"},)"
             R"("opt":{"type":["string","null"]},"alt":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
             R"("fixed":{"type":"string","const":"a&b"},)"
+            R"("ids":{"type":"array","items":{"type":"string","pattern":"^[A-Z]+$"}},)"
+            R"("tags":{"type":"array","items":{"type":"string","pattern":"^.+$"}},)"
+            R"("obj":{"type":"object","properties":{"key":{"type":"string","pattern":"^[^-Z]+$"}}},)"
             R"("data":{"type":"array","items":{"type":"string","maxLength":40}},"meta":{"type":"object"}}}}])",
             gr::ToolGrammarOptions{}, err), err);
         check(bool(typed), "minicpm5 compiles plain and wrapped parameter alternatives");
@@ -265,6 +268,13 @@ int main(int argc, char** argv) {
                 return state.accept(R"(<function name="run"><param name=")" + key + "\">" + payload +
                                     "</param></function>") && state.accepting();
             };
+            check(!accepts("opt", R"(a</param><param name="opt">b)"), "optional argument occurs once");
+            check(accepts("ids", R"(["ABC"])") && accepts("ids", R"(<![CDATA[["ABC"]]]>)") &&
+                      !accepts("ids", R"(["abc"])") && !accepts("ids", R"(<![CDATA[["abc"]]]>)"), "nested pattern");
+            check(!accepts("tags", R"(["</param>"])") && !accepts("tags", R"(<![CDATA[["]]>"]]]>)") &&
+                      accepts("tags", R"(<![CDATA[["</param>"]]]>)"), "pattern respects JSON framing");
+            check(accepts("obj", R"({"key":"ABC"})") && !accepts("obj", R"({"key":"A-Z"})") &&
+                      !accepts("obj", R"({"key":"</param>"})"), "negated class excludes the delimiter");
             check(accepts("opt", "null") && accepts("opt", "hello") && accepts("alt", "null") &&
                       accepts("alt", "<![CDATA[a&b]]>"), "nullable strings use text framing");
             check(accepts("fixed", "<![CDATA[a&b]]>") && !accepts("fixed", R"("a&b")") &&
@@ -277,6 +287,16 @@ int main(int argc, char** argv) {
             check(!accepts("data", R"(["</param>"])") && !accepts("data", R"(["</function>"])"), "no raw JSON tags");
             check(accepts("data", R"(<![CDATA[["</param></function>"]]]>)"), "wrapped JSON with literal tags");
             check(!accepts("data", "[1]") && !accepts("data", "<![CDATA[[1]]]>"), "both branches enforce item type");
+        }
+        const auto open = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"run","parameters":{"type":"object","$defs":{"text":{"type":"string"}},)"
+            R"("properties":{"x":{"$ref":"#/$defs/text"}},"additionalProperties":{"$ref":"#/$defs/text"}}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        check(bool(open), "referenced text parameters compile");
+        if (open) {
+            gr::GrammarState state(open);
+            check(state.accept(R"(<function name="run"><param name="y">123</param><param name="x">false</param>)") &&
+                      !state.accept(R"(<param name="x">again</param>)"), "extras cannot repeat declared parameters");
         }
         gr::set_tool_form(saved);
     }

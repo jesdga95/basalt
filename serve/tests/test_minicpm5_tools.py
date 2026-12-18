@@ -29,7 +29,26 @@ class MiniCPM5Tools(unittest.TestCase):
         parser = MiniCPM5().parser(False, [{"name": "run", "parameters": {"properties": props}}])
         text = '<function name="run"><param name="opt"><![CDATA[null]]></param></function>'
         events = parser.feed(text) + parser.finish()
-        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"opt": None}])
+        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"opt": "null"}])
+
+    def test_referenced_and_additional_strings(self):
+        ref = {"$ref": "#/$defs/text"}
+        params = {"$defs": {"text": {"type": "string"}}, "properties": {"x": ref}, "additionalProperties": ref}
+        parser = MiniCPM5().parser(False, [{"name": "run", "parameters": params}])
+        text = '<function name="run"><param name="x">123</param><param name="y">false</param></function>'
+        events = parser.feed(text) + parser.finish()
+        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"x": "123", "y": "false"}])
+
+    def test_nullable_replay(self):
+        template = MiniCPM5().template(
+            "{% set param_value = messages[0].x %}{% if param_value is string %}"
+            "{%- set val_str=param_value -%}{% else %}{% set val_str = param_value | tojson %}{% endif %}"
+            "{%- if '<' in val_str %}<![CDATA[{{ val_str }}]]>{% else %}{{ val_str }}{% endif %}")
+        self.assertEqual(template.render([{"x": "null"}]), "<![CDATA[null]]>")
+        self.assertEqual(template.render([{"x": None}]), "null")
+        self.assertEqual(template.render([{"x": ["]]>"]}]), '<![CDATA[["]]]]><![CDATA[>"]]]>')
+        with self.assertRaisesRegex(ValueError, "cannot escape"):
+            MiniCPM5().template("<![CDATA[{{ other }}]]>")
 
     def test_reject_invalid_scalars(self):
         for kind, value in (("integer", "true"), ("integer", "1.2"), ("number", "oops"), ("number", "NaN"),
@@ -56,7 +75,7 @@ class MiniCPM5Tools(unittest.TestCase):
         tools = [{"name": "run", "parameters": {"properties": {"code": {"type": "string"}}}}]
         code = "]]>]]></param></function>\n<![CDATA[x]]>"
         template = model.template(
-            '{% set param_value = messages[0].code %}{%- set val_str = param_value %}'
+            '{% set param_value = messages[0].code %}{%- set val_str = param_value -%}'
             '<function name="run"><param name="code"><![CDATA[{{ val_str }}]]></param></function>')
         text = template.render([{"code": code}])
         self.assertEqual(text.count("]]]]><![CDATA[>"), 3)
