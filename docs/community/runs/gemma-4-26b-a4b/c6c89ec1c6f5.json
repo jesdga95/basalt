@@ -1,0 +1,35 @@
+{
+  "submitter": "VincedoubleO",
+  "date": "2026-12-18",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Gemma-4-26B-A4B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Laptop GPU",
+      "vram_gib": 8,
+      "power_w": 115,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "Intel Core Ultra 9 275HX, 24 cores",
+  "ram_gbps": 80.4,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 2350.7,
+  "prefill_64k_tps": 1674.9,
+  "decode_tps": 105.7,
+  "decode_conv_tps": 69.3,
+  "decode_struct_tps": 125.5,
+  "decode_prose_tps": 61.0,
+  "accept_conv_pct": 63.7,
+  "accept_struct_pct": 98.5,
+  "accept_prose_pct": 57.7,
+  "draft_len_conv": 3.5,
+  "draft_len_struct": 5.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0 --max-context 65361"
+}

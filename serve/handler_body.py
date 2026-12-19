@@ -1,12 +1,27 @@
 """Reading a request's body (plain and chunked, with the size and time limits) and watching its client."""
 from __future__ import annotations
 
+import io
 import re
+import select
 import selectors
 import socket
 import threading
+import time
 
 from serve.engine.process import WakeEvent
+
+
+def _client_gone(sock) -> bool:
+    if sock.recv(1, socket.MSG_PEEK) == b"":
+        return True
+    # A peek keeps returning the same trailing byte even after FIN. Look behind it
+    # without consuming a pipelined request or changing the socket's blocking mode.
+    if hasattr(select, "POLLRDHUP"):
+        probe = select.poll()
+        probe.register(sock, select.POLLRDHUP)
+        return any(mask & (select.POLLRDHUP | select.POLLHUP | select.POLLERR) for _, mask in probe.poll(0))
+    return False
 
 
 class BadBody(Exception):
@@ -44,6 +59,40 @@ def _clean_log_token(text: str, limit: int = 64) -> str:
 
 
 _UNREAD_BACKOFF_S = 0.5                             # wait before re-peeking a socket that still holds unread bytes
+# The whole time a request line and its headers have to arrive in, from the connection's start. They come before any
+# authentication and a client has no reason to send them slowly; the per-read deadline (handler.HTTP_BODY_S) alone
+# lets one that sends a byte per read hold its thread for as long as it likes.
+HTTP_HEAD_S = 30.0
+
+
+class _Deadline(io.RawIOBase):
+    """The read side of a connection, with an optional time (`deadline`, monotonic) after which a read is a timeout.
+    A read waits for the shorter of the connection's own timeout and what is left of it."""
+
+    def __init__(self, raw, sock, deadline: float | None):
+        self.raw, self.sock, self.deadline = raw, sock, deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        if self.deadline is None:
+            return self.raw.readinto(buffer)
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the read deadline passed")
+        timeout = self.sock.gettimeout()
+        self.sock.settimeout(left if timeout is None else min(timeout, left))
+        try:
+            return self.raw.readinto(buffer)
+        finally:
+            self.sock.settimeout(timeout)
+
+    def close(self) -> None:
+        try:
+            self.raw.close()
+        finally:
+            super().close()
 
 
 def body_reading(shared):
@@ -55,6 +104,17 @@ def body_reading(shared):
             """The body is sent as Transfer-Encoding: chunked (it wins over a Content-Length, RFC 9112)."""
             te = self.headers.get("Transfer-Encoding", "") or ""
             return te.split(",")[-1].strip().lower() == "chunked"
+
+        def setup(self):
+            """The request's reads carry the head's deadline until its headers are in (parse_request)."""
+            super().setup()
+            self.rfile = io.BufferedReader(_Deadline(self.rfile.detach(), self.connection, time.monotonic() + HTTP_HEAD_S))
+
+        def parse_request(self):
+            try:
+                return super().parse_request()
+            finally:
+                self.rfile.raw.deadline = None
 
         def _read(self, n: int) -> bytes:
             """rfile.read with the stalled client named: the handler's timeout (HTTP_BODY_S) turns a connection that
@@ -176,10 +236,10 @@ def body_reading(shared):
                             return
                         if any(key.fileobj is sock for key, _ in events):
                             try:
-                                peek = sock.recv(1, socket.MSG_PEEK)
+                                gone = _client_gone(sock)
                             except BlockingIOError:
                                 continue
-                            if peek == b"":
+                            if gone:
                                 if not done.is_set():
                                     cancel.set()
                                 return
@@ -221,7 +281,7 @@ def body_reading(shared):
                         with selectors.DefaultSelector() as probe:
                             probe.register(sock, selectors.EVENT_READ)
                             readable = bool(probe.select(timeout=0))
-                        gone = readable and sock.recv(1, socket.MSG_PEEK) == b""
+                        gone = readable and _client_gone(sock)
                     except BlockingIOError:
                         gone = False
                     except (ConnectionError, TimeoutError):

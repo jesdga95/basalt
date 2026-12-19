@@ -8,6 +8,7 @@ void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
     n_draft_ = 0;
     hybrid_drafts_ = false;
+    drafter_before_ = drafter_after_ = false;
     drafts_.assign((size_t) max_window(), 0);
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_window(), 0);
@@ -181,6 +182,7 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
     if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
     const basalt::model::ModelSession& s = rt_.session();
     const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
+    if (!from_grammar) rt_.policy->observe_round(drafter_before_ && !from_sfx, drafter_after_, T, a + 1, ms);
     if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);

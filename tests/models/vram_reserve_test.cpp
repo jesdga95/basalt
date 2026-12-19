@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     struct Want { const VramReserveDefault* d; int mib; int split; };
     const Want want[] = {{&kQwen4expReserve, 700, 700}, {&kQwen4A3bReserve, 544, 544}, {&kGemma4Reserve, 1024, 1024}, {&kInkling2Reserve, 1024, 1024},
                          {&kHy4flashReserve, 1536, 512}, {&kGlm5nextReserve, 0, 0}, {&kDeepseek41Reserve, 0, 0},
-                         {&kErnie55Reserve, 0, 0}, {&kQwen35Reserve, 0, 0}};
+                         {&kErnie55Reserve, 0, 0}, {&kMistral5Reserve, 512, 512}, {&kQwen35Reserve, 0, 0}};
     for (const Want& w : want) {
         const std::string n = w.d->arch;
         check(default_vram_reserve_mib(*w.d, 1) == w.mib, n + ": unset, one card: " + std::to_string(w.mib));

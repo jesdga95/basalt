@@ -1,7 +1,9 @@
 // tests/vision/video_test.cpp - video sampling, sizing, timestamps and patches against the reference processor
-// (transformers Qwen3VLVideoProcessor, fps 2, 4..768 frames), and decoding the committed clip (CPU only).
+// (transformers Qwen3VLVideoProcessor, fps 2, 4..768 frames), decoding the committed clip, and refusing files that
+// name other files for FFmpeg to open (CPU only).
 //
-//   video_test <fixture.mp4>                 the rules, then the clip when this machine has FFmpeg (else skipped)
+//   video_test <fixture.mp4>                 the rules, then the clip and the refusals when this machine has FFmpeg
+//                                            (else skipped)
 //   video_test <clip> <reference dir>        parity with a reference dump (meta.txt, frames.u8, pixels.f32)
 //
 // The reference numbers below come from transformers 5.22.2 with its pyav loader; the clip is tests/data/video/
@@ -10,9 +12,11 @@
 #include "basalt/vision/video.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -90,6 +94,73 @@ void rules() {
     check(p[(size_t) 4 * 1536] == px(2, 0, 0, 0) && p[(size_t) 4 * 1536 + 256] == px(2, 0, 0, 0), "the odd last frame is repeated");
 }
 
+// The request line of an encoder process: a path with a space comes quoted, one without as it is.
+void request_line() {
+    struct Line { const char *line, *video, *output; double fps; int max_frames; };
+    const Line good[] = {
+        {"ENCV a.vid a.part", "a.vid", "a.part", 2.0, 768},
+        {"ENCV a.vid a.part fps=4 max_frames=16", "a.vid", "a.part", 4.0, 16},
+        {"ENCV C:\\tmp\\a.vid C:\\tmp\\a.part", "C:\\tmp\\a.vid", "C:\\tmp\\a.part", 2.0, 768},
+        {"ENCV \"/tmp/a b/c.vid\" \"/tmp/a b/c.part\" fps=4", "/tmp/a b/c.vid", "/tmp/a b/c.part", 4.0, 768},
+        {"ENCV \"C:\\\\a b\\\\c.vid\" a.part", "C:\\a b\\c.vid", "a.part", 2.0, 768},
+        {"ENCV a.vid \"a \\\"b\\\".part\" max_frames=8", "a.vid", "a \"b\".part", 2.0, 8},
+    };
+    for (const Line& g : good) {
+        std::string video, output, err;
+        VideoOptions o;
+        const bool ok = parse_encv(g.line, video, output, o, err);
+        check(ok && video == g.video && output == g.output && o.fps == g.fps && o.max_frames == g.max_frames,
+              std::string("reads ") + g.line + (err.empty() ? "" : ": " + err));
+    }
+    for (const char* line : {"ENCV", "ENCV a.vid", "ENCV \"a b.vid\"", "ENCV \"a b.vid a.part", "ENCV \"a.vid\"b a.part",
+                             "ENCV \"\" a.part", "ENC a.vid a.part", "ENCV a b.vid a.part", "ENCV a.vid a.part fps=0"}) {
+        std::string video, output, err;
+        VideoOptions o;
+        check(!parse_encv(line, video, output, o, err) && !err.empty(), std::string("refuses ") + line);
+    }
+}
+
+// Uploads are saved under a name that says nothing of their format, so FFmpeg goes by the content. The clip saved that
+// way still decodes. A concatenation script and a DASH manifest, which name a file for FFmpeg to open, are refused: the
+// script by the container check, the manifest by it where this FFmpeg has the DASH demuxer, else as unreadable.
+void uploads(const std::string& clip) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path(ec) /
+                         ("basalt_video_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (ec || !fs::create_directories(dir, ec)) { check(false, "a scratch folder for the uploads"); return; }
+    auto utf8 = [](const fs::path& p) {   // read_video takes UTF-8
+        const std::u8string u = p.u8string();
+        return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+    };
+    auto save = [&](const char* name, const std::string& text) {
+        std::ofstream(dir / name, std::ios::binary) << text;
+        return utf8(dir / name);
+    };
+    fs::copy_file(clip, dir / "clip.vid", ec);
+    const std::string upload = utf8(dir / "clip.vid");
+    const std::string script = save("concat.vid", "ffconcat version 1.0\nfile clip.vid\n");
+    const std::string manifest = save("dash.vid",
+        "<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT3S\" "
+        "minBufferTime=\"PT1S\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\"><Period><AdaptationSet "
+        "mimeType=\"video/mp4\"><Representation id=\"1\" bandwidth=\"1000\" width=\"96\" height=\"64\"><BaseURL>clip.vid"
+        "</BaseURL></Representation></AdaptationSet></Period></MPD>\n");
+    Video v;
+    std::string err;
+    check(read_video(upload, VideoOptions{}, v, err) && v.total == 25, "the clip saved as an upload decodes" + (err.empty() ? "" : ": " + err));
+    check(video_nvdec_bytes(upload) > 0, "and its NVDEC size is known");
+    const std::string refused = "the video is not in a container read here";
+    err.clear();
+    bool read = read_video(script, VideoOptions{}, v, err);
+    check(!read && err.rfind(refused, 0) == 0, "a concatenation script is refused: " + err);
+    check(video_nvdec_bytes(script) == -1, "a concatenation script has no NVDEC size");
+    err.clear();
+    read = read_video(manifest, VideoOptions{}, v, err);
+    check(!read, "a DASH manifest is refused: " + err);
+    check(video_nvdec_bytes(manifest) == -1, "a DASH manifest has no NVDEC size");
+    fs::remove_all(dir, ec);
+}
+
 void fixture(const std::string& clip) {
     std::string why;
     if (ffmpeg(why) == nullptr) {
@@ -113,6 +184,8 @@ void fixture(const std::string& clip) {
                      std::to_string(got[1]) + "," + std::to_string(got[2]) + ")");
     Video bad;
     check(!read_video(clip + ".missing", VideoOptions{}, bad, err) && !err.empty(), "a missing file is refused with a reason");
+    check(read_video(clip, VideoOptions{}, v, err) && v.groups() == 3 && err.empty(), "the clip decodes after a refusal left its reason");
+    uploads(clip);
 }
 
 // Parity with a reference dump: sampling and canvas exact, pixels within one uint8 step after normalisation.
@@ -174,6 +247,7 @@ int parity(const std::string& clip, const std::string& dir) {
 int main(int argc, char** argv) {
     if (argc >= 3) return parity(argv[1], argv[2]);
     rules();
+    request_line();
     if (argc >= 2) fixture(argv[1]);
     return failures ? 1 : 0;
 }

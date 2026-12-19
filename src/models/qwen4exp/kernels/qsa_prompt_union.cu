@@ -6,8 +6,8 @@
 // head: the CTA walks the union of their selected 4-cell blocks once, each block carrying a byte of membership per
 // cell (a bit per query), so K and V are staged once for the eight queries and every MMA column is a query head
 // (QK = K * Q^T, PV = V^T * P). The union is built in ascending block order with a bitmap (deterministic) in place of
-// NInfer's hash table. A tile whose union passes the cap (ULIMIT blocks, or less), or whose last query reads more than
-// UDEPTH cells, takes NInfer's split-D kernel instead, per query.
+// NInfer's hash table. A tile whose union exceeds the configured cap (at most ULIMIT blocks) takes NInfer's split-D
+// kernel instead, per query.
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -45,15 +45,6 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
     const int n = q < n_q ? __ldg(steps + (size_t) q * kStepCount + kStepWidth) : 0;
     const int32_t* my = ids + (size_t) q * cap;
     UnionTile& tile = tiles[blockIdx.x];
-    // a deep tile takes split-D before its union is built: the choice depends on the tile's last query alone
-    const int last = min(n_q, (int) (blockIdx.x + 1) * UQ) - 1;
-    if (__ldg(steps + (size_t) last * kStepCount + kStepNKv) > UDEPTH) {   // uniform across the block
-        if (t == 0) {
-            tile.count = UFALLBACK;
-            tile.live = 0u;
-        }
-        return;
-    }
     int hi = n > 0 ? __ldg(my + n - 1) >> 2 : -1;
     if (lane == 0) wmax[w] = hi;
     __syncthreads();
@@ -205,9 +196,32 @@ bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids
                     uint16_t* o16, RowQ rq, cudaStream_t st) {
     if (!split_d_ready<Q8, GATE, BF>()) return false;
     const int bytes = (int) sizeof(SplitSmem<Q8>);
-    // one KV head's pages stay resident across neighboring query CTAs (z is the head)
-    split_d_kernel<Q8, GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
-        q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
+    // One KV head's pages stay resident across neighboring query CTAs (z is the head).  Launched as a programmatic
+    // dependent of the union walk just before it: the two share no bytes (split-D reads the tiles the union kernel
+    // wrote before the walk began, and writes only the rows of the tiles the walk skips), so it needs no grid
+    // dependency wait and fills the SMs a call of few union tiles leaves idle while their CTAs walk.  A query's bits
+    // are its kernel's alone, as with a plain launch.
+    const dim3 grid((unsigned) n_q, 1, (unsigned) s.n_head_kv);
+    auto* kernel = split_d_kernel<Q8, GATE, BF>;
+#if defined(PDL_LAUNCH)
+    if (pdl_kernel_ok((const void*) kernel)) {
+        cudaLaunchAttribute at[1];
+        at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = dim3(256);
+        cfg.dynamicSmemBytes = (size_t) bytes;
+        cfg.stream = st;
+        cfg.attrs = at;
+        cfg.numAttrs = 1;
+        (void) cudaLaunchKernelEx(&cfg, kernel, q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv,
+                                  (int) s.page_size, attn, qf, o16, rq);   // an error stays for the caller's check
+        return true;
+    }
+#endif
+    kernel<<<grid, 256, bytes, st>>>(q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv,
+                                     (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
 

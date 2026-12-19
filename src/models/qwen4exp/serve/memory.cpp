@@ -146,7 +146,8 @@ void Engine::init_arbiter() {
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way.  The arbiter keeps the reserve in force: a VRAM command sets it, SLEEP leaves it, WAKE grows back to it.
-bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply,
+                          const std::function<bool(std::string&)>& before_reclaim) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib), which returns a lend; WAKE's: the one
     // in force before the SLEEP
     char* end = nullptr;
@@ -293,7 +294,10 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
         }
         if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; release_quota_homes(); return false; }
-        for (const Fill& f : fills) host_res[(size_t) f.pick] = f.slot;
+        for (const Fill& f : fills) {
+            host_res[(size_t) f.pick] = f.slot;
+            xcache.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);   // the shrink retired the cache's entry
+        }
         vram_evicted.swap(keep_out);
         res_upload();
         relend();
@@ -303,6 +307,8 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         // Quota-reserved experts (and occupants of reserved slots) release theirs here too: regrow must not
         // restore them backed, or the victim reserve is lost.
         if (src.complement_ready()) {
+            // Peer wake copies may still refer to these RAM homes. Wait before moving or freeing them.
+            if (before_reclaim && !before_reclaim(e)) return false;
             const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
             // the slots the KV may take while VRAM stays lent keep theirs too
             const int64_t keep_from = kv_growth > 0 && reserve > arbiter.start_reserve_mib()
