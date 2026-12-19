@@ -141,7 +141,8 @@ public:
     PromptPath& prompt() const { return *prompt_; }
     BatchScratch& batch() const { return *batch_; }
     bool shared_init(std::string& err);
-    /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
+    /// The sessions' KV pool: every slot at the whole context's cells and state, its pages mapping as conversations grow
+    /// (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
     /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
@@ -206,6 +207,8 @@ std::string& draft_vocab_file();
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
+/// The device bytes of one slot's own state, without its windows' graphs.
+uint64_t state_bytes(const Geometry& g, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
