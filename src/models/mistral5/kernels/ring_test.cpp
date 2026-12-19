@@ -40,12 +40,18 @@ int main(int argc, char** argv) {
     *host = {};
     check(cudaHostGetDevicePointer(&mapped, host, 0));
     int32_t* ids = nullptr;
+    uint8_t* peer = nullptr;
     float *x = nullptr, *out = nullptr;
     uint32_t* seq = nullptr;
     unsigned long long* tab = nullptr;
     std::vector<int32_t> choices(layers * pairs);
     std::vector<float> inputs(layers * rows * width);
     std::iota(choices.begin(), choices.end(), 0);
+    // Odd layers route the first choice of each row directly to a peer.
+    std::vector<uint8_t> mask(choices.size());
+    for (size_t i = 0; i < mask.size(); i += k) mask[i] = 1;
+    check(cudaMalloc(&peer, mask.size()));
+    check(cudaMemcpy(peer, mask.data(), mask.size(), cudaMemcpyHostToDevice));
     std::iota(inputs.begin(), inputs.end(), 1.0f);
     check(cudaMalloc(&ids, choices.size() * sizeof(*ids)));
     check(cudaMalloc(&x, inputs.size() * sizeof(*x)));
@@ -64,7 +70,7 @@ int main(int argc, char** argv) {
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
     for (int l = 0; l < layers; ++l) {
         moe_ring(ids + l * pairs, rows, k, tab, x + l * rows * width, width, l, mapped->x, mapped->ids,
-                 &mapped->bell, seq, stream);
+                 &mapped->bell, seq, stream, false, l % 2 ? peer : nullptr);
         moe_merge(ids + l * pairs, rows, k, tab, mapped->result, out, width, &mapped->bell, seq, stream);
     }
     check(cudaStreamEndCapture(stream, &graph));
@@ -81,8 +87,10 @@ int main(int argc, char** argv) {
             ++visits;
             bool ok = word == (1u | (uint32_t) l << 8 | (uint32_t) rows << 16) &&
                       ticket.load(std::memory_order_relaxed) == visits;
-            for (int i = 0; word && i < pairs; ++i)
-                ok &= std::atomic_ref<int32_t>(host->ids[i]).load(std::memory_order_relaxed) == l * pairs + i;
+            for (int i = 0; word && i < pairs; ++i) {
+                const int expected = l % 2 && i % k == 0 ? -1 : l * pairs + i;
+                ok &= std::atomic_ref<int32_t>(host->ids[i]).load(std::memory_order_relaxed) == expected;
+            }
             for (int i = 0; word && i < rows * width; ++i) ok &= host->x[i] == inputs[l * rows * width + i];
             if (!ok) {
                 std::atomic_ref<uint32_t>(host->bell.abort).store(1, std::memory_order_release);
@@ -105,6 +113,7 @@ int main(int argc, char** argv) {
     check(cudaFree(out));
     check(cudaFree(x));
     check(cudaFree(ids));
+    check(cudaFree(peer));
     check(cudaFreeHost(host));
     return 0;
 }
