@@ -72,6 +72,24 @@ python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --experts-mxfp8 0-39
 A checkpoint revision that changes only the MTP weights is built from a directory that links the base shards and holds the new
 ones. The pack runs on one GPU or across peer GPUs (`--gpu-mode peer`); its experts are 33.2 GB, and what fits on peer GPUs or in RAM stays off the SSD while uncached experts stream over PCIe.
 
+## A checkpoint with MXFP8 projections
+
+Some Qwen4-35B-A3B checkpoints store their attention and GDN projections as MXFP8 (E4M3 codes in `weight`, one UE8M0 scale
+per 32 values in `weight_scale`) beside NVFP4 experts. `--dense-mxfp8-as-stored` keeps those projections as stored: their codes
+and scales become MXFP8 blocks (type 46) in `gguf`, byte for byte, with no second rounding (the GDN rows in the GGUF value-head
+order, out_proj's value heads as whole 128-value blocks). The BF16 projections (the shared experts) are Q6_K or Q8_0 as
+without it (Q8_0 with `--dense-q8-0`, as below); the indexer stays BF16. It does not go with `--dense-i8`. A NaN scale
+(0xFF) or code is refused.
+
+```sh
+python3 tools/convert/convert.py --checkpoint CKPT --out BASE.basalt --ple-q iq4_nl --dense-q8-0 --dense-mxfp8-as-stored
+python3 tools/convert/convert.py --checkpoint CKPT --splice BASE.basalt --head-i8 --hc-fp8 \
+    --drafter Qwen4-35B-A3B-Dflash2 --out HEAD.basalt
+python3 tools/convert/convert.py --one-copy --splice HEAD.basalt --out PACK.basalt
+```
+
+The engine reads the MXFP8 blocks in place; the prompt path dequantizes them to FP16 for its products.
+
 ## Sections
 
 - `experts`, `experts.layout`: 256 routed experts per layer, NVFP4 blobs ending in an FP32 tail `{s_gate, s_up, s_down, 0}`. The
@@ -93,7 +111,7 @@ ones. The pack runs on one GPU or across peer GPUs (`--gpu-mode peer`); its expe
   geometry and the Apache License 2.0.
 
 A pack without `hc_fp8`, `head_i8` or `dense_i8` runs too: the engine reads each tensor in the form the pack holds (hyper-connections
-from `hc8` int8 copies, the head from the GGUF `output.weight`, the dense projections from the GGUF Q6_K or Q8_0 tensors), chosen
+from `hc8` int8 copies, the head from the GGUF `output.weight`, the dense projections from the GGUF Q6_K, Q8_0 or MXFP8 tensors), chosen
 once at load and never by window size.
 
 How each stage rounds and what it costs in quality: [precision](../precision/qwen4-35b-a3b.md).

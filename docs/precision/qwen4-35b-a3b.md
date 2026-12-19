@@ -35,7 +35,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
 | Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
-| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
+| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0, or a checkpoint's own MXFP8 blocks (`--dense-mxfp8-as-stored`, [below](#a-checkpoints-own-mxfp8-projections)). The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K and MXFP8 as FP16 products |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
 | n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`): one signed fp16 scale per 32 values, the best of 16 candidates by least squares weighted by x², so a positive peak can take the codebook's -127 end; else Q8_0 |
@@ -104,6 +104,31 @@ Paired on the same rows, int8 rows against Q8_0 blocks for the dense projections
 as int8 rows against Q8_0 +0.0001 ± 0.0002; E4M3 hyper-connections against int8 blocks about +0.002. The suite weighs chat and
 multilingual turns heavily (their KLD runs four to eight times that of code), which is most of the distance to a figure taken
 over another mix of text.
+
+### A checkpoint's own MXFP8 projections
+
+A checkpoint that stores its attention and GDN projections as MXFP8 (beside NVFP4 experts) converts with the
+documented chain (`--dense-i8 only`: those blocks decoded and rounded again to int8 rows, with the shared experts and the
+indexer's q and k), with `--dense-q8-0` (those blocks decoded and rounded again to Q8_0; Q8_0 shared experts, a BF16
+indexer) or with `--dense-mxfp8-as-stored` (the blocks kept as stored, type 46; Q8_0 shared experts and a BF16 indexer
+with `--dense-q8-0`). The three packs from one such checkpoint, otherwise alike (IQ4_NL n-gram table, int8-row head,
+E4M3 hyper-connections, the same drafter), over the whole suite (410 conversations of up to 5,120 tokens, 201,448
+assistant rows), `--kv int8`; the prompt path dequantizes the stored blocks to FP16:
+
+| Dense projections | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| MXFP8 as stored | 0.0770 ± 0.0038 | 93.11 ± 0.26% | 1.0608 ± 0.0030 |
+| Q8_0 (`--dense-q8-0`) | 0.0774 ± 0.0038 | 93.11 ± 0.26% | 1.0623 ± 0.0031 |
+| int8 rows (`--dense-i8 only`) | 0.0803 ± 0.0039 | 92.99 ± 0.27% | 1.0649 ± 0.0032 |
+
+Paired on the same rows, the stored blocks change KLD by -0.0033 ± 0.0005, top-1 by +0.13 ± 0.05 points and the PPL by
+-0.39 ± 0.07% against int8 rows, and KLD by -0.0004 ± 0.0003, top-1 by +0.01 ± 0.04 points and the PPL by -0.14 ± 0.05%
+against Q8_0; Q8_0 against int8 rows changes them by -0.0029 ± 0.0004, +0.12 ± 0.04 points and -0.25 ± 0.06%. So most
+of the step from int8 rows is there with Q8_0 too (its shared experts and indexer are not int8 rows either); skipping the
+second rounding adds a PPL step of about 0.1%. On the long conversations (7, prompts of 8,096 to 31,528 tokens) the
+stored blocks against int8 rows are inside the error bars (KLD +0.0006 ± 0.0034, top-1 +0.50 ± 0.33 points, PPL
+-0.18 ± 0.32%); against Q8_0 the KLD is higher (+0.0028 ± 0.0009; top-1 +0.17 ± 0.30 points and PPL +0.43 ± 0.43%
+inside the bars).
 
 ### Activations
 
