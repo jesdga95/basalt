@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 2d91f79a43945b0fcc211b77fa0a9ae01975d3557fb3fb82839964cef8a26904
+// table sha256 269d164f7502b7ac82230058d94636ecb634096da9553dc931d9b1bfd52dd591
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -98,6 +98,7 @@ BASALT_FLAG(no_prompt_split, "--no-prompt-split", Switch, false, false, 0x1, 0x0
 BASALT_FLAG(peer_adapt_swaps, "--peer-adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_exclusive, "--peer-exclusive", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_reserve_mib, "--peer-reserve-mib", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(pin_ram_reserve_mib, "--pin-ram-reserve-mib", CountMib, false, false, 0x52, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(plan_reclaim_mib, "--plan-reclaim-mib", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_delay_us, "--ple-delay-us", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_inflight, "--ple-inflight", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
@@ -120,6 +121,7 @@ BASALT_FLAG(reproducible, "--reproducible", Switch, true, false, 0x0, 0x0, 0, ""
 BASALT_FLAG(resident_budget_gib, "--resident-budget-gib", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(resident_cpu_experts, "--resident-cpu-experts", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(resident_experts, "--resident-experts", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(reuse_pin_calibration, "--reuse-pin-calibration", Switch, false, false, 0x52, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(rope_freq_base, "--rope-freq-base", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(rope_freq_scale, "--rope-freq-scale", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(rope_scale, "--rope-scale", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")
