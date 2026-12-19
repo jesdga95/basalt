@@ -192,7 +192,9 @@ main card that holds every expert a peer holds copies only.
 - **Prompt rows.** A peer also computes its experts' share of each prompt chunk: any chunk on a peer as fast as the main card,
   chunks up to 2,559 rows on a slower one (a slower card costs a longer chunk more than the experts it saves the main card's link).
   A model whose session reads no prompt stages has no share to take, and its peer computes expert rows only - GLM-5.3-Flash is that
-  model, and it asks for no prompt-staging buffers at all. Inkling prices each layer's take with the shared `peer_take` price. At
+  model, and it asks for no prompt-staging buffers at all. Flash-Next's peer also takes, on cards with matched link and SM rates,
+  in a routed-only chunk whose layer both cards run with MMQ, a `peer_take` share of the experts the main card would copy from pinned host memory (after the CPU pool's
+  share) and copies them over its own link. Inkling prices each layer's take with the shared `peer_take` price. At
   load, an estimated row distribution decides which layers the peer prefill arena holds host copies of (filled at load); at prompt
   time, the take of a chunk is computed from that chunk's real routed rows, and the second card computes that share of the layer's
   rows; the main card runs the rest (from the spill arena where the layer is held, from its own copies otherwise). The arena is

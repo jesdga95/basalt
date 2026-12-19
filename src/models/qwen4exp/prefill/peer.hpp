@@ -35,7 +35,23 @@ struct PeerPrefill {
     // a group = up to MMQ_GROUP experts and at most G rows, one launch
     int64_t G = 0;
     std::unique_ptr<PeerShare> share;
+    // the two cards' links and products, which price the peer's share of a layer's experts in pinned host memory
+    ShareRates rates;
+    // on the peer: one blob copied from pinned host memory over its own link, before its gather into the MMQ layout
+    uint8_t* raw = nullptr;
+    PeerPrefill() = default;
+    PeerPrefill(const PeerPrefill&) = delete;
+    PeerPrefill& operator=(const PeerPrefill&) = delete;
+    ~PeerPrefill() {
+        if (raw != nullptr) {
+            const core::OnDevice od(dev);
+            cudaFree(raw);
+        }
+    }
 };
+
+// The peer's buffer for a blob that comes from pinned host memory.
+inline size_t peer_raw_bytes() { return (size_t) MAXBLOB(); }
 
 // A peer group buffer: gate/up of up to MMQ_GROUP experts and a zeroed tail, then from this offset their down matrices,
 // a zeroed tail and the NVFP4 scale tails (grp_scales).

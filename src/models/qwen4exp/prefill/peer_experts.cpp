@@ -32,8 +32,8 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         const int32_t e = order_peer[j];
         const int64_t c = m.cnt[(size_t) e];
         PeerShare::Expert x;
-        x.blob = P.peer->slot_ptr(l, e);
-        x.on_peer = true;
+        x.on_peer = on_peer_host.empty() || !on_peer_host[(size_t) e];
+        x.blob = x.on_peer ? P.peer->slot_ptr(l, e) : m.src->blob(l, e);
         x.tok = src_h + m.off[(size_t) e];
         x.n = (int) c;
         x.group = j == 0 || j - g0 == (size_t) MMQ_GROUP || gr + c > P.G;
@@ -44,10 +44,13 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         gr += c;
         ex.push_back(x);
     }
-    // a group's blobs out of the peer's slots into the MMQ layout of a group buffer (peer_down_at)
+    // a group's blobs out of the peer's slots (or copied from pinned host memory into the peer's raw buffer first) into
+    // the MMQ layout of a group buffer (peer_down_at); every copy and gather runs in order on the stage stream, so the
+    // one-blob raw buffer is free again once the gather before the next copy ran
     const size_t gub = mmq_gub, gb = mmq_gb, ub = mmq_ub, db = mmq_db, down_at = peer_down_at(mmq_plan());
     const bool native = lay.native;
     const size_t up_off = f.up_off, down_off = f.down_off, tail = f.tail, bytes = f.bytes;
+    uint8_t* const raw = P.raw;
     L.gu_stride = gub;
     L.down_off = down_at;
     L.d_stride = db;
@@ -55,6 +58,12 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         uint8_t* grp_d = grp + down_at;
         for (size_t q = 0; q < blobs.size(); ++q) {
             const uint8_t* bd = blobs[q].first;
+            if (!blobs[q].second) {   // in pinned host memory: over the peer's own link first
+                // PeerShare checks the runtime's last error immediately after this callback.
+                if (cudaMemcpyAsync(raw, bd, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess)
+                    return;
+                bd = raw;
+            }
             if (native)
                 mmq::gather_native(bd, bd + up_off, gb, bd + down_off, db, grp + q * gub, grp_d + q * db, stream,
                                    tail ? bd + bytes - tail : nullptr, grp_scales(grp_d) + 4 * q, ub);

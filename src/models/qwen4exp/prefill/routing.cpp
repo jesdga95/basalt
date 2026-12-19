@@ -115,6 +115,11 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         rows_local = T * K - rows_peer;
     }
     cpu_select();
+    if (ppc && pre_mmq && !fp4_l && ppc->raw != nullptr && m.src != nullptr) {
+        const int64_t before = rows_peer;
+        peer_ram_share();
+        rows_local -= rows_peer - before;
+    }
     {
         int32_t r = 0;
         for (int32_t e = 0; e < m.g->n_expert; ++e)
@@ -152,6 +157,47 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
             (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
     return true;
+}
+
+// The routed experts this card would copy from pinned host memory, from the highest id down (this card walks its own in
+// id order, so it starts on the ones it keeps): the leading ones the peer copies over its own link instead, as many as
+// the two links and the two cards' products price lowest.  It runs after the CPU share, which keeps its experts, and
+// only where both cards run the experts with MMQ, so either card computes a row with the same kernel and precision.  An
+// expert already copied ahead of the routing stays on this card.
+void Prefill::Run::Chunk::Experts::Group::peer_ram_share() {
+    std::vector<int32_t> ram;
+    std::vector<int64_t> ram_rows;
+    int64_t main_rows = 0;
+    double main_bytes = 0;
+    const bool ahead = ahead_n > 0 && m.ahead_layer[l & 1] == l;
+    for (int32_t e = m.g->n_expert - 1; e >= 0; --e) {
+        const int32_t c = m.cnt[(size_t) e];
+        if (c == 0 || on_peer[(size_t) e] || (!on_cpu.empty() && on_cpu[(size_t) e])) continue;
+        const bool resident = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+        const bool copied = ahead && m.ahead_slot[l & 1][(size_t) e] >= 0;
+        if (!resident && !copied && other_card(e) == nullptr && m.src->pinned(l, e) && m.src->blob(l, e) != nullptr &&
+            (size_t) lay.blob_size(l, e) == lay.fmt[(size_t) l].bytes) {
+            ram.push_back(e);
+            ram_rows.push_back(c);
+            continue;
+        }
+        main_rows += c;
+        if (!resident && !copied) main_bytes += (double) lay.blob_size(l, e);
+    }
+    if (ram.empty()) return;
+    const double in_row = (double) (mmq::q8_bytes(2, N) - mmq::q8_bytes(1, N)), out_row = 4.0 * (double) N;
+    // no read-ahead lead: a routed-only chunk streams no ring, and the experts this card copied ahead of the routing
+    // are left out of both sides of the price above
+    const int take = peer_take(ppc->rates, ram_rows, main_rows, main_bytes, rows_peer,
+                               (double) lay.blob_size(l, ram.front()), in_row, out_row);
+    on_peer_host.assign((size_t) m.g->n_expert, 0);
+    for (int i = 0; i < take; ++i) {
+        const int32_t e = ram[(size_t) i];
+        if (rows_peer + ram_rows[(size_t) i] > ppc->cap_rows) break;
+        on_peer[(size_t) e] = 1;
+        on_peer_host[(size_t) e] = 1;
+        rows_peer += ram_rows[(size_t) i];
+    }
 }
 
 }  // namespace basalt::prefill

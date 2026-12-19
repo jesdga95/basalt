@@ -133,6 +133,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool cpu_start();
     bool prepare_products();
     bool peer_experts();
+    void peer_ram_share();
     bool start_staging();
     const uint8_t* other_card(int32_t e);
     bool stage_one(size_t j);
@@ -227,6 +228,7 @@ struct Prefill::Run::Chunk::Experts::Group {
                            owner.next_ == nullptr && owner.stage_lb_ == 0;
     const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     std::vector<char> on_peer;
+    std::vector<char> on_peer_host;   // of on_peer: copied by the peer from pinned host memory (empty: none)
     int64_t rows_local = T * K, rows_peer = 0;
     std::vector<int32_t> order, order_peer;
     // a gate/up slot (gate rows, then up rows) and the gate's bytes in it; mmq_gub - mmq_gb or less are the up's

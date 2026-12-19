@@ -188,9 +188,10 @@ and Inkling's `InklingModel` derive both hooks.
 Model-specific peer behaviour worth knowing when extending:
 
 - **Flash-Next** takes its prompt stage cuts over layers 2..n and splits a part into stages only while no other slot decodes; a
-  peer takes a prompt chunk's routed-only rows up to `kPeerSlowRows`. `--diag-main-card-bits` makes a stage on another card compute
-  the main card's bits (its cuBLAS algorithms and the main card's SM count in kernel planning) so a peer or split is comparable
-  bitwise against one card.
+  peer takes a prompt chunk's routed-only rows up to `kPeerSlowRows`: its own experts' and, with matched link and SM rates where
+  both cards run the layer with MMQ, a `peer_take` share of the main card's pinned host-memory experts (`peer_ram_share`). `--diag-main-card-bits` makes a stage on
+  another card compute the main card's bits (its cuBLAS algorithms and the main card's SM count in kernel planning) so a peer or
+  split is comparable bitwise against one card.
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
   (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
   state on its card.

@@ -471,7 +471,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const int spec = o.plan_spec;
     r.spec = spec;
     const auto peer_prompt = o.serve && peer && r.prefill_chunk > 0
-        ? prefill::Prefill::peer_memory(g, r.prefill_chunk, ask.cards[1].device)
+        ? prefill::Prefill::peer_memory(g, r.prefill_chunk, ask.cards[0].device, ask.cards[1].device)
         : prefill::Prefill::PeerMemory{};
     const core::Json* tensors = meta.get("tensors");
 
