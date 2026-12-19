@@ -39,7 +39,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     }
 }
 
-// A session's own buffers beside the pool: the picks and the logprobs' rows; with a drafter, its rings and drafts.
+// A session's own buffers beside the pool: the picks and the logprobs' rows; with a drafter, its drafts (its rings are in
+// the session's fixed region of the pool).
 template <class A>
 void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& a) {
     pick = (int32_t*) a(4 * 32);
@@ -47,13 +48,6 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& 
     const DraftGeometry& d = g.draft;
     if (!ds || d.layers == 0) return;
     ds->cells = draft_ring_cells(d);
-    const size_t ring = (size_t) ds->cells * d.n_kv * d.hd * 2;
-    ds->dk.assign((size_t) d.layers, nullptr);
-    ds->dv.assign((size_t) d.layers, nullptr);
-    for (int l = 0; l < d.layers; ++l) {
-        ds->dk[(size_t) l] = (uint16_t*) a(ring);
-        ds->dv[(size_t) l] = (uint16_t*) a(ring);
-    }
     ds->anchor = (int32_t*) a(4);
     ds->ids = (int32_t*) a(kRows * 4);
     ds->conf = (float*) a(kRows * 4);
@@ -148,7 +142,7 @@ bool Session::init(std::string& err) {
     // while the session holds a conversation. On a split each card's layers from its own pool.
     pooled_.clear();
     pooled_.resize((size_t) m_.cut().cards());
-    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_), err);
+    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter()), err);
     if (!fixed) return false;
     for (int card = 0; card < m_.cut().cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
@@ -187,11 +181,8 @@ bool Session::init(std::string& err) {
          cudaEventCreateWithFlags(&ds_->tree_go, cudaEventDisableTiming) != cudaSuccess ||
          cudaEventCreateWithFlags(&ds_->tree_done, cudaEventDisableTiming) != cudaSuccess))
         ok = false;
-    if (ds_ && ok) {   // the rings start empty; the drafts' and the commits' pinned staging
-        for (size_t l = 0; l < ds_->dk.size(); ++l)
-            if (cudaMemset(ds_->dk[l], 0, (size_t) ds_->cells * g_.draft.n_kv * g_.draft.hd * 2) != cudaSuccess ||
-                cudaMemset(ds_->dv[l], 0, (size_t) ds_->cells * g_.draft.n_kv * g_.draft.hd * 2) != cudaSuccess)
-                ok = false;
+    if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
+        pool_draft_rings(g_, fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
                             {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
