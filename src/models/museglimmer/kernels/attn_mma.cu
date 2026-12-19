@@ -49,7 +49,11 @@ void check(const char* what) {
 }
 
 constexpr int kDecKeys = 16;               // keys a tile: decode's chunks
-constexpr int kPromptKeys = 48;            // a prompt's (fewer barriers a key; a decode row's bits do not depend on it)
+// a prompt's block: 8 warps over tiles of 48 keys (fewer barriers a key); from an int8 cache, whose conversion takes more
+// latency to hide, 12 warps over tiles of 32 (the state fitting 168 registers; measured, E4M3's is faster as fp16's). A
+// decode row's bits do not depend on either.
+constexpr int prompt_keys(int kf) { return kf == (int) KvType::I8 ? 32 : 48; }
+constexpr int prompt_warps(int kf) { return kf == (int) KvType::I8 ? 12 : 8; }
 constexpr int kDecRows = 4;                // a decode window's rows a block
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr int HD = kHeadDim;
@@ -115,7 +119,7 @@ __device__ __forceinline__ float quad_sum(float v) {
 // KF: the cache format (KvType). An fp16 cache's rows go straight into the tiles (cp.async), a tile ahead; an E4M3 or
 // int8 one's raw rows are staged two tiles ahead and converted to fp16 tiles one tile ahead, so a tile costs one barrier
 // either way.
-template <int RG, bool DEC, int KF, int kKeys = DEC ? kDecKeys : kPromptKeys>
+template <int RG, bool DEC, int KF, int kKeys = DEC ? kDecKeys : prompt_keys(KF)>
 __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<RG, kKeys>;
     constexpr int KS = HD / 16, NT = HD / 8;   // 16-dim steps and 8-dim output tiles
@@ -456,15 +460,28 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     }
 }
 
-template <int RG, bool DEC>
-void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
-    using C = Cfg<RG, DEC ? kDecKeys : kPromptKeys>;
-    const auto kernel = a.kv_type == KvType::F8   ? attn_mma_kernel<RG, DEC, (int) KvType::F8>
-                        : a.kv_type == KvType::I8 ? attn_mma_kernel<RG, DEC, (int) KvType::I8>
-                                                  : attn_mma_kernel<RG, DEC, (int) KvType::F16>;
-    const size_t smem = C::smem(a.kv_type == KvType::F16);
+template <int RG, bool DEC, int KF>
+void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
+    using C = Cfg<RG, DEC ? kDecKeys : prompt_keys(KF)>;
+    const auto kernel = attn_mma_kernel<RG, DEC, KF>;
+    const size_t smem = C::smem(KF == (int) KvType::F16);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
+}
+
+template <int RG, bool DEC>
+void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
+    if (a.kv_type == KvType::F8) launch_kf<RG, DEC, (int) KvType::F8>(a, rows, grid, st);
+    else if (a.kv_type == KvType::I8) launch_kf<RG, DEC, (int) KvType::I8>(a, rows, grid, st);
+    else launch_kf<RG, DEC, (int) KvType::F16>(a, rows, grid, st);
+}
+
+// a prompt's blocks: 16 rows a warp, kBlockRows / G positions a block
+template <int KF>
+void launch_prompt(const MmaArgs& a, int rows, int G, cudaStream_t st) {
+    constexpr int kWarps = prompt_warps(KF), kBlockRows = 16 * kWarps;
+    const dim3 grid((unsigned) ((rows + kBlockRows / G - 1) / (kBlockRows / G)), (unsigned) a.sh.n_kv);
+    launch_kf<kWarps, false, KF>(a, rows, grid, st);
 }
 
 void check_shape(const LayerShape& sh) {
@@ -483,9 +500,10 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.kv.c[0] = p.kv;
     a.kv_type = p.kv_type;
     const int G = p.sh.n_head / p.sh.n_kv;
-    constexpr int kWarps = 8, kBlockRows = 16 * kWarps;   // rows of a block: 8 warps of 16
-    const dim3 grid((unsigned) ((rows + kBlockRows / G - 1) / (kBlockRows / G)), (unsigned) p.sh.n_kv);
-    launch<kWarps, false>(a, rows, grid, (cudaStream_t) stream);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (a.kv_type == KvType::F8) launch_prompt<(int) KvType::F8>(a, rows, G, st);
+    else if (a.kv_type == KvType::I8) launch_prompt<(int) KvType::I8>(a, rows, G, st);
+    else launch_prompt<(int) KvType::F16>(a, rows, G, st);
     check("attn_prompt");
 }
 
