@@ -194,6 +194,9 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    startup_pinned_.resize(ram_idx_.size());
+    for (int l = 0; l < n_layers_; ++l)
+        for (int e = 0; e < n_expert_; ++e) startup_pinned_[(size_t) l * n_expert_ + e] = locate(l, e).pinned != nullptr;
     return true;
 }
 

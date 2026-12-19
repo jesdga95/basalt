@@ -248,6 +248,19 @@ const uint8_t* ExpertTier::host_blob(int layer, int e) const {
     return nullptr;
 }
 
+const uint8_t* ExpertTier::startup_host_blob(int layer, int e, std::string& err) {
+    if (!startup_pinned(layer, e)) return nullptr;
+    if (const uint8_t* host = host_blob(layer, e)) return host;
+    const Source src = locate(layer, e);
+    const int32_t place = spare_[(size_t) layer];
+    if (place < 0 || (src.dev == nullptr && src.peer == nullptr)) return nullptr;
+    uint8_t* scratch = ram_[(size_t) layer] + (size_t) place * s_.layers[(size_t) layer].blob_bytes;
+    const cudaError_t ce = cudaMemcpy(scratch, src.dev ? src.dev : src.peer, blob_bytes_at(layer, e), cudaMemcpyDefault);
+    if (ce == cudaSuccess) return scratch;
+    err = s_.name + ": staging startup host bytes failed: " + cudaGetErrorString(ce);
+    return nullptr;
+}
+
 const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
     return pinned(layer, e) ? blob_of(layer, e) : nullptr;
 }

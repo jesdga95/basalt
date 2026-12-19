@@ -193,11 +193,28 @@ void prefill_ffn_detail::CpuRows::add(const Geometry& g, const PromptHost& host,
 }
 
 void prefill_ffn_detail::CpuRows::run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt,
-                                     kernels::cpu::ExpertPool& pool) {
+                                     kernels::cpu::ExpertPool& pool, core::ExpertTier* tier, int layer, int device) {
     // Quantize all inputs before the first job overwrites hrows with its outputs.
     for (size_t i = 0; i < act_tokens.size(); ++i)
         kernels::cpu::native_quant_act(fmt, host.hrows + i * fmt.n_embd, host.act + i * kernels::cpu::kNativeActBytes);
-    pool.run_split_multi_native(fmt, jobs.data(), (int) jobs.size());
+    if (startup_jobs.empty()) {
+        pool.run_split_multi_native(fmt, jobs.data(), (int) jobs.size());
+        return;
+    }
+    size_t first = 0;
+    for (const StartupJob& sj : startup_jobs) {
+        if (sj.job > (int) first) pool.run_split_multi_native(fmt, jobs.data() + first, sj.job - (int) first);
+        kernels::cpu::ExpertJobMulti& j = jobs[(size_t) sj.job];
+        core::OnDevice here(device);
+        j.blob = tier ? tier->startup_host_blob(layer, sj.expert, error) : nullptr;
+        if (j.blob == nullptr) {
+            if (error.empty()) error = "deepseek41: startup RAM expert has no recoverable GPU bytes";
+            return;
+        }
+        pool.run_split_multi_native(fmt, &j, 1);
+        first = (size_t) sj.job + 1;
+    }
+    if (first < jobs.size()) pool.run_split_multi_native(fmt, jobs.data() + first, (int) (jobs.size() - first));
 }
 
 // Takes out of `used` what the second card and the CPU compute, and starts them; the main card's bus carries the rest.
@@ -207,7 +224,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
     int pinned = 0;
-    for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
+    for (int e : used) pinned += tier_->startup_pinned(tl, e);
     if (pinned == 0 && !tier_->peer()) return true;
     const PromptHost& host = m_.prompt_host();
     const size_t n = (size_t) g_.n_embd;
@@ -220,11 +237,13 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     std::vector<int32_t> tok_row((size_t) T, -1);
     for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
         for (int e : used) {
-            const core::ExpertTier::Source src = tier_->locate(tl, e);
-            if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
+            if (!tier_->startup_pinned(tl, e) || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
             const int rows = (int) cpu.pair.size();
             if (rows + c > pinned - (int) cpu.jobs.size() - 1 || rows + c > host.share_rows) break;
-            cpu.add(g_, host, src.pinned, by[(size_t) e], tok_row);
+            const uint8_t* blob = tier_->host_blob(tl, e);
+            const int job = (int) cpu.jobs.size();
+            cpu.add(g_, host, blob, by[(size_t) e], tok_row);
+            if (blob == nullptr) cpu.startup_jobs.push_back({job, e});
             stays[(size_t) e] = 1;
         }
     }
@@ -275,7 +294,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         return false;
     }
     s.cpu_thread = std::thread([this, tl, &s, &host] {
-        s.cpu.run(host, tier_->fmt(tl), *tier_->pool());
+        s.cpu.run(host, tier_->fmt(tl), *tier_->pool(), tier_, tl, device_);
     });
     return true;
 }
@@ -286,6 +305,10 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
     if (s.peer) {
         s.peer = false;
         if (!active_share(s.layer)->join(stream, err)) return false;
+    }
+    if (!s.cpu.error.empty()) {
+        err = s.cpu.error;
+        return false;
     }
     if (s.cpu.pair.empty()) return true;
     const size_t rows = s.cpu.pair.size(), n = (size_t) g_.n_embd;

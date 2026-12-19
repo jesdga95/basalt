@@ -59,10 +59,14 @@ constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused 
 struct CpuRows {
     std::vector<kernels::cpu::ExpertJobMulti> jobs;
     std::vector<int32_t> act_tokens, pair;   // distinct input tokens, then one (token, slot) pair per output
+    struct StartupJob { int job, expert; };
+    std::vector<StartupJob> startup_jobs;     // jobs recovering startup host bytes through the layer's RAM swap place
+    std::string error;
 
     void add(const Geometry& g, const PromptHost& host, const uint8_t* blob, const std::vector<int32_t>& pairs,
              std::vector<int32_t>& tok_row);
-    void run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt, kernels::cpu::ExpertPool& pool);
+    void run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt, kernels::cpu::ExpertPool& pool,
+             core::ExpertTier* tier = nullptr, int layer = 0, int device = 0);
 };
 
 struct alignas(32) StqFusedPlan {

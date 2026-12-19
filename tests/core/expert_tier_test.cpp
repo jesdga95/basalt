@@ -955,6 +955,57 @@ int main() {
             platform::close_fd(v8_fd);
         }
     }
+    for (bool no_file : {false, true}) {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test"; spec.name = no_file ? "startup placement no file" : "startup placement";
+        spec.n_layers = kLayers; spec.n_expert = kExperts; spec.top_k = 1;
+        spec.n_embd = spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path; spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = no_file ? kExperts - kSlots : kSlots;
+        spec.diag_tier_vram = kSlots;
+        spec.keep_homes = no_file; spec.admit_uses = no_file ? 1 : 0;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan; core::ExpertTier::Reserve reserve;
+        std::string err;
+        bool ok = tier.open(reserve, nullptr, plan, err);
+        if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "%s: %s\n", spec.name.c_str(), err.c_str());
+        std::vector<uint8_t> startup((size_t) kLayers * kExperts);
+        for (size_t i = 0; i < startup.size(); ++i) {
+            const int l = (int) i / kExperts, e = (int) i % kExperts;
+            startup[i] = tier.startup_pinned(l, e);
+            CHECK(startup[i] == (tier.locate(l, e).pinned != nullptr));
+        }
+        const uint64_t ram_before = tier.ram_bytes();
+        for (int t = 0; ok && t < 2 * kExperts; ++t) {
+            tier.begin_token();
+            for (int l = 0; l < kLayers; ++l) {
+                const int32_t e = no_file ? kSlots + t % (kExperts - kSlots) : t % kExperts;
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(l, &e, 1, lk, err));
+                CHECK(tier.await_reads(err));
+                if (no_file) { tier.promote(l, lk); tier.pump(-1, core::ExpertTier::kAllPieces); }
+            }
+            if (no_file) tier.settle();
+        }
+        tier.settle();
+        bool moved = false, stable = true, bytes_ok = true; int staged = 0;
+        for (size_t i = 0; i < startup.size(); ++i) {
+            const int l = (int) i / kExperts, e = (int) i % kExperts;
+            stable = stable && tier.startup_pinned(l, e) == startup[i];
+            moved = moved || ((tier.locate(l, e).pinned != nullptr) != (startup[i] != 0));
+            if (!startup[i]) continue;
+            staged += no_file && tier.host_blob(l, e) == nullptr;
+            const uint8_t* host = no_file ? tier.startup_host_blob(l, e, err) : tier.host_blob(l, e);
+            CHECK(host != nullptr);
+            bytes_ok = bytes_ok && host && std::memcmp(host, data.data() + i * blob, blob) == 0;
+        }
+        CHECK(stable && moved && bytes_ok);
+        if (no_file) CHECK(tier.spill().experts == 0 && staged > 0 && tier.ram_bytes() == ram_before);
+    }
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;
