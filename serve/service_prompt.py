@@ -8,7 +8,7 @@ from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
-from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
+from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, image_debug_lines
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
@@ -444,9 +444,9 @@ class ServicePrompt:
                 self.ensure_loaded()
         if videos:
             self._video_state_check()
+        datas, video_bytes = [], 0
         try:                                            # before the fifo: a slow source must not hold the turn
             read = iter(self.vision.read(images, image_access)) if images else iter(())
-            datas, video_bytes = [], 0
             for item in media:
                 if item["type"] == "image":
                     datas.append(next(read))
@@ -458,9 +458,11 @@ class ServicePrompt:
                     datas.append(data)
         except ImageRefused as e:
             print(f"[server] error: {e.log_line}", flush=True)
+            self._debug_images(media, datas, refused=True, encoded=False)
             raise
         except ValueError as e:
             print(f"[server] error: {e}", flush=True)
+            self._debug_images(media, datas, refused=True, encoded=False)
             raise
         held = sum(len(d) for d in {id(d): d for d in datas}.values())
         with self.images_lock:
@@ -484,6 +486,7 @@ class ServicePrompt:
                     ms = (time.monotonic() - started) * 1000
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)
+                    self._debug_images(media, datas, refused=True)
                     raise
         finally:
             with self.images_lock:
@@ -491,4 +494,21 @@ class ServicePrompt:
         tokens = sum(r for r in results if isinstance(r, int))
         print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
               f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
+        self._debug_images(media, datas)
         return results
+
+    def _debug_images(self, media, datas, refused: bool = False, encoded: bool = True) -> None:
+        from serve import service   # the server owns the runtime --debug switch
+        if not service.DEBUG:
+            return
+        said = getattr(self.vision, "report", None) if encoded else None
+        infos = said() if callable(said) else []
+        k = 0
+        for i, item in enumerate(media):
+            if item["type"] != "image":
+                continue
+            data = datas[i] if i < len(datas) else None
+            info = infos[k] if k < len(infos) else None
+            k += 1
+            for line in image_debug_lines(k, data, info, refused=refused and info is None):
+                print(line, flush=True)

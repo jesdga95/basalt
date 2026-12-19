@@ -75,8 +75,11 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: started without --vision"};
     std::string err;
-    if (!enc.encode(data, bytes, rows, n_rows, err)) return {model::Status::Error, "gemma4: " + err};
-    grid = {};
+    int w = 0, h = 0;
+    if (!enc.encode(data, bytes, rows, n_rows, w, h, err)) return {model::Status::Error, "gemma4: " + err};
+    grid = {};                                  // rows stand as a sequence; the canvas still tells what was kept
+    grid.w = w;
+    grid.h = h;
     return {};
 }
 
