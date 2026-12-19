@@ -161,16 +161,20 @@ struct PrefillImageSpan {
     ImageGrid grid{};
 };
 
-struct PrefillRequest {
+/// Counts are relative to the current text or image span. Callbacks live only for that call.
+struct PrefillCallbacks {
+    std::function<void(int)> progress;   ///< called at the end of each chunk
+    std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
+    std::function<bool()> stop;          ///< true ends the read at a chunk's end
+};
+
+struct PrefillRequest : PrefillCallbacks {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
     int64_t pos = 0;
     /// Positions between these tokens and the read's stop, -1 unknown. State is saved or resumed only at that stop: a model
     /// may leave rows further back short of its last layers.
     int64_t rows_after = -1;
-    std::function<void(int)> progress;   ///< optional: called with the tokens of this request read so far
-    std::function<void(int)> live;       ///< optional: an estimate of the same, from a driver thread, inside a chunk
-    std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
@@ -518,7 +522,8 @@ public:
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
     /// encode_image gave it.
-    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid) {
+    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid,
+                                      const PrefillCallbacks& = {}) {
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
