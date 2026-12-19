@@ -1,6 +1,7 @@
 // src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/program/gpu_select.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -9,6 +10,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/control_vectors.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
 
@@ -16,8 +18,10 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -769,6 +773,18 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    // the control vector (issue #964's wiring, ported from PR #3243): the tables before any graph is captured, on
+    // the card the session runs; every layer's write is followed by the vector where the residual holds it.  gpu-mode
+    // split needs the tables on every card and is not wired here; peer and single take the vector as it stands.
+    if (req.cvec.given()) {
+        std::string cvec_summary, cvec_err;
+        if (!model::load_control_vectors(req.cvec, g.n_layers, g.n_embd, kHcMult, "deepseek41", cvec_summary,
+                                         cvec_err))
+            return {model::Status::Error, "deepseek41: control vector: " + cvec_err};
+    }
+    if (basalt::kernels::cvec().loaded() && req.gpus.mode == program::GpuMode::Split)
+        return {model::Status::Error, "deepseek41: control vectors with gpu-mode split need the tables on every "
+                                        "card (cvec_replicate is not wired here)"};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are

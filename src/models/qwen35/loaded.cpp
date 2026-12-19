@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/model/control_vectors.hpp"
 
 namespace basalt::models::qwen35 {
 
@@ -402,6 +403,15 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, free_b); !why.empty()) {
         err = basalt::core::refuse_settings(why);
         return false;
+    }
+    // The control vector (the speed projection): its tables on the main card, before any graph is captured and
+    // before a second card is asked to hold them too.  Every layer this card runs applies it after its FFN.
+    if (req.cvec.given()) {
+        std::string ce;
+        if (!model::load_control_vectors(req.cvec, g.n_layers, g.n_embd, 1, "qwen35", o.cvec_summary, ce)) {
+            err = "qwen35: control vector: " + ce;
+            return false;
+        }
     }
     model_ = dense::make_model(g, w, o, err);
     if (!model_) return false;

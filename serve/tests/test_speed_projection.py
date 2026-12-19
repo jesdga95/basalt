@@ -1,5 +1,5 @@
 """experimental_speed_projection: the request line's `cvec=0|1`, which turns the control vector a server loaded off
-(`cvec_set_enabled` in src/models/qwen4exp/kernels/cvec.cu) or leaves it on."""
+(`cvec_set_enabled` in src/kernels/cuda/cvec.cu) or leaves it on."""
 from __future__ import annotations
 
 import json

@@ -270,18 +270,33 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 
 ## Control vectors
 
-A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
-its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
-A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+A GGUF control vector added to the residual stream, after each steered layer's output - and, on Mistral 5 Nano,
+on its writers' updates: those writers distribute one update over three residual streams, so its vector goes on
+the update, before the write, the placement a weight ablation of the writer corresponds to. Qwen3.8-Flash-Next,
+Qwen3.8-27B, Qwen4-35B-A3B, Mistral 5 Nano, DeepSeek-V4.1-Flash and Hy4-flash take these flags: they are read by
+the `qwen4exp`, `qwen35`, `mistral5`, `deepseek41` and `hy4flash` loaders, so every model of those five
+architectures takes them. Measured on Qwen3.8-Flash-Next,
+Qwen3.8-27B and Mistral 5 Nano. A vector that was loaded
+applies to every request; a request turns it off with `experimental_speed_projection: false` (`cvec=0` to the
+engine) and then runs bit for bit as the stock model. One engine has one switch, which every running slot shares.
+A run without one is the stock model. A split or a peer's prompt stage keeps it on every card: each stage applies
+the vector to the steered layers it reads.
+
+A vector is model-specific: it holds one direction of the model's width per layer, so a run refuses one of another
+width. Its `controlvector.model_hint` says the architecture it was made for; a vector whose hint names another one
+only warns, so the width is what stops a mismatch. Layer 0 is never steered, as in llama.cpp.
+
+The vector is part of a conversation cache's identity, as the rope is: conversations parked by another vector, scale,
+mode or layer range are never resumed, because their K/V and recurrent state were read and written through it.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `control-vector` | entry or engine | file | off | A vector at scale 1. |
+| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Vectors with their scales. |
+| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Layers it applies to, inclusive. |
+| `cvec-mode` | entry or engine | `add`, `project` | `add` | `add`: h += s v. `project`: h -= s (h.v) v. |
+| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Each layer's own direction, or layer L's everywhere. |
 
 ## Thinking in Responses output
 
