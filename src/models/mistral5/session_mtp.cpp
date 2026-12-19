@@ -74,9 +74,10 @@ bool Session::history_flush(std::string& err) {
     std::copy(q.tok.begin(), q.tok.end(), io);
     std::copy(q.pos.begin(), q.pos.end(), io + w.R);
     cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
-    cudaEventRecord(b.stage_ev[slot], stream_);
     segs_.clear();
     for (const BatchScratch::History::Item& it : q.items) segs_.push_back({it.s, it.row0, it.rows, (int64_t) q.pos[(size_t) it.row0], 1});
+    stage_row_kv(slot, true);   // the MTP block's row table for these rows: each row's own session's cache
+    cudaEventRecord(b.stage_ev[slot], stream_);
     try {
         embed_rows(m_.embedding(), w.io, rows, E, w.xr, stream_);
         mtp_concat(w.xr, b.dr.cat, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, stream_);
