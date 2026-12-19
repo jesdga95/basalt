@@ -4,6 +4,7 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/peer_probe.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -468,6 +469,26 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
     s.peer_split = req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
+    if (s.peer_split) {   // the faster second card takes the hotter experts: how fast each is comes from the work itself
+        std::vector<int> devices;
+        for (size_t c = 1; c < req.gpus.cards.size(); ++c) devices.push_back(req.gpus.cards[c].device);
+        std::string why;
+        const std::vector<double> seconds = peer_probe_seconds(g.n_latent, g.n_ff_exp, g.n_expert, g.n_used, g.clamp, devices, why);
+        s.peer_speed = core::policy::peer_speeds(seconds);
+        if (s.peer_speed.empty()) {
+            basalt::log::info(s.area.c_str(), "the second cards' speed was not measured (%s): their homes are dealt by slot share", why.c_str());
+        } else {
+            std::string line;
+            for (size_t c = 0; c < seconds.size(); ++c) {
+                char b[96];
+                std::snprintf(b, sizeof b, "%sGPU %d %.0f us (speed %.3f)", c ? ", " : "", devices[c], seconds[c] * 1e6, s.peer_speed[c]);
+                line += b;
+            }
+            const bool equal = core::policy::peer_speeds_equal(s.peer_speed);
+            basalt::log::info(s.area.c_str(), "second cards' time for a window's experts: %s%s", line.c_str(),
+                              equal ? " (within 15 percent: their homes are dealt by slot share)" : "");
+        }
+    }
     // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
     if (req.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
         req.peer_reserve_mib == model::flag_default::peer_reserve_mib && !req.resident_budget && req.diag_tier_ram < 0) {
