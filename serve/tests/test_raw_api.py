@@ -253,6 +253,32 @@ class KoboldGenerate(RawApi):
         self.assertAlmostEqual(sampling["dynatemp_min"], 0.7 - 0.3)
         self.assertAlmostEqual(sampling["dynatemp_max"], 0.7 + 0.3)
 
+    def test_dynatemp_range_keeps_zero_temperature_and_rejects_bad_temperature(self):
+        status, _ = self.kobold(temperature=0, dynatemp_range=0.2)
+        self.assertEqual(status, 200)
+        sampling = self.asked()[1]
+        self.assertAlmostEqual(sampling["dynatemp_min"], 0.0)
+        self.assertAlmostEqual(sampling["dynatemp_max"], 0.2)
+        for bad_temp in ("hot", {}, [1], True):
+            with self.subTest(temperature=bad_temp):
+                status, _ = self.post("/api/v1/generate", {"prompt": "x", "temperature": bad_temp,
+                                                           "dynatemp_range": 0.2})
+                self.assertEqual(status, 400)
+        status, _ = self.post("/api/v1/generate", {"prompt": "x", "rep_pen": 1.1, "rep_pen_range": False})
+        self.assertEqual(status, 400)
+
+    def test_bad_max_length_or_stop_sequence_is_a_400_streamed_or_not(self):
+        bad = ({"max_length": {}}, {"max_length": [1]}, {"max_length": True}, {"max_length": 1.5},
+               {"max_length": "3"}, {"max_length": -5}, {"stop_sequence": ["a", 1]},
+               {"stop_sequence": ["a", "b", "c", "d", "e"]})
+        for body in bad:
+            for path in ("/api/v1/generate", "/api/extra/generate/stream"):
+                with self.subTest(path=path, body=body):
+                    del self.engine.reply.requests[:]
+                    status, _ = self.post(path, {"prompt": "x", **body})
+                    self.assertEqual(status, 400)
+                    self.assertEqual(self.engine.reply.requests, [])
+
     def test_sampler_order_as_koboldcpp_enums_or_as_names(self):
         for field in ("sampler_order", "samplers_order"):
             for order in (KCPP_DEFAULT_ORDER, NAMES_DEFAULT_ORDER):
