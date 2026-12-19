@@ -4,9 +4,13 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
 import re
+import sys
+import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -383,6 +387,72 @@ class PoolRouting(Base):
         self.assertEqual(self.chat("A")[0], 200)
         self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 200)
         self.assertFalse(any(self.engines[name].alive() for name in ("A", "A replica")))
+
+    def test_parallel_pool_load_overlaps_and_rolls_back(self):
+        class FakeReplica:
+            def __init__(self, name, barrier, fail=False):
+                self.model_name, self.barrier, self.fail = name, barrier, fail
+                self.before_load, self.loading, self.swapped_out = None, True, 0
+
+            def load(self):
+                self.barrier.wait(timeout=10)   # serial loads would break the barrier and fail here
+                if self.fail:
+                    raise RuntimeError(f"{self.model_name} failed")
+
+            def swap_out(self):
+                self.swapped_out += 1
+
+        ok = [FakeReplica("a", threading.Barrier(2)), FakeReplica("b", threading.Barrier(2))]
+        ok[0].barrier = ok[1].barrier = threading.Barrier(2)
+        self.router._load_replicas_parallel(ok)
+        self.assertEqual([r.swapped_out for r in ok], [0, 0])
+        self.assertFalse(any(r.loading for r in ok))
+
+        bad = [FakeReplica("a", threading.Barrier(2)), FakeReplica("b", threading.Barrier(2), fail=True)]
+        bad[0].barrier = bad[1].barrier = threading.Barrier(2)
+        with self.assertRaisesRegex(RuntimeError, "b failed"):
+            self.router._load_replicas_parallel(bad)
+        self.assertEqual([r.swapped_out for r in bad], [1, 1])   # every entered replica is rolled back
+
+    def test_parallel_loads_admission(self):
+        if sys.stderr.isatty() or not sys.platform.startswith("linux"):
+            self.skipTest("parallel admission is the non-terminal Linux path")
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        with tempfile.NamedTemporaryFile(delete=False) as fh:
+            fh.write(b"x" * 1024)
+            path = fh.name
+        self.addCleanup(os.unlink, path)
+        new = types.SimpleNamespace(model=path)
+        with mock.patch("serve.router.available_ram_mib", return_value=10 ** 9), \
+                mock.patch("serve.router._cgroup_remaining_mib", return_value=None):
+            self.assertTrue(self.router._parallel_loads_admitted(new, [primary, replica]))
+            replica.before_load = "echo hook"
+            try:
+                self.assertFalse(self.router._parallel_loads_admitted(new, [primary, replica]))
+            finally:
+                replica.before_load = None
+        with mock.patch("serve.router.available_ram_mib", return_value=0):
+            self.assertFalse(self.router._parallel_loads_admitted(new, [primary, replica]))
+        # a finite cgroup cap binds even when the host reports plenty
+        with mock.patch("serve.router.available_ram_mib", return_value=10 ** 9), \
+                mock.patch("serve.router._cgroup_remaining_mib", return_value=0):
+            self.assertFalse(self.router._parallel_loads_admitted(new, [primary, replica]))
+        # pool replicas share the pack file, RAM table and RAM expert complement,
+        # so admission counts the pack once plus a private allowance per extra
+        # replica (here a sixth of the pack, floored at 1 GiB), not a private
+        # copy per replica: 6 GiB pack x2 replicas needs 7 GiB, not 12 GiB
+        with tempfile.NamedTemporaryFile(delete=False) as fh:
+            sparse = fh.name
+        self.addCleanup(os.unlink, sparse)
+        os.truncate(sparse, 6 << 30)
+        shared_new = types.SimpleNamespace(model=sparse)
+        with mock.patch("serve.router.available_ram_mib", return_value=7168), \
+                mock.patch("serve.router._cgroup_remaining_mib", return_value=None):
+            self.assertTrue(self.router._parallel_loads_admitted(shared_new, [primary, replica]))
+        with mock.patch("serve.router.available_ram_mib", return_value=7167), \
+                mock.patch("serve.router._cgroup_remaining_mib", return_value=None):
+            self.assertFalse(self.router._parallel_loads_admitted(shared_new, [primary, replica]))
 
 
 class Routing(Base):

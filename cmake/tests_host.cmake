@@ -8,6 +8,13 @@ add_executable(platform_memory_test
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
 basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
+
+add_executable(ram_table_shared_processes_test
+  tests/platform/ram_table_shared_processes_test.cpp)
+target_link_libraries(ram_table_shared_processes_test PRIVATE core ${_gpu_runtime_target})
+basalt_embed_manifest(ram_table_shared_processes_test)
+basalt_cpu_test(NAME ram_table_shared_processes_test COMMAND ram_table_shared_processes_test)
+set_tests_properties(ram_table_shared_processes_test PROPERTIES TIMEOUT 900)
 # an integrated GPU's free memory from the host's available memory (CPU only).
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
 target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})

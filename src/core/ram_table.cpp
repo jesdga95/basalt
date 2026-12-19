@@ -140,12 +140,12 @@ RamTable::RamTable() = default;
 RamTable::~RamTable() { close(); }
 
 bool RamTable::open(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                    std::string& err) {
-    return open_shared(path, offset, bytes, part, plan, env_share_group(), err);
+                    std::string& err, bool defer_attach) {
+    return open_shared(path, offset, bytes, part, plan, env_share_group(), err, defer_attach);
 }
 
 bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                           const std::string& share_group, std::string& err) {
+                           const std::string& share_group, std::string& err, bool defer_attach) {
     close();
     uint64_t fsize = 0;
     if (!platform::file_size(path, fsize)) {
@@ -217,20 +217,44 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
         if (sh->region && sh->hdr != nullptr && !sh->region->is_owner()) {
             const bool hdr_ok = (sh->hdr->magic == kSharedMagic && sh->hdr->version == kSharedVersion &&
                                  sh->hdr->file_size == fsize && sh->hdr->offset == offset && sh->hdr->bytes == bytes);
-            if (hdr_ok && wait_for_ready(sh->hdr, part)) {
+            if (hdr_ok) {
                 data_ = static_cast<uint8_t*>(sh->region->base()) + hdr_bytes;
                 bytes_ = bytes;
                 std::string held_how;
                 held_ = hold_ram(data_, bytes, held_how);
                 if (held_) hold_bytes_ = bytes;
                 shared_ = std::move(sh);
-                attached_ = true;
-                basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM in %.1f s (%s), skipping duplicate read",
-                                  part, gib, seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
-                return true;
+                if (defer_attach) {
+                    // Map now, wait later (await_ready): this engine's own load work overlaps the owner's
+                    // populate pass instead of blocking here at planning time. Nothing reads data() until
+                    // await_ready() has published the owner's bytes (or the private fallback there).
+                    attached_ = false;   // pending until await_ready()
+                    pending_attach_ = true;
+                    pending_path_ = path;
+                    pending_part_ = part;
+                    pending_offset_ = offset;
+                    basalt::log::info("basalt", "%s %.2f GiB: shared RAM mapped (key=%s) in %.1f s (%s), owner read pending",
+                                      part, gib, key.c_str(), seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
+                    return true;
+                }
+                if (wait_for_ready(shared_->hdr, part)) {
+                    attached_ = true;
+                    basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM in %.1f s (%s), skipping duplicate read",
+                                      part, gib, seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
+                    return true;
+                }
+                basalt::log::warn("basalt", "%s shared RAM attach failed; falling back to private RAM", part);
+                if (hold_bytes_ > 0) release_ram(data_, hold_bytes_);
+                shared_.reset();
+                data_ = nullptr;
+                hold_bytes_ = 0;
+                held_ = false;
+                attached_ = false;
+                bytes_ = 0;
+            } else {
+                basalt::log::warn("basalt", "%s shared RAM attach failed; falling back to private RAM", part);
+                sh->cleanup();
             }
-            basalt::log::warn("basalt", "%s shared RAM attach failed; falling back to private RAM", part);
-            sh->cleanup();
         }
     }
 
@@ -280,9 +304,76 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
     return true;
 }
 
+bool RamTable::await_ready(std::string& err) {
+    err.clear();
+    if (!pending_attach_) return true;
+    pending_attach_ = false;
+    if (shared_ && shared_->hdr && wait_for_ready(shared_->hdr, pending_part_.c_str())) {
+        attached_ = true;
+        basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM, duplicate read skipped",
+                          pending_part_.c_str(), (double) bytes_ / 1073741824.0);
+        pending_path_.clear();
+        pending_part_.clear();
+        pending_offset_ = 0;
+        return true;
+    }
+    // The owner never published its bytes: fall back to a private copy, read synchronously now (the
+    // shared open already returned, so the start's pass cannot carry this read any more).
+    basalt::log::warn("basalt", "%s shared RAM attach failed; falling back to private RAM", pending_part_.c_str());
+    if (hold_bytes_ > 0) release_ram(data_, hold_bytes_);
+    if (shared_) shared_.reset();
+    data_ = nullptr;
+    hold_bytes_ = 0;
+    held_ = false;
+    attached_ = false;
+    platform::RegionBacking backing = platform::RegionBacking::NormalPages;
+    std::string note;
+    void* p = platform::alloc_region(bytes_, backing, note, "", 0, mapping_base_, mapping_bytes_);
+    if (p == nullptr) {
+        err = std::string("the ") + pending_part_ + " needs " +
+              std::to_string((bytes_ + (1ull << 20) - 1) >> 20) + " MiB of RAM, which the system did not give (" + note + ")";
+        return false;
+    }
+    data_ = static_cast<uint8_t*>(p);
+    back_pages(data_, bytes_);
+    std::string held_how = "huge pages the OS never pages out";
+    if (backing == platform::RegionBacking::LargePages) {
+        held_ = true;
+        hold_bytes_ = bytes_;
+    } else {
+        const uint64_t span = mapping_bytes_ ? mapping_bytes_ : bytes_;
+        held_ = hold_ram(data_, span, held_how);
+        if (held_) hold_bytes_ = span;
+        else
+            basalt::log::warn("basalt", "%s not held in RAM (%s); its pages stay resident but can be paged out",
+                              pending_part_.c_str(), held_how.c_str());
+    }
+    // one contiguous range, read straight in: no loader pass remains to carry it
+    const int fd = platform::open_fd_utf8(pending_path_);
+    if (fd < 0) {
+        err = std::string("the ") + pending_part_ + ": cannot open " + pending_path_ + " for the private fallback read";
+        return false;
+    }
+    const bool read_ok = platform::pread_all(fd, data_, bytes_, pending_offset_);
+    platform::close_fd(fd);
+    if (!read_ok) {
+        err = std::string("the ") + pending_part_ + ": short read at offset " + std::to_string(pending_offset_) +
+              " of " + pending_path_;
+        return false;
+    }
+    pending_path_.clear();
+    pending_part_.clear();
+    pending_offset_ = 0;
+    return true;
+}
+
 void RamTable::close() {
     if (hold_bytes_ > 0) release_ram(data_, hold_bytes_);
     if (shared_) shared_.reset();
+    pending_attach_ = false;
+    pending_path_.clear();
+    pending_part_.clear();
+    pending_offset_ = 0;
     if (mapping_base_ != nullptr) platform::free_region(mapping_base_, mapping_bytes_);
     data_ = nullptr;
     bytes_ = 0;
