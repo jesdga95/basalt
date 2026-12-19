@@ -136,7 +136,7 @@ class EngineSolo:
                 elif line.startswith("PT ") and text is not None:   # the engine tokenized the text
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].lstrip("-").isdigit():
-                        text.set_counted(int(f[1]), int(f[2]))
+                        text.set_counted(int(f[1]), int(f[2]), self.max_context)
                         clock.pt(int(f[1]), int(f[2]))
                     yield None
                 elif line.startswith("PP "):

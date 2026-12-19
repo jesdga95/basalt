@@ -220,6 +220,8 @@ class ServiceRaw:
                     finish = "disconnect"
                     raise
                 finally:
+                    if live is not None:            # generation is over: answer now hears "finished" from here on
+                        live.state = "finished"
                     with self.status_lock:
                         if st.get("busy"):
                             last = dict(getattr(self.engine, "last", {}) or {}) \

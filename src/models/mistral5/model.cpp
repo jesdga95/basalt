@@ -12,13 +12,16 @@
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
+#include "basalt/model/flag_defaults.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -400,14 +403,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // The KV pool's cap is every slot at the whole context's cells and state. The pages map as conversations grow:
     // --kv-pool N|full holds a floor from start, the pool growing above it. The start's placement reserves one
     // conversation's room, one slot's state and the shared scratch; the others map as they run, out of the expert
-    // tier's slots when the card is short (Session::ensure).
+    // tier's slots when the card is short (Session::ensure). A frozen tier leaves every slot's state free.
     const int64_t full_tokens = (int64_t) slots_ * want;
     const uint64_t cell_b = cell_bytes(g, kv_, mtp_);
     const uint64_t state_b = state_bytes(g, mtp_);
     const uint64_t one_cells = cell_b * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
     const uint64_t max_cells = cell_b * (uint64_t) full_tokens + (uint64_t) slots_ * (4ull << 20);
     kv_pool_.pool.set_budget(max_cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
-    const uint64_t need = one_cells + slot_bytes(g, mtp_) + batch_bytes(g, batch_rows_, want) + kModuleRoom;
+    const uint64_t need = one_cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen) +
+                          batch_bytes(g, batch_rows_, want) + kModuleRoom;
     reserve_mib_ = reserve.mib;
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     const auto conv = [=](int64_t p) {
@@ -501,6 +505,16 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.kv_floor_one_conv = kv_pool_.floor_one_conv;
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
+    // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
+    if (req.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
+        req.peer_reserve_mib == model::flag_default::peer_reserve_mib && !req.resident_budget && req.diag_tier_ram < 0) {
+        const uint64_t unit = slot * layers;
+        const uint64_t bytes = unit * (g.n_expert + 1);   // one swap spare per layer
+        s.peer_prefill_reserve_bytes = core::host_vmm_peer_reserve(req.gpus.cards[1].device, req.peer_reserve_mib * kMiB, bytes, unit);
+        if (s.peer_prefill_reserve_bytes)
+            basalt::log::info(s.area.c_str(), "peer headroom for prompt copies: %.1f MiB extra",
+                              (double) s.peer_prefill_reserve_bytes / kMiB);
+    }
     s.expert_cache = req.expert_cache;
     s.resident_budget = req.resident_budget;
     s.pool_workers = req.pool_workers;

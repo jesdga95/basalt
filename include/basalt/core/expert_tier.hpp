@@ -248,7 +248,8 @@ public:
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
     /// copied before it returns. Homes stay.
     void lend_all();
-    bool reclaim(std::string& err, bool restore = false);
+    /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
+    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
@@ -367,6 +368,12 @@ public:
     int peer_homes() const { return homes_.peer; }
     /// Main card homes per layer (the same in every layer).
     int main_card_homes() const { return homes_.main; }
+    /// The tables `locate` and `host_blob` answer from: each [layer * n_expert + e]'s card slot (or -1) and pinned RAM slot
+    /// (or -1), and whether the tier failed. A model that keeps its own view of the places compares them with the copy
+    /// it took when it last rebuilt that view.
+    const std::vector<int32_t>& residency_table() const { return res_; }
+    const std::vector<int32_t>& ram_table() const { return ram_idx_; }
+    bool tier_failed() const { return tier_failed_; }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }

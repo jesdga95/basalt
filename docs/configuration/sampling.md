@@ -150,9 +150,9 @@ asks for, and a request cannot hold both tools and a grammar. Without the flag s
 of tool calls and of `response_format` on the chat APIs is `--grammar`'s.
 
 For tag-delimited tool parameters with one shared value opener, a union of plain text and structured objects accepts
-unquoted text or a schema-checked JSON object. A leading `{` selects the object grammar, even after whitespace;
-a string that starts with a brace can use a quoted JSON string. Other constrained value unions keep their existing
-grammar.
+unquoted text or a schema-checked JSON object. A leading `{` followed by `"` or `}`, ignoring whitespace around the
+brace, selects the object grammar; a string that starts that way can use a quoted JSON string. Other constrained value
+unions keep their existing grammar.
 
 Qwen raw parameter values can contain a literal `</parameter>`. A following parameter or function close makes the tag
 structural even across ASCII whitespace. Unicode spaces such as a nonbreaking space remain part of the value.
