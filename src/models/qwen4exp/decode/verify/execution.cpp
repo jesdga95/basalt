@@ -11,6 +11,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -109,10 +110,22 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     last_batch_ = false;
     if (T < 1 || T > solo_max_t()) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
+    if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
+        err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
+        return false;
+    }
     if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (ss.kv_disk != nullptr) {
+        bool rewound = false;
+        if (!ss.kv_disk->prepare_decode_pos(pos0, shapes_of(g).page_size, rewound, err)) return false;
+        if (rewound) {
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+                kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
+        }
+    }
     if (!refresh_ar(err) || !capture(T, err) || !capture_commit(err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
@@ -376,8 +389,13 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     return 1;
 }
 
-// The window's results are garbage when one of its bounded device waits timed out (wait_abort.hpp).
+// The window's results are garbage when kv_disk failed or a bounded device wait timed out (wait_abort.hpp).
+// Check kv_disk before the generic abort word so the caller keeps the real storage error instead of a timeout.
 bool Verifier::window_intact(std::string& err) {
+    if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
+        err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
+        return false;
+    }
     const unsigned long long code = basalt::kernels::wait_abort_code();
     if (code == 0) return true;
     err = "verify: a device wait timed out (" + basalt::kernels::wait_abort_text(code) + "); the window is discarded; restart the engine";

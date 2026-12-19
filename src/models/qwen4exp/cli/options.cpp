@@ -6,6 +6,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/loop/flags.hpp"
 #include "basalt/model/rope_flags.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
@@ -157,6 +158,30 @@ const char* kv_streaming_error(const std::string& kv, int64_t resident) {
 
 std::optional<int> validate_kv_streaming(const Options& o) {
     if (const char* reason = kv_streaming_error(o.kv, o.kv_resident)) {
+        basalt::log::error("basalt generate", "%s", reason);
+        return 2;
+    }
+    return std::nullopt;
+}
+
+const char* kv_disk_error(const Options& o, bool split_mode) {
+    if (o.kv_disk.empty()) return nullptr;
+    if (o.kv != "int8") return "--kv-disk requires --kv int8";
+    if (o.kv_resident <= 0) return "--kv-disk requires an explicit positive --kv-resident value (minimum 20480)";
+    if (o.kv_resident < basalt::core::qsa_kv_resident_min())
+        return "--kv-disk requires --kv-resident >= 20480";
+    if (o.max_running > 1 || o.batch > 1)
+        return "--kv-disk currently supports only a single active conversation (--max-running 1)";
+    if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0)
+        return "--kv-disk does not support conversation parking/restoration (--conversation-cache-mib / --conversation-cache-disk-mib)";
+    if (split_mode || o.diag_gpu_same) return "--kv-disk does not support --gpu-mode split";
+    if (o.gpus.mode == basalt::program::GpuMode::Peer && o.gpus.cards.size() > 1 && !o.no_prompt_split)
+        return "--kv-disk with --gpu-mode peer requires --no-prompt-split";
+    return nullptr;
+}
+
+std::optional<int> validate_kv_disk(const Options& o, bool split_mode) {
+    if (const char* reason = kv_disk_error(o, split_mode)) {
         basalt::log::error("basalt generate", "%s", reason);
         return 2;
     }

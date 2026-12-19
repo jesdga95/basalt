@@ -8,7 +8,9 @@
 #include "context.hpp"
 #include "split_budget.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
+#include "models/qwen4exp/decode/layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 
 #include <cstdio>
@@ -298,11 +300,31 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            if (ss.kv_disk != nullptr) {
+                const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
+                const basalt::kernels::KvDiskBytes plan = basalt::kernels::kv_disk_bytes(
+                    sh, (int) ss.qsa_alloc, ss.kv_disk->max_blocks(), ss.kv_disk->staging_blocks());
+                const basalt::kernels::KvDiskBytes actual = ss.kv_disk->actual_bytes();
+                basalt::log::info("basalt generate", "KV streaming (disk): %lld of %lld cells per QSA layer in VRAM, "
+                                  "dir=%s (direct_io=%d, %.1f MiB RAM ring+scales)",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, ss.kv_disk->file_path().c_str(),
+                             (int) ss.kv_disk->bypasses_cache(),
+                             (double) ss.kv_disk->host_bytes() / 1048576.0);
+                basalt::log::info("basalt generate", "kv_disk: planned pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB; "
+                                  "actual pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB (per-layer rings %.2f MiB pinned)",
+                             (double) plan.pinned / 1048576.0, (double) plan.pageable / 1048576.0,
+                             (double) plan.vram / 1048576.0, (double) actual.pinned / 1048576.0,
+                             (double) actual.pageable / 1048576.0, (double) actual.vram / 1048576.0,
+                             (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / 1048576.0);
+            } else {
+                basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                     "%.2f GiB of pinned RAM",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+            }
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt path or
