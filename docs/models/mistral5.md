@@ -87,11 +87,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
-  The tier reserves room for at least an 8,192-row chunk plus the staging of off-card experts (two layers' copies
-  ahead), as DeepSeek41 and ERNIE55 do for their homes, and elastic KV growth leaves that room free above
-  `--vram-reserve-mib`; 16,384-row chunks run when more free memory is available. On a card where the reserve does
-  not fit beside every expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier;
-  `--expert-cache` still caps the homes exactly.
+  When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging of
+  off-card experts (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and elastic KV growth
+  leaves that room free above `--vram-reserve-mib`; 16,384-row chunks run when more free memory is available. On a
+  card where the reserve does not fit beside every expert, fewer experts keep VRAM homes and the rest move to RAM or
+  the file tier; `--expert-cache` still caps the homes exactly. A card holding only copies keeps no such room: a
+  prompt borrows the copies.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.

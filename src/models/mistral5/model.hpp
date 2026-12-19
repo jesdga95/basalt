@@ -144,7 +144,8 @@ public:
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
-    /// Device bytes held free for a full-width prompt chunk's buffers and the staging of off-card experts.
+    /// Device bytes held free for a full-width prompt chunk's buffers and the staging of off-card experts; 0 when the
+    /// card holds only copies, which a prompt borrows instead.
     uint64_t prompt_reserve_bytes() const { return prompt_reserve_bytes_; }
 
 private:

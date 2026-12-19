@@ -506,17 +506,22 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
-    int max_off = 0;
-    const int layers = (int) pack_.experts.size();
-    for (int l = 0; l < layers; ++l) {
-        int off = 0;
-        for (int e = 0; e < pack_.geo.n_expert; ++e)
-            off += tier_->locate(l, e).dev == nullptr;
-        max_off = std::max(max_off, off);
+    // With homes on the card nothing can be lent, so the KV growth keeps the prompt's room free beside them. Copies-only,
+    // a prompt borrows the copies (PromptPath::begin) and the floor stays the tier's own.
+    prompt_reserve_bytes_ = 0;
+    if (tier_->main_card_homes() > 0) {
+        int max_off = 0;
+        const int layers = (int) pack_.experts.size();
+        for (int l = 0; l < layers; ++l) {
+            int off = 0;
+            for (int e = 0; e < pack_.geo.n_expert; ++e)
+                off += tier_->locate(l, e).dev == nullptr;
+            max_off = std::max(max_off, off);
+        }
+        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
+        basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
+                          (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
-    prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
-    basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
-                      (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     (void) req;
     if (dmap_) {   // the head's rows are on the card now
         kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
