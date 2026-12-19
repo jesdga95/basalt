@@ -97,7 +97,8 @@ class Flags(unittest.TestCase):
         child = lifeline.popen(["/bin/sh", "-c", script, "sh", "a b \u00fc"], env=env, stdout=subprocess.PIPE, text=True)
         out = child.communicate(timeout=30)[0]
         self.assertEqual(child.returncode, 7)
-        self.assertIn("SigIgn:\t0000000000000000", out)
+        ignored = int(out.split("SigIgn:")[1].split()[0], 16)      # SIGINT may be ignored by the test runner's own shell
+        self.assertEqual(ignored & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGXFSZ - 1)), 0)
         self.assertIn("LC=unset HOME=/x y A=a b \u00fc", out)
 
     @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
