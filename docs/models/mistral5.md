@@ -110,7 +110,9 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   model always reasons first; `none` asks for `low`.
 - Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
-  call for the model; `none` leaves the tools out of the prompt.
+  call for the model; `none` leaves the tools out of the prompt. In a stream, each call is sent when the next call
+  starts or the reply ends. Missing or malformed arguments fall back to answer text. A call with no parameters
+  needs an explicit `{}`.
 - Stops: `</s>` ends a reply. Sampling options are the server's (`temperature`, `top_p`, `min_p`, `seed`, penalties, `logit_bias`,
   `stop`); greedy is `temperature` 0.
 
