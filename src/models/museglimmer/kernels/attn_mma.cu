@@ -18,6 +18,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -49,6 +50,7 @@ void check(const char* what) {
 
 constexpr int kDecKeys = 16;               // keys a tile: decode's chunks
 constexpr int kPromptKeys = 48;            // a prompt's (fewer barriers a key; a decode row's bits do not depend on it)
+constexpr int kDecRows = 4;                // a decode window's rows a block
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr int HD = kHeadDim;
 
@@ -131,16 +133,27 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     SegKv cache;
     int rlo[2], rhi[2], rrow[2], rhead[2];
     bool rok[2];
+    bool wact = true;   // decode: this warp's row has this chunk
+    int wt0 = 0, wt1 = 0;   // decode: the warp's tiles
     if constexpr (DEC) {
-        const int r = blockIdx.y / sh.n_kv;
+        // RG rows of one segment a block (a warp a row), chunk ch of each: the tiles of their keys' union staged once,
+        // each warp computing its own row's tiles as a block of one row would
+        const int r0 = (blockIdx.y / sh.n_kv) * RG;
         h = blockIdx.y % sh.n_kv;
-        if (r >= rows) return;
-        const int pos = a.pos[r];
-        const Split sp = split_of(pos, W);
         ch = blockIdx.x;
-        if (ch >= sp.chunks) return;
-        kmin = (int) (sp.lo + ch * sp.len);
-        kmax = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
+        kmin = INT_MAX, kmax = -1;
+        int wlo = 0, whi = -1;
+        for (int j = 0; j < RG && r0 + j < rows; ++j) {
+            const Split sp = split_of(a.pos[r0 + j], W);
+            if (ch >= sp.chunks) continue;
+            const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
+            kmin = min(kmin, lo), kmax = max(kmax, hi);
+            if (j == rg) wlo = lo, whi = hi;
+        }
+        if (kmax < 0) return;
+        const int r = r0 + rg < rows ? r0 + rg : r0;
+        wact = r0 + rg < rows && whi >= 0;
+        wt0 = wlo / kKeys, wt1 = whi / kKeys;
         cache = a.kv.c[a.kv.at.n > 0 ? bk::seg_of(a.kv.at, r) : 0];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
@@ -148,7 +161,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             rok[e] = rr < G;
             rrow[e] = r;
             rhead[e] = h * G + (rok[e] ? rr : 0);
-            rlo[e] = kmin, rhi[e] = kmax;
+            rlo[e] = wlo, rhi[e] = whi;
         }
     } else {
         const int P = 16 * RG / G;   // positions a block
@@ -407,6 +420,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 if (tile + 1 < t1) stage_raw(tile + 2, buf, 2);
             }
             cp_commit();
+            if (!wact || tile < wt0 || tile > wt1) continue;   // another row's tile
             const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
             float s[kKeys / 8][4] = {};
             qk(Kt, s);
@@ -416,7 +430,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
         const float L = quad_sum(l[e]);
-        if (!rok[e]) continue;
+        if (!rok[e] || !wact) continue;
         if constexpr (DEC) {   // the chunk's unnormalized output, its max (natural log units) and sum
             float* out = a.out + (((size_t) rrow[e] * sh.n_head + rhead[e]) * kMaxChunks + ch) * (HD + 2);
             if (t == 0) {
@@ -481,8 +495,11 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) (rows * d.sh.n_kv));
-    launch<1, true>(a, rows, grid, st);
+    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
+    const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
+    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
+    if (rg > 1) launch<kDecRows, true>(a, rows, grid, st);
+    else launch<1, true>(a, rows, grid, st);
     check("attn_chunks");
 }
 

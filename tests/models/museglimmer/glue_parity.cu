@@ -184,30 +184,52 @@ void glue(int rows, std::mt19937& g) {
 }
 
 // attn_decode on random queries and an fp16 cache, its merge against ref_merge over the chunks' scratch
-void merge(int rows, int window, int pos0, std::mt19937& g) {
+void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     constexpr int H = 32, KV = 2, hd = mg::kHeadDim, cap = 8192;
     mg::LayerShape sh;
     sh.n_head = H, sh.n_kv = KV, sh.rot = window > 0 ? 64 : 0, sh.window = window;
     const std::vector<float> q = rnd((size_t) rows * H * hd, g, 1.f), gate = rnd((size_t) rows * H * hd, g, 2.f);
-    std::vector<__half> kv((size_t) cap * KV * hd);
+    // fp16 values, or int8 cells (codes, then a scale per 64 channels) side by side
+    const int64_t cb = mg::kv_cell_bytes(kt, KV, hd);
+    std::vector<uint8_t> kv((size_t) cap * cb);
     std::normal_distribution<float> nd(0.f, 1.f);
-    for (__half& h : kv) h = __float2half(nd(g));
+    std::uniform_int_distribution<int> code(-127, 127);
+    for (int64_t c = 0; c < cap; ++c) {
+        uint8_t* cell = kv.data() + c * cb;
+        if (kt == mg::KvType::F16) {
+            for (int i = 0; i < KV * hd; ++i) reinterpret_cast<__half*>(cell)[i] = __float2half(nd(g));
+            continue;
+        }
+        for (int i = 0; i < KV * hd; ++i) cell[i] = (uint8_t) (int8_t) code(g);
+        for (int i = 0; i < KV * (hd / mg::kKvGroup); ++i)
+            reinterpret_cast<__half*>(cell + KV * hd)[i] = __float2half(0.005f + 0.01f * (float) (i + c % 7));
+    }
     std::vector<int32_t> pos(rows);
     for (int r = 0; r < rows; ++r) pos[r] = pos0 + r;
     float *dq = up(q), *dg = up(gate);
-    __half *dk = up(kv), *dv = up(kv);
+    uint8_t *dk = up(kv), *dv = up(kv);
     int32_t* dp = up(pos);
     float* scr = zeros<float>(mg::attn_scratch_floats(rows, H, hd));
     uint16_t *aa = zeros<uint16_t>((size_t) rows * H * hd), *ab = zeros<uint16_t>((size_t) rows * H * hd);
     mg::Attn a;
-    a.q = dq, a.pos = dp, a.gate = dg, a.ld_gate = H * hd, a.sh = sh, a.kv_type = mg::KvType::F16;
+    a.q = dq, a.pos = dp, a.gate = dg, a.ld_gate = H * hd, a.sh = sh, a.kv_type = kt;
     a.kv.c[0].k = dk, a.kv.c[0].v = dv, a.kv.c[0].cap = cap;
+    if (kt != mg::KvType::F16) a.kv.c[0].cs = a.kv.c[0].vcs = cb;
     a.max_keys = window > 0 ? window : cap;
     a.scratch = scr, a.act = ab;
     mg::attn_decode(a, rows, nullptr);
     ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, aa);
     char what[64];
-    std::snprintf(what, sizeof what, "merge window %d pos %d", window, pos0);
+    std::snprintf(what, sizeof what, "merge kv %d window %d pos %d", (int) kt, window, pos0);
+    ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
+    // each row alone (a block of one row) against the call's (rows sharing a block's tiles)
+    for (int r = 0; r < rows; ++r) {
+        mg::Attn one = a;
+        one.q = dq + (size_t) r * H * hd, one.pos = dp + r, one.gate = dg + (size_t) r * H * hd;
+        one.act = aa + (size_t) r * H * hd;
+        mg::attn_decode(one, 1, nullptr);
+    }
+    std::snprintf(what, sizeof what, "rows alone kv %d window %d pos %d", (int) kt, window, pos0);
     ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
     for (void* p : {(void*) dq, (void*) dg, (void*) dk, (void*) dv, (void*) dp, (void*) scr, (void*) aa, (void*) ab}) cudaFree(p);
 }
@@ -222,9 +244,10 @@ int main() {
     }
     std::mt19937 g(7);
     for (int rows : {1, 2, 3, 5, 8, 16, 64, 2048}) glue(rows, g);
-    for (int rows : {1, 4, 16})
+    for (int rows : {1, 3, 4, 6, 16})
         for (int window : {2048, 0})
-            for (int pos0 : {0, 40, 700, 2047, 5000}) merge(rows, window, pos0, g);
+            for (int pos0 : {0, 40, 700, 2047, 5000})
+                for (mg::KvType kt : {mg::KvType::F16, mg::KvType::I8}) merge(rows, window, pos0, kt, g);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;
