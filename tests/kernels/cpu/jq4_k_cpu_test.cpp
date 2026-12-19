@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
         const size_t wrb = ggml_row_size(GGML_TYPE_JQ4_K, n), arb = ggml_row_size(GGML_TYPE_Q8_K, n);
 #if defined(__aarch64__) || defined(_M_ARM64)
         const auto* t = cpu::cpu_neon_ok() ? ggml_get_type_traits_cpu_neon(GGML_TYPE_JQ4_K)
-                                           : ggml_get_type_traits(GGML_TYPE_JQ4_K);
+                                           : ggml_get_type_traits_cpu(GGML_TYPE_JQ4_K);
 #else
         const auto* t = cpu::cpu_avx512_ok() ? ggml_get_type_traits_cpu_avx512(GGML_TYPE_JQ4_K)
                                              : ggml_get_type_traits_cpu_avx2(GGML_TYPE_JQ4_K);
