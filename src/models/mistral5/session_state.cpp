@@ -43,7 +43,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     for (int attempt = 0;; ++attempt) {
         bool short_pool = false;
         std::string e;
-        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor())) break;
+        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor() + m_.prompt_reserve_bytes())) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);
