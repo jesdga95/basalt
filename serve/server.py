@@ -660,9 +660,12 @@ def main() -> int:
     a = settings[0][0]                                  # the options every model shares read the same in each
     multi = len(settings) > 1
     service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
+    color_mode = a.log_colors or os.environ.get("BASALT_LOG_COLORS") or "auto"
+    if color_mode not in ("auto", "on", "off"):
+        fail(f"BASALT_LOG_COLORS: expected auto, on, or off, got {color_mode!r}")
     logs = LogBuffer()                                  # this process's and the engine's output
-    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
-                              TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
+    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout, mode=color_mode), logs, "srv"),
+                              TeeStream(ColorStream.wrap(sys.stderr, mode=color_mode), logs, "srv"))
     print(tagged("legend", LEGEND), flush=True)          # first line, so the key precedes every value
     problems = model_file_problems(settings)
     for line in problems:
