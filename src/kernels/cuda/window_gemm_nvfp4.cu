@@ -24,16 +24,19 @@ const Kernel& nvfp4_wide(int nt) {
     return nt > 1 ? k2 : k1;
 }
 
+// a SwiGLU pair at every width: 64-row blocks of both matrices staged by tensor copies, each 128-row scale line read by
+// two blocks (by four at 32 rows); past 16 rows two warps split a tile's columns
 const Kernel& nvfp4_swiglu_wide(int nt) {
     static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
-                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1, true>();
-    return nt > 1 ? k2 : k1;
+                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1, true>(),
+                        k4 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 2, true>(),
+                        k8 = make_kernel<F, RS_WG, 2, CH, ST, 4, MW_W, 2, true>();
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
-const Kernel& nvfp4_swiglu(int nt) {
-    static const Kernel k1 = make_kernel<F, 32, 2, CH, ST, 1, MW>(), k2 = make_kernel<F, 32, 2, CH, ST, 2, MW>(),
-                        k4 = make_kernel<F, 32, 2, CH, ST, 4, MW>(), k8 = make_kernel<F, 32, 2, CH, ST, 8, MW>();
-    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+const Kernel& nvfp4_swiglu() {
+    static const Kernel k = make_kernel<F, 32, 2, CH, ST, 1, MW>();
+    return k;
 }
 
 }  // namespace basalt::kernels::wgemm::detail

@@ -273,7 +273,7 @@ const Kernel& kernel_for(const Call& c, int nt) {
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);
     if (c.fmt == Format::Q8) return detail::q8(nt);
-    return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
+    return swiglu ? detail::nvfp4_swiglu() : detail::nvfp4(nt);
 }
 
 }  // namespace
@@ -472,8 +472,9 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
     const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
-    // an NVFP4 window of up to 16 rows runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
-    const bool wide = c.fmt == Format::Nvfp4 && nt <= 2;
+    // an NVFP4 window of up to 16 rows, and a SwiGLU pair at any width, runs the wide blocks over the plan's slices (the
+    // same sums), its tiles their rows'
+    const bool wide = c.fmt == Format::Nvfp4 && (nt <= 2 || c.epi == Epilogue::SwiGLU);
     const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
     const int64_t R = resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;

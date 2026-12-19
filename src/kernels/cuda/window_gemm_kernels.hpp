@@ -12,8 +12,10 @@ const Kernel& f8(int kw, int nt);
 const Kernel& bf16(int nt);
 const Kernel& q8(int nt);
 const Kernel& nvfp4(int nt);
-const Kernel& nvfp4_swiglu(int nt);
-/// NVFP4 windows of up to 16 rows (nt 1, 2): more rows a warp, the slices planned with nvfp4 / nvfp4_swiglu.
+/// The SwiGLU pair's planning kernel: its rows and residency set the slices; every window runs nvfp4_swiglu_wide.
+const Kernel& nvfp4_swiglu();
+/// NVFP4 windows of up to 16 rows (nt 1, 2), and SwiGLU pairs at every width: more rows a warp, the slices planned with
+/// nvfp4 / nvfp4_swiglu.
 const Kernel& nvfp4_wide(int nt);
 const Kernel& nvfp4_swiglu_wide(int nt);
 
