@@ -166,6 +166,7 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
 constexpr int kIdxHeads = 4;
 constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
 constexpr int kScoreLd = kIdxDim + 16;
+constexpr int kScoreTilesPerBlock = 8;   // key tiles a wide block runs, at most, when there are many
 
 // A tile's keys are read as 4-byte words (a key's codes, then its scale). Every word of a tile is loaded into registers
 // before any is stored to shared memory, so all of a thread's loads are in flight together.
@@ -199,11 +200,41 @@ __device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[kKeyTileLoad
     }
 }
 
+__device__ __forceinline__ void cp_async4(void* dst, const void* src, int bytes) {   // a word, or zeros when `bytes` is 0
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(bytes));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+
+// The keys of one tile to shared memory: a key's codes, then its scale; a key at or past `n` reads as zeros.
+__device__ __forceinline__ void score_tile_issue(uint8_t (*sb)[kScoreLd], float* sks, const uint8_t* __restrict__ idx, int64_t cs,
+                                                 int64_t key0, int64_t n) {
+    constexpr int kThreads = kScoreWarps * 32, kWords = kScoreKeys * kKeyWords;
+#pragma unroll
+    for (int it = 0; it < (kWords + kThreads - 1) / kThreads; ++it) {
+        const int i = threadIdx.x + it * kThreads;
+        if (i < kWords) {
+            const int kk = i / kKeyWords, c = i % kKeyWords;
+            const int64_t key = key0 + kk;
+            const uint8_t* src = idx + (size_t) min(key, n - 1) * cs + 4 * c;
+            if (c < kIdxDim / 4) cp_async4(&sb[kk][4 * c], src, key < n ? 4 : 0);
+            else cp_async4(&sks[kk], src, key < n ? 4 : 0);
+        }
+    }
+}
+
+// A block scores kScoreRows query rows against a run of 128 key tiles, one after the other (the grid strides over the tiles).
+// Warp w takes the 8 rows from 8 * (w & 3) and the 64 keys of a tile from 64 * (w >> 2): two MMA tiles of 16 A rows, the first
+// holding heads 0 and 1 of the 8 queries, the second heads 2 and 3. A thread then holds the four heads of one (query, key) in
+// its own accumulators and sums them in the order the shuffles did, (head 0 + head 1) + (head 2 + head 3), with no shuffle.
+// Every product and sum is a separate rounding (no fused multiply add), as before. The queries' A fragments stay in registers
+// for all the tiles, and the keys of the next tile are copied in while the MMAs of this one run.
 __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                       const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
     const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys;
+    const int g = lane >> 2, t = lane & 3, khalf = warp >> 2;
+    const int rq = r0 + (warp & 3) * 8 + g;   // this thread's query row
     __shared__ int64_t s_n;
     if (threadIdx.x == 0) {
         int64_t n = 0;
@@ -213,62 +244,82 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
         }
         s_n = n;
     }
-    __shared__ __align__(16) uint8_t sa[kScoreRows * kIdxHeads][kScoreLd];
-    __shared__ __align__(16) uint8_t sb[kScoreKeys][kScoreLd];
-    __shared__ float sks[kScoreKeys];
+    __shared__ __align__(16) uint8_t sb[2][kScoreKeys][kScoreLd];
+    __shared__ float sks[2][kScoreKeys];
     __syncthreads();
-    if (key0 >= s_n) return;
-    uint32_t kw[kKeyTileLoads<kScoreKeys, kScoreWarps * 32>];
-    key_tile_load<kScoreKeys, kScoreWarps * 32>(kw, idx, cs, key0, s_n);
-    for (int i = threadIdx.x; i < kScoreRows * kIdxHeads * kIdxDim / 4; i += kScoreWarps * 32) {
-        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
-        uint32_t w = 0;
-        if (r0 + ar / kIdxHeads < rows) {
-            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
-            w = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
-                (uint32_t) to_e4m3(v.w) << 24;
-        }
-        *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
-    }
-    key_tile_store<kScoreKeys, kScoreWarps * 32>(kw, sb, sks);
-    __syncthreads();
-    const int g = lane >> 2, t = lane & 3;
-    float acc[kScoreKeys / 8][4] = {};
+    const int n_all = (int) s_n, step = gridDim.x;   // a position is an int
+    if ((int) blockIdx.x * kScoreKeys >= n_all) return;
+    score_tile_issue(sb[0], sks[0], idx, cs, (int) blockIdx.x * kScoreKeys, n_all);
+    cp_async_commit();
+    const bool live = rq < rows && (int64_t) pos[rq] + 1 > top_k;
+    const int n_row = live ? pos[rq] + 1 : 0;
+    float* row_dst = scores + (size_t) rq * ld;
+    float w[kIdxHeads];
 #pragma unroll
-    for (int ks = 0; ks < kIdxDim / 32; ++ks) {
-        uint32_t a[4];
-        a[0] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 4 * t]);
-        a[1] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 4 * t]);
-        a[2] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 16 + 4 * t]);
-        a[3] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 16 + 4 * t]);
+    for (int h = 0; h < kIdxHeads; ++h) w[h] = live ? qw[(size_t) rq * kIdxHeads + h] : 0.f;
+    uint32_t a[2][kIdxDim / 32][4];
 #pragma unroll
-        for (int j = 0; j < kScoreKeys / 8; ++j) {
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 4 * t]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 16 + 4 * t]);
-            mma_e4m3(acc[j], a, b0, b1);
-        }
-    }
-    const int h = g & 3;
+    for (int tau = 0; tau < 2; ++tau)
 #pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int r = r0 + warp * (16 / kIdxHeads) + (g >> 2) + 2 * half;
-        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
-        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
-        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+        for (int ks = 0; ks < kIdxDim / 32; ++ks)
 #pragma unroll
-        for (int j = 0; j < kScoreKeys / 8; ++j)
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
-                const int kk = j * 8 + 2 * t + e;
-                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            for (int q = 0; q < 4; ++q) {   // row g or g + 8 (heads 2 * tau and 2 * tau + 1), columns 4t.. or 16 + 4t..
+                uint32_t word = 0;
+                if (rq < rows) {
+                    const float4 v = *reinterpret_cast<const float4*>(
+                        qf + ((size_t) rq * kIdxHeads + 2 * tau + (q & 1)) * kIdxDim + ks * 32 + (q >> 1) * 16 + 4 * t);
+                    word = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
+                           (uint32_t) to_e4m3(v.w) << 24;
+                }
+                a[tau][ks][q] = word;
             }
+    const bool pair_ok = ((reinterpret_cast<uintptr_t>(scores) | (uintptr_t) (ld * 4)) & 7u) == 0;   // 8 byte stores
+    int buf = 0;
+    for (int tile = blockIdx.x; tile * kScoreKeys < n_all; tile += step, buf ^= 1) {
+        const int key0 = tile * kScoreKeys;
+        cp_async_wait_all();
+        __syncthreads();   // this tile's keys have landed, and every warp is done with the buffer the next tile goes to
+        if ((tile + step) * kScoreKeys < n_all) {
+            score_tile_issue(sb[buf ^ 1], sks[buf ^ 1], idx, cs, key0 + step * kScoreKeys, n_all);
+            cp_async_commit();
+        }
+#pragma unroll 1
+        for (int part = 0; part < 4; ++part) {   // 2 of the warp's 8 key groups at a time: fewer registers, the same order per score
+            float acc[2][2][4] = {};
+#pragma unroll
+            for (int ks = 0; ks < kIdxDim / 32; ++ks) {
+#pragma unroll
+                for (int jj = 0; jj < 2; ++jj) {
+                    const uint8_t* brow = &sb[buf][khalf * 64 + (part * 2 + jj) * 8 + g][ks * 32 + 4 * t];
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(brow), b1 = *reinterpret_cast<const uint32_t*>(brow + 16);
+                    mma_e4m3(acc[0][jj], a[0][ks], b0, b1);
+                    mma_e4m3(acc[1][jj], a[1][ks], b0, b1);
+                }
+            }
+#pragma unroll
+            for (int jj = 0; jj < 2; ++jj) {
+                const int kk = khalf * 64 + (part * 2 + jj) * 8 + 2 * t;
+                float s[2];
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const float h0 = __fmul_rn(w[0], fmaxf(acc[0][jj][e], 0.0f)), h1 = __fmul_rn(w[1], fmaxf(acc[0][jj][2 + e], 0.0f));
+                    const float h2 = __fmul_rn(w[2], fmaxf(acc[1][jj][e], 0.0f)), h3 = __fmul_rn(w[3], fmaxf(acc[1][jj][2 + e], 0.0f));
+                    s[e] = __fmul_rn(__fadd_rn(__fadd_rn(h0, h1), __fadd_rn(h2, h3)), sks[buf][kk + e]);
+                }
+                const int key = key0 + kk;
+                float* dst = row_dst + key;
+                if (pair_ok && key + 1 < n_row) {
+                    *reinterpret_cast<float2*>(dst) = make_float2(s[0], s[1]);
+                } else {
+                    if (key < n_row) dst[0] = s[0];
+                    if (key + 1 < n_row) dst[1] = s[1];
+                }
+            }
+        }
     }
 }
 
-__global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const float* __restrict__ qf,
+__global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_kernel(const float* __restrict__ qf,
                                                                       const float* __restrict__ qw,
                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                                                       const uint8_t* __restrict__ idx, int64_t cs,
@@ -619,6 +670,19 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
     check("idx_prepare");
 }
 
+// The multiprocessors of the current device, which size a wide score launch.
+static int score_sm_count() {
+    static std::atomic<int> cached[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 64;
+    int n = cached[dev].load(std::memory_order_relaxed);
+    if (n <= 0) {
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) return 64;
+        cached[dev].store(n, std::memory_order_relaxed);
+    }
+    return n;
+}
+
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
@@ -631,8 +695,12 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
         bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
                        scores, ld);
     } else {
-        const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
-                        (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+        // A block runs several tiles of one group of rows (its queries are converted once, and the next tile's keys come in under
+        // the MMAs of this one), but a launch with few tiles still gets a block each, up to two a multiprocessor.
+        const int64_t tiles = (max_keys + kScoreKeys - 1) / kScoreKeys, groups = (rows + kScoreRows - 1) / kScoreRows;
+        const int64_t workers = std::max<int64_t>((tiles + kScoreTilesPerBlock - 1) / kScoreTilesPerBlock,
+                                                  (2 * score_sm_count() + groups - 1) / groups);
+        const dim3 grid((unsigned) std::min(tiles, workers), (unsigned) groups);
         bk::launch_pdl(idx_scores_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores,
                        ld);
     }
