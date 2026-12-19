@@ -117,6 +117,20 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     DraftState& ds = *ds_;
     if (ds.pending == 0) return {};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the drafter failed"};
+    if (ds.tree_ready) {
+        // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down
+        // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify
+        // reports the kept path's length, as deep as the tree goes
+        const bk::DraftTree& tr = *ds.tree_h;
+        n = std::min({tr.n_nodes, max_n + 1, ds.pending + 1}) - 1;
+        for (int i = 0; i < n; ++i) {
+            ids[i] = tr.tokens[i + 1];
+            conf[i] = 2.0f;
+        }
+        ds.tree_offered = n;
+        ds.pending = 0;
+        return {};
+    }
     n = std::min(ds.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds.ids_h[i];
