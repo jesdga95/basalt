@@ -250,7 +250,9 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     spec::dflash2::draft_path(d.hl, g_.n_vocab, B, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, d.sel, w.pred, w.succ, dg.rank, ds.anchor,
                               ds.ids, ds.conf, bk::CandidateDraw{}, s);
     cudaEventRecord(sh.draft_done, s);
-    const int k = (int) std::min<int64_t>({(int64_t) n, (int64_t) B - 1, (int64_t) max_window() - 1, m_.context() - pos - 1});
+    // a block costs one pass at any count: it offers all its drafts whatever was asked, and the policy picks the
+    // window from their chances (asking for the last window's width would keep the windows from growing)
+    const int k = (int) std::min<int64_t>({(int64_t) B - 1, (int64_t) max_window() - 1, m_.context() - pos - 1});
     cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) k * 4, cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) k * 4, cudaMemcpyDeviceToHost, s);
     std::string err;
