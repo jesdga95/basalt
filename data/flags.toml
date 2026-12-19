@@ -222,7 +222,7 @@ tail-role-token.doc = {type = "token id", default = "-1 (off)", text = "A short 
 short-read.flag = {value = "N", type = "i64", min = 0, default = 64, models = ["qwen4exp"]}
 short-read.help = "--serve: read at most N fresh text tokens through the decode windows instead\nof the batched prompt path (default {default}, 0 = off)"
 short-read.doc = {type = "tokens", default = "64 (`0` = off)", text = "Flash-Next only. A fresh part of at most N tokens is read through decode windows."}
-suffix-draft.flag = {value = "N", type = "int", min_models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "ernie55"], default = 3, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4"]}
+suffix-draft.flag = {value = "N", type = "int", min_models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "ernie55"], default = 3, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "mistral5"]}
 suffix-draft.help = "prompt lookup: draft from an earlier repeat of the last N+ tokens of context\nwhen it pays (default {default}; 0 = MTP only)"
 suffix-draft.doc = {type = "tokens", default = "3 (`0` = the drafter only)", text = "Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens."}
 spec.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next", "mistral5", "museglimmer"]}

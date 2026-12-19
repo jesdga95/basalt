@@ -167,7 +167,7 @@ void Session::draft_chain(int n, int64_t keys) {
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+        moe_start(w, mt.moe, w.xr, 1, true);   // off-card experts through the host doorbell; returns at once when all are on-card
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
@@ -176,7 +176,7 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
-        moe_finish(w, mt.moe, 1, false, w.routed);
+        moe_finish(w, mt.moe, 1, true, w.routed);
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
