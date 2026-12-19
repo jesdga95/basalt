@@ -84,6 +84,8 @@ struct Prefill::Run::Chunk {
     bool start_stream();
     bool publish_route(int64_t layer);
     bool layer(int64_t l);
+    bool use_sparse_history(const core::QsaState& st, int64_t gdn_ahead) const;
+    bool stage_history(int64_t l);
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
     bool moe(int64_t l, const core::LayerView& v);
@@ -132,7 +134,9 @@ struct Prefill::Run::Chunk {
     const int64_t T, p0;
     bool ple_pending = ple_on;
     cudaEvent_t ple_wait = nullptr;          // the side upload's event the compute stream still has to wait for
+    enum class HistoryStage : uint8_t { Undecided, InlineFull, AsyncFull, Sparse };
     int64_t qsa_index = 0, gdn_index = 0;
+    HistoryStage history_stage = HistoryStage::Undecided;
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet

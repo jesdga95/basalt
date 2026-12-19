@@ -12,16 +12,21 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <future>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -34,6 +39,7 @@ using basalt::prefill::Prefill;
 constexpr int kNvfp4 = 40;
 constexpr uint8_t kInitByte = 0x00;
 constexpr uint8_t kStreamByte = 0x5A;
+constexpr uint8_t kHistByte = 0x5B;
 constexpr uint8_t kRefillByte = 0xA5;
 
 bool load_nvfp4_layout(int64_t layers, uint64_t& blob_bytes, std::string& err) {
@@ -64,6 +70,261 @@ private:
 void CUDART_CB wait_for_release(void* data) {
     const auto& release = *static_cast<std::atomic<bool>*>(data);
     while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+}
+
+// Verify batched prefill::kv_append (FP32 and BF16, INT8 and FP16) produces bitwise-identical host, stage, and
+// resident bytes when publishing via async bulk kv_save_to_host on a second stream vs inline host writes.
+bool test_batched_kv_append_bulk_d2h(cudaStream_t cs, cudaStream_t hist_s) {
+    namespace k = basalt::kernels;
+    const k::QsaShapes s = k::qsa_real_shapes();
+    constexpr int64_t kPages = 256, kSlots = 128, kPos0 = 256, kT = 128;
+    const size_t rows = (size_t) kPages * (size_t) s.n_head_kv * (size_t) s.page_size;
+    const size_t r_rows = (size_t) kSlots * (size_t) s.n_head_kv * (size_t) s.page_size;
+    const size_t kv_n = (size_t) kT * (size_t) s.n_head_kv * (size_t) s.head_dim;
+
+    std::mt19937 rng(2026u);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::vector<float> h_kf(kv_n), h_vf(kv_n);
+    std::vector<uint16_t> h_kb(kv_n), h_vb(kv_n);
+    for (size_t i = 0; i < kv_n; ++i) {
+        h_kf[i] = dist(rng); h_vf[i] = dist(rng);
+        uint32_t bk = 0, bv = 0; std::memcpy(&bk, &h_kf[i], 4); std::memcpy(&bv, &h_vf[i], 4);
+        h_kb[i] = (uint16_t) (bk >> 16); h_vb[i] = (uint16_t) (bv >> 16);
+    }
+    float *d_kf = nullptr, *d_vf = nullptr;
+    uint16_t *d_kb = nullptr, *d_vb = nullptr;
+    int32_t *d_pt = nullptr, *d_ident = nullptr;
+    cudaEvent_t ev_app = nullptr;
+    if (cudaMalloc(&d_kf, kv_n * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_vf, kv_n * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_kb, kv_n * sizeof(uint16_t)) != cudaSuccess ||
+        cudaMalloc(&d_vb, kv_n * sizeof(uint16_t)) != cudaSuccess ||
+        cudaMalloc(&d_pt, (size_t) kPages * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_ident, (size_t) kPages * sizeof(int32_t)) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_app, cudaEventDisableTiming) != cudaSuccess)
+        return false;
+    std::vector<int32_t> h_pt((size_t) kPages, -1), h_id((size_t) kPages), perm((size_t) kPages);
+    for (int64_t p = 0; p < kPages; ++p) { h_id[(size_t) p] = (int32_t) p; perm[(size_t) p] = (int32_t) p; }
+    std::shuffle(perm.begin(), perm.end(), rng);
+    for (int64_t i = 0; i < kSlots; ++i) h_pt[(size_t) perm[(size_t) i]] = (int32_t) i;
+    bool ok = cudaMemcpy(d_kf, h_kf.data(), kv_n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_vf, h_vf.data(), kv_n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_kb, h_kb.data(), kv_n * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_vb, h_vb.data(), kv_n * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_pt, h_pt.data(), (size_t) kPages * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_ident, h_id.data(), (size_t) kPages * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaDeviceSynchronize() == cudaSuccess;
+    for (const bool is_int8 : {true, false}) {
+        if (!ok) break;
+        const size_t code_b = is_int8 ? rows * (size_t) s.head_dim : rows * (size_t) s.head_dim * 2;
+        const size_t rcode_b = is_int8 ? r_rows * (size_t) s.head_dim : r_rows * (size_t) s.head_dim * 2;
+        const size_t sc_b = is_int8 ? rows * (size_t) (s.head_dim / k::KV_Q8_GROUP) * 2 : 0;
+        const size_t rsc_b = is_int8 ? r_rows * (size_t) (s.head_dim / k::KV_Q8_GROUP) * 2 : 0;
+        void *hk_ref = nullptr, *hv_ref = nullptr, *hks_ref = nullptr, *hvs_ref = nullptr;
+        void *hk_new = nullptr, *hv_new = nullptr, *hks_new = nullptr, *hvs_new = nullptr;
+        void *sk_ref = nullptr, *sv_ref = nullptr, *sks_ref = nullptr, *svs_ref = nullptr;
+        void *sk_new = nullptr, *sv_new = nullptr, *sks_new = nullptr, *svs_new = nullptr;
+        void *rk_ref = nullptr, *rv_ref = nullptr, *rks_ref = nullptr, *rvs_ref = nullptr;
+        void *rk_new = nullptr, *rv_new = nullptr, *rks_new = nullptr, *rvs_new = nullptr;
+        auto halloc_b = [&](void*& h, void*& d, size_t n) {
+            if (n == 0) return true;
+            if (cudaHostAlloc(&h, n, cudaHostAllocMapped) != cudaSuccess) return false;
+            std::memset(h, 0xA5, n);
+            return cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess;
+        };
+        auto dalloc_b = [&](void*& d, size_t n) {
+            if (n == 0) return true;
+            return cudaMalloc(&d, n) == cudaSuccess && cudaMemset(d, 0x5A, n) == cudaSuccess;
+        };
+        void *dhk_ref = nullptr, *dhv_ref = nullptr, *dhks_ref = nullptr, *dhvs_ref = nullptr;
+        void *dhk_new = nullptr, *dhv_new = nullptr, *dhks_new = nullptr, *dhvs_new = nullptr;
+        bool alloc_ok = halloc_b(hk_ref, dhk_ref, code_b) && halloc_b(hv_ref, dhv_ref, code_b) &&
+                        halloc_b(hks_ref, dhks_ref, sc_b) && halloc_b(hvs_ref, dhvs_ref, sc_b) &&
+                        halloc_b(hk_new, dhk_new, code_b) && halloc_b(hv_new, dhv_new, code_b) &&
+                        halloc_b(hks_new, dhks_new, sc_b) && halloc_b(hvs_new, dhvs_new, sc_b) &&
+                        dalloc_b(sk_ref, code_b) && dalloc_b(sv_ref, code_b) && dalloc_b(sks_ref, sc_b) && dalloc_b(svs_ref, sc_b) &&
+                        dalloc_b(sk_new, code_b) && dalloc_b(sv_new, code_b) && dalloc_b(sks_new, sc_b) && dalloc_b(svs_new, sc_b) &&
+                        dalloc_b(rk_ref, rcode_b) && dalloc_b(rv_ref, rcode_b) && dalloc_b(rks_ref, rsc_b) && dalloc_b(rvs_ref, rsc_b) &&
+                        dalloc_b(rk_new, rcode_b) && dalloc_b(rv_new, rcode_b) && dalloc_b(rks_new, rsc_b) && dalloc_b(rvs_new, rsc_b) &&
+                        cudaDeviceSynchronize() == cudaSuccess;
+        if (!alloc_ok) { ok = false; break; }
+        k::KvHostPools hp_ref{}, hp_new{}, st_ref{}, st_new{};
+        if (is_int8) {
+            hp_ref.k_q = (int8_t*) dhk_ref; hp_ref.v_q = (int8_t*) dhv_ref;
+            hp_ref.k_scale = (uint16_t*) dhks_ref; hp_ref.v_scale = (uint16_t*) dhvs_ref;
+            hp_new.k_q = (int8_t*) dhk_new; hp_new.v_q = (int8_t*) dhv_new;
+            hp_new.k_scale = (uint16_t*) dhks_new; hp_new.v_scale = (uint16_t*) dhvs_new;
+            st_ref.k_q = (int8_t*) sk_ref; st_ref.v_q = (int8_t*) sv_ref;
+            st_ref.k_scale = (uint16_t*) sks_ref; st_ref.v_scale = (uint16_t*) svs_ref;
+            st_new.k_q = (int8_t*) sk_new; st_new.v_q = (int8_t*) sv_new;
+            st_new.k_scale = (uint16_t*) sks_new; st_new.v_scale = (uint16_t*) svs_new;
+        } else {
+            hp_ref.k_pool = (uint16_t*) dhk_ref; hp_ref.v_pool = (uint16_t*) dhv_ref;
+            hp_new.k_pool = (uint16_t*) dhk_new; hp_new.v_pool = (uint16_t*) dhv_new;
+            st_ref.k_pool = (uint16_t*) sk_ref; st_ref.v_pool = (uint16_t*) sv_ref;
+            st_new.k_pool = (uint16_t*) sk_new; st_new.v_pool = (uint16_t*) sv_new;
+        }
+        k::QsaAttnPools st_new_attn{};
+        st_new_attn.k_pool = st_new.k_pool; st_new_attn.v_pool = st_new.v_pool;
+        st_new_attn.k_q = st_new.k_q; st_new_attn.v_q = st_new.v_q;
+        st_new_attn.k_scale = st_new.k_scale; st_new_attn.v_scale = st_new.v_scale;
+        st_new_attn.page_table = d_ident;
+        for (const bool use_bf16 : {true, false}) {
+            if (use_bf16) {
+                basalt::prefill::kv_append(d_kb, d_vb, kT, kPos0, d_pt, s.page_size,
+                                           is_int8 ? nullptr : (uint16_t*) rk_ref, is_int8 ? nullptr : (uint16_t*) rv_ref,
+                                           is_int8 ? (int8_t*) rk_ref : nullptr, is_int8 ? (int8_t*) rv_ref : nullptr,
+                                           (uint16_t*) rks_ref, (uint16_t*) rvs_ref, cs, &hp_ref, &st_ref);
+                basalt::prefill::kv_append(d_kb, d_vb, kT, kPos0, d_pt, s.page_size,
+                                           is_int8 ? nullptr : (uint16_t*) rk_new, is_int8 ? nullptr : (uint16_t*) rv_new,
+                                           is_int8 ? (int8_t*) rk_new : nullptr, is_int8 ? (int8_t*) rv_new : nullptr,
+                                           (uint16_t*) rks_new, (uint16_t*) rvs_new, cs, nullptr, &st_new);
+            } else {
+                basalt::prefill::kv_append(d_kf, d_vf, kT, kPos0, d_pt, s.page_size,
+                                           is_int8 ? nullptr : (uint16_t*) rk_ref, is_int8 ? nullptr : (uint16_t*) rv_ref,
+                                           is_int8 ? (int8_t*) rk_ref : nullptr, is_int8 ? (int8_t*) rv_ref : nullptr,
+                                           (uint16_t*) rks_ref, (uint16_t*) rvs_ref, cs, &hp_ref, &st_ref);
+                basalt::prefill::kv_append(d_kf, d_vf, kT, kPos0, d_pt, s.page_size,
+                                           is_int8 ? nullptr : (uint16_t*) rk_new, is_int8 ? nullptr : (uint16_t*) rv_new,
+                                           is_int8 ? (int8_t*) rk_new : nullptr, is_int8 ? (int8_t*) rv_new : nullptr,
+                                           (uint16_t*) rks_new, (uint16_t*) rvs_new, cs, nullptr, &st_new);
+            }
+            if (cudaEventRecord(ev_app, cs) != cudaSuccess ||
+                cudaStreamWaitEvent(hist_s, ev_app, 0) != cudaSuccess ||
+                !k::kv_save_to_host(st_new_attn, hp_new, is_int8 ? k::kKvInt8 : k::kKvF16,
+                                    kPos0 / s.page_size, (kPos0 + kT) / s.page_size, s, hist_s) ||
+                cudaStreamSynchronize(cs) != cudaSuccess ||
+                cudaStreamSynchronize(hist_s) != cudaSuccess) {
+                ok = false;
+                break;
+            }
+            auto dev_eq = [](const void* a, const void* b, size_t n) {
+                if (n == 0) return true;
+                std::vector<uint8_t> va(n), vb(n);
+                return cudaMemcpy(va.data(), a, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                       cudaMemcpy(vb.data(), b, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                       va == vb;
+            };
+            if (std::memcmp(hk_ref, hk_new, code_b) != 0 || std::memcmp(hv_ref, hv_new, code_b) != 0 ||
+                (sc_b > 0 && (std::memcmp(hks_ref, hks_new, sc_b) != 0 || std::memcmp(hvs_ref, hvs_new, sc_b) != 0)) ||
+                !dev_eq(sk_ref, sk_new, code_b) || !dev_eq(sv_ref, sv_new, code_b) ||
+                !dev_eq(sks_ref, sks_new, sc_b) || !dev_eq(svs_ref, svs_new, sc_b) ||
+                !dev_eq(rk_ref, rk_new, rcode_b) || !dev_eq(rv_ref, rv_new, rcode_b) ||
+                !dev_eq(rks_ref, rks_new, rsc_b) || !dev_eq(rvs_ref, rvs_new, rsc_b)) {
+                ok = false;
+            }
+        }
+        for (void* p : {hk_ref, hv_ref, hks_ref, hvs_ref, hk_new, hv_new, hks_new, hvs_new}) if (p) cudaFreeHost(p);
+        for (void* p : {sk_ref, sv_ref, sks_ref, svs_ref, sk_new, sv_new, sks_new, svs_new,
+                        rk_ref, rv_ref, rks_ref, rvs_ref, rk_new, rv_new, rks_new, rvs_new})
+            if (p) cudaFree(p);
+    }
+    cudaEventDestroy(ev_app);
+    cudaFree(d_kf); cudaFree(d_vf); cudaFree(d_kb); cudaFree(d_vb); cudaFree(d_pt); cudaFree(d_ident);
+    return ok;
+}
+
+// Verify kv_mode == 1 (streamed KV) drains history_copy on failure before returning, so immediate borrowed-buffer
+// refill on an independent non-blocking stream suffers zero overwrites from in-flight history H2D DMA.
+bool test_streamed_kv_history_drain_on_fail(const basalt::core::WeightTable& wt, const basalt::core::ModelGeometry& g,
+                                            const int64_t* tokens, int64_t kChunk, cudaStream_t cs,
+                                            cudaStream_t refill_stream) {
+    namespace k = basalt::kernels;
+    const k::QsaShapes s = k::qsa_real_shapes();
+    constexpr int64_t kPages = 4096;    // 16384 FP16 cells; pos0=15360 copies 3840 pages (30 MiB) on history_copy
+    constexpr int64_t kPast = 15360;    // < kSparseMinPast (16384): guarantees AsyncFull (~1.1 ms DMA vs ~0.02 ms cs)
+    basalt::core::SessionState ss;
+    basalt::core::QsaState qs;
+    qs.max_cells = kPages * s.page_size;
+    qs.kv_mode = 1;
+    qs.kv_int8 = false;
+    qs.n_pages = kPages;
+    qs.n_slots = k::kKvStreamMinSlots;
+    const size_t rows = (size_t) kPages * (size_t) s.n_head_kv * (size_t) s.page_size;
+    const size_t pool_b = rows * (size_t) s.head_dim * sizeof(uint16_t);
+    void *hk = nullptr, *hv = nullptr, *dhk = nullptr, *dhv = nullptr;
+    auto hpin = [&](void*& h, void*& d, size_t n) {
+        if (cudaHostAlloc(&h, n, cudaHostAllocMapped) != cudaSuccess) return false;
+        std::memset(h, kHistByte, n);
+        return cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess;
+    };
+    if (!hpin(hk, dhk, pool_b) || !hpin(hv, dhv, pool_b)) {
+        for (void* p : {hk, hv}) if (p) cudaFreeHost(p);
+        return false;
+    }
+    qs.host.k_pool = (uint16_t*) dhk; qs.host.v_pool = (uint16_t*) dhv;
+    ss.qsa_states = &qs;
+
+    const uint64_t borrow_bytes = Prefill::bytes_needed(g, ss, kChunk);
+    uint8_t* borrow = nullptr;
+    bool ok = borrow_bytes > 0 && cudaMalloc((void**) &borrow, (size_t) borrow_bytes) == cudaSuccess;
+    Prefill pf;
+    std::string err;
+    if (ok) {
+        // src = nullptr disables expert streaming so only history_copy writes kHistByte into borrow.
+        pf.set_link_gbps(28.0);
+        ok = pf.init(wt, g, ss, nullptr, nullptr, nullptr, kChunk, cs, err, borrow, borrow_bytes);
+    }
+    std::vector<float> emb_storage((size_t) kChunk * (size_t) g.n_embd, 0.0f);
+    std::vector<const float*> hist_emb_ptrs((size_t) (kPast + kChunk), nullptr);
+    for (int64_t t = 0; t < kChunk; ++t)
+        hist_emb_ptrs[(size_t) (kPast + t)] = emb_storage.data() + (size_t) t * (size_t) g.n_embd;
+    pf.embd_rows = hist_emb_ptrs.data();
+    std::vector<uint8_t> host_check(ok ? (size_t) borrow_bytes : 0);
+    auto count_hist_bytes = [&]() -> size_t {
+        size_t n = 0;
+        for (uint8_t b : host_check) n += (b == kHistByte);
+        return n;
+    };
+    // Pass 1: pos0 = 15360 queues 30 MiB async kv_stage_from_host on history_copy at layer 0 before missing weights
+    // fail layer(0). Gate cs deterministically so history_copy runs after layer(0) enters FailDrain.
+    if (ok) {
+        ok = cudaMemset(borrow, kInitByte, (size_t) borrow_bytes) == cudaSuccess &&
+             cudaDeviceSynchronize() == cudaSuccess;
+        if (ok) {
+            std::atomic<bool> release{false};
+            const bool gated = cudaLaunchHostFunc(cs, wait_for_release, &release) == cudaSuccess;
+            err.clear();
+            auto fut = std::async(std::launch::async, [&] { return pf.run(tokens, kChunk, kPast, err); });
+            const bool waited = gated && fut.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+            release.store(true, std::memory_order_release);
+            const bool ran_ok = fut.get();
+            const bool idle = cudaStreamQuery(cs) == cudaSuccess;
+            if (!idle) cudaStreamSynchronize(cs);
+            const bool rd_ok = cudaMemcpy(host_check.data(), borrow, (size_t) borrow_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+            const size_t landed = rd_ok ? count_hist_bytes() : 0;
+            ok = waited && !ran_ok && idle && err.find("blk.0.hc_attn_") != std::string::npos && rd_ok &&
+                 landed >= (size_t{30} << 20);
+            if (!ok)
+                std::printf("  hist_drain pass1: gated=%d waited=%d ran_ok=%d idle=%d rd_ok=%d landed=%zu err=%s\n",
+                            (int) gated, (int) waited, (int) ran_ok, (int) idle, (int) rd_ok, landed, err.c_str());
+        }
+    }
+    // Pass 2: 6 iterations with immediate refill on independent refill_stream; 30 MiB history DMA (~1.1 ms) vastly
+    // outlives 64-token cs (~0.02 ms), so omitting history_copy drain deterministically overwrites refilled memory.
+    for (int it = 0; ok && it < 6; ++it) {
+        if (cudaMemset(borrow, kInitByte, (size_t) borrow_bytes) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        err.clear();
+        const bool ran_ok = pf.run(tokens, kChunk, kPast, err);
+        if (ran_ok || err.find("blk.0.hc_attn_") == std::string::npos ||
+            cudaMemsetAsync(borrow, kRefillByte, (size_t) borrow_bytes, refill_stream) != cudaSuccess ||
+            cudaStreamSynchronize(refill_stream) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess ||
+            cudaMemcpy(host_check.data(), borrow, (size_t) borrow_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        for (uint8_t b : host_check) if (b != kRefillByte) { ok = false; break; }
+    }
+    pf.reset();
+    ss.qsa_states = nullptr;
+    if (borrow) cudaFree(borrow);
+    for (void* p : {hk, hv}) if (p) cudaFreeHost(p);
+    return ok;
 }
 
 }  // namespace
@@ -270,6 +531,14 @@ int main() {
         const bool normal_idle = cudaStreamQuery(cs) == cudaSuccess;
         check("normal successful run succeeds with ss.ple_prev unchanged",
               normal_ok && err.empty() && normal_idle && ss.ple_prev[0] == 303 && ss.ple_prev[1] == 404);
+
+        // (e) Batched prefill::kv_append (FP32 & BF16, INT8 & FP16) bulk D2H parity on two streams.
+        check("batched prefill::kv_append bulk D2H parity matches inline host writes (INT8/FP16, BF16/FP32)",
+              test_batched_kv_append_bulk_d2h(cs, refill_stream));
+
+        // (f) Streamed KV (kv_mode == 1) drains history_copy on failure before borrowed memory refill.
+        check("kv_mode == 1 drains history_copy on failure before immediate borrowed-buffer refill",
+              test_streamed_kv_history_drain_on_fail(wt, g, tokens.data(), kChunk, cs, refill_stream));
 
         const cudaError_t last_err = cudaGetLastError();
         check("no lingering CUDA error", last_err == cudaSuccess);
