@@ -119,7 +119,7 @@ request at a time, tok/s (the fixtures are `conv`, `struct` and `prose`):
 | Drafter | Conversation | Structured output | Prose |
 | --- | ---: | ---: | ---: |
 | off (`--spec 0`) | 91 | 89 | 90 |
-| DFlash 2 (`--spec 16`, the default) | 267 | 918 | 182 |
+| DFlash 2 (`--spec 16`, the default) | 292 | 999 | 199 |
 
 The drafter's acceptance on the three: 22% of the drafts in conversation, 97% in structured output, 13% in prose, about 15
 drafts a window.
@@ -128,18 +128,18 @@ Prompt read, tok/s (`-p`):
 
 | Prompt | 2K | 4K | 8K | 16K | 32K | 64K | 128K |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tok/s | 9,637 | 11,715 | 10,964 | 10,339 | 9,162 | 7,409 | 5,295 |
+| tok/s | 9,637 | 11,715 | 10,964 | 10,268 | 9,154 | 7,409 | 5,295 |
 
 Several requests at once (`--slots`, `tools/batch_identity.py`: each slot decodes 256 tokens of one of the three fixtures,
 all slots together), tok/s of all of them; every slot's tokens are the ones it decodes alone:
 
 | Requests | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| drafter on (`--spec 16`) | 236 | 388 | 476 | 635 | 921 | 1,276 | 1,447 |
+| drafter on (`--spec 16`) | 236 | 388 | 476 | 635 | 921 | 1,276 | 1,545 |
 | drafter off (`--spec 0`) | 90 | 176 | 336 | 620 | 985 | 1,277 | 1,433 |
 
 The drafter pays most where its drafts are taken: structured output accepts nearly every draft, conversation about one in
-five, prose about one in eight. From 8 requests on the drafter adds little: the two stay within 7% of each other.
+five, prose about one in eight. From 8 requests on the drafter adds little: the two stay within 8% of each other.
 
 ## Not supported
 
