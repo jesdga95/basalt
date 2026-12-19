@@ -119,6 +119,8 @@ private:
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
+    int banks_ = 2;
+    int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read

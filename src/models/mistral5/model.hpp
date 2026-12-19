@@ -144,6 +144,7 @@ public:
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
+    bool vram_loan() const { return tier_->free_floor() > ((uint64_t) reserve_mib_ << 20); }
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
