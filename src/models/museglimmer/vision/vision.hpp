@@ -84,6 +84,8 @@ void window_order(int gh, int gw, int window, std::vector<int32_t>& order, std::
 /// The source frames a video of `total` frames at `src_fps` (0 or less: 24) is read at: vLLM's _sample_video_indices
 /// (float64 linspace, truncated).
 std::vector<int64_t> sample_frames(int64_t total, double src_fps, double fps, int max_frames, int temporal = 2);
+/// The frames a second a video is sampled at: `asked` (a request's fps), or the pack's video_fps when it names none (0).
+double sample_rate(double asked, const Geometry& g);
 
 /// The text of one video in the prompt around its groups' <|video|> runs: "Time: t.ts" before each group, the groups
 /// apart by <|vid_frame_separator|>. `times` the timestamp of each group's first frame. For the serve side's tests.
