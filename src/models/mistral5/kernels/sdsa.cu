@@ -167,6 +167,38 @@ constexpr int kIdxHeads = 4;
 constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
 constexpr int kScoreLd = kIdxDim + 16;
 
+// A tile's keys are read as 4-byte words (a key's codes, then its scale). Every word of a tile is loaded into registers
+// before any is stored to shared memory, so all of a thread's loads are in flight together.
+constexpr int kKeyWords = kIdxDim / 4 + 1;
+template <int kKeys, int kThreads>
+constexpr int kKeyTileLoads = (kKeys * kKeyWords + kThreads - 1) / kThreads;
+
+template <int kKeys, int kThreads>
+__device__ __forceinline__ void key_tile_load(uint32_t (&kw)[kKeyTileLoads<kKeys, kThreads>],
+                                              const uint8_t* __restrict__ idx, int64_t cs, int64_t key0, int64_t n) {
+#pragma unroll
+    for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
+        // The address is clamped into the cache and the word selected afterwards, so no load sits behind a branch.
+        const int i = min(threadIdx.x + it * kThreads, kKeys * kKeyWords - 1), kk = i / kKeyWords, c = i % kKeyWords;
+        const int64_t key = key0 + kk;
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(idx + (size_t) min(key, n - 1) * cs + 4 * c);
+        kw[it] = key < n ? w : 0u;
+    }
+}
+
+template <int kKeys, int kThreads>
+__device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[kKeyTileLoads<kKeys, kThreads>],
+                                               uint8_t (*sb)[kScoreLd], float* sks) {
+#pragma unroll
+    for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
+        const int i = threadIdx.x + it * kThreads, kk = i / kKeyWords, c = i % kKeyWords;
+        if (i < kKeys * kKeyWords) {
+            if (c < kIdxDim / 4) *reinterpret_cast<uint32_t*>(&sb[kk][4 * c]) = kw[it];
+            else sks[kk] = __uint_as_float(kw[it]);
+        }
+    }
+}
+
 __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                       const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
@@ -186,6 +218,8 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
     __shared__ float sks[kScoreKeys];
     __syncthreads();
     if (key0 >= s_n) return;
+    uint32_t kw[kKeyTileLoads<kScoreKeys, kScoreWarps * 32>];
+    key_tile_load<kScoreKeys, kScoreWarps * 32>(kw, idx, cs, key0, s_n);
     for (int i = threadIdx.x; i < kScoreRows * kIdxHeads * kIdxDim / 4; i += kScoreWarps * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
         uint32_t w = 0;
@@ -196,13 +230,7 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
         }
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
-    for (int i = threadIdx.x; i < kScoreKeys * (kIdxDim / 4 + 1); i += kScoreWarps * 32) {
-        const int kk = i / (kIdxDim / 4 + 1), c = i % (kIdxDim / 4 + 1);
-        const int64_t key = key0 + kk;
-        const uint32_t w = key < s_n ? *reinterpret_cast<const uint32_t*>(idx + (size_t) key * cs + 4 * c) : 0u;
-        if (c < kIdxDim / 4) *reinterpret_cast<uint32_t*>(&sb[kk][4 * c]) = w;
-        else sks[kk] = __uint_as_float(w);
-    }
+    key_tile_store<kScoreKeys, kScoreWarps * 32>(kw, sb, sks);
     __syncthreads();
     const int g = lane >> 2, t = lane & 3;
     float acc[kScoreKeys / 8][4] = {};
@@ -271,6 +299,8 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
     __shared__ float sks[kDecScoreKeys];
     __syncthreads();
     if (key0 >= s_n) return;
+    uint32_t kw[kKeyTileLoads<kDecScoreKeys, kDecScoreWarps * 32>];
+    key_tile_load<kDecScoreKeys, kDecScoreWarps * 32>(kw, idx, cs, key0, s_n);
     for (int i = threadIdx.x; i < kDecScoreRows * kIdxHeads * (kIdxDim / 4); i += kDecScoreWarps * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
         uint32_t w = 0;
@@ -281,13 +311,7 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
         }
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
-    for (int i = threadIdx.x; i < kDecScoreKeys * (kIdxDim / 4 + 1); i += kDecScoreWarps * 32) {
-        const int kk = i / (kIdxDim / 4 + 1), c = i % (kIdxDim / 4 + 1);
-        const int64_t key = key0 + kk;
-        const uint32_t w = key < s_n ? *reinterpret_cast<const uint32_t*>(idx + (size_t) key * cs + 4 * c) : 0u;
-        if (c < kIdxDim / 4) *reinterpret_cast<uint32_t*>(&sb[kk][4 * c]) = w;
-        else sks[kk] = __uint_as_float(w);
-    }
+    key_tile_store<kDecScoreKeys, kDecScoreWarps * 32>(kw, sb, sks);
     __syncthreads();
     const int g = lane >> 2, t = lane & 3;
     const int wbase = warp * kDecWarpKeys;
