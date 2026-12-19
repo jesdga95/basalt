@@ -221,6 +221,10 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
             !stream_capturing(stream))
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax, &done);
+        if ((p.row_seeds != nullptr || p.row_counters != nullptr) && !(k > kSelMax || split == 3)) {
+            basalt::log::error("basalt", "sample_tokens: row_seeds and row_counters are for the wide path (a list longer than %d)", kSelMax);
+            std::exit(1);
+        }
         const dim3 grid((unsigned) n_blocks, (unsigned) n_tokens);
         if (k > kSelMax || split == 3) {
             sample_wide(logits, n_tokens, n_vocab, history, history_len, p, k, out, query, n_query, qprob, stream);

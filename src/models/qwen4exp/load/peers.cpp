@@ -40,6 +40,7 @@ basalt::model::PeerSpec TierPeers::peer_spec() const {
     s.deal = basalt::model::PeerDeal::Experts;
     for (const auto& pr : deal_.experts) s.unit.push_back(basalt::core::PeerExperts::slot_bytes(pr.first));
     s.reserve = in_.reserve;
+    s.reserves = in_.reserves;
     s.link_gbps = link_gbps_;
     if (in_.stages) {
         s.stage_layers = (int) in_.n_layers;

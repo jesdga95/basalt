@@ -2,6 +2,7 @@
 #include "basalt/vision/video.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -10,8 +11,10 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <iomanip>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 #include "basalt/vision/ffmpeg_api.hpp"
@@ -124,7 +127,7 @@ int64_t video_nvdec_bytes(const std::string& path) {
     const Ffmpeg* F = ffmpeg(why);
     if (F == nullptr) return -1;
     ff::AVFormatContext* fmt = nullptr;
-    if (F->avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return -1;
+    if (F->open_video_input(&fmt, path) < 0) return -1;
     int64_t need = -1;
     const ff::AVCodec* dec = nullptr;
     if (F->avformat_find_stream_info(fmt, nullptr) >= 0) {
@@ -143,26 +146,27 @@ int64_t video_nvdec_bytes(const std::string& path) {
 }
 
 bool parse_encv(const std::string& line, std::string& video, std::string& output, VideoOptions& o, std::string& err) {
-    std::vector<std::string> words;
-    size_t at = 0;
-    while ((at = line.find_first_not_of(' ', at)) != std::string::npos) {
-        const size_t end = std::min(line.find(' ', at), line.size());
-        words.push_back(line.substr(at, end - at));
-        at = end;
+    std::istringstream in(line);
+    std::string word;
+    const auto path = [&in](std::string& p) {   // a quoted path ends its field, as an unquoted one does
+        if (!(in >> std::quoted(p)) || p.empty()) return false;
+        const int next = in.peek();
+        return next == std::char_traits<char>::eof() || std::isspace(static_cast<unsigned char>(next));
+    };
+    if (!(in >> word) || word != "ENCV" || !path(video) || !path(output)) {
+        err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]";
+        return false;
     }
-    if (words.size() < 3 || words[0] != "ENCV") { err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]"; return false; }
-    video = words[1];
-    output = words[2];
-    for (size_t i = 3; i < words.size(); ++i) {
-        const size_t eq = words[i].find('=');
-        const std::string k = words[i].substr(0, eq), v = eq == std::string::npos ? "" : words[i].substr(eq + 1);
+    while (in >> word) {
+        const size_t eq = word.find('=');
+        const std::string k = word.substr(0, eq), v = eq == std::string::npos ? "" : word.substr(eq + 1);
         char* end = nullptr;
         const double x = std::strtod(v.c_str(), &end);
-        if (v.empty() || end == nullptr || *end != 0 || !(x > 0)) { err = "ENCV: " + words[i] + " is not a positive number"; return false; }
+        if (v.empty() || end == nullptr || *end != 0 || !(x > 0)) { err = "ENCV: " + word + " is not a positive number"; return false; }
         if (k == "fps" && x <= 60) o.fps = x;
         else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 768) o.max_frames = (int) x;
         else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) o.max_tokens = (int) x;
-        else { err = "ENCV: " + words[i] + " is not a known option in range"; return false; }
+        else { err = "ENCV: " + word + " is not a known option in range"; return false; }
     }
     return true;
 }
@@ -237,8 +241,14 @@ struct Reader {
     std::string nvdec_why;   // why NVDEC was not asked, when it was wanted
 
     bool open(const std::string& path, std::string& err, int gpu = -1, void* cuda_context = nullptr, int64_t spare = -1) {
-        int r = F.avformat_open_input(&fmt, path.c_str(), nullptr, nullptr);
-        if (r < 0) { fmt = nullptr; err = "FFmpeg cannot open the video: " + F.error_text(r); return false; }
+        int r = F.open_video_input(&fmt, path);
+        if (r < 0) {
+            fmt = nullptr;   // a format off the list is refused as an invalid argument
+            err = r == ff::kErrorInval ? "the video is not in a container read here (MP4, MOV, Matroska, WebM, AVI, MPEG-TS and "
+                                         "the like); playlists, manifests and scripts are refused"
+                                       : "FFmpeg cannot open the video: " + F.error_text(r);
+            return false;
+        }
         if ((r = F.avformat_find_stream_info(fmt, nullptr)) < 0) { err = "FFmpeg cannot read the video: " + F.error_text(r); return false; }
         const ff::AVCodec* dec = nullptr;
         index = F.av_find_best_stream(fmt, ff::kMediaTypeVideo, -1, -1, &dec, 0);
@@ -491,6 +501,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
 }
 
 bool read_video(const std::string& path, const VideoOptions& o, Video& out, std::string& err) {
+    err.clear();   // an empty `err` is how the decode below knows that nothing failed
     if (read_video_once(path, o, out, err)) return true;
     // only a failure of the decode itself is tried again: a guard or an unreadable file fails the same way twice
     const bool decoding = err.rfind("FFmpeg cannot decode", 0) == 0 || err.rfind("copying a decoded frame", 0) == 0;
@@ -561,7 +572,8 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     out = Video{};
     out.total = total;
     out.fps = fps;
-    out.indices = sample_indices(total, fps, o);
+    out.indices = o.sample ? o.sample(total, fps) : sample_indices(total, fps, o);
+    if (out.indices.empty()) { err = "the video has no frames to sample"; return false; }
     const int64_t n = (int64_t) out.indices.size();
     // Sampled frames go to converters on worker threads (to RGB with the frame's own colour matrix, then resized
     // to the canvas); a frame NVDEC decoded is copied to the host first, the others never leave the device.
@@ -584,7 +596,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             out.decoder = ff::field<int>(rd.frm, ff::kFrameFormat) == a.pix_fmt_cuda ? "nvdec"
                         : o.gpu < 0 ? "cpu"
                         : "cpu, " + (rd.nvdec_why.empty() ? std::string("NVDEC refused the stream") : rd.nvdec_why);
-            out.canvas = fit_video((int) n, w, h, o);
+            out.canvas = o.source_size ? Size{w, h} : fit_video((int) n, w, h, o);
             if (out.canvas.w == 0) { err = "the video's frames are " + std::to_string(w) + "x" + std::to_string(h) + ", too narrow"; break; }
             if (n * out.canvas.w * (int64_t) out.canvas.h > o.max_held_pixels) {
                 err = "the video's sampled frames would hold " + std::to_string((long long) (n * out.canvas.w * (int64_t) out.canvas.h >> 20)) +

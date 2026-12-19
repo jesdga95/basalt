@@ -117,7 +117,8 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way
-bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply,
+                          const std::function<bool(std::string&)>& before_reclaim) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
@@ -254,7 +255,10 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
         }
         if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; release_quota_homes(); return false; }
-        for (const Fill& f : fills) host_res[(size_t) f.pick] = f.slot;
+        for (const Fill& f : fills) {
+            host_res[(size_t) f.pick] = f.slot;
+            xcache.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);   // the shrink retired the cache's entry
+        }
         vram_evicted.swap(keep_out);
         res_upload();
         relend();
@@ -264,6 +268,8 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         // Quota-reserved experts (and occupants of reserved slots) release theirs here too: regrow must not
         // restore them backed, or the victim reserve is lost.
         if (src.complement_ready()) {
+            // Peer wake copies may still refer to these RAM homes. Wait before moving or freeing them.
+            if (before_reclaim && !before_reclaim(e)) return false;
             const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
             const int64_t quota_hi = src.quota_floor_slots();
             size_t released = 0;

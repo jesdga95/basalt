@@ -5,7 +5,7 @@ import json
 import re
 
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
-                              ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _param_end_info,
+                              ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen, _param_end_info,
                               _tail, _text_kinds, _tool_properties, call_end, hold_back, parse_tool_call)
 
 
@@ -522,7 +522,7 @@ class OutputParser(CodeTracker):
                 buf = self.buf
                 rest = buf[self.sp:]
                 prop = self.sdeclared.get(self.spname)
-                keep_reopen = prop is None or _text_kinds(prop)[0]
+                keep_reopen = _may_reopen(prop, rest)
                 end, wait_tags = (_param_end_info(rest, final=final, name=self.spname if keep_reopen else None,
                                                   close=self.call_close, opener=self.call_open)
                                   if PARAM_END in rest else (-1, False))

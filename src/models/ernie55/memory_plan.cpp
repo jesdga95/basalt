@@ -22,12 +22,22 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
         p.reason = "ernie55: the dry run covers one card and gpu-mode peer";
         return;
     }
-    ErnieModel m;
-    std::string err;
-    if (req.paths.empty() || !open_pack(req.paths.front(), m.pack_, err)) {
-        p.reason = "ernie55: " + (req.paths.empty() ? std::string("no model path") : err);
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) {
+        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        if (req.paths.empty()) r.err = "no model path";
+    });
+    if (!read.ok) {
+        p.reason = "ernie55: " + read.err;
         return;
     }
+    ErnieModel m;
+    m.pack_ = read.pack;
+    std::string err;
     if (!ctxp::cache_format(ask.kv, m.cache_fmt_)) {
         p.reason = "ernie55: unsupported --kv '" + ask.kv + "' (use fp8 or fp16)";
         return;
@@ -124,6 +134,7 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
     peers.rooms = ask.cards;
     peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
     peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
+    for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
     model::plan_tier_card(c, t, n_moe, "ernie55: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
 }
 
