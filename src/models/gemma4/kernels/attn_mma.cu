@@ -22,6 +22,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -45,6 +46,7 @@ struct MmaArgs {
     KvType kv_type = KvType::F16;
     KvSegs kv;
     float* out = nullptr;
+    int tiles_per_seg = 1;
 };
 
 void check(const char* what) {
@@ -124,10 +126,12 @@ __device__ __forceinline__ void raw_pair(const uint8_t* row, int hd, int i, KvTy
 }
 
 // DIRECT (an fp16 cache whose keys are stored): the cache rows go straight into the tiles, no conversion.
-template <int HD, int RG, int NS, bool DEC, bool DIRECT>
-__global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
+// TWO_TERM: split decode Q and derived K into hi+lo fp16 pairs (kept for fp16 caches; quantized fp8/nvfp4 use single-term fp16 QK).
+template <int HD, int RG, int NS, bool DEC, bool DIRECT, bool TWO_TERM = DEC, int MIN_BLKS = 1>
+__global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<HD, RG, NS>;
     constexpr int KS = C::SW / 16, NT = C::SW / 8;   // a slice's 16-dim steps and 8-dim output tiles
+    constexpr bool kTwo = DEC && TWO_TERM;
     extern __shared__ __align__(16) uint8_t sm[];
     bk::pdl_wait();
     bk::pdl_launch_dependents();
@@ -138,8 +142,8 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
     const int raw_row = kv_row_bytes(HD, kt);                 // bytes of a key's head row
     const int raw_stage = kKeys * raw_row * (one ? 1 : 2);    // a tile's V rows, then its K rows
     uint8_t* raw = sm;
-    // a decode row's derived keys as two fp16 terms (the rounding and what it leaves), so its scores keep fp32 keys
-    const bool klo = DEC && !DIRECT && one;
+    // a decode row's derived keys as two fp16 terms (the rounding and what it leaves), so fp16 caches keep fp32 keys
+    const bool klo = kTwo && !DIRECT && one;
     __half* Kt = reinterpret_cast<__half*>(sm + (DIRECT ? 0 : 2 * raw_stage));   // DIRECT: [2] stages, K then V each
     __half* Vt = Kt + kKeys * C::kLd;
     __half* Kl = Vt + kKeys * C::kLd;                                            // klo: the keys' second terms
@@ -156,23 +160,52 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
     int rlo[2], rhi[2], rrow[2], rhead[2];
     bool rok[2];
     if constexpr (DEC) {
-        const int r = blockIdx.y / sh.n_kv;
+        const int P = C::kRows / G;
         h = blockIdx.y % sh.n_kv;
-        if (r >= rows) return;
-        const int pos = a.pos[r];
-        const Split sp = split_of(pos, W);
+        const int tb = blockIdx.y / sh.n_kv;
+        const int seg = tb / a.tiles_per_seg;
+        const int sub = tb % a.tiles_per_seg;
+        const int seg_r0 = a.kv.at.n > 0 ? a.kv.at.row0[seg] : 0;
+        const int seg_r1 = a.kv.at.n > 0 ? a.kv.at.row0[seg + 1] : rows;
+        const int first = seg_r0 + sub * P;
+        if (first >= seg_r1) return;
+        const int last = min(first + P, seg_r1) - 1;
+        cache = a.kv.c[seg];
         ch = blockIdx.x;
-        if (ch >= sp.chunks) return;
-        kmin = (int) (sp.lo + ch * sp.len);
-        kmax = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
-        cache = a.kv.c[a.kv.at.n > 0 ? bk::seg_of(a.kv.at, r) : 0];
+        kmin = INT32_MAX;
+        kmax = -1;
+        for (int r = first; r <= last; ++r) {
+            const Split sp = split_of(a.pos[r], W);
+            if (ch < sp.chunks) {
+                const int lo = (int) (sp.lo + ch * sp.len);
+                const int hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
+                kmin = min(kmin, lo);
+                kmax = max(kmax, hi);
+            }
+        }
+        if (kmin > kmax) return;
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-            const int rr = g + 8 * e;
-            rok[e] = rr < G;
-            rrow[e] = r;
-            rhead[e] = h * G + (rok[e] ? rr : 0);
-            rlo[e] = kmin, rhi[e] = kmax;
+            const int rr = rg * 16 + g + 8 * e;
+            const int row = first + rr / G;
+            rhead[e] = h * G + (rr % G);
+            if (row <= last) {
+                const Split sp = split_of(a.pos[row], W);
+                rok[e] = ch < sp.chunks;
+                rrow[e] = row;
+                if (rok[e]) {
+                    rlo[e] = (int) (sp.lo + ch * sp.len);
+                    rhi[e] = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
+                } else {
+                    rlo[e] = 1;
+                    rhi[e] = 0;
+                }
+            } else {
+                rok[e] = false;
+                rrow[e] = last;
+                rlo[e] = 1;
+                rhi[e] = 0;
+            }
         }
     } else {
         const int P = C::kRows / G;
@@ -198,7 +231,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
     const int t0 = kmin / kKeys, t1 = kmax / kKeys;
     // the queries of this warp's slice as A fragments: 8 steps of 16 dims; a decode row's as two fp16 terms (the rounding
     // and what it leaves), so its scores keep the fp32 queries' precision
-    unsigned qf[KS][4], ql[DEC ? KS : 1][4];
+    unsigned qf[KS][4], ql[kTwo ? KS : 1][4];
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks)
 #pragma unroll
@@ -207,7 +240,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
             const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
             const __half2 hi = __floats2half2_rn(v.x, v.y);
             qf[ks][r] = rok[e] || !DEC ? *reinterpret_cast<const unsigned*>(&hi) : 0u;
-            if constexpr (DEC) {
+            if constexpr (kTwo) {
                 const float2 h = __half22float2(hi);
                 ql[ks][r] = rok[e] ? pack_h2(v.x - h.x, v.y - h.y) : 0u;
             }
@@ -332,7 +365,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
             ldsm_x4(b0, b1, b2, b3, Kt + ((lane & 7) + ((lane >> 4) << 3)) * C::kLd + ds * C::SW + ks * 16 + ((lane >> 3) & 1) * 8);
             mma16816(s[0], qf[ks], b0, b1);
             mma16816(s[1], qf[ks], b2, b3);
-            if constexpr (DEC) {
+            if constexpr (kTwo) {
                 mma16816(s[0], ql[ks], b0, b1);
                 mma16816(s[1], ql[ks], b2, b3);
                 if (klo) {
@@ -429,13 +462,22 @@ void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<HD, RG, NS>;
     const int raw_stage = kKeys * kv_row_bytes(HD, a.kv_type) * (a.sh.one ? 1 : 2);
     const bool direct = a.kv_type == KvType::F16 && !a.sh.one;
-    const size_t smem = C::smem(raw_stage, direct, DEC && !direct && a.sh.one);
+    const bool two_term = DEC && a.kv_type == KvType::F16;
+    const size_t smem = C::smem(raw_stage, direct, two_term && !direct && a.sh.one);
     const auto run = [&](auto kernel) {
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
     };
-    if (direct) run(attn_mma_kernel<HD, RG, NS, DEC, true>);
-    else run(attn_mma_kernel<HD, RG, NS, DEC, false>);
+    if constexpr (!DEC) {
+        if (direct) run(attn_mma_kernel<HD, RG, NS, false, true, false, 1>);
+        else run(attn_mma_kernel<HD, RG, NS, false, false, false, 1>);
+    } else if (two_term) {
+        if (direct) run(attn_mma_kernel<HD, RG, NS, true, true, true, 1>);
+        else run(attn_mma_kernel<HD, RG, NS, true, false, true, 1>);
+    } else {
+        constexpr int kMinBlks = RG == 1 ? 2 : 1;
+        run(attn_mma_kernel<HD, RG, NS, true, false, false, kMinBlks>);
+    }
 }
 
 void check_shape(const LayerShape& sh) {
@@ -467,9 +509,29 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.k_norm = d.k_norm, a.rope = d.rope, a.sh = d.sh, a.kv_type = d.kv_type, a.kv = d.kv;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) (rows * d.sh.n_kv));
-    if (d.sh.hd == 256) launch<256, 1, 2, true>(a, rows, grid, st);
-    else launch<512, 1, 4, true>(a, rows, grid, st);
+    const int n_seg = d.kv.at.n > 0 ? d.kv.at.n : 1;
+    int max_seg_rows = rows;
+    if (d.kv.at.n > 0) {
+        max_seg_rows = 0;
+        for (int s = 0; s < n_seg; ++s) max_seg_rows = std::max(max_seg_rows, d.kv.at.row0[s + 1] - d.kv.at.row0[s]);
+    }
+    const int G = d.sh.n_head / d.sh.n_kv;
+    const int need_rows = max_seg_rows * G;
+    const int chunks = (int) chunk_bound(keys);
+    const auto go = [&](auto launch_fn, int rg) {
+        const int P = (16 * rg) / G;
+        a.tiles_per_seg = (max_seg_rows + P - 1) / P;
+        launch_fn(a, rows, dim3((unsigned) chunks, (unsigned) (n_seg * a.tiles_per_seg * d.sh.n_kv)), st);
+    };
+    if (d.sh.hd == 256) {
+        if (need_rows <= 16) go(launch<256, 1, 2, true>, 1);
+        else go(launch<256, 2, 2, true>, 2);
+    } else {
+        const bool f16_one = d.kv_type == KvType::F16 && d.sh.one;   // two-term Kl + two raw stages exceed dynamic shared memory limit at RG=4
+        if (need_rows <= 16) go(launch<512, 1, 4, true>, 1);
+        else if (need_rows <= 32 || f16_one) go(launch<512, 2, 4, true>, 2);
+        else go(launch<512, 4, 4, true>, 4);
+    }
     check("attn_chunks");
 }
 
