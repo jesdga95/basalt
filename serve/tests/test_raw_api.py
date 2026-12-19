@@ -476,5 +476,101 @@ class RequestGrammarNoEngineGrammar(RawApi):
                 self.assertIn("--gbnf-grammar on", text)
 
 
+class RawStreamPriming(RawApi):
+    """Streaming raw routes prime PromptText before sending SSE headers and cancel/close on socket write errors."""
+
+    def _post_with_headers(self, path, body):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status, r.headers.get("Content-Type", ""), r.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.headers.get("Content-Type", ""), e.read().decode("utf-8")
+
+    def test_streaming_raw_routes_return_400_json_on_context_overflow_and_kv_room(self):
+        from serve.engine.errors import KvRoomRefused
+        from serve.prompt import PromptText
+
+        def overflow_gen(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            self.assertIsInstance(ids, PromptText)
+            ids.settle(self.engine.max_context, int(max_new), self.engine.max_context)
+            yield None
+
+        def kv_refused_gen(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            self.assertIsInstance(ids, PromptText)
+            raise KvRoomRefused("kv room refused for prompt")
+            yield None  # pragma: no cover
+
+        endpoints = (
+            ("/v1/completions", {"prompt": "hello", "max_tokens": 10, "stream": True}),
+            ("/api/extra/generate/stream", {"prompt": "hello", "max_length": 10}),
+        )
+        for label, gen_fn in (("overflow", overflow_gen), ("kv_room", kv_refused_gen)):
+            self.engine.reply.generate = gen_fn
+            for path, body in endpoints:
+                with self.subTest(case=label, path=path):
+                    status, ctype, text = self._post_with_headers(path, body)
+                    self.assertEqual(status, 400, text)
+                    self.assertIn("application/json", ctype)
+                    payload = json.loads(text)
+                    self.assertIn("error", payload)
+
+    def test_streaming_raw_routes_cancel_and_close_on_broken_pipe(self):
+        import io
+        import threading
+        from unittest import mock
+        from serve.prompt import PromptText
+
+        class _BrokenWriter(io.BytesIO):
+            def write(self, b):
+                if b.startswith(b"data: "):
+                    raise BrokenPipeError("client gone")
+                return super().write(b)
+
+        endpoints = (
+            ("/v1/completions", {"prompt": "hello", "max_tokens": 10, "stream": True}, "_completions"),
+            ("/api/extra/generate/stream", {"prompt": "hello", "max_length": 10}, "_kobold_generate"),
+        )
+        for path, body, method_name in endpoints:
+            with self.subTest(path=path):
+                closed = threading.Event()
+                seen_cancel = []
+
+                def slow_gen(ids, max_new, sampling, cancel, embeddings=None, session=None):
+                    if isinstance(ids, PromptText):
+                        ids.n = len(ids.ids())
+                    yield None
+                    try:
+                        for tid in self.tok.encode("abcdef"):
+                            yield tid
+                    finally:
+                        seen_cancel.append(cancel.is_set())
+                        closed.set()
+
+                self.engine.reply.generate = slow_gen
+                h = object.__new__(self.httpd.RequestHandlerClass)
+                h.svc = self.svc
+                h.path = path
+                h.headers = {}
+                h.request_version = "HTTP/1.1"
+                h.client_address = ("127.0.0.1", 0)
+                h.wfile = _BrokenWriter()
+                h.send_response = mock.Mock()
+                h.send_header = mock.Mock()
+                h.end_headers = mock.Mock()
+                h.live = None
+                h._open_live = lambda rid, req: setattr(h, "live", mock.Mock(id=rid, state=""))
+                h._take_turn = lambda *a, **k: None
+                h._client_cancel = threading.Event
+                h._session_id = lambda req: None
+                h._pin_session = lambda: False
+
+                getattr(h, method_name)(body)
+                self.assertTrue(closed.is_set(), "generator was not closed on BrokenPipeError")
+                self.assertEqual(seen_cancel, [True])
+
+
 if __name__ == "__main__":
     unittest.main()
