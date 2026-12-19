@@ -45,7 +45,7 @@ uint64_t cell_bytes(const Geometry& g, KvType kv) { return (uint64_t) kv_cell_by
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
     uint64_t n = pool_fixed_bytes(g, drafter);
     for (int l = 0; l < g.n_layers; ++l)
-        n += 2 * cell_bytes(g, kv) * (g.swa[(size_t) l] ? (uint64_t) g.window + kChunk : (uint64_t) context);
+        n += 2 * cell_bytes(g, kv) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
     return n;
 }
 
@@ -54,7 +54,7 @@ uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter)
 void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap, int l0, int l1) {
     full.clear();
     ring.clear();
-    ring_cap = (int64_t) g.window + kChunk;
+    ring_cap = ring_cells(g);
     for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
         std::vector<uint64_t>& to = g.swa[(size_t) l] ? ring : full;
         to.push_back(cell_bytes(g, kv));

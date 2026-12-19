@@ -49,11 +49,7 @@ void check(const char* what) {
 }
 
 constexpr int kDecKeys = 16;               // keys a tile: decode's chunks
-// a prompt's block: 8 warps over tiles of 48 keys (fewer barriers a key); from an int8 cache, whose conversion takes more
-// latency to hide, 12 warps over tiles of 32 (the state fitting 168 registers; measured, E4M3's is faster as fp16's). A
-// decode row's bits do not depend on either.
 constexpr int prompt_keys(int kf) { return kf == (int) KvType::I8 ? 32 : 48; }
-constexpr int prompt_warps(int kf) { return kf == (int) KvType::I8 ? 12 : 8; }
 constexpr int kDecRows = 4;                // a decode window's rows a block
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr int HD = kHeadDim;
@@ -531,14 +527,6 @@ void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     else launch_kf<RG, DEC, (int) KvType::F16>(a, rows, grid, st);
 }
 
-// a prompt's blocks: 16 rows a warp, kBlockRows / G positions a block
-template <int KF>
-void launch_prompt(const MmaArgs& a, int rows, int G, cudaStream_t st) {
-    constexpr int kWarps = prompt_warps(KF), kBlockRows = 16 * kWarps;
-    const dim3 grid((unsigned) ((rows + kBlockRows / G - 1) / (kBlockRows / G)), (unsigned) a.sh.n_kv);
-    launch_kf<kWarps, false, KF>(a, rows, grid, st);
-}
-
 void check_shape(const LayerShape& sh) {
     const int G = sh.n_kv > 0 ? sh.n_head / sh.n_kv : 0;
     if (sh.hd != HD || G < 1 || sh.n_head % sh.n_kv || G > kMaxGroup || (G & (G - 1)) || sh.rot < 0 || sh.rot > sh.hd / 2)
@@ -546,21 +534,6 @@ void check_shape(const LayerShape& sh) {
 }
 
 }  // namespace
-
-void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
-    if (rows <= 0) return;
-    check_shape(p.sh);
-    MmaArgs a;
-    a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.out = p.out;
-    a.kv.c[0] = p.kv;
-    a.kv_type = p.kv_type;
-    const int G = p.sh.n_head / p.sh.n_kv;
-    const cudaStream_t st = (cudaStream_t) stream;
-    if (a.kv_type == KvType::F8) launch_prompt<(int) KvType::F8>(a, rows, G, st);
-    else if (a.kv_type == KvType::I8) launch_prompt<(int) KvType::I8>(a, rows, G, st);
-    else launch_prompt<(int) KvType::F16>(a, rows, G, st);
-    check("attn_prompt");
-}
 
 void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     check_shape(d.sh);
