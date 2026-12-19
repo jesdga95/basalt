@@ -367,8 +367,15 @@ bool ExpertTier::land_ram(std::string& err) {
             return false;
         }
     }
-    // what the load left in the page cache goes
-    platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
+    // Drop the experts' file pages when memory is tight; keep them cached when plenty of RAM remains free.
+    {
+        platform::HostMemory hm;
+        constexpr uint64_t kCacheMargin = 32ull << 30;
+        const bool keep_cache = platform::host_available_memory(hm) &&
+                                hm.available >= s_.range.size() + kCacheMargin &&
+                                hm.cgroup_limit >= s_.range.size() + kCacheMargin;
+        if (!keep_cache) platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
+    }
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
     for (int l = 0; l < n_layers_; ++l)
