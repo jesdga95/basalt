@@ -150,14 +150,15 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         }
     }
     if (!pub) return;
-    __threadfence_system();
+    // system-scope fences only in the last arriving block, not once per block: each publishing block fences GPU scope before arriving
+    __threadfence();
     __syncthreads();
     if (tid == 0) {
         const unsigned int arrived = atomicAdd(a.ctr, 1u) + 1u;
         if (arrived == gridDim.x) {
             *a.ctr = 0u;
-            if (a.stats != nullptr) a.stats[0] = dm_clock();
             __threadfence_system();
+            if (a.stats != nullptr) a.stats[0] = dm_clock();
             // the peer's word: the ring, the tokens and whether it has entries (it fetches nothing otherwise)
             *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (s_npeer > 0 ? 1u << 28 : 0u) |
                                                  (a.rows ? 1u << 29 : 0u);
