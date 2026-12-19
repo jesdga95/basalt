@@ -49,9 +49,10 @@ def render(messages, tools=None, **kwargs):
     return service().render_prompt(messages, tools, kwargs)
 
 
-def parse(text, chunk=None, tools=TOOLS, thinking=False, stream_tools=True):
+def parse(text, chunk=None, tools=TOOLS, thinking=False, stream_tools=True, reply_opens_think=False):
     """The events of `text`: fed whole, in pieces of `chunk` characters, or (a random.Random) in pieces of random size."""
-    p = Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+    p = Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools,
+                     reply_opens_think=reply_opens_think)
     events = []
     if chunk is None:
         events += p.feed(text)
@@ -221,6 +222,23 @@ class Parse(unittest.TestCase):
         self.agree(CHANNEL + "other\nx", [("content", CHANNEL + "other\nx")])
         self.agree("1 < 2 " + CHANNEL + "tho", [("content", "1 < 2 " + CHANNEL + "tho")])
         self.agree("why <|tool_call>x", [("content", "why <|tool_call>x")], tools=None)
+
+    def test_an_empty_thought_without_a_newline(self):
+        header = HEAD.rstrip("\n")
+        weather = call("get_weather", 'city:<|"|>Paris<|"|>')
+        want = [("args", '{"city":"Paris"}'), ("call", "get_weather", {"city": "Paris"})]
+        for options in ({}, {"thinking": True}, {"thinking": True, "reply_opens_think": True}):
+            self.agree(header + weather, want, **options)
+            self.agree(header + CLOSE + weather, want, **options)
+            self.agree(header + CALL_END, [], **options)
+        self.agree("On it." + header + weather, [("content", "On it.")] + want)
+
+    def test_an_empty_thought_keeps_unoffered_calls_as_text(self):
+        header = HEAD.rstrip("\n")
+        self.agree(header + CALL + "x", [("content", CALL + "x")], tools=None)
+        self.agree(header + "s\nx", [("content", header + "s\nx")])
+        self.agree(header + " " + CLOSE, [("content", header + " " + CLOSE)])
+        self.agree(header + "<|too", [("content", header + "<|too")])
 
     def test_one_call(self):
         reply = HEAD + "Search." + CLOSE + call("get_weather", 'city:<|"|>Paris<|"|>,n:3')

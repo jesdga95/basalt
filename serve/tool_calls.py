@@ -31,6 +31,8 @@ CALL_END = "</tool_call>"
 
 
 PARAM_END = "</parameter>"
+# Match the raw tool grammar when deciding whether a parameter close is literal.
+_PARAM_GAP = " \t\r\n\v\f"
 FUNC_END = "</function>"
 PARAM_START = "<parameter="
 FUNC_START = "<function="
@@ -48,7 +50,7 @@ def _tail(text: str, tag: str) -> str:
 def _full_close_end(text: str, at: int, close: str = CALL_END) -> int:
     """For the `</parameter>` at `at`: the index just past the `</function>` and `</tool_call>` (`close`) that follow
     it (whitespace between), or -1 when the three are not all there."""
-    s = text[at + len(PARAM_END):].lstrip()
+    s = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
     if not s.startswith(FUNC_END):
         return -1
     s = s[len(FUNC_END):].lstrip()
@@ -78,7 +80,7 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
     at = text.find(PARAM_END)
     fallback = -1
     while at >= 0:
-        after = text[at + len(PARAM_END):].lstrip()
+        after = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
         candidate = -1
         wait_tags = False
         if after.startswith(PARAM_START):
@@ -308,10 +310,16 @@ def _decode_param(value: str, schema) -> object:
     return decoded
 
 
+def _starts_json_object(value: str) -> bool:
+    """Whether a parameter value begins a JSON object (`{` followed by `"` or `}`, whitespace aside)."""
+    s = value.lstrip(" \t\r\n")
+    return s.startswith("{") and s[1:].lstrip(" \t\r\n")[:1] in ('"', "}")
+
+
 def _may_reopen(schema, value: str) -> bool:
     """Text may contain a repeated parameter tag; a JSON object may not."""
     return (schema is None or _text_kinds(schema)[0]
-            or _string_object_union(schema) and not value.lstrip(" \t\r\n").startswith("{"))
+            or _string_object_union(schema) and not _starts_json_object(value))
 
 
 def _deref(root: dict, schema):
@@ -325,7 +333,7 @@ def _deref(root: dict, schema):
         cur = root
         for part in ref[2:].split("/"):
             if isinstance(cur, dict):
-                cur = cur.get(part)
+                cur = cur.get(part.replace("~1", "/").replace("~0", "~"))
             elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
                 cur = cur[int(part)]
             else:
