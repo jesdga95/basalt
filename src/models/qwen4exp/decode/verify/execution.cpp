@@ -40,11 +40,18 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
-        const int32_t rope_pos = (int32_t) (pos0 + t) + solo_rope_off_;
+        const int32_t dep = solo_tree_ != nullptr ? solo_tree_->depth[t] : t;
+        if (solo_tree_ != nullptr) {
+            h_tree_par_[t] = solo_tree_->parent[t];
+            h_tree_msk_[t] = solo_tree_->mask[t];
+            h_tree_dep_[t] = dep;
+        }
+        const int32_t rope_pos = (int32_t) (pos0 + dep) + solo_rope_off_;
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
     }
+    last_tree_snap_ = -1;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) (h_flag_ + 8) = 0;
@@ -130,11 +137,23 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.ple_rows.resize((size_t) kVerifyMaxT * PLE_N_HEADS);
     uint32_t* const ple_rows = fl_.ple_rows.data();
     if (do_ple) {
-        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-        for (int t = 0; t < T; ++t) {
-            ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
-            prev[0] = prev[1];
-            prev[1] = tokens[t];
+        if (solo_tree_ != nullptr) {
+            for (int t = 0; t < T; ++t) {
+                const int p1 = solo_tree_->parent[t];
+                const int p2 = p1 >= 0 ? solo_tree_->parent[p1] : -1;
+                int32_t prev[2];
+                if (p1 < 0) { prev[0] = ss.ple_prev[0]; prev[1] = ss.ple_prev[1]; }
+                else if (p2 < 0) { prev[0] = ss.ple_prev[1]; prev[1] = tokens[p1]; }
+                else { prev[0] = tokens[p2]; prev[1] = tokens[p1]; }
+                ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+            }
+        } else {
+            int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+            for (int t = 0; t < T; ++t) {
+                ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+                prev[0] = prev[1];
+                prev[1] = tokens[t];
+            }
         }
         ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
     }
@@ -181,7 +200,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
-    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    cudaGraphExec_t gx = solo_tree_ != nullptr ? (ar_off_ ? exec_tree_nr_[T] : exec_tree_[T]) : (ar_off_ ? exec_nr_[T] : exec_[T]);
+    const cudaError_t le = cudaGraphLaunch(gx, cs_);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
@@ -414,6 +434,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         SamplerParams sp = sampling_;
         if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
         sp.counter = (uint64_t) pos0;
+        if (solo_tree_ != nullptr) sp.row_offsets = tree_depth_;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err))
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
@@ -481,6 +502,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         SamplerParams sp = sampling_;
         if (phase_.active()) sp.temperature = phase_.think_temperature;
         sp.counter = (uint64_t) pos0;
+        if (solo_tree_ != nullptr) sp.row_offsets = tree_depth_;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(T, err))
             return false;

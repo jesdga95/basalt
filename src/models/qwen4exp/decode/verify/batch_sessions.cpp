@@ -182,14 +182,20 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     SoloGraphs cur;
     std::copy(std::begin(exec_), std::end(exec_), std::begin(cur.exec));
     std::copy(std::begin(exec_nr_), std::end(exec_nr_), std::begin(cur.exec_nr));
+    std::copy(std::begin(exec_tree_), std::end(exec_tree_), std::begin(cur.exec_tree));
+    std::copy(std::begin(exec_tree_nr_), std::end(exec_tree_nr_), std::begin(cur.exec_tree_nr));
     std::copy(std::begin(commit_exec_), std::end(commit_exec_), std::begin(cur.commit));
     std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
     std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
+    std::copy(std::begin(stale_tree_), std::end(stale_tree_), std::begin(cur.stale_tree));
+    std::copy(std::begin(stale_tree_nr_), std::end(stale_tree_nr_), std::begin(cur.stale_tree_nr));
     std::copy(std::begin(stale_commit_), std::end(stale_commit_), std::begin(cur.stale_commit));
     cur.bound = ++bind_tick_;
     if (std::any_of(std::begin(cur.commit), std::end(cur.commit), [](cudaGraphExec_t e) { return e != nullptr; }) ||
         std::any_of(std::begin(cur.exec), std::end(cur.exec), [](cudaGraphExec_t e) { return e != nullptr; }) ||
-        std::any_of(std::begin(cur.exec_nr), std::end(cur.exec_nr), [](cudaGraphExec_t e) { return e != nullptr; }))
+        std::any_of(std::begin(cur.exec_nr), std::end(cur.exec_nr), [](cudaGraphExec_t e) { return e != nullptr; }) ||
+        std::any_of(std::begin(cur.exec_tree), std::end(cur.exec_tree), [](cudaGraphExec_t e) { return e != nullptr; }) ||
+        std::any_of(std::begin(cur.exec_tree_nr), std::end(cur.exec_tree_nr), [](cudaGraphExec_t e) { return e != nullptr; }))
         solo_sets_[ss_] = cur;   // (a session that captured nothing keeps no set)
     SoloGraphs nx;
     bool other = false;   // the set is another session's: each graph is pointed at `s` before it runs
@@ -204,10 +210,14 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     }
     std::copy(std::begin(nx.exec), std::end(nx.exec), std::begin(exec_));
     std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
+    std::copy(std::begin(nx.exec_tree), std::end(nx.exec_tree), std::begin(exec_tree_));
+    std::copy(std::begin(nx.exec_tree_nr), std::end(nx.exec_tree_nr), std::begin(exec_tree_nr_));
     std::copy(std::begin(nx.commit), std::end(nx.commit), std::begin(commit_exec_));
     for (int t = 0; t < 9; ++t) {
         stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
         stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
+        stale_tree_[t] = (other || nx.stale_tree[t]) && exec_tree_[t] != nullptr;
+        stale_tree_nr_[t] = (other || nx.stale_tree_nr[t]) && exec_tree_nr_[t] != nullptr;
     }
     for (int f = 0; f < 2; ++f) stale_commit_[f] = (other || nx.stale_commit[f]) && commit_exec_[f] != nullptr;
     ss_ = s;

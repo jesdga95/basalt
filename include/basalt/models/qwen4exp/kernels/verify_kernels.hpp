@@ -219,4 +219,29 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
 
+/// 1-launch accepted-path compaction for QSA paged KV pools (INT8/NVFP4/FP16), idx_raw_L, pos_k, and df_taps.
+struct QsaTreeCompact {
+    static constexpr int kMaxLayers = 24;
+    int n_layers = 0;
+    int kv_mode = 0;       // 0=fp16, 1=int8, 6=nvfp4
+    int n_kv_heads = 0;
+    int head_dim = 0;
+    int page_size = 0;
+    int64_t pos0 = 0;
+    const int32_t* page_table[kMaxLayers] = {};
+    uint8_t* k_data[kMaxLayers] = {};
+    uint8_t* v_data[kMaxLayers] = {};
+    uint16_t* k_scale[kMaxLayers] = {};
+    uint16_t* v_scale[kMaxLayers] = {};
+    float* idx_raw_L = nullptr;
+    int idx_dim = 0;
+    int max_t = 0;
+    int32_t* pos_k = nullptr;
+    float* df_taps = nullptr;
+    int64_t df_ld = 0;
+    int32_t path[32] = {};
+    int path_len = 0;
+};
+void compact_qsa_tree(const QsaTreeCompact& a, void* stream);
+
 }  // namespace basalt::kernels

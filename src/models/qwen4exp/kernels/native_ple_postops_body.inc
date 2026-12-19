@@ -316,6 +316,42 @@ __global__ void __launch_bounds__(128) ple_win_conv_kernel(float* R, const float
                                                           const uint16_t* weights, float* history, float* snap, int T) {
     ple_win_conv_dev(R, gated, normalized, weights, history, snap, T, blockIdx.x * blockDim.x + threadIdx.x);
 }
+// Tree-aware PLE dilation-3 conv along ancestor links in tree_parent[0..T-1] without mutating live history
+// (commit copies hist_snap_[path[L-1]] into ss.ple.hist).
+__global__ void __launch_bounds__(128) ple_win_conv_tree_kernel(float* R, const float* gated, const float* normalized,
+                                                               const uint16_t* weights, const float* history, float* snap,
+                                                               const int32_t* tree_parent, int T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D) return;
+    float hist[HISTORY], wk[4];
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) hist[r] = history[size_t(c) * HISTORY + r];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) wk[k] = __half2float(__ushort_as_half(weights[c * 4 + k]));
+    auto get_hop = [&](int cur, int d) -> float {
+        int u = cur;
+        int rem = d;
+        while (rem > 0 && u >= 0) { u = tree_parent[u]; --rem; }
+        if (u >= 0) return normalized[size_t(u) * D + c];
+        return hist[(HISTORY - 1) - rem];
+    };
+    for (int t = 0; t < T; ++t) {
+        float sum = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float x = get_hop(t, 9 - 3 * k);
+            const float term = __fmul_rn(x, wk[k]);
+            sum = k == 0 ? term : __fadd_rn(sum, term);
+        }
+        const float activation = sum / (1.0f + expf(-sum));
+        const size_t i = size_t(t) * D + c;
+        R[i] = __fadd_rn(R[i], __fadd_rn(gated[i], activation));
+#pragma unroll
+        for (int r = 0; r < HISTORY; ++r) {
+            snap[size_t(t) * HISTORY * D + size_t(c) * HISTORY + r] = get_hop(t, (HISTORY - 1) - r);
+        }
+    }
+}
 
 // the rows are segments of different sequences: a segment's first row runs its rows' conv in order over the history
 // held at that row, the others are idle
@@ -389,6 +425,9 @@ void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream
     if (a.segs)
         ple_win_conv_seg_kernel<<<dim3(D / 128, unsigned(a.T)), 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16,
                                                                               a.history, a.hist_snap, a.segs);
+    else if (a.tree_parent)
+        ple_win_conv_tree_kernel<<<D / 128, 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16, a.history, a.hist_snap,
+                                                          a.tree_parent, a.T);
     else
         ple_win_conv_kernel<<<D / 128, 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16, a.history, a.hist_snap, a.T);
     launch_check();

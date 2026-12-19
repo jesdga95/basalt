@@ -44,8 +44,9 @@ void Verifier::pick_ple_dev() {
 
 bool Verifier::capture(int T, std::string& err) {
     pick_ple_dev();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
-    bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];
+    const bool is_tree = solo_tree_ != nullptr;
+    cudaGraphExec_t& exec_t = is_tree ? (ar_off_ ? exec_tree_nr_[T] : exec_tree_[T]) : (ar_off_ ? exec_nr_[T] : exec_[T]);
+    bool& stale_t = is_tree ? (ar_off_ ? stale_tree_nr_[T] : stale_tree_[T]) : (ar_off_ ? stale_nr_[T] : stale_[T]);
     if (exec_t != nullptr && !stale_t) return true;
     const bool pdl_try = basalt::kernels::pdl_requested() && !pdl_off_;
     // a window that does not capture or instantiate with programmatic dependent launch is captured again without it
@@ -65,8 +66,10 @@ bool Verifier::capture(int T, std::string& err) {
     }
     std::string rerr;
     pdl_rec_ = pdl_try;
+    tree_rec_ = is_tree;
     basalt::kernels::pdl_count() = 0;
     const bool ok = record_window(T, cs_, rerr);
+    tree_rec_ = false;
     pdl_rec_ = false;
     const long pdl_n = basalt::kernels::pdl_count();
     cudaGraph_t graph = nullptr;
@@ -94,11 +97,11 @@ bool Verifier::capture(int T, std::string& err) {
     const cudaError_t us = cudaStreamSynchronize(cs_);
     if (updated) return true;   // (a graph pointed at another session: no new capture to report)
     if (pdl_try)
-        basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s), %ld programmatic "
-                             "dependent launches", T, cudaGetErrorString(ue), cudaGetErrorString(us), pdl_n);
+        basalt::log::info("basalt verify", "captured the %d-token%s window (upload %s, sync %s), %ld programmatic "
+                             "dependent launches", T, is_tree ? " tree" : "", cudaGetErrorString(ue), cudaGetErrorString(us), pdl_n);
     else
-        basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s)", T,
-                     cudaGetErrorString(ue), cudaGetErrorString(us));
+        basalt::log::info("basalt verify", "captured the %d-token%s window (upload %s, sync %s)", T,
+                     is_tree ? " tree" : "", cudaGetErrorString(ue), cudaGetErrorString(us));
     return true;
 }
 

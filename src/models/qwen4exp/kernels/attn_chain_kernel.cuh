@@ -194,6 +194,19 @@ __device__ __forceinline__ float conv_silu_x(const float (&hist)[3], const float
     const float sum = fmaf(xv[t], w[3], fmaf(win[2], w[2], fmaf(win[0], w[0], win[1] * w[1])));
     return sum / (1.0f + __expf(-sum));
 }
+// tree-ancestor conv_silu_x with identical FMA contraction order (matches linear-chain reduction order)
+template <int N>
+__device__ __forceinline__ float conv_silu_tree_x(const float (&hist)[3], const float (&w)[4], const float (&xv)[N],
+                                                  int t, const int32_t* par) {
+    const int p1 = par[t];
+    const int p2 = p1 >= 0 ? par[p1] : -1;
+    const int p3 = p2 >= 0 ? par[p2] : -1;
+    const float v2 = p1 >= 0 ? xv[p1] : hist[2];
+    const float v1 = p2 >= 0 ? xv[p2] : (p1 >= 0 ? hist[2] : hist[1]);
+    const float v0 = p3 >= 0 ? xv[p3] : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
+    const float sum = fmaf(xv[t], w[3], fmaf(v2, w[2], fmaf(v0, w[0], v1 * w[1])));
+    return sum / (1.0f + __expf(-sum));
+}
 // ------------------------------------------------------------ pair (k_pair<2>: two 8-warp tile groups)
 struct PSplit {
     int first, step, n, fz, nq;   // tile k: k < nq (or nq < 0): first + k step, else fz + k - nq

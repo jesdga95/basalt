@@ -59,6 +59,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
+    if (h_tree_) cudaFreeHost(h_tree_);
     if (h_draws_) cudaFreeHost(h_draws_);
     if (pred_host_) cudaFreeHost(pred_host_);
     if (succ_host_) cudaFreeHost(succ_host_);
@@ -480,6 +481,14 @@ void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* dra
         gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);
     }
     kernels::CandidateDraw draw;
+    const bool use_tree = solo_tree_on() && (draw_in == nullptr || draw_in->temperature <= 0.0f);
+    if (use_tree) {
+        kernels::candidate_tree(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, B, d_tree_, s,
+                                nullptr, nullptr, {col_of_, pred_all_, succ_all_});
+        pdl.reset();
+        if (!draft_ok(cudaMemcpyAsync(h_tree_, d_tree_, sizeof(kernels::DraftTree), cudaMemcpyDeviceToHost, s), err)) return false;
+        return true;
+    }
     if (draw_in != nullptr && draw_in->temperature > 0.0f) {
         draw = *draw_in;
         bind_draw_bank(draw, nullptr, 0, D1, c_.top_k, q_ids_, q_p_);
@@ -912,6 +921,13 @@ bool Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n, 
     std::copy(h_ids_, h_ids_ + n, ids);
     std::copy(h_conf_, h_conf_ + n, conf);
     out_n = n;
+    return true;
+}
+
+bool Dflash2Drafter::take_tree(cudaStream_t s, kernels::DraftTree& out, std::string& err) {
+    scratch_in_flight_ = false;
+    if (!draft_ok(cudaStreamSynchronize(s), err)) return false;
+    out = *h_tree_;
     return true;
 }
 

@@ -203,7 +203,7 @@ bool Verifier::commit_in_window() const {
 void Verifier::stage_commit(int n_keep) {
     const int64_t nG = g_->n_gdn_layers();
     h_commit_[0] = n_keep;
-    h_commit_[1] = n_keep - 1;
+    h_commit_[1] = last_tree_snap_ >= 0 ? last_tree_snap_ : (n_keep - 1);
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     for (int64_t i = 0; i < nG; ++i)
         h_commit_[2 + max_t_ + i] = in_place_run_ >= 0 && (size_t) i < in_place_[in_place_run_].size() ? in_place_[in_place_run_][(size_t) i] : 0;
@@ -342,6 +342,74 @@ bool Verifier::wait_commit(std::string& err) {
     }
     if (gs_live_ && !gs_move(false, err)) return false;
     return next_ == nullptr || next_->wait_commit(err);
+}
+
+bool Verifier::tree_ok(int64_t pos0, int T) const {
+    if (next_ != nullptr || lb_ != 0 || le_ < g_->n_layers || ss_ == nullptr || g_ == nullptr || g_->dense()) return false;
+    if (T < 2 || T > max_t_ || T > 8 || pos0 < 0 || pos0 + T > cap_) return false;
+    if (ple_dev_ != nullptr || prof_on_) return false;
+    const int64_t nQ = g_->n_qsa_layers();
+    for (int64_t qi = 0; qi < nQ; ++qi) {
+        const QsaState& st = ss_->qsa_states[qi];
+        if (st.kv_mode != 0 || st.kv_hybrid || st.kv_k8v5 || !(st.kv_int8 || st.kv_q4)) return false;
+        if (st.page_table == nullptr) return false;
+    }
+    return true;
+}
+
+bool Verifier::compact_accepted_tree(const int* path, int L, const int32_t* tree_tokens, std::string& err) {
+    if (L < 1 || L > last_t_) { err = "verify: invalid tree compact length"; return false; }
+    const OnDevice on_device(device_);
+    for (int k = 0; k < L; ++k) last_tokens_[k] = tree_tokens[path[k]];
+    last_tree_snap_ = path[L - 1];
+    bool need = false;
+    for (int k = 1; k < L; ++k) need = need || (path[k] != k);
+    if (!need) return true;
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    basalt::kernels::TreePath tp{};
+    tp.len = L;
+    for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
+    const int nG = (int) g.n_gdn_layers();
+    if (nG > 0)
+        basalt::kernels::compact_tree_rec(nullptr, 0, h_L_, qkv_L_, gate_L_, beta_L_, nG, max_t_,
+                                          (int) g.ssm_conv_channels, (int) g.ssm_v_heads, tp, cs_);
+    basalt::kernels::QsaTreeCompact qc{};
+    const basalt::kernels::QsaShapes s = shapes_of(g);
+    qc.n_layers = (int) g.n_qsa_layers();
+    qc.n_kv_heads = (int) s.n_head_kv;
+    qc.head_dim = (int) s.head_dim;
+    qc.page_size = (int) s.page_size;
+    qc.pos0 = last_pos0_;
+    qc.idx_raw_L = idx_raw_L_;
+    qc.idx_dim = (int) g.idx_key_dim;
+    qc.max_t = max_t_;
+    qc.pos_k = pos_ + (size_t) max_t_ * (size_t) g.n_head;
+    qc.df_taps = df_taps_;
+    qc.df_ld = df_ld_;
+    qc.path_len = L;
+    for (int k = 0; k < L; ++k) qc.path[k] = path[k];
+    for (int i = 0; i < qc.n_layers; ++i) {
+        const QsaState& st = ss.qsa_states[(size_t) i];
+        qc.kv_mode = st.kv_q4 ? 6 : (st.kv_int8 ? 1 : 0);
+        qc.page_table[i] = st.page_table;
+        if (st.kv_q4) { qc.k_data[i] = st.k_q4; qc.v_data[i] = st.v_q4; }
+        else if (st.kv_int8) {
+            qc.k_data[i] = reinterpret_cast<uint8_t*>(st.k_q);
+            qc.v_data[i] = reinterpret_cast<uint8_t*>(st.v_q);
+            qc.k_scale[i] = st.k_scale;
+            qc.v_scale[i] = st.v_scale;
+        } else {
+            qc.k_data[i] = reinterpret_cast<uint8_t*>(st.k_pool);
+            qc.v_data[i] = reinterpret_cast<uint8_t*>(st.v_pool);
+        }
+    }
+    basalt::kernels::compact_qsa_tree(qc, cs_);
+    if (cudaGetLastError() != cudaSuccess) {
+        err = std::string("verify: tree compaction failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
 }
 
 }  // namespace basalt::core
