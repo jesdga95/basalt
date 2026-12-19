@@ -238,12 +238,20 @@ class PoolRouting(Base):
         self.router.leave(busy)
         spread = join("conversation")
         self.assertIs(spread.replica, primary)  # the replica is full and the primary idle: the turn spreads
-        queued = join("conversation")
-        self.assertIs(queued.replica, primary)  # both full: the queue on the warm cache keeps the session
-        for turn in (first, spread, queued):
+        queued = self.router.join(primary, generation=True, session="conversation")
+        self.assertFalse(self.router.wait(queued, 0.2))  # both full: the turn waits unbound, on neither card
+        self.router.leave(spread)
+        self.assertTrue(self.router.wait(queued, 5))
+        self.assertIs(queued.replica, primary)  # the warm card frees first: the session goes back to its cache
+        later = self.router.join(primary, generation=True, session="conversation")
+        self.assertFalse(self.router.wait(later, 0.2))
+        self.router.leave(first)
+        self.assertTrue(self.router.wait(later, 5))
+        self.assertIs(later.replica, replica)   # the other card frees first: the turn takes it, not the warm queue
+        for turn in (queued, later):
             self.router.leave(turn)
         followup = join("conversation")
-        self.assertIs(followup.replica, primary)  # idle again: the session stays where its cache is
+        self.assertIs(followup.replica, replica)  # idle again: the session stays where it last ran
         self.router.leave(followup)
 
     def test_serial_new_sessions_alternate_idle_replicas(self):
@@ -276,23 +284,28 @@ class PoolRouting(Base):
             return turn
 
         shared = "System prompt shared by multiple conversations. "
+        primary.engine.batch = replica.engine.batch = 3    # room for all four turns below
         other = join(shared + "Explain the surface of Venus.")
         busy = join("Unrelated question about an operating system.")
         self.assertIs(busy.replica, replica)
         more = join("What is the average depth of the Pacific?")
         self.assertIs(more.replica, primary)
         first = join(shared + "Explain the rings of Saturn.")
-        # Equal pressure still prefers the replica that has the shared prefix.
+        # A replica with room keeps the shared prefix's turn though its sibling is less busy.
         self.assertIs(first.replica, primary)
         for turn in (other, busy, more, first):
             self.router.leave(turn)
+        primary.engine.batch = replica.engine.batch = 0    # one slot each again
         # A full primary with an idle sibling spreads the turn instead of stacking the queue.
         other = join("Independent question about coral reefs.")
         first = join(shared + "Explain the rings of Saturn.")
         self.assertIs(first.replica, replica)  # the primary is full and the replica idle: the turn spreads
-        seed = join(shared + "Explain the rings of Saturn. How old are they?")
-        self.assertIs(seed.replica, primary)  # both full: the longest shared prefix is on the primary
-        for turn in (other, first, seed):
+        seed = self.router.join(primary, generation=True, prefix=shared + "Explain the rings of Saturn. How old are they?")
+        self.assertFalse(self.router.wait(seed, 0.2))  # both full: the turn waits unbound, on neither card
+        self.router.leave(other)
+        self.assertTrue(self.router.wait(seed, 5))
+        self.assertIs(seed.replica, primary)  # the primary frees: the turn takes it
+        for turn in (first, seed):
             self.router.leave(turn)
         followup = join(shared + "Explain the rings of Saturn. How old are they? How do we know?")
         self.assertIs(followup.replica, primary)  # idle again: the prefix stays with the replica that grew it

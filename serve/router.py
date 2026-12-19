@@ -9,6 +9,8 @@ mixed traffic cannot starve or thrash:
   * The first queued request whose model is not loaded decides the next swap. It starts when the models it ends have
     finished their running requests.
   * A loaded model takes all the requests queued for it at that moment, in one batch.
+  * A pooled model's generation request takes a replica only once one has a free slot; until then it waits here, unbound,
+    and goes to its preferred replica when that one has room, else to whichever card freed first.
   * A failed load fails that batch with the load's error and the queue moves on; the next request for it tries again.
 With one model loaded at a time, every waiting request for another model needs the loaded one gone, so a request waits
 whenever another does.
@@ -324,7 +326,7 @@ class Router(RouterStatus):
                 turn.state, turn.error = FAILED, ServerPaused("the server is paused; POST /wake to serve requests again")
             elif self.slept or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
-            elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue):
+            elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue) and self._pool_room(turn):
                 self._grant(turn)
             elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:
                 self.refused["full"] += 1
@@ -734,11 +736,20 @@ class Router(RouterStatus):
 
     def _affinity_takes(self, preferred, least) -> bool:
         """Whether the replica a session or a prompt head prefers takes the turn from the least loaded one. It does
-        while it has a free slot; once it is full the turn goes to a sibling with room, and only when every replica
-        is full does the queue on the warm cache keep the turn."""
+        while it has a free slot; once it is full the turn goes to a sibling with room. A turn is granted only while
+        some replica has room (`_pool_room`), so it is never bound to a full card while another one idles."""
         if self.in_flight[preferred] < self._replica_slots(preferred):
             return True
         return self.in_flight[least] >= self._replica_slots(least)
+
+    def _pool_room(self, turn: Turn) -> bool:
+        """Whether a pooled generation turn may be granted now: some replica has a free slot. While every replica is
+        full the turn waits in the router's queue, unbound, and takes a replica when a slot frees, so a request never
+        waits in one card's engine while a sibling card has idle slots. Other turns always have room."""
+        replicas = self.pools.get(turn.svc)
+        if not (replicas and turn.generation and turn.holds):
+            return True
+        return any(self.in_flight[r] < self._replica_slots(r) for r in replicas)
 
     def _replica_slots(self, replica) -> int:
         """The slots a replica generates at once, as its engine reports them; one until it says otherwise."""
@@ -746,8 +757,11 @@ class Router(RouterStatus):
         return batch if isinstance(batch, int) and batch > 0 else 1
 
     def _grant_batch(self, svc) -> None:
-        """Every queued request for `svc` goes now. Caller holds the lock."""
+        """Every queued request for `svc` goes now, in order; a pooled generation turn stays queued while every
+        replica is full. Caller holds the lock."""
         for turn in [t for t in self.queue if t.svc is svc]:
+            if not self._pool_room(turn):
+                continue
             self.queue.remove(turn)
             self._grant(turn)
         self.cv.notify_all()
