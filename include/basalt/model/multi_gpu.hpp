@@ -28,6 +28,10 @@ struct GpuCards {
     std::vector<double> given;          ///< gpu-share normalized to sum 1, one per card; empty when not given
     int diag_cut = 0;                   ///< --diag-gpu-cut: a two-card split's cut taken as given (0: from the shares)
     bool diag_same = false;             ///< --diag-gpu-same: a split's every part on the main card (the split's bitwise reference)
+    /// The model's split fills the main card first (GpuModes::split_main_first): without gpu-share the main card takes every
+    /// layer its room holds, each later card in turn what the cards before it cannot (one layer at least), in place of the
+    /// free-VRAM shares. A model whose later cards are slower keeps its layers on the main card as far as they fit.
+    bool main_first = false;
     /// The devices after the main card.
     std::vector<int> peers() const;
 };
@@ -64,7 +68,8 @@ struct SplitCut {
     std::string error;                  ///< non-empty: no run (a card would hold nothing, or its part does not fit)
 };
 
-/// The cut nearest the Split shares (or --diag-gpu-cut): card i ends where the bytes of cards 0..i come nearest their
+/// The cut nearest the Split shares (or --diag-gpu-cut; or, GpuCards::main_first without gpu-share, each card filled in
+/// turn from the main card): card i ends where the bytes of cards 0..i come nearest their
 /// shares of every card's bytes, fixed included (the head, the drafter, the scratch). Without `gpu-share`, when that
 /// cut does not fit, layers move onto a card that has room, the nearest such cut, and a cut that still does not fit is
 /// refused. `gpu-share` and --diag-gpu-cut stay as given. A card whose share is less than a layer would hold nothing

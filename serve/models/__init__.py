@@ -79,6 +79,10 @@ class Dialect:
         prompt is rendered."""
         raise NotImplementedError
 
+    def image_ids(self, tok, pad: int, rows: int) -> list[int]:
+        """The prompt ids for one picture in place of its pad: by default its run of `rows` pads."""
+        return [pad] * rows
+
     def video_text(self, times: list[float], rows: int) -> str:
         """The prompt text for a video in place of video_marker: per two-frame group its time (seconds) and its run of
         `rows` video pads."""
@@ -111,6 +115,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "mistral5":
         from serve.models.mistral5 import Mistral5
         return Mistral5()
+    if arch == "museglimmer":
+        from serve.models.museglimmer import MuseGlimmer
+        return MuseGlimmer()
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
