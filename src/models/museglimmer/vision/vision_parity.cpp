@@ -5,7 +5,10 @@
 //   museglimmer_vision_parity [--cpu] PACK OUT_DIR NAME=IMAGE ... NAME=FRAMES.npy ...
 //
 // A picture is read as the server reads it; FRAMES.npy is uint8 [frames][h][w][3], every frame kept, resized to the video
-// plan and paired. Writes OUT_DIR/NAME.pixels.npy (the patch rows [patches][1176]) and, without --cpu, NAME.rows.npy.
+// plan and paired. Writes OUT_DIR/NAME.pixels.npy (the patch rows [patches][1176]) and, without --cpu, NAME.rows.npy and
+// NAME.shuffled.npy (the adapter's input rows [cells][4 x width]); for frames also NAME.prepool.npy, the same groups run
+// with no pooling (the shuffled rows of every patch), and NAME.grid.npy (gh, gw of a group's patches), for
+// tools/museglimmer_video_pool_check.py.
 #include "basalt/platform/file.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "models/museglimmer/pack.hpp"
@@ -103,10 +106,12 @@ int main(int argc, char** argv) {
             picture = false;
             std::vector<Rgb> frames;
             if (!load_frames(path, frames) || frames.empty()) return std::fprintf(stderr, "%s: not uint8 frames\n", path.c_str()), 1;
-            const ImagePlan p = plan_image(frames[0].w, frames[0].h, g.max_frame_tokens);
+            const ImagePlan p = plan_video(frames[0].w, frames[0].h, g);
+            const int c = g.video_cell();
             if (frames.size() % 2) frames.push_back(frames.back());
             for (size_t f = 0; f < frames.size(); f += 2)
-                pairs.push_back({resize_lanczos(frames[f], p.w(), p.h()), resize_lanczos(frames[f + 1], p.w(), p.h())});
+                pairs.push_back({resize_lanczos(frames[f], p.w(c), p.h(c), Lanczos::Pillow),
+                                 resize_lanczos(frames[f + 1], p.w(c), p.h(c), Lanczos::Pillow)});
         } else {
             const std::vector<uint8_t> bytes = slurp(path);
             basalt::vision::Image img;
@@ -122,18 +127,33 @@ int main(int argc, char** argv) {
             Rgb pic = resize_lanczos(src, p.w(), p.h());
             pairs.push_back({pic, pic});
         }
-        std::vector<float> pixels, rows, part;
+        std::vector<float> pixels, rows, part, shuf, sh, pre, ph, ignore;
+        const int pool = picture ? 1 : g.video_pool;
         for (auto& [fa, fb] : pairs) {
             patch_rows(fa, &fb, part);
             pixels.insert(pixels.end(), part.begin(), part.end());
             if (!cpu) {
-                if (!enc.run(fa, picture ? nullptr : &fb, part, err)) return std::fprintf(stderr, "run: %s\n", err.c_str()), 1;
+                if (!enc.run(fa, picture ? nullptr : &fb, pool, part, err, &sh)) return std::fprintf(stderr, "run: %s\n", err.c_str()), 1;
                 rows.insert(rows.end(), part.begin(), part.end());
+                shuf.insert(shuf.end(), sh.begin(), sh.end());
+                if (!picture) {
+                    if (!enc.run(fa, &fb, 1, ignore, err, &ph)) return std::fprintf(stderr, "run: %s\n", err.c_str()), 1;
+                    pre.insert(pre.end(), ph.begin(), ph.end());
+                }
             }
         }
         const std::string base = std::string(argv[a0 + 1]) + "/" + name;
+        const size_t sw = (size_t) 4 * g.width;
         save_npy(base + ".pixels.npy", pixels, {pixels.size() / 1176, 1176});
-        if (!cpu) save_npy(base + ".rows.npy", rows, {rows.size() / (size_t) g.text_width, (size_t) g.text_width});
+        if (!cpu) {
+            save_npy(base + ".rows.npy", rows, {rows.size() / (size_t) g.text_width, (size_t) g.text_width});
+            save_npy(base + ".shuffled.npy", shuf, {shuf.size() / sw, sw});
+            if (!picture) {
+                save_npy(base + ".prepool.npy", pre, {pre.size() / sw, sw});
+                save_npy(base + ".grid.npy", {(float) pairs.size(), (float) (pairs[0].first.h / 14), (float) (pairs[0].first.w / 14),
+                                              (float) pool}, {4});
+            }
+        }
         std::printf("%s: %zu frame group(s) of %dx%d px\n", name.c_str(), pairs.size(), pairs[0].first.w, pairs[0].first.h);
     }
     enc.release();

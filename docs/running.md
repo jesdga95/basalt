@@ -442,8 +442,9 @@ the same [sources](configuration/image-sources.md):
 Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced. A part may set `fps` (up to 60)
 and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default the model's own
 video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt.
-Muse Glimmer samples as its processor does (2 a second, at most 600 frames) and scales each frame to at most 256 image tokens on its
-own; `video-max-tokens` does not apply to it. Audio and rotation metadata are not read: a
+Muse Glimmer reads video as Meta's vLLM port does: 2 frames a second (at most 600), each frame scaled to at most 256 cells of
+56 pixels, and each 2 x 2 square of a frame pair's patches averaged (the release's video compression ratio of 4), so a pair is
+at most 256 tokens; `video-max-tokens` does not apply to it. Audio and rotation metadata are not read: a
 phone's portrait clip arrives sideways.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints

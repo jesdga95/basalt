@@ -72,7 +72,7 @@ def vision_release(d: pathlib.Path, seed: int = 2, nan_scale: bool = False) -> d
                             "num_hidden_layers": VL, "num_attention_heads": VW // 96, "patch_size": 14, "merge_size": 2,
                             "patch_temporal": 2, "pos_emb_height": 32, "pos_emb_width": 32, "layer_norm_eps": 1e-5,
                             "hidden_act": "gelu", "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
-                            "layer_types": ["window_attention", "full_attention"]}
+                            "layer_types": ["window_attention", "full_attention"], "video_compression_ratio": 4}
     cfg.update({"out_hidden_size": 4 * VW, "projector_hidden_size": PROJ, "projector_hidden_act": "gelu"})
     q = cfg["quantization_config"]["quantized_layers"]
     for l in range(VL):
@@ -146,6 +146,14 @@ class MuseGlimmerVisionConvertTest(unittest.TestCase):
         self.assertEqual(kv["museglimmer.vision.block_count"], VL)
         self.assertEqual(kv["museglimmer.vision.full_attention_pattern"], [False, True])
         self.assertEqual(kv["museglimmer.vision.max_image_tokens"], 4096)
+        self.assertEqual(kv["museglimmer.vision.video_compression_ratio"], 4)
+
+    def test_video_ratio(self):
+        self.assertEqual(MV.video_ratio(4, {"video_compression_ratio": 16}), 4)   # vision_config's first
+        self.assertEqual(MV.video_ratio(None, {"video_compression_ratio": 16}), 16)
+        self.assertEqual(MV.video_ratio(None, {}), 1)
+        with self.assertRaises(MV.S.ConvertError):
+            MV.video_ratio(3, {})
 
     def test_a_changed_vision_byte_fails_verify(self):
         bad = self.d / "bad.basalt"

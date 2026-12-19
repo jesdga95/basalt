@@ -319,16 +319,28 @@ __global__ void nvfp4_bf16_k(const uint8_t* planes, int rows, int K, __nv_bfloat
     y[(size_t) r * K + k + 1] = __float2bfloat16_rn(kE2M1[c >> 4] * s);
 }
 
-__global__ void post_shuffle_k(const float* x, const int32_t* order, const float* w, const float* b, int W, int gw, float eps,
-                               __nv_bfloat16* y) {
+// One merged row's slot per block: pooled patch (pr, pc) of the (gh / pool) x (gw / pool) grid, the fp32 mean of its pool x pool
+// patches' LN rows (summed in raster order, then times 1 / pool^2); pool 1 is the LN row itself.
+__global__ void post_pool_shuffle_k(const float* x, const int32_t* at, const float* w, const float* b, int W, int gw, int pool,
+                                    float eps, __nv_bfloat16* y) {
+    extern __shared__ float acc[];   // [W]
     __shared__ float sh[kThreads / 32];
-    const int i = blockIdx.x, r = order[i], py = r / gw, px = r % gw;
-    const int m = (py / 2) * (gw / 2) + px / 2, q = (py % 2) * 2 + px % 2;
-    const float* xr = x + (size_t) i * W;
-    float mean, inv;
-    row_stats(xr, W, eps, mean, inv, sh);
+    const int pw = gw / pool, pr = blockIdx.x / pw, pc = blockIdx.x % pw;
+    const int m = (pr / 2) * (pw / 2) + pc / 2, q = (pr % 2) * 2 + pc % 2;
+    for (int dy = 0; dy < pool; ++dy)
+        for (int dx = 0; dx < pool; ++dx) {
+            const float* xr = x + (size_t) at[(pr * pool + dy) * gw + pc * pool + dx] * W;
+            float mean, inv;
+            row_stats(xr, W, eps, mean, inv, sh);
+            const bool first = dy == 0 && dx == 0;
+            for (int c = threadIdx.x; c < W; c += kThreads) {
+                const float v = (xr[c] - mean) * inv * w[c] + b[c];
+                acc[c] = first ? v : acc[c] + v;
+            }
+        }
+    const float scale = 1.0f / (float) (pool * pool);
     for (int c = threadIdx.x; c < W; c += kThreads)
-        y[(size_t) m * 4 * W + (size_t) c * 4 + q] = __float2bfloat16_rn((xr[c] - mean) * inv * w[c] + b[c]);
+        y[(size_t) m * 4 * W + (size_t) c * 4 + q] = __float2bfloat16_rn(pool == 1 ? acc[c] : acc[c] * scale);
 }
 
 __global__ void gelu_bf16_k(const float* x, __nv_bfloat16* y, int64_t count) {
@@ -394,9 +406,10 @@ void launch_nvfp4_bf16(const uint8_t* planes, int rows, int K, uint16_t* y, cuda
     if (total) nvfp4_bf16_k<<<blocks(total, 256), 256, 0, s>>>(planes, rows, K, (__nv_bfloat16*) y);
 }
 
-void launch_post_shuffle(const float* x, const int32_t* order, const float* w, const float* b, int n, int W, int gw, float eps,
-                         uint16_t* y, cudaStream_t s) {
-    if (n > 0) post_shuffle_k<<<n, kThreads, 0, s>>>(x, order, w, b, W, gw, eps, (__nv_bfloat16*) y);
+void launch_post_pool_shuffle(const float* x, const int32_t* at, const float* w, const float* b, int gh, int gw, int pool, int W,
+                              float eps, uint16_t* y, cudaStream_t s) {
+    const int cells = (gh / pool) * (gw / pool);
+    if (cells > 0) post_pool_shuffle_k<<<cells, kThreads, (size_t) W * 4, s>>>(x, at, w, b, W, gw, pool, eps, (__nv_bfloat16*) y);
 }
 
 void launch_gelu_bf16(const float* x, uint16_t* y, int64_t count, cudaStream_t s) {

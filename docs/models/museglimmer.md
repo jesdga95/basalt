@@ -74,5 +74,4 @@ is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
 ## Not supported
 
-- Images and video: the vision tower is not converted.
 - `--gpu-mode peer`: a dense model has no experts to lend; it runs split.
