@@ -115,10 +115,25 @@ class Qwen4Parser(frontend.OutputParser):
     by_id = True
     think_close, call_open, call_close = MARK["</think>"], MARK["<tool_call>"], MARK["</tool_call>"]
 
+    # An orphan closing sequence after prose, only when the final tag is an actual control token.
+    _orphan = "\n</parameter>\n</function>\n" + call_close
+
+    def _hold(self, text, tags):
+        if self.schemas and tags == (self.call_open,):
+            if text.rstrip("\r\n").endswith(self._orphan):
+                return len(self._orphan) + len(text) - len(text.rstrip("\r\n"))
+            tags += (self._orphan,)
+        return super()._hold(text, tags)
+
     def feed(self, delta: str, *, final: bool = False) -> list[frontend.Event]:
         return [_event_text(e) for e in super().feed(delta, final=final)]
 
     def finish(self, capped: bool = False) -> list[frontend.Event]:
+        if self.schemas and not self._in_code() and not self.think_open:
+            if self.state == "content" and self.buf.rstrip("\r\n") == self._orphan:
+                self.buf = ""
+            elif self.state == "call" and not self.buf.strip() and self.scall is None:
+                self.state, self.buf = "content", ""
         return [_event_text(e) for e in super().finish(capped)]
 
 

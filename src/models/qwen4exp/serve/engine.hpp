@@ -281,6 +281,7 @@ private:
     std::vector<float*> df_pf_tap_dev{};
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
+    bool pipe_reserve_held_{};   ///< true while o.vram_reserve_mib still holds the startup kPipeReserveMib bump
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};
@@ -571,6 +572,8 @@ private:
     bool kv_drain(std::string& e);
     /// Waits until no staged window is open (see pipe_gate_). On the serving thread it also clears pipe_ok_.
     bool pipe_land(std::string& e);
+    /// Releases the startup kPipeReserveMib headroom bump once chain B's buffers and graphs are allocated (or given back).
+    void release_pipe_reserve();
     /// The batch's second chain gives its device memory and its reserve back, so the elastic KV takes it (one-way: the
     /// pipeline stays off until a restart). False, changing nothing, when there is no chain B to give or the KV cannot drain.
     bool pipe_give_back(std::string& e);
@@ -604,8 +607,8 @@ private:
     bool batch_graphs_warm = false;
     void warm_batch_graphs();
     void warm_pipe_graphs();
-    /// Slot 0 reads two internal prompts through the real read path, one a full chunk and a one-row tail, one of an odd half chunk, so the
-    /// first request pays no lazy module load or cuBLAS algorithm pick at its chunks' shapes.  The slot, its cells and the
+    /// Slot 0 reads two prompts through the real read path to warm the prompt kernels before READY.
+    /// Oversized auto chunks are bounded, so their larger shapes may still need first-use setup. The slot, its cells and the
     /// loan end as after any request.
     void warm_prompt_path(Session& s);
     /// The start states the elastic KV's ceiling once everything is loaded, warmed and reserved: the log line, and the word
