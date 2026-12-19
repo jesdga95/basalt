@@ -153,13 +153,18 @@ function drawSlots(all, allSeries, reqs, total) {
 }
 
 /* ---- Requests: queue and history | tokens per request | last and best, cache | totals ---- */
-// with several models loaded, live.models holds each one's own run and the table names each row's model
-function requestsPane(live, reqs, multi) {
+// the pane's rows: one Running row per generating model, then the finished requests, newest first
+function reqRows(live, reqs, multi) {
   const rows = [], many = Array.isArray(live.models), busy = x => x.state === "reading" || x.state === "generating";
   const running = x => ({ t: Date.now() / 1000 - (x.elapsed_s || 0), id: BTI18N.t('requests.running'), model: x.model, path: "", out: x.generated, tps: x.tok_s, dur: x.elapsed_s, live: true });
   if (many) live.models.filter(busy).forEach(x => rows.push(running(x)));
   else if (!multi && busy(live)) rows.push(running(live));
   reqs.forEach(r => rows.push({ t: r.time, id: r.id, model: r.model, slot: r.slot, path: r.path, out: r.output_tokens, tps: r.decode_tok_s, dur: r.duration_s, finish: r.finish, r }));
+  return rows;
+}
+// with several models loaded, live.models holds each one's own run and the table names each row's model
+function requestsPane(live, reqs, multi) {
+  const rows = reqRows(live, reqs, multi), many = Array.isArray(live.models);
   if (!rows.length) return `<div class="qnone">${esc(BTI18N.t('requests.noRequestsYet'))}</div>`;
   // a finished request keeps what its slot card showed: prompt and cache, prefill rate, TTFT, drafting and expert lookups;
   // the drafting and experts columns appear only when some request has them
@@ -235,8 +240,55 @@ function cacheList(conv, live) {
     + (refused ? kv(esc(BTI18N.t('requests.parkingRefused')), fmt(conv.refused)) : "")
     + (num(conv.restored) && cached(conv, live) ? kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) }))) : "") + `</dl>`;
 }
+// the pane's skeleton is built once and the queue and the table below it are patched in place, so a running request
+// updates its own row instead of rebuilding the whole pane every poll. A DOM that does not parse innerHTML (the tests')
+// never finds the skeleton's holes and falls back to drawing the whole pane, as before.
 function drawReq(live, reqs, total) {
-  html($("#p-req"), `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3>${requestsPane(live, reqs, total > 1)}</div></div>`);
+  const el = $("#p-req");
+  let q = el.querySelector(".req-q"), t = el.querySelector(".req-t");
+  if (!q) {
+    el.innerHTML = `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>`
+      + `<div class="req-q"></div><h3>${esc(BTI18N.t('requests.recentRequests'))}</h3><div class="req-t"></div></div></div>`;
+    q = el.querySelector(".req-q"); t = el.querySelector(".req-t");
+  }
+  if (!q || !t) {
+    el.innerHTML = `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}`
+      + `<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3>${requestsPane(live, reqs, total > 1)}</div></div>`;
+    return;
+  }
+  html(q, queuePane(live));
+  reqTable(t, live, reqs, total > 1);
+}
+// rows keyed by request id: finished rows keep their nodes, and a row is rewritten, cell by cell, only when its
+// content changed, so the table's steady state is no mutations at all and a live row moves a handful of cells
+let reqScratch = null;
+function reqTable(host, live, reqs, multi) {
+  reqScratch = reqScratch || document.createElement("div");
+  reqScratch.innerHTML = requestsPane(live, reqs, multi);
+  const src = reqScratch.firstElementChild;
+  if (!src || src.localName !== "table") { host.innerHTML = reqScratch.innerHTML; return; }   // empty list: the qnone note
+  const hth = host.querySelector("thead"), tb = host.querySelector("tbody");
+  if (!hth || !tb || hth.innerHTML !== src.querySelector("thead").innerHTML) {
+    host.innerHTML = reqScratch.innerHTML;   // first draw, or the columns came and went: rebuild the table
+    return;
+  }
+  const rows = reqRows(live, reqs, multi), srcTr = src.querySelectorAll("tbody tr"), occ = {}, old = new Map();
+  for (const tr of [...tb.children]) old.set(tr.dataset.k, tr);
+  let cursor = tb.firstElementChild;
+  rows.forEach((r, i) => {
+    const id = r.live ? "run" : r.id, n = occ[id] = (occ[id] || 0) + 1, k = n > 1 ? `${id}#${n}` : id;
+    let tr = old.get(k);
+    old.delete(k);
+    if (!tr) {
+      tr = document.createElement("tr"); tr.dataset.k = k; tr.className = srcTr[i].className;
+      tr.innerHTML = srcTr[i].innerHTML;
+    } else if (tr.children.length !== srcTr[i].children.length) tr.innerHTML = srcTr[i].innerHTML;
+    else for (let j = 0; j < srcTr[i].children.length; j++)
+      if (tr.children[j].innerHTML !== srcTr[i].children[j].innerHTML) tr.children[j].innerHTML = srcTr[i].children[j].innerHTML;
+    if (tr === cursor) cursor = cursor.nextElementSibling;
+    else { tb.insertBefore(tr, cursor); cursor = tr.nextElementSibling; }
+  });
+  for (const tr of old.values()) tr.remove();
 }
 return { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq };
 })();
