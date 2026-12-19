@@ -17,6 +17,9 @@ using namespace conversation_store_test;
 
 namespace conversation_store_test {
 void xxh64_and_parallel_hash_parity();
+void value_eviction_picks_by_value(const std::string& dir, uint64_t id);
+void reuse_persists_and_supersedes(const std::string& dir, uint64_t id);
+void reuse_survives_budget_trim(const std::string& dir, uint64_t id);
 }  // namespace conversation_store_test
 
 
@@ -537,6 +540,9 @@ int main() {
     index_before_name(dir + "-index", id);
     stale_match(dir + "-stale", id);
     touched_evicted_last(dir + "-touched", id);
+    value_eviction_picks_by_value(dir + "-value", id);
+    reuse_persists_and_supersedes(dir + "-reuse", id);
+    reuse_survives_budget_trim(dir + "-reuse-trim", id);
     written_within_budget(dir + "-budget", id);
     queued_writes_count_against_budget(dir + "-queued-budget", id);
     read_held_files_count_against_budget(dir + "-readheld-budget", id);

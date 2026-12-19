@@ -123,6 +123,13 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
                           (unsigned long long) (queue_cap >> 20));
         return false;
     }
+    // The carry-over, probed by value before the trim: the trim below can evict the conversation's own earlier
+    // copy, and the count the new entry inherits must be read while it is still indexed.  The superseded set is
+    // one lineage (the conversation's own earlier copy and the one a turn back), so the count is the max of
+    // theirs - summing would double count the lineage.
+    auto fresh = entry_of(image_source(image), bytes);
+    uint32_t carry = 0;
+    for (const auto& old : entries_) if (old->mine && old->name == fresh->name) carry = std::max(carry, old->reuse);
     // Refuse without draining the LRU when even the reclaimable files cannot fund the incoming image.
     // Otherwise trim the LRU before queuing; a write or read in progress cannot be evicted.
     if (const uint64_t counted = counted_bytes_locked(); counted > budget_ - bytes) {
@@ -142,12 +149,13 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     }
     auto job = std::make_shared<Job>();
     job->image = std::move(image);
-    auto fresh = entry_of(image_source(job->image), bytes);
     Entry& e = place_locked(std::move(fresh));
     drop_previous_locked(e, false);
     job->key = e.key;
     job->name = e.name;
     job->bytes = bytes;
+    job->reuse = carry;
+    e.reuse = carry;
     e.job = job;
     queue_.push_back(job);
     queue_bytes_ += bytes;
@@ -239,6 +247,16 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
             error = "conversation store: the disk budget has no room for the write";
             return false;
         }
+        // The carry-over, probed from the already-trimmed source so its superseded set matches the one the
+        // publish computes: the max of the superseded entries' counts (one lineage, no double counting).  Only
+        // the value is copied - no Entry pointer is held across the write (a concurrent eviction could free
+        // one) - and if the index changes meanwhile the revision check below refuses the write.
+        {
+            auto probe = entry_of(img, job.bytes);
+            uint32_t carry = 0;
+            for (const auto& old : entries_) if (old->mine && old->name == probe->name) carry = std::max(carry, old->reuse);
+            job.reuse = carry;
+        }
         revision = revision_;
         active_write_ = &job;
     }
@@ -291,6 +309,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         fresh->table = std::move(table);
         fresh->blocks = std::move(job.blocks);
         fresh->check_keys = std::move(job.check_keys);
+        fresh->reuse = job.reuse;   // the count its file's header carries, for a later supersede's carry-over
     }
     std::unique_lock<std::shared_mutex> publication(publish_mu_);
     std::lock_guard<std::mutex> lk(mu_);
@@ -635,6 +654,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     h.file_kind = kConversationFile;
     h.identity = identity_;
     h.key = job.key;
+    h.reuse = job.reuse;   // the carry-over count; block and state files keep 0
     std::copy(img.geometry.begin(), img.geometry.end(), h.geometry);
     h.layer_lo = img.layer_lo;
     h.layer_hi = img.layer_hi;

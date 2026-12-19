@@ -249,9 +249,9 @@ more; what stops hurting is the switch.
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
 RAM, a session, or at exit. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
-they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
-write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
-A model that goes to sleep writes its conversations first.
+they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first, or by
+reuse value under `--conversation-cache-eviction value`), and a write always leaves 4 GiB of the volume free. After a restart, a prompt that
+starts with a stored conversation reads it back. A model that goes to sleep writes its conversations first.
 
 The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)
 caps the RAM held by all queued snapshots, including the one being written. A whole snapshot must fit in the

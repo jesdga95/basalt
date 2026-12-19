@@ -199,6 +199,7 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
     }
     e->key = e->head.key;
     e->cvec = e->head.cvec != 0;
+    e->reuse = e->head.reuse;
     for (uint64_t k : e->blocks) e->refs.push_back(part_name(identity_, 'b', k));
     for (uint64_t k : e->check_keys) e->refs.push_back(part_name(identity_, 's', k));
     return e;
@@ -465,6 +466,14 @@ void ConversationStore::gc_locked(int64_t min_age) {
     }
 }
 
+namespace {
+double value_score(uint32_t reuse, uint64_t bytes, size_t tokens, int64_t last_used, int64_t now) {
+    const double hours = (double) std::max<int64_t>(0, now - last_used) / 3600.0;
+    const double mib = (double) bytes / (1024.0 * 1024.0);
+    return mib > 0 ? (double) (1 + reuse) / (1.0 + hours) * (double) tokens / mib : 0.0;
+}
+}  // namespace
+
 void ConversationStore::evict_locked(uint64_t need) {
     if (need > budget_) return;
     if (counted_bytes_locked() <= budget_ - need) return;
@@ -477,15 +486,20 @@ void ConversationStore::evict_locked(uint64_t need) {
         for (const auto& [n, p] : parts_) if (p.refs == 0 && !reading_.count(n)) unused += p.bytes;
         return counted_bytes_locked() - unused > budget_ - need;
     };
+    const int64_t now = value_eviction_ ? basalt::platform::file_time_now() : 0;
     while (over()) {
         // the least recently used, by the files' times (every process's use) and then this process's own order
         size_t victim = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
             const Entry& e = *entries_[i];
             if (e.job || reading_.count(e.name)) continue;
-            if (victim == SIZE_MAX || e.mtime < entries_[victim]->mtime ||
-                (e.mtime == entries_[victim]->mtime && e.used < entries_[victim]->used))
-                victim = i;
+            if (victim == SIZE_MAX) { victim = i; continue; }
+            const Entry& best = *entries_[victim];
+            if (value_eviction_) {
+                const double s = value_score(e.reuse, e.bytes, e.ids.size(), e.mtime, now);
+                const double b = value_score(best.reuse, best.bytes, best.ids.size(), best.mtime, now);
+                if (s < b || (s == b && (e.mtime < best.mtime || (e.mtime == best.mtime && e.used < best.used)))) victim = i;
+            } else if (e.mtime < best.mtime || (e.mtime == best.mtime && e.used < best.used)) victim = i;
         }
         if (victim == SIZE_MAX) break;
         drop_locked(victim);

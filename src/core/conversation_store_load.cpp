@@ -258,6 +258,14 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         out = std::move(img);
         std::lock_guard<std::mutex> lk(mu_);
         ++stats_.restored;
+        // a successful restore is one reuse; the count reaches the file when the conversation is next written
+        // (no header rewrite here: a read can hold the file open, and header_hash covers the header), so a
+        // restore followed by the process ending before the next write loses that increment - acceptable, and
+        // the store's design is write-through
+        if (Entry* e = find_entry_locked(m)) {
+            ++e->reuse;
+            e->mtime = basalt::platform::file_time_now();
+        }
         return true;
     }
     // the files of the read: the conversation's, then each block and state file it needs
@@ -535,6 +543,10 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     ++stats_.restored;
     if (kv_read && *kv_read) ++stats_.kv_in_files;   // its K/V came to no image: a ConversationKvRead hands it over
     stats_.read_bytes += read;
+    if (Entry* e = find_entry_locked(m)) {   // one reuse per successful restore (see the queued path above)
+        ++e->reuse;
+        e->mtime = basalt::platform::file_time_now();
+    }
     return true;
 }
 
