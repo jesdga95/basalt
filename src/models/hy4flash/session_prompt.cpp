@@ -66,9 +66,11 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     }
     if (floor_R) want = floor_R;   // with a split: the chunk runs on both cards whole, so this card takes the other's size
     else if (max_rows > 0) want = std::min(want, max_rows);
-    // When every expert is already on the main card and MMQ reads them zero-copy (no read-past padding), keep the expert
-    // tier intact and skip the expert ring: zero D2D copies, zero lending, and zero post-prompt restore.
-    if (tier_ && tier_->all_on_main() && all_layers_zero_copy()) {
+    // When every expert is already on the main card and the prompt reads them zero-copy (MMQ without read-past padding,
+    // or STQ which never uses the uniform-stride ring), keep the expert tier intact and skip the ring: zero D2D copies,
+    // zero lending, and zero post-prompt restore.
+    const bool all_stq = all_card_layers_exl3();
+    if (tier_ && tier_->all_on_main() && (all_layers_zero_copy() || all_stq)) {
         for (int R = want; R >= (floor_R ? want : std::min(want, 8192)); R /= 2) {
             std::string e;
             if (make_bufs(big_, R, e)) {
@@ -78,7 +80,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
             }
         }
     }
-    const bool ringed = total >= kRingRows && tier_ && !ring_;
+    const bool ringed = total >= kRingRows && tier_ && !ring_ && !all_stq;
     const int rcap = ringed ? ring_target_cap(want) : 0;
     // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
     // (the ring stages those card to card, and the first turn after the prompt finds them); all of them when that is not enough
@@ -135,7 +137,9 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
 bool Session::open_prompt_both(int total, std::string& err) {
     if (!split_) {
         set_card(0);
-        return open_prompt(total, err);
+        if (!open_prompt(total, err)) return false;
+        open_stq_peers(rows_);   // the second card's STQ prefill workers beside the chunk
+        return true;
     }
     // Open the tighter card first (smallest free VRAM + lendable tier bytes) so it picks a chunk width the other
     // card can match on the first pass; if the second card still cannot fit that width, release and halve down to
@@ -174,6 +178,54 @@ bool Session::open_prompt_both(int total, std::string& err) {
     }
 }
 
+// The second card that computes tier layer `tl`'s peer experts in --gpu-mode peer, or null without one.
+StqPeerPrefill* Session::stq_peer_for(int tl) const {
+    if (split_ || stq_peers_.empty() || !tier_) return nullptr;
+    if (tl < 0 || tl >= tier_n_c_) return nullptr;
+    const int idx = tier_->peer_card_index(tl);
+    if (idx < 0 || (size_t) idx >= stq_peers_.size()) return nullptr;
+    return stq_peers_[(size_t) idx].get();
+}
+
+// The second card's STQ prefill workers (a chunk of 64 rows or more, no split): each holds the peer card's buffers
+// for one layer's routed experts -- the chunk's activations, the dequant and output rings, and the fused plan's
+// staging. A peer that cannot be opened (no VRAM beside its reserve, an older card) is left to the main card.
+void Session::open_stq_peers(int rows) {
+    if (!m_.has_stq_layers() || split_ || rows < 64 || !tier_ || !tier_->peer() || !stq_peers_.empty()) return;
+    uint64_t max_blob = 0;
+    for (const ExpertLayer& e : m_.pack().experts) {
+        if (!e.present || !layer_is_exl3(e)) continue;
+        for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
+    }
+    stq_peers_.resize(tier_->peers().size());
+    for (size_t c = 0; c < tier_->peers().size(); ++c) {
+        StqPeerPrefill::Dims dims;
+        dims.main_device = m_.card_device(0);
+        dims.peer_device = tier_->peers()[c]->device();
+        dims.n_embd = g_.n_latent;
+        dims.n_ff = g_.n_ff_exp;
+        dims.max_tokens = rows;
+        dims.max_rows = (int64_t) rows * g_.n_used;
+        dims.max_blob_bytes = max_blob;
+        dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
+        auto sp = std::make_unique<StqPeerPrefill>();
+        std::string pe;
+        if (!sp->open(dims, pe)) {
+            basalt::log::warn("basalt hy4flash",
+                              "peer STQ prefill unavailable on card %d (%s): the main card stages those experts",
+                              dims.peer_device, pe.c_str());
+            continue;
+        }
+        stq_peers_[c] = std::move(sp);
+    }
+}
+
+void Session::close_stq_peers() {
+    for (auto& p : stq_peers_)
+        if (p) p->close();
+    stq_peers_.clear();
+}
+
 void Session::release_prompt() {
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {
         set_card(c);
@@ -186,7 +238,10 @@ void Session::release_prompt_card() {
     if (!big_.rows) return;
     ring_join();
     if (ids_st_) cudaStreamSynchronize(ids_st_);
+    if (copy_) cudaStreamSynchronize(copy_);
+    if (stq_dq_stream_) cudaStreamSynchronize(stq_dq_stream_);
     cudaStreamSynchronize(stream_);
+    close_stq_peers();   // the peer's row copies and its worker thread end before the buffers they write
     basalt::log::info("basalt hy4flash", "prompt time: %.0f ms queued ahead of the MoE (attention, dense), "
                       "%.0f ms in the MoE (%.0f ms sorting the pairs, %.0f ms issuing the launches), "
                       "%.0f ms in the Engram's host step (%.0f ms waiting for rows, %.0f ms normalizing); "

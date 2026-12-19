@@ -54,7 +54,7 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.longest = g.context_length > 0 ? g.context_length : ctxp::kLegacyContext;
     const int n_moe = g.n_layers - g.n_dense;
     p.experts_total = (int64_t) n_moe * g.n_expert;
-    for (int l = g.n_dense; l < g.n_layers; ++l) p.experts_total_bytes += (uint64_t) g.n_expert * m.pack_.experts[(size_t) l].blob_bytes;
+    for (int l = g.n_dense; l < g.n_layers; ++l) p.experts_total_bytes += m.pack_.experts[(size_t) l].total_bytes(g.n_expert);
     p.host.available = ask.host_available;
     model::CardMemory c;
     c.device = ask.cards[0].device;
