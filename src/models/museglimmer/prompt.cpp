@@ -205,7 +205,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
             model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
         }
-        const LayerWeights& w = m.layer(l);
+        const LayerWeights& w = m.stage_layer(l, st, paced);
         const LayerShape& s = w.sh;
         // the attention's products W4A4: their inputs (the normed residual, from the layer before; the gated attention)
         // rounded to NVFP4 with per-token scales

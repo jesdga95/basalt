@@ -194,23 +194,27 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     return {};
 }
 
-// the KV format and the weights' placement (a community row reads both): every weight on the card
+// the KV format and the weights' placement (a community row reads both)
 std::string Session::info_words() const {
-    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) + " host_weight_bytes=0 host_embedding_bytes=0 " +
+    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
+           " host_weight_bytes=" + std::to_string(m_.host_bytes()) + " host_embedding_bytes=0 " +
            program::spill_words({});
 }
 
-// The weights as the server's map: each layer's projection bytes, all on the one card.
+// The weights as the server's map: each layer's projection bytes and their home.
 bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     const std::vector<uint64_t>& bytes = m_.layer_bytes();
     if (bytes.empty()) return false;
     total = 0;
     for (const uint64_t b : bytes) total += (int64_t) b;
-    core::weight_map_build(bytes, std::vector<uint8_t>(bytes.size(), (uint8_t) core::ExpertHome::Vram), homes, routed);
+    std::vector<uint8_t> placement(bytes.size(), (uint8_t) core::ExpertHome::Vram);
+    for (size_t l = 0; l < bytes.size(); ++l)
+        if (m_.in_ram((int) l)) placement[l] = (uint8_t) core::ExpertHome::Ram;
+    core::weight_map_build(bytes, placement, homes, routed);
     return true;
 }
 
-// SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
+// SLEEP / WAKE: weight placement stays fixed, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
 // driver.
 model::Result Session::set_low_memory(bool, int64_t&) {
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};

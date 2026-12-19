@@ -1,4 +1,4 @@
-// src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: every weight on the main card as the release stores it
+// src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: the weights as the release stores them
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
 // head), the norms as fp32 factors made from their BF16 weights at load.
 #pragma once
@@ -67,6 +67,9 @@ public:
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
+    const LayerWeights& stage_layer(int l, cudaStream_t stream, bool beside) const;
+    bool in_ram(int l) const { return l >= resident_; }
+    uint64_t host_bytes() const { return ram_bytes_; }
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
     const float* output_norm() const { return output_norm_; }
@@ -79,7 +82,7 @@ public:
     const DraftWeights& drafter() const { return *draft_; }
     /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
-    /// Each layer's projection bytes on the card (the server's weight map).
+    /// Each layer's projection bytes (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
     int window_rows() const { return museglimmer::window_rows(sessions()); }
@@ -102,7 +105,7 @@ public:
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
-    bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err, uint64_t* offset = nullptr);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
@@ -132,6 +135,11 @@ private:
     std::vector<RopeTab> rope_swa_;          ///< per card
     RopeTab rope_full_;
     uint64_t weight_bytes_ = 0;
+    int resident_ = 0;
+    uint8_t* ram_ = nullptr;
+    uint64_t ram_bytes_ = 0, layer_size_ = 0;
+    uint8_t* stage_[2] = {};   ///< one layer per concurrent stream (batch and prompt)
+    std::vector<LayerWeights> beside_layers_;
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;

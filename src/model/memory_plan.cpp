@@ -21,7 +21,7 @@ void reclaim(CardRoom& r, uint64_t bytes) {
 }
 
 bool MemoryPlan::fits_full() const {
-    if (!why.empty()) return false;
+    if (!why.empty() || streams_layers) return false;
     int64_t held = 0;
     for (const CardMemory& c : cards) held += c.experts_full;
     return held >= experts_total;

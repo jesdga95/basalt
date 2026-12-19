@@ -1,4 +1,4 @@
-// src/models/museglimmer/model.cpp - loads a Muse Glimmer pack: every weight to the main card as the release stores it, the
+// src/models/museglimmer/model.cpp - loads a Muse Glimmer pack: the weights as the release stores them, the
 // norms' BF16 weights made fp32 factors, the context sized from what the weights leave, the sessions' caches from the KV
 // pool.
 #include "models/museglimmer/model.hpp"
@@ -13,6 +13,8 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/host_plan.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -31,6 +33,7 @@ namespace {
 
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
+constexpr uint64_t kStreamMargin = 256 * kMiB;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
@@ -157,6 +160,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (ram_) cudaFreeHost(ram_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -217,7 +221,7 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
     return static_cast<float*>(p);
 }
 
-bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err) {
+bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err, uint64_t* offset) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
     if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
@@ -225,19 +229,28 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
         err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
-    if (!p) {
-        err = "out of device memory loading " + name;
-        return false;
-    }
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
     it.bytes = t->bytes;
-    it.dev = p;
-    it.device = load_dev_;
+    if (offset) {
+        if (*offset > ram_bytes_ || t->bytes > ram_bytes_ - *offset || t->bytes > layer_size_ - *offset % layer_size_) {
+            err = "inconsistent RAM layout for " + name;
+            return false;
+        }
+        it.host = ram_ + *offset;
+        m.w = stage_[0] + *offset % layer_size_;
+        *offset += t->bytes;
+    } else {
+        it.dev = device_buf(t->bytes);
+        if (!it.dev) {
+            err = "out of device memory loading " + name;
+            return false;
+        }
+        it.device = load_dev_;
+        m.w = static_cast<uint8_t*>(it.dev);
+    }
     reads.add(it);
-    m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
     m.K = K;
     weight_bytes_ += t->bytes;
@@ -250,8 +263,23 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions) {
     Pack p;
     p.geo = g;
-    return attach_bytes(p, context, kv, sessions) + 256 * kMiB;
+    return attach_bytes(p, context, kv, sessions) + kStreamMargin;
 }
+
+const LayerWeights& MuseGlimmerModel::stage_layer(int l, cudaStream_t stream, bool beside) const {
+    if (!in_ram(l)) return layer(l);
+    // The copy is captured with the layer's products. A later layer reuses this buffer on the same stream.
+    cudaMemcpyAsync(stage_[beside], ram_ + (l - resident_) * layer_size_, layer_size_, cudaMemcpyHostToDevice, stream);
+    return beside ? beside_layers_[(size_t) (l - resident_)] : layer(l);
+}
+
+struct RamPlacement {
+    int layers = 0;
+    uint64_t bytes = 0;
+};
+
+static RamPlacement plan_card(const model::LoadRequest& req, const Pack& pack, int64_t want, KvType kv, model::CardMemory& c,
+                              model::MemoryPlan& p);
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
@@ -285,6 +313,40 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
+    resident_ = g.n_layers;
+    if (req.ple_io == "ram") {
+        if (cut_.split()) return fail("--ple-io ram requires one GPU");
+        size_t free = 0, total = 0;
+        if (core::gpu_mem_info(&free, &total) != cudaSuccess) return fail("cannot read free GPU memory");
+        model::CardMemory card;
+        card.free = free;
+        model::MemoryPlan plan;
+        const auto ram = plan_card(req, pack_, want, kv_, card, plan);
+        if (!plan.why.empty()) return fail(plan.why);
+        if (ram.layers) {
+            resident_ -= ram.layers;
+            layer_size_ = ram.bytes;
+            ram_bytes_ = plan.host.pinned;
+            bool known = false;
+            const uint64_t budget = platform::ram_budget(&known);
+            if (known && ram_bytes_ > budget)
+                return fail("--ple-io ram needs " + std::to_string(ram_bytes_ >> 20) + " MiB of pinned RAM, " +
+                            std::to_string(budget >> 20) + " MiB available");
+            void* host = nullptr;
+            const auto rc = core::host_alloc(&host, ram_bytes_, cudaHostAllocDefault);
+            if (rc != cudaSuccess)
+                return fail("cannot pin " + std::to_string(ram_bytes_ >> 20) + " MiB for --ple-io ram: " +
+                            cudaGetErrorString(rc) + platform::commit_headroom_note());
+            ram_ = static_cast<uint8_t*>(host);
+            for (int i = 0; i < (req.sessions > 1 ? 2 : 1); ++i) {
+                stage_[i] = static_cast<uint8_t*>(device_buf(layer_size_));
+                if (!stage_[i]) return fail("out of device memory staging RAM layers");
+            }
+        }
+        basalt::log::info("basalt museglimmer", "--ple-io ram: layers on GPU %d, streamed %d from %.2f GiB pinned RAM",
+                          resident_, ram.layers, (double) ram_bytes_ / kGiB);
+    }
+
     if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
@@ -309,6 +371,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.clear();
+    uint64_t offset = 0;
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -316,10 +379,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         load_dev_ = device_of(card_of(l));
         w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
         const uint64_t before = weight_bytes_;
-        if (!mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, err) || !mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
-            !mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, err) || !mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) ||
-            !mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
+        auto projection = [&](const char* name, int64_t rows, int64_t cols, Mat& m) {
+            return mat(b + name, rows, cols, reads, file, m, err, in_ram(l) ? &offset : nullptr);
+        };
+        if (!projection("attn_qgkv", 2 * qd + 2 * kd, E, w.qgkv) || !projection("attn_output", E, qd, w.o) ||
+            !projection("ffn_gate", g.n_ff, E, w.gate) || !projection("ffn_up", g.n_ff, E, w.up) ||
+            !projection("ffn_down", E, g.n_ff, w.down))
             return fail(err);
+        if (in_ram(l) && weight_bytes_ - before != layer_size_) return fail("inconsistent layer sizes for --ple-io ram");
         layer_bytes_.push_back(weight_bytes_ - before);
         // [split] a layer's attention norm runs in the layer before's ffn_end (layer 0's in the embedding's step): on that
         // layer's card
@@ -332,7 +399,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
             !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
             return fail(err);
+        if (in_ram(l) && stage_[1]) {
+            LayerWeights& side = beside_layers_.emplace_back(w);
+            for (Mat* m : {&side.qgkv, &side.o, &side.gate, &side.up, &side.down})
+                m->w = stage_[1] + (m->w - stage_[0]);
+        }
     }
+    weight_bytes_ -= ram_bytes_;
     load_dev_ = device_;
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
@@ -504,6 +577,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
+    if (split && req.ple_io == "ram") {
+        p.reason = "--ple-io ram requires one GPU";
+        return;
+    }
     if (split) {
         plan_split_memory(ask, pack, want, kv, p);
         return;
@@ -513,7 +590,19 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.role = "main";
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
+    p.host.available = ask.host_available;
+    plan_card(req, pack, want, kv, c, p);
+    if (p.why.empty() && ask.host_available && p.host.pinned > ask.host_available)
+        p.why = "--ple-io ram needs " + std::to_string(p.host.pinned >> 20) + " MiB of pinned RAM, " +
+                std::to_string(ask.host_available >> 20) + " MiB available";
+    p.cards.push_back(c);
+}
+
+static RamPlacement plan_card(const model::LoadRequest& req, const Pack& pack, int64_t want, KvType kv, model::CardMemory& c,
+                              model::MemoryPlan& p) {
+    const Geometry& g = pack.geo;
     for (const auto& [name, t] : pack.tensors) {
+        if (name.starts_with("v.")) continue;   // the staged encoder, counted by vision_room
         if (name.starts_with("dflash.")) continue;   // the drafter's, below
         if (t.type == kTypeBF16) {   // a norm: its fp32 factors
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
@@ -536,8 +625,30 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv);
-    const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0);
+    RamPlacement ram;
+    if (req.ple_io == "ram" && want >= 1024 && want <= g.context_length) {
+        uint64_t allocated = 0;
+        for (const auto& [name, t] : pack.tensors) {
+            if (!name.starts_with("blk.0.") || t.type != kTypeNvfp4Planes) continue;
+            ram.bytes += t.bytes;
+            allocated += core::cuda_malloc_bytes(t.bytes);
+        }
+        const uint64_t held = shape.plan.conv(want);
+        const uint64_t floor = shape.plan.bytes(req.kv_floor);
+        // shared_bytes includes the main stream's allocation margin. Leave the same margin for
+        // the second stream when a prompt can run beside a batch window.
+        const uint64_t staging = core::cuda_malloc_bytes(ram.bytes) * (n_sess > 1 ? 2 : 1) + (n_sess > 1 ? kStreamMargin : 0);
+        ram.layers = ram_layers(g.n_layers, allocated, staging, c.weights + need + (floor > held ? floor - held : 0), c.free);
+        if (ram.layers) {
+            c.weights -= allocated * ram.layers;
+            c.workspace += staging;
+            need += staging;
+            p.host.pinned = ram.bytes * ram.layers;
+            p.streams_layers = true;
+        }
+    }
+    const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {
@@ -554,7 +665,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.kv_full = std::max(c.kv_full, c.kv);
     }
     if (p.why.empty()) {
-        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess) + c.reserve;
+        const uint64_t placed = c.workspace - kStreamMargin + c.reserve;
         const uint64_t budget = free_b > placed ? free_b - placed : 0;
         const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + kSessionGraphs; }};
         p.why = core::kv_pool_context_refusal("", one, budget);
@@ -563,8 +674,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.why = model::plan_kv_floor(req.kv_floor, {{shape, budget, budget, (uint64_t) shape.plan.slots * kSessionGraphs, 0}}, laid);
         }
     }
-    p.cards.push_back(c);
-    p.host.available = ask.host_available;
+    return ram;
 }
 
 uint64_t drafter_card_bytes(const Pack& pack) {

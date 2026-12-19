@@ -68,7 +68,7 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | Field | Meaning |
 | --- | --- |
 | `kv`, `context` | The `--kv` value and context planned: the flags', or the model's defaults. |
-| `verdict` | `fits`: it starts with all routed experts on the cards, and they stay there with the whole context in use. The amounts listed under `host`, including an in-RAM n-gram table, can still take RAM. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
+| `verdict` | `fits`: it starts with all dense layers and routed experts on the cards, and they stay there with the whole context in use. The amounts listed under `host`, including an in-RAM n-gram table, can still take RAM. `ram`: it starts, with dense layers streamed from pinned RAM or routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
 | `why` | For `no`, what is short, in the start's own words. |
 | `experts` | The model's routed experts and their bytes (0 for a dense model). |
 | `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, `peer` for a card that holds experts beside it, `split` for a card that runs later layers). |

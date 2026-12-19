@@ -55,6 +55,11 @@ int main(int argc, char** argv) {
         program::CommonOptions o;   // no pack: no drafter, so --spec falls back to plain decode
         o.spec = 16, o.spec_given = true;
         check(!a->finish_flags(o).has_value() && o.spec == 0, "--spec 16 without a drafter turns off");
+        o.ple_io = "ram";
+        check(!a->finish_flags(o).has_value(), "--ple-io ram enables layer streaming");
+        o.ple_io = "disk";
+        check(a->finish_flags(o).has_value(), "an unknown --ple-io is refused");
+        o.ple_io = "direct";
         o.kv = "nvfp4";
         check(a->finish_flags(o).has_value(), "an unknown --kv is refused");
         o.kv = "int8", o.spec = 99;

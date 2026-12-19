@@ -113,11 +113,12 @@ struct MemoryPlan {
     uint64_t experts_total_bytes = 0;
     std::vector<CardMemory> cards;
     HostMemory host;
-    /// "fits": it starts and all routed experts stay on the cards through the whole context.
-    /// "ram": it starts with experts off the cards at start or at full context. "no": the start refuses.
+    bool streams_layers = false;   ///< dense projections streamed from host.pinned on every forward pass
+    /// "fits": all layers and routed experts stay on the cards through the whole context.
+    /// "ram": some run from RAM at start or at full context. "no": the start refuses.
     std::string verdict;
     std::string why;               ///< for "no": what is short, in the start's own words
-    /// Whether every expert stays on the cards with the whole context in use.
+    /// Whether all layers and experts stay on the cards with the whole context in use.
     bool fits_full() const;
 };
 

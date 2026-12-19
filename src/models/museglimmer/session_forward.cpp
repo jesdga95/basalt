@@ -140,7 +140,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
-        const LayerWeights& w = m_.layer(l);
+        const LayerWeights& w = m_.stage_layer(l, st, &x == sh_->side.get());
         const LayerShape& s = w.sh;
         product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;

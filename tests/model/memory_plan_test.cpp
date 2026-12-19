@@ -260,6 +260,14 @@ int main() {
     CHECK(largest_context(1024, 262144, 1024, [](int64_t) { return false; }) == 0);
     CHECK(largest_context(1024, 262144, 1024, [](int64_t c) { return c <= 1024; }) == 1024);
 
+    // A dense model may stream layers even with no routed experts.
+    {
+        MemoryPlan p;
+        p.streams_layers = true;
+        settle(p);
+        CHECK(p.verdict == "ram" && !p.fits_full());
+    }
+
     // the verdict when all experts stay on the cards, some spill at start or at full context, or startup refuses
     {
         MemoryPlan p;

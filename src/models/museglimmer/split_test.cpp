@@ -16,6 +16,12 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+    check(ram_layers(52, 260, 260, 16000, 16000) == 0, "exact fit needs no staging");
+    check(ram_layers(52, 260, 260, 16001, 16000) == 2, "a streamed layer needs staging room");
+    check(ram_layers(52, 260, 520, 16260, 16000) == 3, "overlapping prompt and decode use separate buffers");
+    check(ram_layers(52, 260, 260, 16261, 16000) == 3, "round the deficit up to a whole layer");
+    check(ram_layers(52, 260, 260, 16000, 1000) == 52, "never spill more layers than the model has");
+
     Pack p;
     p.geo.n_layers = 4;
     p.geo.n_kv = 2;
