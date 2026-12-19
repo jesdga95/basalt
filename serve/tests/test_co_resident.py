@@ -208,6 +208,9 @@ class Control(CoResident):
     def test_sleep_and_wake_cover_every_loaded_model(self):
         self.chat("A")
         self.chat("B")
+        # The client can read the reply before the handler releases its turn.
+        with self.router.cv:
+            self.assertTrue(self.router.cv.wait_for(lambda: self.router.running == 0, timeout=5))
         self.assertEqual(self.control("/sleep"), (200, {"status": "asleep"}))
         self.assertTrue(self.engines["A"].asleep and self.engines["B"].asleep)
         self.assertEqual([s.model for s in self.router.slept], ["A", "B"])
