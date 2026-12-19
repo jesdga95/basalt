@@ -7,6 +7,10 @@
 //   4. a row's result does not depend on the rows beside it in the window.
 //   5. a row wider than the kernel covers is refused at load.
 //   6. cvec_replicate puts the tables on another card, and the switch reaches it too.
+//   7. the update layout: one residual a row (r_ld = n_embd, streams = 1) over several tokens, the guards after
+//      the buffer untouched - the launch geometry follows the buffer, not the model's stream count.
+//   8. the file the builders write: a controlvector GGUF in their dialect, through GgufFile and
+//      load_control_vectors, loads to the fixture's own directions.
 //
 // The FP32 path's rows are a hyper-connection model's streams, at Flash-Next's width (2560) and Qwen4-35B-A3B's
 // (2048); its write's bitwise equivalence with the fused read that folds the same write is checked by
@@ -15,8 +19,10 @@
 // the engine stores do (round to nearest even: `__float2bfloat16_rn`, `bf16_from_f32`).
 //
 //     build/cvec_parity        the checks
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/cvec.hpp"
+#include "basalt/model/control_vectors.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,7 +30,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = basalt::kernels;
@@ -141,7 +150,7 @@ int main() {
 
     std::printf("project, fp32 streams\n");
     up(dR, R);
-    k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+    k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, HC, nullptr);
     ck(cudaDeviceSynchronize(), "project");
     {
         const auto got = down(dR, R.size());
@@ -169,7 +178,7 @@ int main() {
     s[(size_t) kLayer] = 1.0f;
     if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, err)) return 2;
     up(dR, R);
-    k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+    k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, HC, nullptr);
     ck(cudaDeviceSynchronize(), "project s=1");
     {
         const auto got = down(dR, R.size());
@@ -185,7 +194,7 @@ int main() {
     }
 
     up(dR, R);
-    k::cvec_apply(dR, kOff, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+    k::cvec_apply(dR, kOff, T, D, nullptr, 0, nullptr, 0, false, HC, nullptr);
     ck(cudaDeviceSynchronize(), "off layer");
     check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0, "fp32: a layer without a direction is untouched");
 
@@ -193,7 +202,7 @@ int main() {
     k::cvec_set_enabled(false);
     check(!k::cvec_enabled(), "cvec_enabled() follows the switch");
     up(dR, R);
-    k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+    k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, HC, nullptr);
     ck(cudaDeviceSynchronize(), "off");
     check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0, "off, no pending write: R unchanged");
     k::cvec_set_enabled(true);
@@ -204,13 +213,13 @@ int main() {
     {
         k::cvec_set_enabled(true);
         up(dR, R);
-        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, HC, nullptr);
         ck(cudaDeviceSynchronize(), "steered");
         const auto steered = down(dR, R.size());
         for (const bool on : {true, false, true, false}) {
             k::cvec_set_enabled(on);
             up(dR, R);
-            k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+            k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, HC, nullptr);
             ck(cudaDeviceSynchronize(), "per request");
             check(k::cvec_enabled() == on &&
                       std::memcmp(down(dR, R.size()).data(), on ? steered.data() : R.data(), R.size() * 4) == 0,
@@ -225,7 +234,7 @@ int main() {
     s[(size_t) kLayer] = 1.0f;
     if (!k::cvec_upload(dir, s, /*add*/ 1, 4, 44, N, HC, err)) return 2;
     up(dR, R);
-    k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+    k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, HC, nullptr);
     ck(cudaDeviceSynchronize(), "add");
     {
         const auto got = down(dR, R.size());
@@ -268,7 +277,7 @@ int main() {
         for (auto& x : R) x = nd2(rng2) * 3.0f;
         float* dR2 = dalloc<float>(R.size());
         up(dR2, R);
-        k::cvec_apply(dR2, kLayer, T2, D2, nullptr, 0, nullptr, 0, false, nullptr);
+        k::cvec_apply(dR2, kLayer, T2, D2, nullptr, 0, nullptr, 0, false, HC2, nullptr);
         ck(cudaDeviceSynchronize(), "35B project");
         {
             const auto got = down(dR2, R.size());
@@ -286,14 +295,14 @@ int main() {
             check(worst < 1e-4, "35B width: project matches h - s (h.v) v (s = 2)");
         }
         up(dR2, R);
-        k::cvec_apply(dR2, kOff, T2, D2, nullptr, 0, nullptr, 0, false, nullptr);
+        k::cvec_apply(dR2, kOff, T2, D2, nullptr, 0, nullptr, 0, false, HC2, nullptr);
         ck(cudaDeviceSynchronize(), "35B off layer");
         check(std::memcmp(down(dR2, R.size()).data(), R.data(), R.size() * 4) == 0, "35B width: a layer without a direction is untouched");
         for (int64_t j = 0; j < N2; ++j) dir2[(size_t) (kLayer * N2 + j)] *= 0.1f;   // d = 0.1 v, s = 1
         s2[(size_t) kLayer] = 1.0f;
         if (!k::cvec_upload(dir2, s2, /*add*/ 1, 1, (int) L2 - 1, N2, HC2, err2)) return 2;
         up(dR2, R);
-        k::cvec_apply(dR2, kLayer, T2, D2, nullptr, 0, nullptr, 0, false, nullptr);
+        k::cvec_apply(dR2, kLayer, T2, D2, nullptr, 0, nullptr, 0, false, HC2, nullptr);
         ck(cudaDeviceSynchronize(), "35B add");
         {
             const auto got = down(dR2, R.size());
@@ -307,6 +316,54 @@ int main() {
             check(same, "35B width: add is h + d in every stream (bitwise)");
         }
         ck(cudaFree(dR2), "free the 35B buffer");
+    }
+
+    // ---- the update layout: a writer's update, one residual a row (r_ld = n_embd), the streams the write
+    // distributes it over being the vector's business, not the buffer's.  A hyper-connection model's update site
+    // runs this shape against a three-stream vector; the launch must be one grid row per token, or adjacent rows
+    // collide, the rows past the buffer are written, and the guards catch it.
+    std::printf("update layout, fp32 one residual a row (3072, hc 3, streams 1)\n");
+    {
+        constexpr int64_t L5 = 44, N5 = 3072, HC5 = 3, T5 = 6, kSteer5 = 11;
+        std::mt19937 rng5(2718);
+        std::normal_distribution<float> nd5(0.0f, 1.0f);
+        std::vector<float> dir5((size_t) (L5 * N5), 0.0f), s5((size_t) L5, 0.0f);
+        {
+            double nrm = 0.0;
+            std::vector<float> v((size_t) N5);
+            for (auto& x : v) { x = nd5(rng5); nrm += (double) x * x; }
+            nrm = std::sqrt(nrm);
+            for (int64_t j = 0; j < N5; ++j) dir5[(size_t) (kSteer5 * N5 + j)] = (float) (v[(size_t) j] / nrm);
+            s5[(size_t) kSteer5] = 1.5f;
+        }
+        std::string err5;
+        if (!k::cvec_upload(dir5, s5, /*project*/ 0, 1, 43, N5, HC5, err5)) { std::fprintf(stderr, "%s\n", err5.c_str()); return 2; }
+        check(k::cvec().covers(kSteer5) && k::cvec().hc == HC5, "the vector is a hyper-connection model's (hc 3)");
+        std::vector<float> R((size_t) (T5 * N5 + 2 * N5), 0.0f);   // T5 rows from the buffer's start - the kernel
+                                               // writes from the pointer it is given, never before it - then the
+                                               // guard: the two rows (T5, T5 + 1) a per-stream geometry writes
+        for (int64_t t = 0; t < T5; ++t)
+            for (int64_t j = 0; j < N5; ++j) R[(size_t) (t * N5 + j)] = nd5(rng5) * 3.0f;
+        float* dR5 = dalloc<float>(R.size());
+        up(dR5, R);
+        k::cvec_apply(dR5, kSteer5, T5, N5, nullptr, 0, nullptr, 0, false, 1, nullptr);   // one residual a row
+        ck(cudaDeviceSynchronize(), "update layout");
+        const auto got = down(dR5, R.size());
+        bool intact = true;
+        for (size_t i = (size_t) (T5 * N5); i < R.size(); ++i) intact = intact && got[i] == 0.0f;
+        check(intact, "update layout: the guards after the rows are untouched");
+        double worst = 0.0;
+        for (int64_t t = 0; t < T5; ++t) {
+            const float* h = R.data() + t * N5;
+            const float* v = dir5.data() + kSteer5 * N5;
+            double dot = 0.0;
+            for (int64_t j = 0; j < N5; ++j) dot += (double) h[j] * v[j];
+            for (int64_t j = 0; j < N5; ++j)
+                worst = std::fmax(worst, std::fabs(got[(size_t) (t * N5 + j)] - (h[j] - 1.5 * dot * v[j])));
+        }
+        std::printf("    max |err| %.3g\n", worst);
+        check(worst < 1e-4, "update layout: every row projected once (h - s (h.v) v, s = 1.5)");
+        ck(cudaFree(dR5), "free the update buffer");
     }
 
     // ---- the BF16 path: a dense model's residual rows, at the 27B's width.
@@ -433,6 +490,104 @@ int main() {
             }
             ck(cudaSetDevice(0), "back to the first device");
         }
+    }
+
+    // ---- the file the builders write, through the engine's loader: a controlvector GGUF in the builders'
+    // dialect - section-relative offsets, the writer's gap where the reader reads the type field (0 = F32) -
+    // loads to the directions the fixture holds.  The fit and conversion scripts must write exactly this;
+    // the check runs through GgufFile and load_control_vectors, not by re-asserting the builders' arithmetic.
+    std::printf("the builders' file, through the loader\n");
+    {
+        constexpr int64_t N6 = 64, L6 = 12, T6 = 2;
+        const int64_t keys[2] = {5, 9};
+        const float alpha[2] = {0.7f, 1.3f};   // the directions' norms: the loader's s = |d| per key
+        auto unit = [&](uint32_t seed) {
+            std::mt19937 r(seed);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            std::vector<double> v((size_t) N6);
+            double nrm = 0.0;
+            for (auto& x : v) { x = nd(r); nrm += x * x; }
+            nrm = std::sqrt(nrm);
+            for (auto& x : v) x /= nrm;
+            return v;
+        };
+        const auto u0 = unit(555), u1 = unit(556);
+        auto write_file = [&](const std::string& path) {
+            std::vector<uint8_t> b;
+            auto app = [&](const void* p, size_t n) { b.insert(b.end(), (const uint8_t*) p, (const uint8_t*) p + n); };
+            auto app_u32 = [&](uint32_t v) { app(&v, 4); };
+            auto app_u64 = [&](uint64_t v) { app(&v, 8); };
+            auto app_str = [&](const std::string& s) { app_u64(s.size()); app(s.data(), s.size()); };
+            app_u32(0x46554747u); app_u32(3); app_u64(2); app_u64(3);
+            app_str("general.architecture"); app_u32(8); app_str("controlvector");
+            app_str("controlvector.model_hint"); app_u32(8); app_str("mistral5");
+            app_str("controlvector.layers"); app_u32(4); app_u32(2);
+            size_t off_at[2] = {0, 0};
+            for (int i = 0; i < 2; ++i) {
+                app_str("direction." + std::to_string(keys[i]));
+                app_u32(1); app_u32((uint32_t) N6); app_u32(0);   // n_dims, dims, type (0 = F32)
+                app_u32(0);                                       // the writer's gap
+                off_at[(size_t) i] = b.size();
+                app_u64(0);                                       // the offset, patched below
+            }
+            const uint64_t data_at = (b.size() + 31) / 32 * 32;
+            b.resize(data_at, 0);
+            for (int i = 0; i < 2; ++i) {
+                const uint64_t off = (uint64_t) (i * N6 * 4);
+                std::memcpy(b.data() + off_at[(size_t) i], &off, 8);
+                const auto& src = i == 0 ? u0 : u1;
+                for (int64_t j = 0; j < N6; ++j) {
+                    const float f = (float) (src[(size_t) j] * alpha[i]);
+                    app(&f, 4);
+                }
+            }
+            std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
+        };
+        const auto path = std::filesystem::temp_directory_path() / "cvec_parity_controlvector.gguf";
+        write_file(path.string());
+        {   // the reader sees the fixture's own bytes at their section-relative offsets
+            basalt::GgufFile g(path.string());
+            bool bytes = g.tensors().size() == 2;
+            for (const basalt::TensorInfo& t : g.tensors()) {
+                const bool five = t.name.back() == '5';
+                const auto& src = five ? u0 : u1;
+                const float al = five ? alpha[0] : alpha[1];
+                const float* d = reinterpret_cast<const float*>(g.tensor_data(t));
+                for (int64_t j = 0; j < N6 && bytes; ++j) bytes = bytes && d[j] == (float) (src[(size_t) j] * al);
+            }
+            check(bytes, "the reader reads the fixture's tensors at their section-relative offsets");
+        }
+        basalt::model::CvecFlags cf;
+        cf.files = {{path.string(), 1.0f}};
+        cf.mode = 0;   // project
+        std::string summary, err;
+        const bool ok = basalt::model::load_control_vectors(cf, L6, N6, 3, "mistral5", summary, err);
+        check(ok && err.empty(), "the file loads");
+        check(summary == "project:1-11", "the summary names the range and the mode");
+        check(k::cvec().covers(5) && k::cvec().covers(9) && !k::cvec().covers(4), "covers() steers the keys the file carries");
+        {   // the loaded vector on the update layout its vectors run on: s = |d| = alpha, v the unit direction
+            std::mt19937 rng6(555);
+            std::normal_distribution<float> nd6(0.0f, 1.0f);
+            std::vector<float> R((size_t) (T6 * N6));
+            for (auto& x : R) x = nd6(rng6) * 3.0f;
+            float* dR6 = dalloc<float>(R.size());
+            up(dR6, R);
+            k::cvec_apply(dR6, 5, T6, N6, nullptr, 0, nullptr, 0, false, 1, nullptr);
+            ck(cudaDeviceSynchronize(), "the loaded vector");
+            const auto got = down(dR6, R.size());
+            double worst = 0.0;
+            for (int64_t t = 0; t < T6; ++t) {
+                const float* h = R.data() + t * N6;
+                double dot = 0.0;
+                for (int64_t j = 0; j < N6; ++j) dot += (double) h[j] * u0[(size_t) j];
+                for (int64_t j = 0; j < N6; ++j)
+                    worst = std::fmax(worst, std::fabs(got[(size_t) (t * N6 + j)] - (h[j] - 0.7 * dot * u0[(size_t) j])));
+            }
+            std::printf("    max |err| %.3g\n", worst);
+            check(worst < 1e-4, "the loaded direction is the file's, unitised and scaled (s = |d|)");
+            ck(cudaFree(dR6), "free the loaded-vector buffer");
+        }
+        std::filesystem::remove(path);
     }
 
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);

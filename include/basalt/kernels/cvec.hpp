@@ -15,8 +15,11 @@
 // result is bit-identical to the engine without a vector: the kernel then only applies the pending residual
 // write, with the fused read's own arithmetic.
 //
-// Two residual layouts, one vector: `cvec_apply` the hyper-connection model's FP32 streams (its FFN write may still
-// be pending), `cvec_apply_bf16` a dense model's BF16 rows, which its output projections have already added to.
+// Two residual layouts, one vector: `cvec_apply` the hyper-connection model's FP32 rows - its streams (r_ld =
+// hc * n_embd, one grid row per stream) or a writer's update, one residual a row (r_ld = n_embd, one grid row
+// per token; its FFN write may still be pending) - and the caller says which by the stream count it passes, so
+// the launch geometry follows the buffer, not the model.  `cvec_apply_bf16` is a dense model's BF16 rows, which
+// its output projections have already added to.
 #pragma once
 
 #include <cstdint>
@@ -57,11 +60,14 @@ bool cvec_replicate(std::string& err);
 void cvec_set_enabled(bool on);
 bool cvec_enabled();
 
-/// Layer `layer`'s vector on T tokens' residual stacks (`R + t * r_ld`, hc streams of n_embd).  With `write`, the
-/// pending FFN write `R += bo * 2 sigmoid(inj / hc)` (the fused read's arithmetic) is applied first, for callers
-/// whose writes are folded into the next layer's read; without it, R must already hold the layer's output.
+/// Layer `layer`'s vector on T tokens' residual stacks (`R + t * r_ld`, `streams` rows of n_embd a token): a
+/// hyper-connection model's streams with r_ld = hc * n_embd and streams = hc, or a writer's update with
+/// r_ld = n_embd and streams = 1.  One grid row per (token, stream), so the count is the caller's and the
+/// geometry follows the buffer.  With `write`, the pending FFN write `R += bo * 2 sigmoid(inj / hc)` (the fused
+/// read's arithmetic, its divisor the model's stream count) is applied first, for callers whose writes are folded
+/// into the next layer's read; without it, R must already hold the layer's output.
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
-                int64_t inj_ld, bool write, void* stream);
+                int64_t inj_ld, bool write, int streams, void* stream);
 
 /// The same on one BF16 residual row per token (`R + t * r_ld`, n_embd values), its layer's output already there.
 void cvec_apply_bf16(uint16_t* R, int64_t layer, int64_t T, int64_t r_ld, void* stream);

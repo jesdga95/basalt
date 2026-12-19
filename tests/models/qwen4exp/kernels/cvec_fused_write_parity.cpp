@@ -118,7 +118,7 @@ int main() {
     std::printf("the write a loaded vector leaves behind\n");
     k::cvec_set_enabled(false);
     up(dR, R);
-    k::cvec_apply(dR, kLayer, T, D, dbo, N, dinj, HC, true, nullptr);
+    k::cvec_apply(dR, kLayer, T, D, dbo, N, dinj, HC, true, (int) HC, nullptr);
     ck(cudaDeviceSynchronize(), "write only");
     {
         const auto fused = down(dF, R.size()), mine = down(dR, R.size());
@@ -128,7 +128,7 @@ int main() {
     k::cvec_set_enabled(true);
     // on: the write, then the projection, against the reference from the fused result
     up(dR, R);
-    k::cvec_apply(dR, kLayer, T, D, dbo, N, dinj, HC, true, nullptr);
+    k::cvec_apply(dR, kLayer, T, D, dbo, N, dinj, HC, true, (int) HC, nullptr);
     ck(cudaDeviceSynchronize(), "write+project");
     {
         const auto fused = down(dF, R.size()), both = down(dR, R.size());

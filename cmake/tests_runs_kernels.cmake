@@ -630,7 +630,7 @@ set_tests_properties(red_control PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 # (GPU, synthetic, no model)
 add_executable(cvec_parity tests/kernels/cvec_parity.cpp)
 target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(cvec_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(cvec_parity PRIVATE model kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
 
 add_executable(bf16_gemv_parity tests/kernels/bf16_gemv_parity.cpp)

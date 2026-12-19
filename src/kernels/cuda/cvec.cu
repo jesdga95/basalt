@@ -220,11 +220,11 @@ void cvec_set_enabled(bool on) {
 bool cvec_enabled() { return g_cvec.loaded() && g_on_host; }
 
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
-                int64_t inj_ld, bool write, void* stream) {
-    if (!g_cvec.loaded() || T < 1) return;
+                int64_t inj_ld, bool write, int streams, void* stream) {
+    if (!g_cvec.loaded() || T < 1 || streams < 1) return;
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
-    const dim3 grid((unsigned) T, (unsigned) g_cvec.hc);
+    const dim3 grid((unsigned) T, (unsigned) streams);   // one block per (token, residual row): the buffer's geometry
     const cudaStream_t s = (cudaStream_t) stream;
     const int n = (int) g_cvec.n_embd, hc = (int) g_cvec.hc, mode = g_cvec.mode;
     const int w = write ? 1 : 0;

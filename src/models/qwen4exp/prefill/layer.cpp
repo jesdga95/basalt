@@ -171,7 +171,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         m.comb = HcCombine{};
         if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
             r_widen(m.Rb, T * D, m.cs);
-            basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+            basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, (int) HC, m.cs);
             r_narrow(m.Rb, T * D, m.cs);
         }
     }
