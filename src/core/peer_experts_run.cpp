@@ -402,14 +402,25 @@ bool PeerExperts::scratch_fits(uint64_t bytes) const {
 const uint8_t* PeerExperts::fetch(int64_t expert, const uint8_t* src, uint64_t bytes) {
     if (!scratch_fits(bytes)) return nullptr;
     const uint64_t aligned = (bytes + 255ull) & ~uint64_t(255u);
+    uint8_t* dst = scratch_base_ + scratch_off_;
+    On on(device_);
+    cudaError_t status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
+    if (status == cudaSuccess) {
+        status = cudaEventRecord(fetch_ev_, fetch_);
+        // Without a completion event the host source could be reused while the copy still reads it.
+        if (status != cudaSuccess) (void) cudaStreamSynchronize(fetch_);
+    }
+    if (status != cudaSuccess) {
+        (void) cudaGetLastError();
+        static std::atomic_flag warned;
+        if (!warned.test_and_set(std::memory_order_relaxed))
+            basalt::log::warn("basalt", "peer expert fetch failed, keeping the expert on CPU: %s", cudaGetErrorString(status));
+        return nullptr;
+    }
     const int s = scratch_used_++;
     scratch_[(size_t) s] = expert;
-    uint8_t* dst = scratch_base_ + scratch_off_;
     scratch_off_ += aligned;
     scratch_ptr_[(size_t) s] = dst;
-    On on(device_);
-    cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
-    cudaEventRecord(fetch_ev_, fetch_);
     return dst;
 }
 

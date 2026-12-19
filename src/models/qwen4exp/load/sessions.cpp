@@ -364,9 +364,7 @@ int sessions(Context& context) {
     // on each card that nothing reads - #2825). slot0_is_solo keeps its one-GPU meaning for the solo windows' graphs.
     bool slot0_shared = false;
     if (o.batch != 0) {
-        // one slot of a KV format batch windows cannot read is no slot: requests run one at a time, as with one slot
-        const char* off = !o.serve ? "it needs --serve" : o.batch < 1 ? "it needs 1 or more slots"
-                        : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
+        const char* off = cli::batch_slots_off_reason(o.serve, o.batch, split_same, multi_gpu, o.kv, (int) o.kv_resident);
         if (off != nullptr) {
             basalt::log::warn("basalt generate", "%d slots are off: %s", o.batch, off);
             o.batch = 0;
@@ -517,8 +515,8 @@ int sessions(Context& context) {
                     basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi) == 0) {
                     cudaGetLastError();
                     basalt::core::qsa_set_kv_lazy(false);
-                    if (lazy != nullptr) delete lazy;
-                    else if (buf != nullptr) cudaFree(buf);
+                    if (lazy == nullptr && buf != nullptr) cudaFree(buf);
+                    delete lazy;
                     size_t fb = 0, tb = 0;
                     const bool measured = basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess;
                     basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "
