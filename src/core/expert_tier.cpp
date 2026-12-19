@@ -288,7 +288,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const auto& pin = pin_calibration;
         const uint64_t pin_reserve = std::max(pin.reserve, PinCalibration::minimum_headroom);
         const uint64_t usable = pin.peak > pin_reserve ? pin.peak - pin_reserve : 0;
-        const uint64_t sixth = platform::total_physical_memory() / 6;
+        const uint64_t ram_quarter = platform::total_physical_memory() / 4;
         const uint64_t unit = std::max<uint64_t>(1, vmm::host_granularity());
         // Each noncompact layer also holds a swap spare. Round each span separately as the driver does.
         auto span_bytes = [&](uint64_t slots) {
@@ -302,14 +302,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // Round down at the pin limit, but round up when the minimum requires pageable experts.
         auto_slots = std::min<uint64_t>(n_expert_, usable / one_each_ram);
         while (auto_slots && span_bytes(auto_slots) > usable) --auto_slots;
-        while (auto_slots < (uint64_t) n_expert_ && (!auto_slots || span_bytes(auto_slots) < sixth)) ++auto_slots;
-        const uint64_t budget = std::max(usable, sixth);
+        while (auto_slots < (uint64_t) n_expert_ && (!auto_slots || span_bytes(auto_slots) < ram_quarter)) ++auto_slots;
+        const uint64_t budget = std::max(usable, ram_quarter);
         // Compact tiers have no spare. Allow for each layer's rounding before accepting a complete compact fit.
         const uint64_t padding = (unit - 1) * (uint64_t) n_layers_;
         resident_budget = budget > padding ? budget - padding : 1;
         basalt::log::info("basalt memory", "Automatic expert RAM budget: %.2f GiB (usable pinned %.2f GiB, "
-                          "one sixth of physical RAM %.2f GiB)", budget / 1073741824., usable / 1073741824.,
-                          sixth / 1073741824.);
+                          "one quarter of physical RAM %.2f GiB)", budget / 1073741824., usable / 1073741824.,
+                          ram_quarter / 1073741824.);
     }
     const bool ram_given = resident_budget > 0 || s_.diag_tier_ram >= 0;
     auto ram_in = [&] {

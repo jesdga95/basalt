@@ -252,6 +252,16 @@ class BackgroundChecks(unittest.TestCase):
             with self.assertRaisesRegex(server.ModelError, "no card"):
                 server.check_model(self.a(), [], [], [], set(), plan)
 
+    def test_resident_budget_default_requires_pin_calibration(self):
+        flag = "--resident-budget-gib"
+        for supported, words, expected in ((True, [], "auto"), (True, [flag, "70"], "70"), (False, [], None)):
+            with self.subTest(supported=supported, words=words), mock.patch(
+                    "serve.engine.pin_calibration.supported", return_value=supported), mock.patch(
+                    "serve.engine.modelfile.model_config", return_value={"args": list(words)}):
+                cfg = server.check_model(self.a(), words, [], [], {flag}, {"devices": "0", "cards": [{}]})
+                self.assertEqual(server.flag_value(cfg["args"], flag), expected)
+                self.assertEqual(cfg["args"].count(flag), int(expected is not None))
+
     def test_an_unknown_engine_flag_fails_that_model(self):
         with self.assertRaisesRegex(server.ModelError, "--nope is not an engine flag"):
             server.check_model(self.a(), ["--nope"], [], [], {"--kv"}, None)
