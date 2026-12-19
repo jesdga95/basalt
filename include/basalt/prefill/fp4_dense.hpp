@@ -68,5 +68,10 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
 /// swiglu's values in FP32 (dst floats, not rounded): silu(s_gate * g) * (s_up * u), for a static-scale quantize after it.
 void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
                 const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream);
+/// swiglu_f32's values quantized as quantize_static quantizes them (input_scale), without the FP32 rows: `out` an
+/// activation of `rows` columns for the next product, out_gs its token scales (neither over act or gs).
+void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows,
+                            int64_t K, const void* act, const float* gs, int64_t tokens, const float* input_scale, void* out,
+                            float* out_gs, void* stream);
 
 }  // namespace basalt::prefill::fp4_dense
