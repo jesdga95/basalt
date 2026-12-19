@@ -224,7 +224,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             }
             cudaEventRecord(v_.lz_fork_, cs);
             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
-            const int lz_blocks = std::max(1, v_.fin_blocks_ / 2);
+            const int lz_blocks = std::max(1, v_.fin_blocks_);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
                             v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf);
