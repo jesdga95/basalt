@@ -498,11 +498,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
-    // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
+    // [vision] the encoder's weights streamed from the model file; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
+        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB of weights streamed from the model file a layer at a time, a picture takes %.2f GiB of the card "
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
     }
 
