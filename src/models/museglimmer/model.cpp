@@ -385,11 +385,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     load_dev_ = device_;
 
-    // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
-    // region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the
-    // region stays free beside the caches. What staging leaves on the card (the encoder's kernels, streams and product
-    // handle) comes out of the card's spare, which is there for the kernels' modules: at most half of it, so the graphs
-    // and scratch allocated after the plan keep the other half.
+    // [vision] the tower's weights staged in page-locked RAM by default, or with --vision-stream read from the model file;
+    // it keeps none of the card: a request's pictures borrow their region from the prompt path's buffers
+    // (Session::encode_image) and give it back; only what those do not cover of the region stays free beside the caches.
+    // What staging leaves on the card (the encoder's kernels, streams and product handle) comes out of the card's spare,
+    // which is there for the kernels' modules: at most half of it, so the graphs and scratch allocated after the plan
+    // keep the other half.
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     const uint64_t asked = (uint64_t) reserve.mib * kMiB;
@@ -406,17 +407,25 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         };
         size_t before = 0, after = 0, total = 0;
         basalt::core::gpu_mem_info(&before, &total);
-        if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
+        if (!vis_.stage(vg, fd_, find, err, req.vision_stream)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
         const int64_t stage_cells = !cut_.split() && kv_ != KvType::F16 ? want : 0;
         vision_extra = vision_room(pack_, true, has_drafter(), stage_cells);
-        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
-                          "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
-                          "the prompt path's buffers",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
-                          (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8) / (double) kGiB);
+        if (req.vision_stream)
+            basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB of weights streamed from the model file (its kernels' %.0f MiB "
+                              "inside the card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of "
+                              "it lent by the prompt path's buffers",
+                              (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
+                              (double) vis_.region_bytes() / (double) kGiB,
+                              (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8) / (double) kGiB);
+        else
+            basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
+                              "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
+                              "the prompt path's buffers",
+                              (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
+                              (double) vis_.region_bytes() / (double) kGiB,
+                              (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8) / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare
