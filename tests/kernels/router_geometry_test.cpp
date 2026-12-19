@@ -45,7 +45,7 @@ struct Dev {
 
 double score(double x, RouterGate g) {
     if (g == RouterGate::SqrtSoftplus) return std::sqrt(std::log1p(std::exp(x)));
-    if (g == RouterGate::Sigmoid) return 1.0 / (1.0 + std::exp(-x));
+    if (g == RouterGate::Sigmoid || g == RouterGate::SigmoidLogitBias) return 1.0 / (1.0 + std::exp(-x));
     return x;
 }
 
@@ -60,10 +60,12 @@ Pick host_pick(const float* logits, const float* bias, const RouterArgs& a) {
     std::vector<double> s(n), b(n);
     for (int e = 0; e < n; ++e) {
         s[e] = std::isnan(logits[e]) ? 0.0 : score(logits[e], a.gate);
-        // Softmax ranks the FP32 sum of logit and bias. Two sums can tie even when
-        // their FP64 values differ. Keep the unbiased weight calculation in FP64.
+        // Softmax and SigmoidLogitBias rank the FP32 sum of logit and bias. Two sums can tie
+        // even when their FP64 values differ. Keep the unbiased weight calculation in FP64.
         const float offset = bias ? bias[e] : 0.f;
-        const double rank = a.gate == RouterGate::Softmax ? logits[e] + offset : s[e] + offset;
+        const double rank = (a.gate == RouterGate::Softmax || a.gate == RouterGate::SigmoidLogitBias)
+                                ? (double) (logits[e] + offset)
+                                : s[e] + offset;
         b[e] = std::isnan(logits[e]) ? -INFINITY : rank;
     }
     std::vector<int> idx(n);
@@ -297,9 +299,9 @@ int main() {
     const int ks[] = {1, 4, 8};
     for (int ne : counts)
         for (int k : ks)
-            for (int g = 0; g < 3; ++g)
+            for (int g = 0; g < 4; ++g)
                 for (int has_bias = 0; has_bias < 2; ++has_bias)
-                  for (int nd_embd : {256, 2304, 3072}) {   // 2304 and 3072 take the wide logits paths from 32 and 64 tokens
+                  for (int nd_embd : {256, 2304, 3072, 5632}) {   // 2304, 3072 and 5632 take the wide logits paths from 32 and 64 tokens
                     RouterArgs a;
                     a.n_expert = ne;
                     a.n_embd = nd_embd;

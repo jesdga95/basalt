@@ -39,6 +39,7 @@ struct Geometry {
     // MoE
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_latent = 0, n_moe = 0;
     float routed_scale = 1.f, clamp = 16.f;
+    bool router_bias_logit = false;
     // MTP
     int mtp_layers = 0, mtp_depth = 0;
     // vision
@@ -101,5 +102,12 @@ constexpr int kAdmitMargin = 2;
 constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f, 1.294f, 1.0f,   0.971f, 1.088f, 0.824f,
                                          0.882f, 0.824f, 0.912f, 0.853f, 1.0f,   0.735f, 0.971f, 0.794f, 1.059f, 1.0f,
                                          0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
+// Flash 422B (36 routed layers + optional MTP block at index 36): weighted by per-layer routing tail entropy,
+// with index 36 weighted high enough to keep all 512 MTP experts resident on the main card.
+constexpr float kLayerSlotWeightsFlash[37] = {
+    1.22f, 1.24f, 1.30f, 1.15f, 1.28f, 0.85f, 1.10f, 0.80f, 1.16f, 0.97f, 0.80f, 1.03f,
+    0.80f, 0.96f, 0.99f, 1.05f, 0.92f, 1.10f, 0.95f, 1.00f, 0.81f, 1.11f, 1.07f, 1.06f,
+    1.06f, 0.84f, 0.84f, 0.91f, 0.85f, 0.90f, 0.99f, 0.96f, 0.98f, 0.94f, 1.02f, 0.98f,
+    3.00f};
 
 }  // namespace basalt::models::mistral5

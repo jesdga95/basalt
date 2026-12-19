@@ -80,6 +80,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.gdp.heads = (int) num("gdp.head_count");
     g.gdp.n = (int) num("gdp.householder_count");
     g.gdp.conv = (int) num("gdp.conv_kernel");
+    g.gdp.decay_lower_bound = (float) opt("gdp.decay_lower_bound", -1e30);
     const int gk = (int) num("gdp.key_length"), gv = (int) num("gdp.value_length");
     const int streams = (int) num("residual.stream_count");
     g.max_forget = (float) num("residual.max_forget");
@@ -89,6 +90,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.n_latent = (int) num("expert_latent_length");
     g.routed_scale = (float) num("expert_weights_scale");
     g.clamp = (float) num("activation_clamp");
+    if (const Json* rbs = kv->get("mistral5.router_bias_space"); rbs && rbs->is_string())
+        g.router_bias_logit = (rbs->s == "logit");
     g.mtp_layers = (int) opt("nextn_predict_layers", 0);
     g.mtp_depth = (int) opt("nextn_depth", 0);
     if (kv->get("mistral5.vision.block_count")) {

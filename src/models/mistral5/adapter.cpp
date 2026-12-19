@@ -32,7 +32,7 @@ public:
     // the routing of 28 held-out chat, code and prose prompts, 512 greedy tokens each (the 28 MoE layers and the MTP
     // block's, 512 experts): the hottest experts copied to the card first, the next homed on a second card
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
-        if (key != "mistral5-72x512") return {};
+        if (key != "mistral5-72x512" && key != "mistral5-92x512") return {};
         return {key + ".prof"};
     }
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS].

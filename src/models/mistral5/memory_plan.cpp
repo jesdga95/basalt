@@ -55,7 +55,8 @@ struct Dense {
         for (const char* n : {"attn_qkv", "attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) add(b + n);
     }
     void moe(const std::string& b) {
-        for (const char* n : {"moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
+        if (b != "mtp." || pk.find(b + "moe_norm") != nullptr) add(b + "moe_norm");
+        for (const char* n : {"moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
             add(b + n);
     }
 };
@@ -172,7 +173,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         // the subset draft head split as draft_vocab_tp2 splits it: the spare rows and their ids on the second card
         std::vector<int32_t> ids;
         std::string path, note;
-        if (const std::string e = read_draft_ids((int) V, ids, path, note); !e.empty()) {
+        if (const std::string e = read_draft_ids((int) V, ids, path, note, (int) E); !e.empty()) {
             if (p.why.empty()) p.why = "mistral5: " + e;
         } else if (ids.empty()) {
             if (p.why.empty()) p.why = "mistral5: --gpu-mode tensor with MTP requires a subset draft vocabulary (omit --draft-vocab none)";
@@ -375,7 +376,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         d.moe("mtp.");
         std::vector<int32_t> ids;
         std::string path, note;
-        if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note); !e.empty()) {
+        if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note, g.n_embd); !e.empty()) {
             p.why = "mistral5: " + e;
         } else {
             d.bytes += draft_head_bytes(g, ids.size());

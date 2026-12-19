@@ -281,7 +281,7 @@ __device__ __forceinline__ float sqrt_softplus(float x) {
 }
 
 __device__ __forceinline__ float score(float x, int gate) {
-    return gate == 0 ? sqrt_softplus(x) : gate == 1 ? 1.f / (1.f + expf(-x)) : x;
+    return gate == 0 ? sqrt_softplus(x) : (gate == 1 || gate == 3) ? 1.f / (1.f + expf(-x)) : x;
 }
 
 // Shared memory of one token's selection.
@@ -313,8 +313,10 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = kSigmoid10 ? 16 : (blockDim.x >> 5);
     float s = 0.f, b = -INFINITY;
     if (kSigmoid10 || e < n_expert) {
-        s = score(logits[e], gate);
-        b = bias ? s + bias[e] : s;
+        const float lg = logits[e];
+        s = score(lg, gate);
+        const float key_base = (!kSigmoid10 && gate == 3) ? lg : s;
+        b = bias ? key_base + bias[e] : key_base;
         if (kPrior && held.held(e)) b += prior;
         if (isnan(b)) { b = -INFINITY; s = 0.f; }
     }
@@ -636,8 +638,10 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
     float s[EP], b[EP];
 #pragma unroll
     for (int j = 0; j < EP; ++j) {
-        s[j] = score(tl[lane + 32 * j], gate);
-        b[j] = bias ? s[j] + bias_reg[j] : s[j];
+        const float lg = tl[lane + 32 * j];
+        s[j] = score(lg, gate);
+        const float key_base = gate == 3 ? lg : s[j];
+        b[j] = bias ? key_base + bias_reg[j] : key_base;
         if (isnan(b[j])) { b[j] = -INFINITY; s[j] = 0.f; }
     }
     unsigned used = 0u;

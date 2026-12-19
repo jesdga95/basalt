@@ -106,7 +106,7 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
                                            const int32_t* __restrict__ map, float2* __restrict__ cand,
                                            float2* __restrict__ part) {
     constexpr int kNw4 = nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
-    static_assert(N_IN % 256 == 0 && NB <= 128, "rows of whole uint4 quarters, one q8_1 block a thread");
+    static_assert(N_IN % 256 == 0, "rows of whole uint4 quarters");
     int* xi = sh.xi;
     float *xs = sh.xs, *xdd = sh.xdd;
     float (*red)[32] = sh.red;
@@ -123,14 +123,14 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
     const int32_t id = (MAPPED && warp == 0 && row < n_rows) ? __ldg(map + row) : 0;
     pdl_wait();
     for (int i = tid; i < N_IN / 4; i += 128) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
-    if (tid < NB) {
-        const int* q = reinterpret_cast<const int*>(x[tid].qs);
+    for (int b = tid; b < NB; b += 128) {
+        const int* q = reinterpret_cast<const int*>(x[b].qs);
         int sum = 0;
 #pragma unroll
         for (int i = 0; i < 8; ++i) sum = DP4A(0x01010101, q[i], sum);
-        const float d8 = __low2float(x[tid].ds);
-        xdd[tid] = d8;
-        xs[tid] = d8 * (float) sum;
+        const float d8 = __low2float(x[b].ds);
+        xdd[b] = d8;
+        xs[b] = d8 * (float) sum;
     }
     __syncthreads();
     float acc = 0.0f;

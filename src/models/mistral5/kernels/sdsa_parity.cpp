@@ -63,8 +63,8 @@ std::vector<int32_t> cpu_topk_ref(const float* scores, int64_t n, int top_k) {
     return out;
 }
 
-void test_idx_scores_parity(cudaStream_t st) {
-    constexpr int kH = 4, kTop = 2048;
+void test_idx_scores_parity(cudaStream_t st, int kH = 4) {
+    constexpr int kTop = 2048;
     const int64_t n_keys = 4096;
     const int n_wide = 32;
     auto q_raw = rnd((size_t) n_wide * kH * kIdxDim, -2.f, 2.f, 101);
@@ -538,8 +538,8 @@ void bench_idx_topk_depth(cudaStream_t st) {
     for (void* p : {(void*) d_sc, (void*) d_sel, d_scr}) cudaFree(p);
 }
 
-void test_attend_and_q8_parity(cudaStream_t st) {
-    constexpr int kHeads = 16, kTop = 2048;
+void test_attend_and_q8_parity(cudaStream_t st, int kHeads = 16) {
+    constexpr int kTop = 2048;
     const int64_t n_keys = 4096;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
     const int64_t ld_q = (int64_t) kHeads * kSdsaHeadDim + 2 * kSdsaHeadDim;
@@ -593,7 +593,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
 
         if (fmt == KvFmt::Int8) {
             // Cross the score buffer boundary with a short tail. Each block must read its own query and choices.
-            constexpr int limit = 1024, rows = limit + 1, width = kHeads * kSdsaHeadDim;
+            const int limit = 1024, rows = limit + 1, width = kHeads * kSdsaHeadDim;
             const int pass = sdsa_pass_rows(limit, st);
             expect(pass > 0 && pass <= limit, "sdsa_pass_rows: within the score buffer");
             std::vector<int32_t> sel((size_t) rows * kTop);
@@ -987,10 +987,10 @@ int main(int argc, char** argv) {
     else if (wide_only) test_idx_scores_wide(st, do_bench);
     else if (topk_only) { test_idx_topk_parity(st); test_idx_topk_mixed_depth(st); if (do_bench) bench_idx_topk_depth(st); }
     else {
-        test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
-        test_idx_panels_parity(st); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
-        test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
-        test_attend_tiny_weights(st);
+        test_idx_scores_parity(st, 4); test_idx_scores_parity(st, 8); test_idx_scores_depth(st, do_bench);
+        test_idx_scores_wide(st, do_bench); test_idx_panels_parity(st); test_idx_topk_parity(st);
+        test_idx_topk_mixed_depth(st); test_attend_and_q8_parity(st, 16); test_attend_and_q8_parity(st, 32);
+        test_attend_h8_parity(st); test_attend_stress(st); test_attend_tiny_weights(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");

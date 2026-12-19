@@ -4,7 +4,7 @@
 
 constexpr int kKeyPanel = 128;
 constexpr int kPanelWords = kKeyPanel * kIdxRowBytes / sizeof(uint32_t);
-static_assert(kPanelWords == 4224 && kIdxDim == 128 && kIdxHeads == 4);
+static_assert(kPanelWords == 4224 && kIdxDim == 128);
 
 // A 128-key tile stores eight 16-byte panels in MMA B-operand order,
 // followed by the original 128 fp32 scales. Out-of-bounds tail rows are zero.

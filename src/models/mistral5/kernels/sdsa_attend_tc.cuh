@@ -125,7 +125,7 @@ struct AttnTcSmem {
     float m[MAX_H], l[MAX_H], alpha[MAX_H];
 };
 static_assert(sizeof(AttnTcSmem<8>) <= 24576, "AttnTcSmem<8> must fit 4 CTAs/SM in 100 KiB");
-static_assert(sizeof(AttnTcSmem<kSdsaMaxHeads>) <= 32768, "AttnTcSmem<16> must fit 3 CTAs/SM in 100 KiB");
+static_assert(sizeof(AttnTcSmem<kAttnHeadTile>) <= 32768, "AttnTcSmem<16> must fit 3 CTAs/SM in 100 KiB");
 
 template <KvFmt F>
 __device__ __forceinline__ void tc_quant_q4(float4 v, float inv, uint32_t& packed, float4& deq, float qsc) {
@@ -210,7 +210,7 @@ __device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[
 template <KvFmt F, int MAX_H, bool ALIGNED16>
 __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, float scale,
                                     const uint8_t* __restrict__ cache, size_t rb, const int32_t* __restrict__ sel_r,
-                                    int32_t nk, float* __restrict__ out, int r, AttnTcSmem<MAX_H>& sm, bool use_sel) {
+                                    int32_t nk, float* __restrict__ out_r, AttnTcSmem<MAX_H>& sm, bool use_sel) {
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int grp = warp >> 2, wq = warp & 3;
@@ -464,7 +464,6 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
         }
     }
 
-    float* out_r = out + (size_t) r * heads * kTcD;
     const float inv_l0 = 1.0f / sm.l[g];
     const float inv_l1 = (MAX_H > 8 && g + 8 < heads) ? (1.0f / sm.l[g + 8]) : 0.f;
 #pragma unroll
@@ -487,12 +486,16 @@ __device__ void attend_rows_tc_stage(const float* __restrict__ q, int64_t ld_q, 
                                      const uint8_t* __restrict__ cache, size_t rb, float* __restrict__ out, int r0,
                                      AttnTcSmem<MAX_H>& sm) {
     const int r = r0 + (int) blockIdx.x;
+    const int h0 = (int) blockIdx.y * MAX_H;
+    const int h_cnt = min(MAX_H, heads - h0);
+    if (h_cnt <= 0) return;
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     if (nk <= 0) return;
-    const float* qr = q + (size_t) r * ld_q;
+    const float* qr = q + (size_t) r * ld_q + (size_t) h0 * kTcD;
+    float* out_r = out + ((size_t) r * heads + h0) * kTcD;
     const int32_t* sel_r = sel + (size_t) r * top_k;
-    attend_rows_tc_impl<F, MAX_H, ALIGNED16>(qr, heads, scale, cache, rb, sel_r, nk, out, r, sm, n > top_k);
+    attend_rows_tc_impl<F, MAX_H, ALIGNED16>(qr, h_cnt, scale, cache, rb, sel_r, nk, out_r, sm, n > top_k);
 }
 
 // Fast-path for TP=2 Mistral 5 (heads == 8, 16B-aligned cache, n > top_k): recomputes lane masks per phase to hit
@@ -682,7 +685,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
     }
 }
 
-template <KvFmt F, int MAX_H = kSdsaMaxHeads, bool ALIGNED16 = true, bool SKIP_SEL = false>
+template <KvFmt F, int MAX_H = kAttnHeadTile, bool ALIGNED16 = true, bool SKIP_SEL = false>
 __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
     int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
@@ -744,6 +747,7 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
             return;
         }
     }
+    const dim3 grid((unsigned) rows, (unsigned) ((heads + MAX_H - 1) / MAX_H));
     if (a16) {
         static std::atomic<int> s[64];
         int dev = 0;
@@ -752,7 +756,7 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
                 attend_rows_tc_kernel<F, MAX_H, true, false>);
             s[dev].store(1, std::memory_order_release);
         }
-        attend_rows_tc_kernel<F, MAX_H, true, false><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
+        attend_rows_tc_kernel<F, MAX_H, true, false><<<grid, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
             q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
     } else {
         static std::atomic<int> s[64];
@@ -762,7 +766,7 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
                 attend_rows_tc_kernel<F, MAX_H, false, false>);
             s[dev].store(1, std::memory_order_release);
         }
-        attend_rows_tc_kernel<F, MAX_H, false, false><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
+        attend_rows_tc_kernel<F, MAX_H, false, false><<<grid, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
             q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
     }
 }

@@ -43,7 +43,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 // What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
-// The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
+// The tier's admission constants and kLayerSlotWeights / kLayerSlotWeightsFlash live in pack.hpp.
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
@@ -178,13 +178,20 @@ std::string& tensor_link_mode() {
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
 // leaves the whole head. The list's leading multiple of 16 tokens (the most used first) get their rows on the card, gathered
 // from the head at attach.
-std::string read_draft_ids(int V, std::vector<int32_t>& ids, std::string& path, std::string& note) {
+std::string read_draft_ids(int V, std::vector<int32_t>& ids, std::string& path, std::string& note, int n_embd) {
     path = draft_vocab_file();
     ids.clear();
     note.clear();
     const bool given = !path.empty();
     if (path == "none") return "";
-    if (!given) path = platform::install_root() + "/data/draft-vocab/mistral5-mtp.txt";
+    if (!given) {
+        const std::string dir = platform::install_root() + "/data/draft-vocab/";
+        uint64_t sz = 0;
+        if (n_embd == 5632 && platform::file_size(dir + "mistral5-flash-mtp.txt", sz) && sz > 0)
+            path = dir + "mistral5-flash-mtp.txt";
+        else
+            path = dir + "mistral5-mtp.txt";
+    }
     if (const std::string e = spec::read_draft_vocab(path, given, V, V, 16, ids, note); !e.empty()) return "--draft-vocab " + path + ": " + e;
     ids.resize(ids.size() / 16 * 16);
     return "";
@@ -203,7 +210,7 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     const int V = (int) pack_.geo.n_vocab;
     std::vector<int32_t> ids;
     std::string path, note;
-    if (const std::string e = read_draft_ids(V, ids, path, note); !e.empty()) {
+    if (const std::string e = read_draft_ids(V, ids, path, note, pack_.geo.n_embd); !e.empty()) {
         err = e;
         return false;
     }
@@ -373,8 +380,16 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
     w.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
-    return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) &&
-           (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
+    const bool have_moe_norm = pack_.find(b + "moe_norm") != nullptr;
+    if (have_moe_norm) {
+        if (!(w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err))) return false;
+    } else if (b != "mtp.") {
+        err = b + "moe_norm is missing";
+        return false;
+    } else {
+        w.norm = nullptr;
+    }
+    return (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
            bf16(b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
            bf16(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) && bf16(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
@@ -569,6 +584,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.name = "mistral5";
     s.lead_quantizer = true;   // the decode experts' activations: bk::native_quantize_q8_1 (session_forward.cpp)
     s.n_layers = layers;
+    if (mtp_ && layers == g.n_moe + 1) s.peer_layers = g.n_moe;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
     s.n_embd = g.n_latent;
@@ -616,6 +632,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.lead_copies = true;
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
+    else if (layers == (int) std::size(kLayerSlotWeightsFlash) || layers == (int) std::size(kLayerSlotWeightsFlash) - 1)
+        s.layer_weights.assign(std::begin(kLayerSlotWeightsFlash), std::begin(kLayerSlotWeightsFlash) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
