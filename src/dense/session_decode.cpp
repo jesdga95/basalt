@@ -238,7 +238,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         if (se.drafter_)
             cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
     }
-    if (m_.split) return true;   // forward_batch stages both cards
+    if (m_.split || m_.tp_peer) return true;   // forward_batch stages both cards
     std::vector<BatchSeg> segs;
     std::vector<int32_t> pos3;
     batch_pack(v, segs, pos3);
@@ -251,7 +251,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     std::vector<BatchSeg> segs;
     std::vector<int32_t> pos3;
     batch_pack(v, segs, pos3);
-    if (m_.split) return forward_batch(m_, segs.data(), v.n, v.w.tokens.data(), pos3.data(), err);
+    if (m_.split || m_.tp_peer) return forward_batch(m_, segs.data(), v.n, v.w.tokens.data(), pos3.data(), err);
     batch_body(m_, segs.data(), v.n);
     return true;
 }

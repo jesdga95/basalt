@@ -228,7 +228,7 @@ bool Session::init(std::string& err) {
         return v;
     });
     if (!init_state(m_, st_, err)) return false;
-    if (m_.split && !split_session(m_, st_, err)) return false;
+    if ((m_.split || m_.tp_peer) && !split_session(m_, st_, err)) return false;
     if (cudaHostAlloc((void**) &h_picks_, kWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
         err = "out of page-locked memory";
         return false;

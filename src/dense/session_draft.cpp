@@ -64,7 +64,7 @@ Result Session::draft_chain(int32_t anchor, int64_t pos, int n, cudaStream_t s) 
 // Several sessions' MTP chains back to back on the first one's stream (they share the model's window scratch): each other
 // session's stream hands over what its chain reads, and waits for the chains before its draft_end reads its own.
 Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
-    if (count <= 1 || m_.split) return ModelSession::draft_batch(peers, anchors, pos, n, count);
+    if (count <= 1 || m_.split || m_.tp_peer) return ModelSession::draft_batch(peers, anchors, pos, n, count);
     std::vector<Session*> ss((size_t) count);
     for (int i = 0; i < count; ++i) {
         ss[(size_t) i] = dynamic_cast<Session*>(peers[i]);

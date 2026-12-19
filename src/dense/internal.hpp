@@ -3,6 +3,7 @@
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "basalt/dense/tp_allreduce.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -150,6 +151,11 @@ struct StageDeleter {
     void operator()(Stage* p) const;
 };
 using StagePtr = std::unique_ptr<Stage, StageDeleter>;
+struct TpPeer;
+struct TpPeerDeleter {
+    void operator()(TpPeer* p) const;
+};
+using TpPeerPtr = std::unique_ptr<TpPeer, TpPeerDeleter>;
 
 /// The layer split's decode hand-off, page-locked and device-mapped: each card's window graph writes and reads its rows with
 /// kernels and raises the other card's flag (the host lowers both before a window).
@@ -221,6 +227,8 @@ public:
     size_t enc_bytes = 0;
     StagePtr prompt_split;                       // the prompt split: a second card reading long prompts' last layers (null: none)
     StagePtr split;                              // the layer split's second card: layers [le, n) (null: none)
+    TpPeerPtr tp_peer;                           // two-card tensor parallel rank 1 owner (rank 0 only)
+    kernels::TpSync* tp = nullptr;               // non-null on both rank 0 and rank 1 in tensor parallel mode
     SplitHand* hand = nullptr;                   // the layer split's decode hand-off, on both cards' models (null: none)
     Model* split_model = nullptr;                // the split's second card's model, and its CUDA device
     int split_dev = -1;
@@ -329,6 +337,8 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
 /// A prompt chunk across the layer split's cards, one after the other (forward_chunk's arguments).
 bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos, const int32_t* pos3,
                  std::string& err);
+bool tp_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos, const int32_t* pos3,
+              std::string& err);
 
 /// Runs a decode window of T rows at cells pos..pos+T-1 (`pos3` [T][3] their rope positions); leaves the logits in
 /// st.logits and the GDN rows for the commit.

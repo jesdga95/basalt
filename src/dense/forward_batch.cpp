@@ -53,7 +53,7 @@ model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const 
     int max_n = 1;
     for (int k = 0; k < S; ++k) max_n = std::max(max_n, segs[k].T);
     uint64_t need_xn = 0;
-    if (m.lb == 0) {
+    if (m.lb == 0 && !(m.tp && m.tp->rank > 0)) {
         bool xn = !on_wg(m.wd.head.type);
         for (int k = 0; k < S && !xn; ++k) xn = segs[k].st->hid != nullptr;
         need_xn = xn ? 1u : 0u;
@@ -96,7 +96,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
             else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
             win_ffn(m, L, rows, s);
         }, s);
-        if (m.lb > 0) return;   // the second card of a split has no head
+        if (m.lb > 0 || (m.tp && m.tp->rank > 0)) return;   // second card of a split or rank 1 of TP has no head
         bool need_xn = !on_wg(w.head.type);
         for (int k = 0; k < S && !need_xn; ++k) need_xn = segs[k].st->hid != nullptr;
         prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
@@ -173,6 +173,15 @@ bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens,
         err = "dense batch window of " + std::to_string(S) + " segments exceeds kWindowSegsMax (" +
               std::to_string(kernels::kWindowSegsMax) + ")";
         return false;
+    }
+    if (m.tp_peer) {
+        std::vector<BatchSeg> ps((size_t) S);
+        for (int k = 0; k < S; ++k) ps[(size_t) k] = {segs[k].st->peer.get(), segs[k].T, segs[k].pos, segs[k].tree};
+        {
+            const core::OnDevice on(m.split_dev);
+            if (!launch_batch(*m.split_model, ps.data(), S, tokens, pos3, err)) return false;
+        }
+        return launch_batch(m, segs, S, tokens, pos3, err);
     }
     if (m.split) {   // the later cards' sessions, their graphs first: each waits for the residual from the card before it
         lower_flags(*m.hand);

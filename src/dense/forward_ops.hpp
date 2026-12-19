@@ -160,6 +160,11 @@ static inline void prod_group(Model& m, const float* x, const void* xq, int type
 }
 // x [T][rows] += scale W y into the BF16 residual (the add in fp32, rounded once; in the window gemm's epilogue)
 static inline void prod_add(Model& m, const Linear& l, const void* yq, uint16_t* x, int T, cudaStream_t s) {
+    if (m.tp) {
+        prod(m, l, yq, m.ws.tmp, T, s);
+        kernels::tp_allreduce_add_bf16(m.ws.tmp, x, T * (int) l.rows, *m.tp, s);
+        return;
+    }
     if (on_wg(l.type)) {
         wg::Call c = wcall(l, wg::Epilogue::AddBf16);
         c.m[0] = wmat(l, nullptr);
@@ -478,7 +483,71 @@ static inline void chunk_residual(Model& m, const Linear& l, const float* a, int
 static inline void chunk_residual_fp4(Model& m, const Linear& l, const uint16_t* a, const float* rowmax, int64_t cols, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
     prefill::fp4_dense::quantize_amax(a, rowmax, T, cols, cols, b.a4, b.gs, s);
+    if (m.tp) {
+        prefill::fp4_dense::product_bf16(l.w, l.scale, l.rows, cols, b.a4, b.gs, T, bf(b.tmp), l.rows, s);
+        kernels::tp_chunk_allreduce_add_bf16(bf(b.tmp), residual(b), T, (int) l.rows, *m.tp, s);
+        return;
+    }
     prefill::fp4_dense::product_add_bf16(l.w, l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
+}
+
+static inline void tp_chunk_fused_residual_ffn(Model& m, const Linear& proj1, const uint16_t* a1, const float* rowmax1,
+                                               int64_t cols1, const Layer& L, int T, cudaStream_t s,
+                                               const Layer* next_L = nullptr) {
+    const Geometry& g = m.g;
+    ChunkScratch& b = m.cs;
+    const int H = g.n_embd;
+    const int HV = g.gdn_v_heads;
+    uint16_t* h16 = reinterpret_cast<uint16_t*>(b.h);
+    uint16_t* res = residual(b);
+    uint16_t* tmp = bf(b.tmp);
+
+    std::function<void(int, int)> next_cb;
+    if (next_L) {
+        if (next_L->kind == Mixer::Gdn) {
+            next_cb = [&, next_L](int r0, int nr) {
+                prefill::fp4_dense::rms_norm_quantize(res + (size_t) r0 * (size_t) H, next_L->attn_norm, g.eps, nr, H,
+                                                      b.a4, b.gs, bf(b.xn) + (size_t) r0 * (size_t) H, s);
+                prefill::fp4_dense::product_bf16(next_L->qkv.w, next_L->qkv.scale, next_L->qkv.rows, H, b.a4, b.gs, nr,
+                                                 bf(b.qkv) + (size_t) r0 * (size_t) next_L->qkv.rows, next_L->qkv.rows, s);
+                prefill::fp4_dense::product_bf16(next_L->z.w, next_L->z.scale, next_L->z.rows, H, b.a4, b.gs, nr,
+                                                 bf(b.z) + (size_t) r0 * (size_t) next_L->z.rows, next_L->z.rows, s);
+                kernels::gdn_gating_proj(bf(b.xn) + (size_t) r0 * (size_t) H, next_L->w_ab, next_L->dt, next_L->ssm_a,
+                                         b.gate + (size_t) r0 * (size_t) HV, b.beta + (size_t) r0 * (size_t) HV,
+                                         nr, HV, H, s);
+            };
+        } else {
+            next_cb = [&, next_L](int r0, int nr) {
+                prefill::fp4_dense::rms_norm_quantize(res + (size_t) r0 * (size_t) H, next_L->attn_norm, g.eps, nr, H,
+                                                      b.a4, b.gs, nullptr, s);
+                prefill::fp4_dense::product_bf16(next_L->q.w, next_L->q.scale, next_L->q.rows, H, b.a4, b.gs, nr,
+                                                 bf(b.qfull) + (size_t) r0 * (size_t) next_L->q.rows, next_L->q.rows, s);
+                prefill::fp4_dense::product_bf16(next_L->k.w, next_L->k.scale, next_L->k.rows, H, b.a4, b.gs, nr,
+                                                 bf(b.k) + (size_t) r0 * (size_t) next_L->k.rows, next_L->k.rows, s);
+                prefill::fp4_dense::product_bf16(next_L->v.w, next_L->v.scale, next_L->v.rows, H, b.a4, b.gs, nr,
+                                                 bf(b.v) + (size_t) r0 * (size_t) next_L->v.rows, next_L->v.rows, s);
+            };
+        }
+    }
+
+    kernels::tp_chunk_fused_pair(
+        tmp, res, T, H, *m.tp, s,
+        [&](int r0, int nr) {
+            prefill::fp4_dense::quantize_amax(a1 + (size_t) r0 * (size_t) cols1, rowmax1 + r0, nr, cols1, cols1,
+                                              b.a4, b.gs, s);
+            prefill::fp4_dense::product_bf16(proj1.w, proj1.scale, proj1.rows, cols1, b.a4, b.gs, nr,
+                                             tmp + (size_t) r0 * (size_t) H, proj1.rows, s);
+        },
+        [&](int r0, int nr) {
+            prefill::fp4_dense::rms_norm_quantize(res + (size_t) r0 * (size_t) H, L.ffn_norm, g.eps, nr, H,
+                                                  b.a4, b.gs, nullptr, s);
+            prefill::fp4_dense::swiglu(L.gate.w, L.up.w, L.gate.scale, L.up.scale, L.gate.rows, H, b.a4, b.gs, nr,
+                                       h16, g.n_ff, s, b.hmax);
+            prefill::fp4_dense::quantize_amax(h16, b.hmax, nr, g.n_ff, g.n_ff, b.a4, b.gs, s);
+            prefill::fp4_dense::product_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, nr,
+                                             tmp + (size_t) r0 * (size_t) H, L.down.rows, s);
+        },
+        next_cb);
 }
 
 // K/V streaming, a prompt chunk: an attention layer reads its far cells from the model's VRAM stage instead of host
@@ -532,7 +601,8 @@ static inline kernels::KvInt8 prompt_cells(Model& m, const kernels::KvInt8& q8, 
 // and v products and the same cache write, without the queries, the attention and the output projection.  `far`: a
 // streamed cache's far cells (the chunk's rows are written there and read from the stage; stage_prefetch has run).
 static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
-                kernels::KvInt8 q8 = {}, bool cells_only = false, kernels::KvFar far_kv = {}) {
+                kernels::KvInt8 q8 = {}, bool cells_only = false, kernels::KvFar far_kv = {},
+                const Layer* fuse_ffn = nullptr, const Layer* next_qkv_L = nullptr, bool qkv_precomputed = false) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, AQ = g.n_head * g.head_dim;
@@ -543,27 +613,29 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
         const auto product = [&](const Linear& l, float* dst) {
             prefill::fp4_dense::product_bf16(l.w, l.scale, l.rows, H, b.a4, b.gs, T, bf(dst), l.rows, s);
         };
-        if (f8) prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, nullptr, s);
-        else prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
-        if (cells_only) {
+        if (!qkv_precomputed) {
+            if (f8) prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, nullptr, s);
+            else prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
+            if (cells_only) {
+                if (f8) {
+                    const prefill::fp8::Segment seg[2] = {f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
+                    prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
+                } else {
+                    product(L.k, b.k);
+                    product(L.v, b.v);
+                }
+                kernels::attn_qk_prepare_bf16(nullptr, bf(b.k), bf(b.v), nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr,
+                                              pos, s, q8, kc, vc, far_kv);
+                return;
+            }
             if (f8) {
-                const prefill::fp8::Segment seg[2] = {f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
-                prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
+                const prefill::fp8::Segment seg[3] = {f8_seg(L.q, b.qfull), f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
+                prefill::fp8::gemm_segmented(seg, 3, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
             } else {
+                product(L.q, b.qfull);
                 product(L.k, b.k);
                 product(L.v, b.v);
             }
-            kernels::attn_qk_prepare_bf16(nullptr, bf(b.k), bf(b.v), nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr,
-                                          pos, s, q8, kc, vc, far_kv);
-            return;
-        }
-        if (f8) {
-            const prefill::fp8::Segment seg[3] = {f8_seg(L.q, b.qfull), f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
-            prefill::fp8::gemm_segmented(seg, 3, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
-        } else {
-            product(L.q, b.qfull);
-            product(L.k, b.k);
-            product(L.v, b.v);
         }
         kernels::attn_qk_prepare_bf16(bf(b.qfull), bf(b.k), bf(b.v), L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv,
                                       bf(b.qo), pos, s, q8, kc, vc, far_kv);
@@ -585,6 +657,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
             else kernels::attn_gate_bf16(b.ao, bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
         }
         if (f8) chunk_residual_f8(m, L.o, T, s);
+        else if (fuse_ffn) tp_chunk_fused_residual_ffn(m, L.o, bf(b.ag), b.hmax, AQ, *fuse_ffn, T, s, next_qkv_L);
         else chunk_residual_fp4(m, L.o, bf(b.ag), b.hmax, AQ, T, s);
         return;
     }
@@ -613,7 +686,8 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
     chunk_residual(m, L.o, b.ag, AQ, T, s);
 }
 
-static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
+static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s,
+                const Layer* fuse_ffn = nullptr, const Layer* next_qkv_L = nullptr, bool qkv_precomputed = false) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, VD = g.value_width(), HV = g.gdn_v_heads;
@@ -624,16 +698,18 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
         // the norm in the quantizer (the normed rows kept for a/b, BF16), the qkv and z products BF16 out (F8: one product),
         // the conv and the recurrence on BF16 rows, the closing norm straight to E4M3 for an F8 out, else to BF16 rows with
         // each row's amax, read once by out's FP4 quantizer
-        if (f8) {
-            prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, bf(b.xn), s);
-            const prefill::fp8::Segment seg[2] = {f8_seg(L.qkv, b.qkv), f8_seg(L.z, b.z)};
-            prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
-        } else {
-            prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, bf(b.xn), s);
-            prefill::fp4_dense::product_bf16(L.qkv.w, L.qkv.scale, L.qkv.rows, H, b.a4, b.gs, T, bf(b.qkv), L.qkv.rows, s);
-            prefill::fp4_dense::product_bf16(L.z.w, L.z.scale, L.z.rows, H, b.a4, b.gs, T, bf(b.z), L.z.rows, s);
+        if (!qkv_precomputed) {
+            if (f8) {
+                prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, bf(b.xn), s);
+                const prefill::fp8::Segment seg[2] = {f8_seg(L.qkv, b.qkv), f8_seg(L.z, b.z)};
+                prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
+            } else {
+                prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, bf(b.xn), s);
+                prefill::fp4_dense::product_bf16(L.qkv.w, L.qkv.scale, L.qkv.rows, H, b.a4, b.gs, T, bf(b.qkv), L.qkv.rows, s);
+                prefill::fp4_dense::product_bf16(L.z.w, L.z.scale, L.z.rows, H, b.a4, b.gs, T, bf(b.z), L.z.rows, s);
+            }
+            kernels::gdn_gating_proj(bf(b.xn), L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
         }
-        kernels::gdn_gating_proj(bf(b.xn), L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
         if (f8) {
             kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
                                          (uint8_t*) b.xq, prefill::fp8::act_scales(b.xq, T, VD), nullptr, nullptr, HV);
@@ -642,7 +718,8 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
         }
         kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
                                      nullptr, nullptr, bf(b.yn), b.hmax, HV);
-        chunk_residual_fp4(m, L.out, bf(b.yn), b.hmax, VD, T, s);
+        if (fuse_ffn) tp_chunk_fused_residual_ffn(m, L.out, bf(b.yn), b.hmax, VD, *fuse_ffn, T, s, next_qkv_L);
+        else chunk_residual_fp4(m, L.out, bf(b.yn), b.hmax, VD, T, s);
         return;
     }
     {
@@ -682,8 +759,7 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         prefill::fp4_dense::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
         prefill::fp4_dense::swiglu(L.gate.w, L.up.w, L.gate.scale, L.up.scale, L.gate.rows, H, b.a4, b.gs, T, h16, g.n_ff, s,
                                    b.hmax);
-        prefill::fp4_dense::quantize_amax(h16, b.hmax, T, g.n_ff, g.n_ff, b.a4, b.gs, s);
-        prefill::fp4_dense::product_add_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, residual(b), H, s);
+        chunk_residual_fp4(m, L.down, h16, b.hmax, g.n_ff, T, s);
         return;
     }
     if (all_f8({&L.gate, &L.up, &L.down})) {

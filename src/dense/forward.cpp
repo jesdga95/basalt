@@ -52,7 +52,7 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
         }
         win_ffn(m, L, T, s);
     }, s);
-    if (m.lb > 0) return;   // the second card of a split has no head
+    if (m.lb > 0 || (m.tp && m.tp->rank > 0)) return;   // second card of a split or rank 1 of TP has no head
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
     prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s), st.logits, T, s);
     if (st.hid) cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the drafter's
@@ -91,7 +91,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // The first window of T rows runs as launched, then is captured for the next ones.  A layer split's window waits on the
     // other card's inside its graph: it is captured first and only its graph runs, so no kernel loads lazily (which waits for
     // the card to idle) while a wait holds the card.
-    const bool split = m.hand != nullptr;
+    const bool split = m.hand != nullptr || m.tp != nullptr;
     if (!split) {
         window_body(m, st, T, pos, tree);
         if (!cuda_ok("dense window", err)) return false;
@@ -118,6 +118,13 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
 
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
                     std::string& err, const kernels::DraftTree* tree) {
+    if (m.tp_peer) {
+        {
+            const core::OnDevice on(m.split_dev);
+            if (!launch_window(*m.split_model, *st.peer, tokens, T, pos, pos3, err, tree)) return false;
+        }
+        return launch_window(m, st, tokens, T, pos, pos3, err, tree);
+    }
     if (m.split) {   // the later cards' graphs first: each waits for the residual from the card before it
         lower_flags(*m.hand);
         if (m.split_model->hand != nullptr && m.split_model->hand != m.hand) lower_flags(*m.split_model->hand);
