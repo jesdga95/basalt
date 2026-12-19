@@ -424,12 +424,13 @@ layer split (`gpu-mode split`) it lends the main card's slots and the later card
 then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
 prompt. Gemma 4
 reads images with `dynamic` only, from the room it keeps free beside its caches. Mistral 5 Nano reads images with `dynamic` only, from
-the expert copies it lends while a picture is encoded. Which
+the expert copies it lends while a picture is encoded. Muse Glimmer 1.5 30B reads images and video with `dynamic` only: the tower's
+weights stay in page-locked RAM, and a request's pictures take the prompt path's buffers and the room it keeps free beside its caches. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
 
 ## Video
 
-With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message names a video as it names an image, from
+With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 30B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message names a video as it names an image, from
 the same [sources](configuration/image-sources.md):
 
 | API | Part |
@@ -440,7 +441,10 @@ the same [sources](configuration/image-sources.md):
 
 Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced. A part may set `fps` (up to 60)
 and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default the model's own
-video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt. Audio and rotation metadata are not read: a
+video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt.
+Muse Glimmer reads video as Meta's vLLM port does: 2 frames a second (at most 600), each frame scaled to at most 256 cells of
+56 pixels, and each 2 x 2 square of a frame pair's patches averaged (the release's video compression ratio of 4), so a pair is
+at most 256 tokens; `video-max-tokens` does not apply to it. Audio and rotation metadata are not read: a
 phone's portrait clip arrives sideways.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints
