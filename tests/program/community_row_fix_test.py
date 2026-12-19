@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from itertools import combinations
 
 exe, root = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.join(root, "tools"))
@@ -168,11 +169,18 @@ with tempfile.TemporaryDirectory() as d:
     report("equivalent shares update the earlier split and preserve its id", same == os.path.normpath(old) and
            updated.get("notes") == "old split" and updated["decode_tps"] == repeat["decode_tps"] and
            updated["engine_args"] == repeat["engine_args"].replace("0.75, 0.25", "6,2") and check(c)[0] == 0)
-    duplicate = put(c, ratios[3], "qwen3.8-flash-next/27f5cffaeb85.json")
-    before = read(old), read(duplicate)
-    conflict = subprocess.run([exe, "--apply", c, "plain", ratios[0]["engine_args"]], capture_output=True, text=True)
-    report("ambiguous earlier splits are not overwritten", conflict.returncode != 0 and "multiple files" in conflict.stdout and
-           (read(old), read(duplicate)) == before and not os.path.exists(os.path.join(c, cb.RUNS_DIR, cb.run_path(ratios[0]))))
+
+    # A direct hit must not hide another valid filename for the same setup.
+    aliases = [(ratios[0], cb.run_path(ratios[0])), (ratios[0], legacy),
+               (ratios[2], "qwen3.8-flash-next/ca5ad92819bc.json"), (ratios[3], "qwen3.8-flash-next/27f5cffaeb85.json")]
+    for pair in [*combinations(aliases, 2), ((layouts[0], legacy), (layouts[0], cb.run_path(layouts[0])))]:
+        c = fresh(d)
+        for r, name in pair:
+            put(c, dict(r, notes=name, decode_tps=1.0), name)
+        before = {p: read(p) for _, p in cb.list_runs(c)[0]}
+        conflict = subprocess.run([exe, "--apply", c, "plain", pair[0][0]["engine_args"]], capture_output=True, text=True)
+        report("ambiguous setup leaves both files intact", conflict.returncode != 0 and "multiple files" in conflict.stdout and
+               len(before) == 2 and {p: read(p) for _, p in cb.list_runs(c)[0]} == before, list(before), conflict.stdout)
 
     c = fresh(d)
     stray = put(c, dict(ratios[2], notes="unrelated"), "qwen3.8-flash-next/0123456789ab.json")

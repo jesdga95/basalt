@@ -38,3 +38,5 @@ The same cards can have separate runs for different modes or proportions. The pl
 The folder is the model's name in ASCII lower case. The id is the first 12 hex digits of the SHA-256 of the compact JSON array `[submitter, model, quant, cpu, ram_gib, os, [[gpu name, vram_gib, power_w], ...]]`, with the submitter in ASCII lower case, whole numbers and `""` for a missing CPU. If either GPU flag is present, append two strings to the outer array in order, mode then shares, using `""` for an omitted flag. See `row_id` in `tools/check_benchmarks.py`.
 
 Keep existing files at their original paths, including files whose id omits the GPU mode and shares. The bench updates a matching setup in place and keeps its notes. It records the latest arguments, except that a file named with unreduced weights keeps their original spelling in `--gpu-share` so its id still matches. A run with no recorded mode stays separate from a run with an explicit mode.
+
+If several filenames match the same setup, the bench reports the conflicting paths and leaves the files untouched. Keep one file for that setup before rerunning the bench.

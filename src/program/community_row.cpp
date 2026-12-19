@@ -404,35 +404,41 @@ bool community_write_run(const std::string& dir, const CommunityRow& row_in, std
     bool matched = read_run(path, old, err);
     if (!err.empty()) return false;
     if (matched && community_run_id(old) != id) { err = path + " holds a different setup"; return false; }
-    if (!matched && layout != GpuLayout{}) {
+    const auto match_previous = [&](const std::string& candidate, CommunityRow& other) {
+        if (matched) { err = "multiple files for the same GPU layout: " + path + " and " + candidate; return false; }
+        path = candidate;
+        old = std::move(other);
+        matched = true;
+        return true;
+    };
+    if (layout != GpuLayout{}) {
         // A run named by hardware alone may already record this layout. Only that layout can update it.
         const std::string previous = folder + "/" + run_id(row, {}) + ".json";
-        matched = read_run(previous, old, err) && community_run_id(old) == id;
-        if (!err.empty()) return false;
-        if (matched) path = previous;
+        CommunityRow other;
+        if (read_run(previous, other, err)) {
+            if (community_run_id(other) == id && !match_previous(previous, other)) return false;
+        } else if (!err.empty()) return false;
     }
     if (!platform::make_dirs(folder)) { err = "cannot create " + folder; return false; }
-    // A file named with literal shares cannot be located from another spelling of the ratio. Only look
-    // after both direct paths miss, and verify the original id before reusing any file in the model folder.
-    if (!matched && !layout.share.empty()) {
+    // Even a direct hit can have a second file named with a different spelling of the same ratio.
+    // Verify the literal id before treating any other file in the model folder as a match.
+    if (!layout.share.empty()) {
         std::vector<platform::DirFile> files;
         if (!platform::list_files(folder, files)) { err = "cannot list " + folder; return false; }
         std::string spelling;
         for (const auto& file : files) {
             if (file.name.size() != id.size() + 5 || !file.name.ends_with(".json") || file.bytes > 65536) continue;
             const std::string candidate = folder + "/" + file.name;
+            if (candidate == path) continue;
             CommunityRow other;
             std::string ignored;
             if (!read_run(candidate, other, ignored) || other.engine_args.find("--gpu-share") == std::string::npos) continue;
             const GpuLayout raw = raw_gpu_layout(other);
             if (raw == layout || community_run_id(other) != id || run_id(other, raw) + ".json" != file.name) continue;
-            if (matched) { err = "multiple files for the same GPU share ratio: " + path + " and " + candidate; return false; }
+            if (!match_previous(candidate, other)) return false;
             spelling = raw.share;
-            path = candidate;
-            old = std::move(other);
-            matched = true;
         }
-        if (matched) {
+        if (!spelling.empty()) {
             // The original spelling is part of this filename. Keep it, taking all other flags from the new run.
             const size_t at = row.engine_args.rfind("--gpu-share") + std::strlen("--gpu-share");
             row.engine_args.replace(at, row.engine_args.find(" --", at) - at, " " + spelling);
