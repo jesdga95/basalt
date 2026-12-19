@@ -1,5 +1,5 @@
 // src/models/mistral5/kernels/prompt_prefill_bench.hpp - --bench for the prompt expert product at the real prefill shape:
-// one layer's sorted MXFP4 expert products (the sequence prompt.cpp's expert_products runs: moe_sort, plan_blocks, the
+// one layer's sorted MXFP4 expert products (the sequence prompt.cpp's expert_products runs: moe_sort, plan_blocks_w4, the
 // up product with the squared-ReLU epilogue into MXFP8 H planes, the down product) at 14,856 and 16,384 rows, plus the
 // full per-layer prompt sequence (quantize_tokens + product + latent_combine) at 14,856 rows.
 #pragma once
@@ -30,6 +30,7 @@ constexpr int kRows[] = {14856, 16384};
 constexpr int kMaxRows = 16384;
 constexpr double kBlobBytes = 3342336.0;
 constexpr double kFlopPerPair = 12583948.0;
+static_assert(kF % 16 == 0, "act_bytes packs scales 16-byte aligned after codes only when cols is 16-aligned");
 
 struct DeviceGuard {
     int prev = 0;
@@ -46,7 +47,6 @@ void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
-
 
 uint64_t fnv1a64(const void* data, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
@@ -281,6 +281,7 @@ inline void run_prompt_prefill_bench() {
         std::printf("PREFILL BENCH product rows=%d covered=%d pairs=%.0f: %.1f us/call  weight_bw=%.1f GB/s  "
                     "total_bw=%.1f GB/s  tflops=%.1f\n",
                     rows, covered[si], pairs, product_us[si], weight_bw, total_bw, tflops);
+        std::printf("PREFILL BENCH   (product includes sort+plan: %.1f us)\n", sort_us);
         std::printf("PREFILL BENCH   weights=%.0f B act=%.0f B total=%.0f B  weight_floor@448GBps=%.1f us\n",
                     weight_bytes, act_bytes, total_bytes, weight_bytes / 448.0 / 1e3);
         {

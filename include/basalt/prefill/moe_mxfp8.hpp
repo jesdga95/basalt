@@ -11,8 +11,9 @@
 
 namespace basalt::prefill::mxfp8 {
 
-constexpr int kBlockTokens = 128;
-constexpr int kBlockTokensW4 = 96;
+constexpr int kBlockTokens = 128;   ///< GEMM block rows for MXFP8 weights
+constexpr int kBlockTokensW4 = 96;  ///< GEMM block rows for MXFP4 weights (W4A8)
+
 /// Bytes of activation planes for `rows` rows of `cols` values (cols a multiple of 128): E4M3 codes [rows][cols],
 /// then UE8M0 block scales [rows][cols / 32] (padded to 16 bytes).
 size_t act_bytes(int64_t rows, int64_t cols);
@@ -61,8 +62,8 @@ struct Product {
     const void* act = nullptr;          ///< MXFP8 activation planes (act_bytes(act_rows, w_cols))
     int64_t act_rows = 0;               ///< rows in `act` (tokens for GATHER, pairs otherwise)
     const int32_t* bounds = nullptr;    ///< [n + 1] expert row bounds
-    const int32_t* blk_off = nullptr;   ///< [n + 1] from plan_blocks (128-row GEMM blocks per expert)
-    int64_t blocks = 0;                 ///< max GEMM blocks (max_blocks(pairs, n))
+    const int32_t* blk_off = nullptr;   ///< [n + 1]: plan_blocks (128-row blocks), or plan_blocks_w4 (96-row) for w_mxfp4
+    int64_t blocks = 0;                 ///< max GEMM blocks: max_blocks(pairs, n), or max_blocks_w4 (w_mxfp4)
     const int32_t* ids = nullptr;       ///< GATHER: row i reads act row ids[i]; null: row i reads act row i
     const int32_t* dst_ids = nullptr;   ///< optional output scatter: row i writes dst[dst_ids[i] * ld_dst]
     float* dst = nullptr;               ///< FP32 output (when dst_f16 is null)

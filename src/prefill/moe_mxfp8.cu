@@ -37,6 +37,8 @@ constexpr int kB4Stage = kBR * kB4Row;                    // 8704 B
 constexpr int kTileTokensW4 = 48;
 constexpr int kBlockTilesW4 = 2;
 constexpr int kBT4 = kBlockTilesW4 * kTileTokensW4;      // 96 tokens per CTA
+static_assert(kBT == kBlockTokens, "non-W4 block tokens must match the header's kBlockTokens");
+static_assert(kBT4 == kBlockTokensW4, "W4 block tokens must match the header's kBlockTokensW4");
 constexpr int kACodeBytes4 = kBT4 * kBK;                 // 12288 B
 constexpr int kAScaleBytes4 = kBT4 * 4;                  // 384 B (1 uint32_t = 4 UE8M0 per row)
 constexpr int kAStage4 = kACodeBytes4 + kAScaleBytes4;
@@ -287,6 +289,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     constexpr int Tile = W4 ? kTileTokensW4 : kTileTokens;
     constexpr int BlockTiles = W4 ? kBlockTilesW4 : kBlockTiles;
     constexpr int MT = Tile / 16;
+    static_assert(!W4 || (MT >= 1 && MT <= 3), "W4 LiveMT dispatch covers 1..3 16-token steps per tile");
     constexpr int ACodeBytes = W4 ? kACodeBytes4 : kACodeBytes;
     constexpr int AStage = W4 ? kAStage4 : kAStage;
     constexpr int NS = W4 ? kNS4 : kNS;
@@ -433,7 +436,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 step.template operator()<3>();
             };
             if constexpr (W4) {
-                if (MT == 1) compute.template operator()<1>();
+                if constexpr (MT == 1) compute.template operator()<1>();
                 else if constexpr (MT == 2) {
                     if (mt_live[1]) compute.template operator()<2>();
                     else compute.template operator()<1>();
@@ -570,9 +573,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 
 size_t act_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * (size_t) (cols >> 5); }
 
-static void plan_blocks_for(const int32_t* bounds, int n, int32_t* blk_off, void* stream, int block_tokens) {
+static void plan_blocks_for(const int32_t* bounds, int n, int32_t* blk_off, void* stream, const char* name,
+                            int block_tokens) {
     if (n <= 0 || n > 1024) {
-        basalt::log::error("basalt", "prefill mxfp8: plan_blocks n=%d", n);
+        basalt::log::error("basalt", "prefill mxfp8: %s n=%d", name, n);
         std::exit(1);
     }
     int p2 = 1;
@@ -582,11 +586,11 @@ static void plan_blocks_for(const int32_t* bounds, int n, int32_t* blk_off, void
 }
 
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
-    plan_blocks_for(bounds, n, blk_off, stream, kBT);
+    plan_blocks_for(bounds, n, blk_off, stream, "plan_blocks", kBT);
 }
 
 void plan_blocks_w4(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
-    plan_blocks_for(bounds, n, blk_off, stream, kBT4);
+    plan_blocks_for(bounds, n, blk_off, stream, "plan_blocks_w4", kBT4);
 }
 
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
