@@ -81,6 +81,7 @@ OWN_PAGE_ROUTES = {
     "/api/manage/pull/cancel": "a download can be cancelled",
     "/api/manage/register": "a downloaded pack can be registered",
     "/api/manage/config": "the configuration can be changed",
+    "/api/manage/restart": "the server can be restarted",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
@@ -117,7 +118,7 @@ WEB_PATHS = frozenset({
     "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
     "/api/config/merge", "/api/config/save",
     "/api/manage/catalog", "/api/manage/config", "/api/manage/pull", "/api/manage/pull/cancel",
-    "/api/manage/pull/status", "/api/manage/register",
+    "/api/manage/pull/status", "/api/manage/register", "/api/manage/restart",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -754,7 +755,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
                     return
                 if path in ("/api/manage/pull", "/api/manage/pull/cancel", "/api/manage/register",
-                            "/api/manage/config"):
+                            "/api/manage/config", "/api/manage/restart"):
                     self._manage_post(path, req)
                     return
                 if path == "/v1/answer_now":

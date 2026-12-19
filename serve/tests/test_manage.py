@@ -316,6 +316,15 @@ class Routes_test(unittest.TestCase):
         self.assertEqual(body["path"], str((self.here / "basalt_config.json").resolve()))
         self.assertEqual(body["config"]["models"][0]["alias"], "first")
 
+    def test_a_restart_is_refused_when_this_start_cannot_be_repeated(self):
+        # the test server was not started as `python -m serve.server`, so there is no argv to re-execute
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.post("/api/manage/restart", {})
+        self.assertEqual(e.exception.code, 409)
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.post("/api/manage/restart", {}, origin="http://evil.example")
+        self.assertEqual(e.exception.code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

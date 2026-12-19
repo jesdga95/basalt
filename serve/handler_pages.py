@@ -1,13 +1,15 @@
 """The server's own routes: /props, the control bodies, the console's pages, logs and events, model lookups."""
 from __future__ import annotations
 
+import os
+
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.api.responses import error_body as responses_error_body
 from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
 from serve.config_edit import Conflict
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
-from serve import manage_config
+from serve import manage, manage_config
 from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
 from serve.security import may_save, on_this_machine, own_page
@@ -286,6 +288,18 @@ def page_routes(router, shared):
                         m.engine_bin))
                 if path == "/api/manage/config":
                     return self._json(200, manage_config.save(m.config_path, req.get("config"), m.engine_bin))
+                if path == "/api/manage/restart":
+                    if os.name == "nt":
+                        return self._json(409, {"error": {"message":
+                            "a restart in place needs exec, which Windows does not have; restart the service instead"}})
+                    if not getattr(m, "restart_argv", None):
+                        return self._json(409, {"error": {"message":
+                            "this server cannot restart itself: it was not started as python -m serve.server"}})
+                    if any(router.in_flight.values()) or any(s.loading for s in router.services):
+                        return self._json(409, {"error": {"message":
+                            "a request is running or a model is loading; try again when it is done"}})
+                    manage.restart(m.restart_argv, router)
+                    return self._json(200, {"status": "restarting"})
             except ValueError as e:
                 return self._json(400, {"error": {"message": str(e)}})
 

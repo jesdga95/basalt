@@ -622,6 +622,10 @@ def main() -> int:
     shared.build = engine_build_of(engine_bin) if engine_bin else None   # the console shows it before any model loads
     shared.manage = manage.Manage(manage.models_dir_of(a),
                                   os.path.abspath(a.config) if a.config else None, a.engine_bin)
+    # a restart in place re-executes the exact start command, so it is offered only when the server was started the
+    # standard way (python -m serve.server ..., as `basalt serve` runs it too)
+    if os.path.basename(sys.argv[0]) == "server.py":
+        shared.manage.restart_argv = [sys.executable, "-m", "serve.server", *sys.argv[1:]]
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
            for i, x in enumerate(used_argv)):

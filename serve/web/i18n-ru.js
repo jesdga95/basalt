@@ -345,6 +345,8 @@ window.BASALT_LOCALES.ru = {
   "manage.restartNote": "The config is saved. The model set and each engine's settings are read at start, so these changes wait for a restart.",
   "manage.footLine": "{n} packs offered",
   "manage.footDownloading": "Downloading {percent}% \u00b7 {speed}",
+  "manage.restartNow": "Restart now",
+  "manage.restarting": "Restarting; the page comes back on its own\u2026",
   "topbar.ready": "Готово",
   "topbar.selectModel": "Выбери модель",
   "topbar.restart": "Перезапусти, чтобы применить изменения",

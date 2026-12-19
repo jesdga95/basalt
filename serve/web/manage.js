@@ -15,6 +15,7 @@ let job = null;                        // the download job's last snapshot
 let registering = null;                // the finished pack waiting for its alias: {file, alias, bytes}
 let cfg = null, cfgErr = null;         // the config as on disk, and what reading it said
 let dirty = false, savedNote = null;   // unsaved edits, and the last save's changed list
+let restarting = false;                // a restart was asked: the page waits for the server to come back
 let timer = 0, round = 0;
 
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -154,11 +155,15 @@ function drawSettings() {
   });
   h += section(BTI18N.t("manage.engineSection"), objectRows("engine", c.engine));
   h += section(BTI18N.t("manage.serverSection"), objectRows("server", c.server, "", ["models-dir", "mock-engine", "script", "tokenizer"]));
-  h += `<div class="mgr-acts"><button type="button" class="btn" data-do="save"${dirty ? "" : " disabled"}>${esc(BTI18N.t("manage.save"))}</button></div>`;
-  if (savedNote && savedNote.changed.length) {
+  h += `<div class="mgr-acts"><button type="button" class="btn" data-do="save"${dirty && !restarting ? "" : " disabled"}>${esc(BTI18N.t("manage.save"))}</button></div>`;
+  if (restarting) {
+    h += `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
+      <p>${esc(BTI18N.t("manage.restarting"))}</p></div>`;
+  } else if (savedNote && savedNote.changed.length) {
     h += `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
       <p>${esc(BTI18N.t("manage.restartNote"))}</p>
-      <p class="mono">${esc(savedNote.changed.join(", "))}</p></div>`;
+      <p class="mono">${esc(savedNote.changed.join(", "))}</p>
+      <div class="mgr-acts"><button type="button" class="btn" data-do="restart">${esc(BTI18N.t("manage.restartNow"))}</button></div></div>`;
   } else if (savedNote) {
     h += `<p class="mgr-note">${esc(BTI18N.t("manage.savedNothing"))}</p>`;
   }
@@ -254,12 +259,33 @@ function pollJob() {
 }
 
 function drawFoot() {
-  const line = job && job.state === "downloading"
+  const line = restarting ? BTI18N.t("manage.restarting")
+    : job && job.state === "downloading"
     ? BTI18N.t("manage.footDownloading", { percent: job.percent ?? 0, speed: speed(job.bytes_per_s) })
     : packsErr ? packsErr
     : packs ? BTI18N.t("manage.footLine", { n: packs.packs.length })
     : BTI18N.t("manage.readingCatalog");
   $("#mgr-foot").textContent = line;
+}
+
+/* a restart: the answer comes first, the server then takes the engines down and re-execs itself; this page polls
+   /health until it answers again, then reads everything fresh, the way a first load would. Nothing reloads the page:
+   the state stream in the top bar reconnects on its own. */
+async function restartNow() {
+  if (restarting) return;
+  restarting = true;
+  drawSettings(); drawFoot();
+  try { await post("api/manage/restart", {}); }
+  catch (err) { restarting = false; cfgErr = err.message; drawSettings(); drawFoot(); return; }
+  const poll = setInterval(async () => {
+    let up = false;
+    try { up = (await fetch("health", { cache: "no-store" })).ok; } catch (_) { /* down while the engines stop */ }
+    if (!up) return;
+    clearInterval(poll);
+    packs = null; cfg = null; job = null; savedNote = null; dirty = false; registering = null; restarting = false;
+    drawInstalled(); refreshCatalog(); refreshConfig();
+    refreshJob().then(() => { if (job && job.state === "downloading") pollJob(); });
+  }, 2000);
 }
 
 /* ---------- clicks ---------- */
@@ -292,6 +318,7 @@ document.addEventListener("click", async e => {
       refreshConfig(); refreshCatalog();
     } catch (err) { packsErr = err.message; drawCatalog(); drawFoot(); }
   } else if (act === "dismiss") { registering = null; drawCatalog(); }
+  else if (act === "restart") restartNow();
   else if (act === "save") {
     try {
       const out = await post("api/manage/config", { config: cfg.config });

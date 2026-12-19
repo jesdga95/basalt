@@ -344,14 +344,33 @@ class Puller:
 
 class Manage:
     """The Manage page's hub over one start: the catalog, the one download slot and the config writes, each reading
-    this server's models folder, config file and engine binary. The handler reaches it through `shared.manage`."""
+    this server's models folder, config file and engine binary. The handler reaches it through `shared.manage`.
+    `restart_argv` is how this process was started (python -m serve.server ...), or None when a restart in place
+    cannot know how to bring the server back."""
 
     def __init__(self, models_dir: Path, config_path: str | None, engine_bin: str | None):
         self.models_dir = Path(models_dir)
         self.config_path = config_path
         self.engine_bin = engine_bin
+        self.restart_argv: list[str] | None = None
         self.catalog = Catalog(lambda: manage_config.configured_paths(config_path), models_dir)
         self.puller = Puller(self.catalog, models_dir)
+
+
+def restart(argv: list[str], router, delay_s: float = 0.5) -> None:
+    """Re-exec this server in place once `delay_s` has passed, on a thread of its own so the restart answer goes out
+    first. The engines come down the way Ctrl+C takes them (their own QUIT, no orphans holding VRAM), and execv
+    replaces the process image: same PID, the config file read fresh at start. The page reloads when /health
+    answers again."""
+    def run():
+        time.sleep(delay_s)
+        print("[manage] restarting in place: the config file is re-read at start", flush=True)
+        try:
+            router.stop()
+        except Exception:  # noqa: BLE001 - the exec replaces everything anyway; do not skip it for a stop error
+            pass
+        os.execv(argv[0], argv)          # noqa: S606 - the argv is this process's own start command
+    threading.Thread(target=run, daemon=True, name="manage-restart").start()
 
 
 def models_dir_of(a) -> Path:
