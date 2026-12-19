@@ -170,6 +170,22 @@ def register(config_path: str | None, pack_file: str, models_dir: str, alias, se
             "changed": [f"models[{len(entries)}] added ({alias})"]}
 
 
+def remove_entry(config_path: str | None, alias: str, engine_bin: str | None) -> dict:
+    """Drop one model entry by its alias, through the same validated, backed-up write a settings save takes. The
+    config loader refuses a models list emptied of entries, so deleting the last model is an error, not an accident."""
+    if not config_path:
+        raise ValueError("this server runs without a config file; start it with --config to manage models")
+    before = read_config(config_path)
+    entries = before.get("models") or []
+    keep = [e for e in entries if not (isinstance(e, dict) and str(e.get("alias")) == alias)]
+    if len(keep) == len(entries):
+        raise ValueError(f"alias: no model entry named {alias!r}")
+    raw = {**before, "models": keep}
+    out = save(config_path, raw, engine_bin)
+    out["status"] = "removed"
+    return out
+
+
 def _write(config_path: str, raw: dict) -> None:
     fd, tmp = tempfile.mkstemp(dir=config_dir(config_path), prefix=".config-write-", suffix=".json")
     try:

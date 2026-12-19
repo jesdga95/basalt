@@ -241,6 +241,70 @@ class Config_test(unittest.TestCase):
         self.assertEqual(out["changed"], [])
         self.assertFalse(list(self.here.glob("basalt_config.json.bak-*")))
 
+    def test_delete_plans_the_parts_the_entry_and_the_totals(self):
+        from serve.manage import delete_plan, delete_pack
+        (self.here / "models" / "big-01.basalt").write_bytes(b"x" * 10)
+        (self.here / "models" / "big-02.basalt").write_bytes(b"x" * 5)
+        manage_config_register(str(self.cfg), "big-01.basalt", str(self.here / "models"), "big", None)
+        alias_file = self.here / "basalt_config.totals.big.json"
+        alias_file.write_text("{}")
+        plan = delete_plan(str(self.here / "models"), str(self.cfg), "big-01.basalt")
+        self.assertEqual(plan["files"], ["big-01.basalt", "big-02.basalt"])
+        self.assertEqual(plan["bytes"], 15)
+        self.assertEqual(plan["alias"], "big")
+        self.assertTrue(plan["totals"].endswith("basalt_config.totals.big.json"))
+        out = delete_pack(str(self.here / "models"), str(self.cfg), "big-01.basalt", None)
+        self.assertEqual(out["status"], "deleted")
+        self.assertFalse((self.here / "models" / "big-01.basalt").exists())
+        self.assertFalse((self.here / "models" / "big-02.basalt").exists())
+        self.assertFalse(alias_file.exists())
+        self.assertEqual([m["alias"] for m in self.read()["models"]], ["first"])
+
+    def test_deleting_the_last_model_is_refused_with_the_file_kept(self):
+        from serve.manage import delete_plan, delete_pack
+        self.cfg.write_text(json.dumps({"version": 2, "server": {}, "engine": {},
+                                        "models": [{"model": "models/only.basalt", "alias": "only"}]}))
+        (self.here / "models" / "only.basalt").write_bytes(b"x")
+        with self.assertRaises(ValueError):
+            delete_pack(str(self.here / "models"), str(self.cfg), "only.basalt", None)
+        self.assertTrue((self.here / "models" / "only.basalt").exists())
+        self.assertEqual(self.read()["models"][0]["alias"], "only")
+
+    def test_an_unregistered_pack_deletes_without_touching_the_config(self):
+        from serve.manage import delete_pack
+        (self.here / "models" / "stray.basalt").write_bytes(b"x")
+        out = delete_pack(str(self.here / "models"), str(self.cfg), "stray.basalt", None)
+        self.assertEqual(out["changed"], [])
+        self.assertFalse((self.here / "models" / "stray.basalt").exists())
+        self.assertEqual(len(self.read()["models"]), 1)
+
+    def test_quant_is_read_from_the_pack_name(self):
+        from serve.manage import quant_of, model_label
+        self.assertEqual(quant_of("Mistral-5-Nano-Preview-MXFP4.basalt"), "MXFP4")
+        self.assertEqual(quant_of("DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt"), "UD-IQ1_M")
+        self.assertEqual(quant_of("Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt"), "STQ 3.000 bpw")
+        self.assertEqual(quant_of("Qwen4-35B-A3B.basalt"), "")
+        self.assertEqual(model_label("Qwen4-35B-A3B-NVFP4.basalt"), "Qwen4-35B-A3B")
+
+    def test_the_catalog_orders_the_makers_maker_first_then_model_then_size(self):
+        files = [("jesdga/Qwen4-35B-A3B-Basalt", "Qwen4-35B-A3B-NVFP4.basalt", 40),
+                 ("jesdga/Qwen4-35B-A3B-Basalt", "Qwen4-35B-A3B-MXFP8.basalt", 58),
+                 ("other-maker/X-Basalt", "X-NVFP4.basalt", 9)]
+        with tempfile.TemporaryDirectory() as d:
+            c = manage.Catalog(lambda: {}, Path(d))
+            c._rows = [{"repo": r, "file": f, "files": [{"name": f, "size": b, "sha256": "0" * 64}],
+                        "bytes": b * (1 << 30), "quant": "", "model": "",
+                        "model_id": "", "max_context": None, "input": [], "guide": "",
+                        "official": r.split("/")[0] == "jesdga"}
+                       for r, f, b in files]
+            c._at = manage.time.time() + 9999                   # a fresh cache: the test never reads the network
+            r = c.rows()["packs"]
+        makers = [p["repo"].split("/")[0] for p in r]
+        self.assertEqual(makers[0], "jesdga")
+        self.assertEqual(makers[-1], "other-maker")
+        qwen = [p["file"] for p in r if p["repo"].endswith("Qwen4-35B-A3B-Basalt")]
+        self.assertEqual(qwen, ["Qwen4-35B-A3B-NVFP4.basalt", "Qwen4-35B-A3B-MXFP8.basalt"])
+
 
 def manage_config_register(cfg, file, models_dir, alias, settings):
     from serve.manage_config import register

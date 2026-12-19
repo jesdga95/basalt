@@ -16,6 +16,7 @@ let registering = null;                // the finished pack waiting for its alia
 let cfg = null, cfgErr = null;         // the config as on disk, and what reading it said
 let dirty = false, savedNote = null;   // unsaved edits, and the last save's changed list
 let restarting = false;                // a restart was asked: the page waits for the server to come back
+let deleting = null;                   // a delete being confirmed: {file, step, plan}
 let timer = 0, round = 0;
 
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -47,6 +48,8 @@ function drawInstalled() {
   const M = typeof BTBar !== "undefined" && BTBar ? BTBar.snapshot() : null;
   const models = (M && M.models) || [];
   const el = $("#mgr-installed");
+  if (!cfg) refreshConfig();                       // the delete button names the pack file; it comes from the config
+  const entryOf = id => ((cfg && cfg.config && cfg.config.models) || []).find(e => e.alias === id);
   if (!models.length) { set(el, `<p class="mgr-none">${esc(BTI18N.t("manage.noModels"))}</p>`); return; }
   set(el, models.map(m => {
     const c = m.basalt || {}, word = m.asleep && m.status.value === "loaded" ? BTI18N.t("ui.asleep")
@@ -55,6 +58,7 @@ function drawInstalled() {
     const busy = m.status.value === "loading" || m.status.value === "starting";
     const loaded = m.status.value === "loaded";
     const off = busy ? " disabled" : "";
+    const e = entryOf(m.id), pack = e ? String(e.model || "").split("/").pop() : "";
     return `<div class="mgr-row">
       <div class="mgr-name"><b>${esc(m.id)}</b><span class="state" data-s="${esc(m.status.value)}">${esc(word)}</span></div>
       <div class="mgr-facts">${[m.context_length ? BTI18N.num(m.context_length) : "", c.kv ? `KV ${esc(c.kv)}` : "",
@@ -64,15 +68,40 @@ function drawInstalled() {
         ${!loaded && m.status.value !== "loading" ? `<button type="button" class="btn sm" data-do="load" data-m="${esc(m.id)}">${esc(BTI18N.t("ui.load"))}</button>` : ""}
         ${loaded && !m.asleep ? `<button type="button" class="btn q sm" data-do="sleep" data-m="${esc(m.id)}"${off}>${esc(BTI18N.t("topbar.sleepModel"))}</button>` : ""}
         ${loaded && m.asleep ? `<button type="button" class="btn q sm" data-do="wake" data-m="${esc(m.id)}"${off}>${esc(BTI18N.t("topbar.wakeModel"))}</button>` : ""}
+        ${pack && !deleting && !restarting ? `<button type="button" class="btn q sm danger" data-do="del" data-file="${esc(pack)}">${esc(BTI18N.t("manage.delete"))}</button>` : ""}
       </div></div>`;
   }).join("")
     + `<p class="mgr-note">${esc(BTI18N.t("manage.installedNote"))}</p>`);
 }
 
-/* ---------- catalog: the packs the repos offer ---------- */
+/* ---------- catalog: the packs the repos offer, the engine maker's first, then a model's other makers ---------- */
 function packName(p) { return p.model || p.file.replace(/\.basalt$/, ""); }
 function partsNote(p) {
   return p.part_count > 1 ? BTI18N.t("manage.parts", { n: p.part_count }) : "";
+}
+function restartCallout() {
+  if (restarting) return `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
+    <p>${esc(BTI18N.t("manage.restarting"))}</p></div>`;
+  if (!savedNote || !savedNote.changed.length) return "";
+  return `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
+    <p>${esc(BTI18N.t("manage.restartNote"))}</p>
+    <p class="mono">${esc(savedNote.changed.join(", "))}</p>
+    <div class="mgr-acts"><button type="button" class="btn" data-do="restart">${esc(BTI18N.t("manage.restartNow"))}</button></div></div>`;
+}
+function deleteCard() {
+  if (!deleting) return "";
+  const plan = deleting.plan, gb = gib(plan.bytes);
+  const files = [plan.files.join(", "), plan.totals ? "totals" : ""].filter(Boolean).join(" · ");
+  if (deleting.step === 1) {
+    return `<div class="mgr-callout danger"><b>${esc(BTI18N.t("manage.deleteTitle", { name: deleting.file }))}</b>
+      <p>${esc(BTI18N.t("manage.deleteAsk", { n: plan.files.length, gb: gb || "0" }))}${files ? ` <span class="mono">${esc(files)}</span>` : ""}</p>
+      <div class="mgr-acts"><button type="button" class="btn danger" data-do="del-yes">${esc(BTI18N.t("manage.deleteNext"))}</button>
+        <button type="button" class="btn q" data-do="del-no">${esc(BTI18N.t("manage.deleteKeep"))}</button></div></div>`;
+  }
+  return `<div class="mgr-callout danger"><b>${esc(BTI18N.t("manage.deleteSure", { name: deleting.file }))}</b>
+    <p>${esc(plan.alias ? BTI18N.t("manage.deleteAndEntry", { alias: plan.alias }) : BTI18N.t("manage.deleteOnlyFiles"))}</p>
+    <div class="mgr-acts"><button type="button" class="btn danger" data-do="del-yes">${esc(BTI18N.t("manage.deleteForever"))}</button>
+      <button type="button" class="btn q" data-do="del-no">${esc(BTI18N.t("manage.deleteKeep"))}</button></div></div>`;
 }
 function drawCatalog() {
   const el = $("#mgr-catalog");
@@ -83,13 +112,14 @@ function drawCatalog() {
     if (!byRepo.has(p.repo)) byRepo.set(p.repo, []);
     byRepo.get(p.repo).push(p);
   }
-  let h = "";
+  let h = deleteCard() + restartCallout();
   const badge = (text, ok) => `<span class="mgr-badge${ok ? " ok" : ""}">${esc(text)}</span>`;
   for (const [repo, list] of byRepo) {
     h += `<h3 class="mgr-repo">${esc(repo.split("/")[0])}<span>${esc(repo.split("/")[1])}</span></h3>`;
     h += list.map(p => {
       const size = gib(p.bytes) ? `${gib(p.bytes)} GB` : "";
-      const tags = [p.official ? badge(BTI18N.t("manage.official")) : "",
+      const tags = [p.quant ? badge(p.quant) : "",
+        p.official ? badge(BTI18N.t("manage.official")) : "",
         p.installed ? badge(BTI18N.t("manage.onDisk"), true) : "",
         p.alias ? badge(BTI18N.t("manage.registeredAs", { alias: p.alias }), true) : "",
         partsNote(p) ? badge(partsNote(p)) : ""].join("");
@@ -101,9 +131,11 @@ function drawCatalog() {
         (p.input || []).filter(x => x !== "text").map(x => `<span>${esc(x)}</span>`).join("") + "</div>";
       const prog = !jobFor ? "" : `<div class="mgr-prog">${bar(job.done / (job.total || 1))}<span>` +
         esc(BTI18N.t("manage.downloading", { percent: job.percent ?? 0 })) + " " + esc(speed(job.bytes_per_s)) + "</span></div>";
-      const dl = p.installed ? "" : `<button type="button" class="btn sm" data-do="pull" data-repo="${esc(p.repo)}" data-file="${esc(p.file)}"` +
-        (pulls ? " disabled" : "") + `>${esc(BTI18N.t("manage.download"))}</button>`;
-      return `<div class="mgr-row">${name}${facts}${prog}<div class="mgr-acts">${tags}${dl}</div></div>`;
+      const acts = p.installed
+        ? `<button type="button" class="btn q sm danger" data-do="del" data-file="${esc(p.file)}">${esc(BTI18N.t("manage.delete"))}</button>`
+        : `<button type="button" class="btn sm" data-do="pull" data-repo="${esc(p.repo)}" data-file="${esc(p.file)}"` +
+          (pulls ? " disabled" : "") + `>${esc(BTI18N.t("manage.download"))}</button>`;
+      return `<div class="mgr-row">${name}${facts}${prog}<div class="mgr-acts">${tags}${acts}</div></div>`;
     }).join("");
   }
   set(el, (h || `<p class="mgr-none">${esc(BTI18N.t("manage.noPacks"))}</p>`));
@@ -156,17 +188,8 @@ function drawSettings() {
   h += section(BTI18N.t("manage.engineSection"), objectRows("engine", c.engine));
   h += section(BTI18N.t("manage.serverSection"), objectRows("server", c.server, "", ["models-dir", "mock-engine", "script", "tokenizer"]));
   h += `<div class="mgr-acts"><button type="button" class="btn" data-do="save"${dirty && !restarting ? "" : " disabled"}>${esc(BTI18N.t("manage.save"))}</button></div>`;
-  if (restarting) {
-    h += `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
-      <p>${esc(BTI18N.t("manage.restarting"))}</p></div>`;
-  } else if (savedNote && savedNote.changed.length) {
-    h += `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
-      <p>${esc(BTI18N.t("manage.restartNote"))}</p>
-      <p class="mono">${esc(savedNote.changed.join(", "))}</p>
-      <div class="mgr-acts"><button type="button" class="btn" data-do="restart">${esc(BTI18N.t("manage.restartNow"))}</button></div></div>`;
-  } else if (savedNote) {
-    h += `<p class="mgr-note">${esc(BTI18N.t("manage.savedNothing"))}</p>`;
-  }
+  if (savedNote && !savedNote.changed.length) h += `<p class="mgr-note">${esc(BTI18N.t("manage.savedNothing"))}</p>`;
+  h += restartCallout();
   set(el, h);
 }
 
@@ -223,6 +246,33 @@ async function refreshConfig() {
     cfg = r; cfgErr = null;
     if (!dirty) { drawSettings(); }
   } catch (err) { if (!active || mine !== round) return; cfgErr = err.message; if (!dirty) drawSettings(); }
+}
+
+/* a delete, asked twice: the first ask shows what goes (files, bytes, the config entry), the second does not come
+   back. The plan comes from the server; only its confirm does the deed. */
+async function delPlan(file) {
+  if (deleting) return;
+  deleting = { file, step: 1, plan: null };
+  tab = "catalog";
+  document.querySelectorAll("#mgr-tabs [data-t]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.t === "catalog")));
+  ["installed", "catalog", "settings"].forEach(n => { $(`#mgr-${n}`).hidden = n !== "catalog"; });
+  drawCatalog();
+  try {
+    const plan = await post("api/manage/delete", { file });
+    deleting = deleting && deleting.file === file ? { file, step: 1, plan } : deleting;
+  } catch (err) { deleting = null; packsErr = err.message; }
+  drawCatalog(); drawInstalled(); drawFoot();
+}
+async function delGo(file, step) {
+  if (!deleting || deleting.file !== file) return;
+  if (step === 1) { deleting.step = 2; drawCatalog(); return; }
+  try {
+    const out = await post("api/manage/delete", { file, confirm: true });
+    deleting = null;
+    savedNote = out.changed && out.changed.length ? { changed: out.changed } : null;
+    packs = null;
+    await refreshCatalog(); refreshConfig();
+  } catch (err) { deleting = null; packsErr = err.message; drawCatalog(); drawFoot(); }
 }
 
 /* the alias the register form starts from: the pack's name, free among the configured models */
@@ -318,6 +368,9 @@ document.addEventListener("click", async e => {
       refreshConfig(); refreshCatalog();
     } catch (err) { packsErr = err.message; drawCatalog(); drawFoot(); }
   } else if (act === "dismiss") { registering = null; drawCatalog(); }
+  else if (act === "del") delPlan(t.dataset.file);
+  else if (act === "del-yes") { if (deleting) delGo(deleting.file, deleting.step); }
+  else if (act === "del-no") { deleting = null; drawCatalog(); drawInstalled(); }
   else if (act === "restart") restartNow();
   else if (act === "save") {
     try {

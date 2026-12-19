@@ -38,6 +38,38 @@ HTTP_TIMEOUT_S = 30
 CHUNK = 1 << 20                                            # the download read size
 SPEED_WINDOW_S = 2.0                                       # how often the job's bytes-per-second is re-measured
 PART_RE = re.compile(r"^(?P<base>.+)-(?P<n>[0-9]{2})\.basalt$")
+# the weight format as pack names carry it (NVFP4, MXFP8, UD-IQ2_XS, STQ-3.000bpw, ...), most specific first
+QUANT_RES = (
+    (re.compile(r"\bUD[-_]?IQ[0-9]_[A-Z0-9]+\b", re.I), lambda m: m.group(0).upper()),
+    (re.compile(r"\bSTQ[-_]([0-9]+\.[0-9]+)bpw\b", re.I), lambda m: f"STQ {m.group(1)} bpw"),
+    (re.compile(r"\bEXL3[-_]([0-9]+\.[0-9]+)bpw\b", re.I), lambda m: f"EXL3 {m.group(1)} bpw"),
+    (re.compile(r"\bNVFP4\b", re.I), lambda m: "NVFP4"),
+    (re.compile(r"\bMXFP8\b", re.I), lambda m: "MXFP8"),
+    (re.compile(r"\bMXFP4\b", re.I), lambda m: "MXFP4"),
+    (re.compile(r"\bIQ[0-9]{1,2}_[A-Z0-9]+\b", re.I), lambda m: m.group(0).upper()),
+    (re.compile(r"\bQ[0-9]_[A-Z0-9_]+\b", re.I), lambda m: m.group(0).upper()),
+    (re.compile(r"\b(?:FP8|F8)\b"), lambda m: "FP8"),
+    (re.compile(r"\bINT8\b", re.I), lambda m: "INT8"),
+    (re.compile(r"\b(?:BF16|FP16)\b", re.I), lambda m: m.group(0).upper()),
+)
+
+
+def quant_of(name: str) -> str:
+    """The pack's weight format as its file name spells it (Mistral-5-Nano-Preview-MXFP4.basalt -> MXFP4), or ""
+    when the name says none. Names only: the authoritative figure would need the pack's own header, and the catalog
+    lists packs that are not on this machine yet."""
+    for pattern, label in QUANT_RES:
+        m = pattern.search(name)
+        if m:
+            return label(m)
+    return ""
+
+
+def pack_stem(name: str) -> str:
+    """A pack file's model stem: the part 1's base for a part (Big-01.basalt -> Big), else the name without .basalt.
+    The engine's parts of one pack share it."""
+    m = PART_RE.match(name)
+    return m.group("base") if m else name.removesuffix(".basalt")
 
 
 def _hf_json(path: str):
@@ -70,6 +102,15 @@ def _repo_of(pack_url) -> str | None:
         return None
     repo = pack_url.split("huggingface.co/", 1)[1].strip().rstrip("/").split("?")[0]
     return repo if PACK_RE.match(repo) else None
+
+
+def model_label(file_name: str) -> str:
+    """A pack's model name as its file spells it, with the quant tag dropped (Qwen4-35B-A3B-NVFP4 ->
+    Qwen4-35B-A3B), for rows whose maker ships no official name."""
+    stem = file_name.removesuffix(".basalt")
+    for pattern, _label in QUANT_RES:
+        stem = pattern.sub("", stem)
+    return re.sub(r"-{2,}", "-", stem).strip("-_.")
 
 
 # ---------------------------------------------------------------- the catalog
@@ -131,13 +172,15 @@ class Catalog:
                     for pack in _repo_packs(repo):
                         m = known.get(repo) or {}
                         rows.append({"repo": repo, "file": pack["files"][0]["name"], "files": pack["files"],
-                                     "bytes": pack["bytes"], "official": bool(m), "model": m.get("name") or "",
+                                     "bytes": pack["bytes"], "quant": quant_of(pack["files"][0]["name"]),
+                                     "official": bool(m), "model": m.get("name") or "",
                                      "model_id": m.get("id") or "", "max_context": m.get("maxContext"),
                                      "input": m.get("input") or [], "guide": m.get("guide") or ""})
         self._rows, self._owners, self._at = rows, owners, time.time()
 
     def rows(self) -> dict:
-        """The catalog as the page lists it: one row per pack, official repos first, installed and registered marked."""
+        """The catalog as the page lists it: one row per pack, the engine maker's repos first, then a model's other
+        makers, each section by model and within it the smaller pack first; installed and registered marked."""
         with self._lock:
             if time.time() - self._at >= CATALOG_TTL_S:
                 self._read()
@@ -150,7 +193,13 @@ class Catalog:
             row["installed"] = path is not None
             row["path"] = path
             row["alias"] = have.get(path) if path else None
-        rows.sort(key=lambda r: (not r["official"], r["repo"], r["file"]))
+
+        def order(r: dict):
+            owner = r["repo"].split("/")[0]
+            maker = 0 if owner == OFFICIAL_OWNER else 1 if r["official"] else 2
+            model = (r["model"] or model_label(r["file"])).lower()
+            return (maker, r["repo"].lower(), model, r["bytes"], r["file"].lower())
+        rows.sort(key=order)
         return {"packs": rows, "read_at": at, "owners": owners}
 
 
@@ -381,3 +430,60 @@ def models_dir_of(a) -> Path:
     if not p.is_absolute():
         p = (config_dir(a.config) if a.config else Path.cwd()) / p
     return p
+
+
+def delete_plan(models_dir: Path, config_path: str | None, name: str) -> dict:
+    """What deleting `name` removes: the pack's files (a multi-part pack's later parts with its part 1), any .part
+    left over from a stopped download, the config entry that names it, and that model's totals file. Nothing is
+    touched here; the caller shows the plan and asks twice before calling `delete_pack`."""
+    if not isinstance(name, str) or not FILE_RE.match(name):
+        raise ValueError("file: the pack's file name, as the catalog or the models folder lists it")
+    here = Path(models_dir)
+    stem = pack_stem(name)
+    names = sorted({name, *(p.name for p in here.glob(stem + "-??.basalt"))})
+    files, bytes_total = [], 0
+    for n in names:
+        f = here / n
+        if f.is_file():
+            files.append(n)
+            bytes_total += f.stat().st_size
+    for leftover in sorted(here.glob(f".{stem}.basalt.part")):
+        files.append(leftover.name)
+        bytes_total += leftover.stat().st_size
+    configured = manage_config.configured_paths(config_path)
+    part_paths = {str(here / n) for n in names}
+    alias = next((a for p, a in configured.items() if p in part_paths), None)
+    totals = None
+    if alias and config_path:
+        from serve.totals import totals_path_for_model, totals_path_of
+        base = totals_path_of(None, config_path)
+        if base:
+            candidate = Path(totals_path_for_model(base, alias))
+            if candidate.is_file():
+                totals = str(candidate)
+    return {"file": name, "files": files, "bytes": bytes_total, "alias": alias, "totals": totals}
+
+
+def delete_pack(models_dir: Path, config_path: str | None, name: str, engine_bin: str | None) -> dict:
+    """Delete a model for good: its config entry (validated and backed up like any settings save, and refused when it
+    is the config's last model), then its files and its totals file. The caller refuses a pack whose model is loaded
+    or parked: the engine holds it open."""
+    plan = delete_plan(models_dir, config_path, name)
+    changed: list[str] = []
+    if plan["alias"]:
+        if not config_path:
+            raise ValueError("this server runs without a config file; remove the model's entry by hand")
+        removed = manage_config.remove_entry(config_path, plan["alias"], engine_bin)
+        changed = removed["changed"]
+    removed_files = []
+    for n in plan["files"]:
+        f = Path(models_dir) / n
+        try:
+            f.unlink()
+            removed_files.append(n)
+        except FileNotFoundError:
+            pass
+    if plan["totals"]:
+        Path(plan["totals"]).unlink(missing_ok=True)
+    return {"status": "deleted", "file": plan["file"], "alias": plan["alias"], "files": removed_files,
+            "bytes": plan["bytes"], "changed": changed}

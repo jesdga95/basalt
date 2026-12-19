@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -288,6 +289,17 @@ def page_routes(router, shared):
                         m.engine_bin))
                 if path == "/api/manage/config":
                     return self._json(200, manage_config.save(m.config_path, req.get("config"), m.engine_bin))
+                if path == "/api/manage/delete":
+                    name = str(req.get("file") or "")
+                    if not req.get("confirm"):
+                        return self._json(200, m.delete_plan(str(m.models_dir), m.config_path, name))
+                    stem = manage.pack_stem(name)
+                    for s in router.services:
+                        model_path = getattr(s.engine, "model_path", None)
+                        if model_path and manage.pack_stem(Path(model_path).name) == stem:
+                            return self._json(409, {"error": {"message":
+                                f"{s.model} is loaded or parked; unload it first, then delete"}})
+                    return self._json(200, m.delete_pack(str(m.models_dir), m.config_path, name, m.engine_bin))
                 if path == "/api/manage/restart":
                     if os.name == "nt":
                         return self._json(409, {"error": {"message":

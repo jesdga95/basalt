@@ -21,6 +21,10 @@
 .mgr-badge { display: inline-flex; align-items: center; padding: 3px 8px; border: 1px solid var(--line);
   border-radius: 99px; font: 500 var(--fs-label)/1 var(--font-mono); letter-spacing: .02em; color: var(--fg-3); }
 .mgr-badge.ok { border-color: rgba(163, 184, 75, .35); color: var(--ok); }
+.btn.danger { border-color: rgba(217, 58, 91, .45); color: var(--err); }
+.btn.danger:hover { filter: none; color: var(--err); }
+.mgr-callout.danger { border-color: rgba(217, 58, 91, .4); }
+.mgr-callout.danger b { color: var(--err); }
 
 /* ---------- the download's progress: the same thin bar shape the console's figures use ---------- */
 .mgr-prog { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; }
