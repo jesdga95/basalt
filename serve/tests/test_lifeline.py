@@ -89,6 +89,17 @@ class Flags(unittest.TestCase):
                              capture_output=True, text=True, timeout=30, check=True).stdout.split()
         self.assertEqual(out[0], "9")                       # PR_GET_PDEATHSIG: SIGKILL survived the exec
 
+    @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None and os.path.exists("/bin/sh"), "needs PR_SET_PDEATHSIG")
+    def test_the_command_sees_the_callers_signals_environment_and_exit_status(self):
+        # the wrapper is Python: its SIGPIPE/SIGXFSZ ignores and its LC_CTYPE coercion (C locale) must not reach the command
+        script = 'grep SigIgn /proc/$$/status; echo "LC=${LC_CTYPE-unset} HOME=$HOME A=$1"; exit 7'
+        env = {"PATH": os.environ["PATH"], "HOME": "/x y", "LANG": "C"}
+        child = lifeline.popen(["/bin/sh", "-c", script, "sh", "a b \u00fc"], env=env, stdout=subprocess.PIPE, text=True)
+        out = child.communicate(timeout=30)[0]
+        self.assertEqual(child.returncode, 7)
+        self.assertIn("SigIgn:\t0000000000000000", out)
+        self.assertIn("LC=unset HOME=/x y A=a b \u00fc", out)
+
     @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
     def test_a_parent_that_already_died_kills_the_child(self):
         done = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", "print('ran')"], 1),

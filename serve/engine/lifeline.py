@@ -72,12 +72,16 @@ def _the_anchor() -> _Anchor:
 # CUDA/BLAS runtimes) at the fork, the child waits on it forever, never execs, and Popen never returns. The wrapper is a
 # new single-threaded process, so nothing can be held. PR_SET_PDEATHSIG survives execve.
 _WRAPPER = (
-    "import ctypes, os, sys\n"
+    "import ctypes, os, signal, sys\n"
     "parent = int(sys.argv[1])\n"
+    "for s in (signal.SIGPIPE, signal.SIGXFSZ):\n"     # Python ignores these at startup; an ignored signal survives exec
+    "    signal.signal(s, signal.SIG_DFL)\n"
+    "if sys.argv[2] == '1':\n"                         # the parent had no LC_CTYPE: any now set is Python's locale coercion
+    "    os.environ.pop('LC_CTYPE', None)\n"
     "ctypes.CDLL(None, use_errno=True).prctl(1, 9, 0, 0, 0)\n"
     "if os.getppid() != parent:\n"                      # the parent died between fork and prctl
     "    os.kill(os.getpid(), 9)\n"
-    "os.execvp(sys.argv[2], sys.argv[2:])\n"
+    "os.execvp(sys.argv[3], sys.argv[3:])\n"
 )
 
 
@@ -91,9 +95,9 @@ def _runnable(args, cwd) -> bool:
     return shutil.which(prog) is not None
 
 
-def _with_death_signal(args, parent: int) -> list:
+def _with_death_signal(args, parent: int, strip_coerce: bool = False) -> list:
     """The command line that sets PR_SET_PDEATHSIG = SIGKILL, then becomes ``args`` (same pid)."""
-    return [sys.executable, "-I", "-S", "-c", _WRAPPER, str(parent), *args]
+    return [sys.executable, "-I", "-S", "-c", _WRAPPER, str(parent), "1" if strip_coerce else "0", *args]
 
 
 _job = None
@@ -158,7 +162,9 @@ def popen(args, **kw) -> subprocess.Popen:
         return _remember(child)
     kw["process_group"] = 0                             # its own group, set by the C fork-exec code
     if _prctl is not None and _runnable(args, kw.get("cwd")):
-        args = _with_death_signal(args, os.getpid())
+        # In the C locale Python exports LC_CTYPE=C.UTF-8 (PEP 538); the engine must not inherit what the caller never set.
+        strip = "LC_CTYPE" not in (os.environ if kw.get("env") is None else kw["env"])
+        args = _with_death_signal(args, os.getpid(), strip)
     return _remember(_the_anchor().call(lambda: subprocess.Popen(args, **kw)))
 
 
