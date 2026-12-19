@@ -705,6 +705,74 @@ int main() {
         ck(cudaFree(dR4), "free the 5120 buffer");
     }
 
+    // ---- the FP32 path at Hy4-flash's width: 42 layers, 3072 values a stream, 4 residual streams - the shape
+    // the hy4flash kernels are built for.  Its row is the K = 16 band the Mistral row runs (3072 / 256 = 12 value
+    // ranges, the next band up), so the two widths share an instantiation of the kernel; hy4's vector is not fitted
+    // yet, so the range and the layer count here are the model's own (the loader's default 1..41).
+    std::printf("project and add, fp32 streams at Hy4-flash's width (3072, hc 4)\n");
+    {
+        constexpr int64_t L7 = 42, N7 = 3072, HC7 = 4, T7 = 4, D7 = HC7 * N7;
+        constexpr int64_t kSteer7 = 20;   // a steered layer of the vector's 1..41
+        std::mt19937 rng7(5150);
+        std::normal_distribution<float> nd7(0.0f, 1.0f);
+        std::vector<float> dir7((size_t) (L7 * N7), 0.0f), s7((size_t) L7, 0.0f);
+        {
+            double nrm = 0.0;
+            std::vector<float> v((size_t) N7);
+            for (auto& x : v) { x = nd7(rng7); nrm += (double) x * x; }
+            nrm = std::sqrt(nrm);
+            for (int64_t j = 0; j < N7; ++j) dir7[(size_t) (kSteer7 * N7 + j)] = (float) (v[(size_t) j] / nrm);
+            s7[(size_t) kSteer7] = 1.0f;
+        }
+        std::string err7;
+        if (!k::cvec_upload(dir7, s7, /*project*/ 0, 1, 41, N7, HC7, err7)) { std::fprintf(stderr, "%s\n", err7.c_str()); return 2; }
+        k::cvec_set_enabled(true);
+        check(k::cvec().covers(kSteer7) && !k::cvec().covers(kSteer7 - 1) && !k::cvec().covers(42),
+              "Hy4 width: covers() steers the layer with a direction, in 1..41");
+        std::vector<float> R7((size_t) (T7 * D7));
+        for (auto& x : R7) x = nd7(rng7) * 3.0f;
+        float* dR7 = dalloc<float>(R7.size());
+        up(dR7, R7);
+        k::cvec_apply(dR7, kSteer7, T7, D7, nullptr, 0, nullptr, 0, false, HC7, nullptr);
+        ck(cudaDeviceSynchronize(), "hy4 project");
+        {
+            const auto got7 = down(dR7, R7.size());
+            double worst7 = 0.0;
+            for (int64_t t = 0; t < T7; ++t)
+                for (int64_t c = 0; c < HC7; ++c) {
+                    const float* h = R7.data() + t * D7 + c * N7;
+                    const float* v = dir7.data() + kSteer7 * N7;
+                    double dot = 0.0;
+                    for (int64_t j = 0; j < N7; ++j) dot += (double) h[j] * v[j];
+                    for (int64_t j = 0; j < N7; ++j)
+                        worst7 = std::fmax(worst7, std::fabs(got7[(size_t) (t * D7 + c * N7 + j)] - (h[j] - dot * v[j])));
+                }
+            std::printf("    max |err| %.3g\n", worst7);
+            check(worst7 < 1e-4, "Hy4 width: project matches h - s (h.v) v (s = 1)");
+        }
+        up(dR7, R7);
+        k::cvec_apply(dR7, kSteer7 - 1, T7, D7, nullptr, 0, nullptr, 0, false, HC7, nullptr);
+        ck(cudaDeviceSynchronize(), "hy4 off layer");
+        check(std::memcmp(down(dR7, R7.size()).data(), R7.data(), R7.size() * 4) == 0,
+              "Hy4 width: a layer without a direction is untouched");
+        if (!k::cvec_upload(dir7, s7, /*add*/ 1, 1, 41, N7, HC7, err7)) return 2;
+        up(dR7, R7);
+        k::cvec_apply(dR7, kSteer7, T7, D7, nullptr, 0, nullptr, 0, false, HC7, nullptr);
+        ck(cudaDeviceSynchronize(), "hy4 add");
+        {
+            const auto got7 = down(dR7, R7.size());
+            bool same = true;
+            for (int64_t t = 0; t < T7; ++t)
+                for (int64_t c = 0; c < HC7; ++c)
+                    for (int64_t j = 0; j < N7; ++j) {
+                        const size_t i = (size_t) (t * D7 + c * N7 + j);
+                        same = same && got7[i] == R7[i] + dir7[(size_t) (kSteer7 * N7 + j)];
+                    }
+            check(same, "Hy4 width: add is h + d in every stream (bitwise)");
+        }
+        ck(cudaFree(dR7), "free the Hy4 buffer");
+    }
+
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
