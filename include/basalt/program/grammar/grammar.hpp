@@ -189,6 +189,7 @@ public:
     std::vector<std::vector<Element>> stack_elements() const;
 
 private:
+    friend class SchemaConverter;
     struct Arena;
     struct PatternSet;
     struct Utf8 {

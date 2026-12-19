@@ -19,6 +19,7 @@ from serve.models.gemma4 import Gemma4
 from serve.models.glm5next import Glm5Next
 from serve.models.hy4flash import Hy4Flash
 from serve.models.inkling2 import Inkling2
+from serve.models.minicpm5 import MiniCPM5
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
 from serve.models import Dialect
@@ -128,6 +129,7 @@ def dialect_services(effort=None):
     return [(name, tier_service(dialect, source, effort)) for name, dialect, source in (
         ("qwen", Qwen(), TEMPLATE.read_text(encoding="utf-8")), ("qwen4", Qwen4(), ""), ("deepseek41", DeepSeek41(), ""),
         ("ernie55", Ernie55(), ""), ("mistral5", Mistral5(), ""),
+        ("minicpm5", MiniCPM5(), fixture("minicpm5_chat_template.jinja")),
         ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),

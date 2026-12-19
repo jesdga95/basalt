@@ -9,6 +9,12 @@
 
 namespace basalt::core::policy {
 
+// A diagnostic placement overrides automatic sizing and the resident byte budget.
+inline int ram_slots(int available, int experts, uint64_t one_each, uint64_t budget, int fixed) {
+    if (fixed >= 0) return std::min(fixed, experts);
+    return budget ? (int) std::min<uint64_t>(available, budget / one_each) : available;
+}
+
 constexpr int kPromoteWindow = 64;              // tokens within which a repeat miss earns a VRAM slot
 constexpr uint64_t kPieceBytes = 1ull << 20;    // largest single promotion copy
 constexpr int kPeerGapPieces = 3;               // second card exchange pieces per layer: about what one head leaves its bus
@@ -157,6 +163,15 @@ inline int unified_file_cache_slots(int n_expert, int main_homes, int peer_slots
     int want = rest < target ? rest : target;
     if (want > cap_main) want = cap_main;
     return want > 0 ? want : 0;
+}
+
+inline int unified_ram_target(int experts, int homes, int peers, int top_k, int requested, uint64_t budget, uint64_t bytes) {
+    if (requested >= 0) {
+        const int left = peers < experts ? experts - peers : 0;
+        return requested < left ? requested : left;
+    }
+    const int want = unified_file_cache_slots(experts, homes, peers, top_k);
+    return budget && bytes && budget / bytes < (uint64_t) want ? (int) (budget / bytes) : want;
 }
 
 /// Main-card home slots to yield on a unified-memory GPU so `want_ram` pinned RAM slots (plus one swap spare and the

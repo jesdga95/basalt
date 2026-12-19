@@ -5,6 +5,7 @@
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -91,6 +92,47 @@ static const char* kTools = R"([
   {"name":"ping","parameters":{"type":"object","properties":{}}},
   {"type":"function","function":{"name":"set_flag","parameters":{"type":"object","properties":{"on":{"type":"boolean"},"note":{}},"required":["on"]}}}
 ])";
+
+static void test_section_lengths() {
+    const auto saved = tool_form();
+    auto form = saved;
+    form.text_end = "]]>";
+    form.text_reopen = "<![CDATA[";
+    set_tool_form(form);
+    auto compile = [](const std::string& bounds) {
+        std::string err;
+        auto rules = tool_call_gbnf(
+            R"([{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"string",)" +
+            bounds + R"(}},"required":["x"]}}])", ToolGrammarOptions{}, err);
+        CHECK(!rules.empty());
+        CHECK(std::count(rules.begin(), rules.end(), '\n') < 5000);
+        auto g = Grammar::parse(rules, err);
+        CHECK(g);
+        return g;
+    };
+    auto accepts = [](const auto& g, const std::string& x) {
+        return g && ok(g, "<tool_call>\n<function=f>\n<parameter=x>\n" + x +
+                          "\n</parameter>\n</function>\n</tool_call>");
+    };
+    for (int limit : {4096, 32768}) {
+        const auto g = compile("\"maxLength\":" + std::to_string(limit));
+        const std::string prefix(limit - 3, 'x');
+        CHECK(accepts(g, "") && accepts(g, prefix + "abc") && !accepts(g, prefix + "abcd"));
+        CHECK(!accepts(g, prefix + "]]>") && accepts(g, prefix + "]]é"));
+        CHECK(accepts(g, "<![CDATA[" + prefix + "]]]]><![CDATA[>]]>"));
+        CHECK(!accepts(g, "<![CDATA[" + prefix + "]]]]><![CDATA[>x]]>"));
+    }
+    const auto range = compile(R"("minLength":65,"maxLength":131)");
+    const std::string before(62, 'x');
+    CHECK(!accepts(range, before + "]]") && !accepts(range, before + "]]>"));
+    CHECK(accepts(range, "<![CDATA[" + before + "]]]]><![CDATA[>]]>"));
+    CHECK(accepts(range, std::string(131, 'x')) && !accepts(range, std::string(132, 'x')));
+    const auto minimum = compile(R"("minLength":65)");
+    CHECK(!accepts(minimum, std::string(64, 'x')) && accepts(minimum, std::string(200, 'x')));
+    const auto empty = compile(R"("maxLength":0)");
+    CHECK(accepts(empty, "") && accepts(empty, "<![CDATA[]]>") && !accepts(empty, "x"));
+    set_tool_form(saved);
+}
 
 static void test_tools() {
     std::string err;
@@ -953,6 +995,7 @@ int run_grammar_schema_test() {
     test_array_nested();
     test_ref();
     test_tools();
+    test_section_lengths();
     test_ernie55_tool_form();
     test_shared_block_tool_form();
     test_text_unions();

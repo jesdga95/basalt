@@ -218,13 +218,10 @@ int64_t ExpertTier::gpu_slots() const {
 
 void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups) {
     if (!map_.is_open()) map_.open(n_layers_, n_expert_);
-    pair_home.clear();
-    for (int l = 0; l < n_layers_; ++l)
-        for (int e = 0; e < n_expert_; ++e) {
-            const Source s = locate(l, e);
-            pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
-        }
-    map_.take(lookups);
+    map_.take_routed(pair_home, lookups, [&](int l) { return layer_bytes(l) != 0; }, [&](int l, int e) {
+        const Source s = locate(l, e);
+        return s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File;
+    });
 }
 
 ExpertTier::Source ExpertTier::locate(int layer, int e) const {

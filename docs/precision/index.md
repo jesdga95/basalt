@@ -30,3 +30,5 @@ Each model has one page for what it computes in and what each rounding costs. Th
   (its BF16 bases and reproduction commands).
 - [Quality suite](quality-suite.md): the quality measure. A stored BF16 reference on chat conversations, scored by KLD, top-1
   and PPL ratio with conversation-bootstrap error bars, paired A/B and a smoke slice.
+
+- [MiniCPM5](minicpm5.md) covers KV precision for the target and DSpark.

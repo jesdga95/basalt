@@ -154,6 +154,10 @@ struct TierAsk {
     int peer_slots = 0;             ///< homes per layer on the second cards
     int64_t cap = -1;               ///< --expert-cache's per-layer cap (-1: none)
     uint64_t host_available = 0, host_total = 0, host_buffers = 0, ram_reserve = 0;
+    uint64_t resident_budget = 0;
+    int diag_tier_ram = -1;
+    bool unified = false;          ///< GPU allocations consume host memory
+    bool keep_homes = false;       ///< keep GPU homes even when RAM could hold all experts
 };
 
 /// What ExpertTier::open and plan_ext size from a TierAsk: homes per layer on each place (the main card's `main` 0 when its

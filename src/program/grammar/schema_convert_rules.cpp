@@ -245,6 +245,14 @@ void build_min_max_int(bool has_min, int64_t min_value, bool has_max, int64_t ma
     throw std::runtime_error("At least one of min_value or max_value must be set");
 }
 
+std::string json_char_rule(const std::string& excluded) {
+    return "[^" + excluded + "\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})";
+}
+
+std::string uuid_body() {
+    return "[0-9a-fA-F]{8} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{12}";
+}
+
 const std::unordered_map<std::string, BuiltinRule>& primitive_rules() {
     static const std::unordered_map<std::string, BuiltinRule> t = {
         {"boolean", {"(\"true\" | \"false\")", {}}},
@@ -255,8 +263,8 @@ const std::unordered_map<std::string, BuiltinRule>& primitive_rules() {
         {"value", {"object | array | string | number | boolean | null", {"object", "array", "string", "number", "boolean", "null"}}},
         {"object", {"\"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? space \"}\"", {"string", "value"}}},
         {"array", {"\"[\" space ( value (\",\" space value)* )? space \"]\"", {"value"}}},
-        {"uuid", {"\"\\\"\" [0-9a-fA-F]{8} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{12} \"\\\"\"", {}}},
-        {"char", {"[^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})", {}}},
+        {"uuid", {"\"\\\"\" " + uuid_body() + " \"\\\"\"", {}}},
+        {"char", {json_char_rule(""), {}}},
         {"string", {"\"\\\"\" char* \"\\\"\"", {"char"}}},
         {"null", {"\"null\"", {}}},
     };

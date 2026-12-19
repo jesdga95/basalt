@@ -67,11 +67,11 @@ def front_matter(readme: pathlib.Path) -> dict:
     return out
 
 
-def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_HF_SPLIT,
+def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str | list[str] = QWEN35_HF_SPLIT,
                  n_vocab: int | None = None) -> dict:
     """The tokenizer as GGUF metadata (llama.cpp's gpt2 conversion): ids without a token become `[PADn]` (unused),
     added tokens are control tokens when marked special or written `<|...|>`, other added tokens user-defined.
-    `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
+    `pre_name` is the pre-tokenizer the engine runs, `split` the ordered regex sequence the checkpoint's tokenizer.json must carry
     for it; `n_vocab` the ids kept (default the config's vocab_size)."""
     d = ck.dir
     n_vocab = int(ck.text["vocab_size"]) if n_vocab is None else int(n_vocab)
@@ -91,7 +91,15 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
         raise S.ConvertError(f"tokenizer.json: a {model.get('type')} model; only byte-level BPE is converted")
     pre = tj.get("pre_tokenizer") or {}
     splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
-    if splits != [split]:
+    if isinstance(split, list):
+        stages = pre.get("pretokenizers", [])
+        if (pre.get("type") != "Sequence" or len(stages) != len(split) + 1
+                or any(p.get("type") != "Split" or p.get("behavior") != "Isolated" or p.get("invert")
+                       for p in stages[:-1])
+                or stages[-1].get("type") != "ByteLevel" or stages[-1].get("add_prefix_space", True)
+                or stages[-1].get("use_regex", True) or tj.get("normalizer") or model.get("ignore_merges")):
+            raise S.ConvertError(f"tokenizer.json: expected isolated splits and byte BPE for {pre_name}")
+    if splits != (split if isinstance(split, list) else [split]):
         raise S.ConvertError(f"tokenizer.json: the pre-tokenizer is not the {pre_name} split")
     rev = {int(i): t for t, i in model["vocab"].items()}
     added = {int(a["id"]): a for a in tj.get("added_tokens", [])}

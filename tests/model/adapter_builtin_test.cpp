@@ -76,6 +76,13 @@ int main(int argc, char** argv) {
 #else
     expect("hy4flash", false);
 #endif
+#ifdef BASALT_MODEL_MINICPM5
+    expect("minicpm5", true);
+    check(model::find_flag("--spec", "minicpm5") && model::find_flag("--suffix-draft", "minicpm5"),
+          "minicpm5 accepts speculative windows and prompt lookup");
+#else
+    expect("minicpm5", false);
+#endif
 #ifdef BASALT_MODEL_INKLING2
     expect("inkling2", true);
 #else
@@ -216,6 +223,137 @@ int main(int argc, char** argv) {
                   rf.header.empty() && rf.answer_open.empty(),
               "ernie55 reply_form uses <ernie:think> / </ernie:think>");
     }
+    if (const model::ModelAdapter* k = model::find_adapter("minicpm5")) {
+        namespace gr = program::grammar;
+        const gr::ToolForm saved = gr::tool_form();
+        gr::set_tool_form(k->tool_form());
+        std::string err;
+        const auto g = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"search","parameters":{"type":"object","properties":{"query":{"type":"string"},"num_results":{"type":"integer"}},"required":["query"]}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        bool takes = false;
+        if (g) {
+            gr::GrammarState s(g);
+            takes = s.accept(R"(<function name="search"><param name="query"><![CDATA[x]]]]><![CDATA[> </param> </function>]]></param></function>)") && s.accepting();
+        }
+        check(takes, "minicpm5 accepts the template's function and param tags");
+        if (g) {
+            auto accepts = [&](const std::string& payload) {
+                gr::GrammarState state(g);
+                return state.accept(R"(<function name="search"><param name="query"><![CDATA[)" + payload +
+                                    "]]></param></function>") && state.accepting();
+            };
+            check(accepts("]]]]><![CDATA[>]]]]><![CDATA[>"), "consecutive escaped text delimiters");
+            check(!accepts("x]]><![CDATA[y"), "reject arbitrary adjacent text sections");
+            check(!accepts("x]]]]><![CDATA[y"), "require the final character after reopening");
+        }
+        check(gr::tool_form().trigger == "<function name=\"", "trigger requires the complete function opening");
+        const auto lazy = gr::grammar_from_request(
+            R"({"kind":"tools","tool_choice":"auto","tools":[{"name":"run","parameters":{"type":"object","properties":{}}}]})", err);
+        check(bool(lazy.grammar), "minicpm5 auto tool grammar");
+        if (lazy.grammar) {
+            gr::GrammarState state(lazy.grammar, lazy.triggers);
+            check(state.accept("<functionality> <function") && !state.active() &&
+                      state.accept(" name=\"") && state.active() && state.accept("run\"></function>") && state.accepting(),
+                  "activate only on the complete trigger across fragments");
+        }
+        const auto map = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"run","parameters":{"type":"object","additionalProperties":{"type":["string","null"]}}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        if (map) {
+            gr::GrammarState state(map);
+            check(state.accept(R"(<function name="run"><param name="x">null</param><param name="y"><![CDATA[null]]></param></function>)") &&
+                  state.accepting(), "nullable additional text");
+        } else check(false, "compile nullable additional text");
+        const auto constrained = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"run","parameters":{"type":"object","properties":{)"
+            R"("index":{"type":"string","maxLength":10},"end":{"type":"string","pattern":"^.{3}$","maxLength":3},)"
+            R"("accent":{"type":"string","pattern":"^[é]+$","minLength":2,"maxLength":3},)"
+            R"("nested":{"type":"array","items":{"type":"string","pattern":"^[é-ë]+$"}},)"
+            R"("time":{"type":"string","format":"time","maxLength":9},)"
+            R"("limited":{"type":"string","pattern":"^\\d+$","maxLength":2},)"
+            R"("literal":{"type":"string","pattern":"^\\]\\]>$"},)"
+            R"("fallback":{"type":"string","pattern":"\\d+"}}}}])", gr::ToolGrammarOptions{}, err), err);
+        check(bool(constrained), "compile combined text constraints");
+        if (constrained) {
+            auto accepts = [&](const std::string& key, const std::string& payload) {
+                gr::GrammarState state(constrained);
+                return state.accept(R"(<function name="run"><param name=")" + key + "\">" + payload +
+                                    "</param></function>") && state.accepting();
+            };
+            check(accepts("index", "x[0]") && accepts("index", "]]]]x]]") && !accepts("index", "x]]>") &&
+                  accepts("index", "<![CDATA[x[0]]]>") && !accepts("index", "<![CDATA[x]]>y]]>"), "partial delimiter");
+            check(accepts("end", "<![CDATA[]]]]><![CDATA[>]]>") && !accepts("end", "<![CDATA[x]]]]><![CDATA[>]]>") &&
+                  !accepts("end", "<![CDATA[]]]]><![CDATA[y]]>"), "count escaped delimiter as decoded text");
+            check(accepts("accent", "éé") && accepts("accent", "<![CDATA[ééé]]>") &&
+                  !accepts("accent", "é") && !accepts("accent", "éééé") && !accepts("accent", "ee"), "Unicode length");
+            check(accepts("nested", R"(["éêë"])") && !accepts("nested", R"(["è"])"), "Unicode class range");
+            check(accepts("time", "12:34:56Z") && !accepts("time", "12:34:56.123Z") &&
+                  !accepts("time", "99:34:56Z"), "bounded time");
+            check(accepts("limited", "ab") && !accepts("limited", "abc"), "fallback retains length constraint");
+            check(accepts("literal", "<![CDATA[]]]]><![CDATA[>]]>") && !accepts("literal", "]]>") &&
+                  !accepts("literal", "abc"), "escaped delimiter matches literal pattern");
+            check(accepts("fallback", "abc") && accepts("fallback", "<![CDATA[<&]]>") &&
+                  !accepts("fallback", "<![CDATA[x]]>y]]>"), "unsupported pattern preserves framing");
+        }
+        const auto typed = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"run","parameters":{"type":"object","properties":{"code":{"type":"string"},)"
+            R"("opt":{"type":["string","null"]},"alt":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
+            R"("fixed":{"type":"string","const":"a&b"},)"
+            R"("upper":{"type":"string","pattern":"^[A-Z]+$"},"short":{"type":"string","minLength":2,"maxLength":3},)"
+            R"("day":{"type":"string","format":"date","maxLength":10},"slug":{"type":"array","items":{"type":"string","pattern":"^[a-z\\-]+$"}},)"
+            R"("ids":{"type":"array","items":{"type":"string","pattern":"^[A-Z]+$"}},)"
+            R"("tags":{"type":"array","items":{"type":"string","pattern":"^.+$"}},)"
+            R"("obj":{"type":"object","properties":{"key":{"type":"string","pattern":"^[^-Z]+$"}}},)"
+            R"("data":{"type":"array","items":{"type":"string","maxLength":40}},"meta":{"type":"object"}}}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        check(bool(typed), "minicpm5 compiles plain and wrapped parameter alternatives");
+        if (typed) {
+            auto accepts = [&](const std::string& key, const std::string& payload) {
+                gr::GrammarState state(typed);
+                return state.accept(R"(<function name="run"><param name=")" + key + "\">" + payload +
+                                    "</param></function>") && state.accepting();
+            };
+            check(!accepts("opt", R"(a</param><param name="opt">b)"), "optional argument occurs once");
+            check(accepts("upper", "ABC") && accepts("upper", "<![CDATA[ABC]]>") &&
+                  !accepts("upper", "abc") && !accepts("upper", "<![CDATA[abc]]>"), "text pattern");
+            check(accepts("short", "ab") && accepts("short", "<![CDATA[a&b]]>") &&
+                  !accepts("short", "a") && !accepts("short", "<![CDATA[abcd]]>"), "text length");
+            check(accepts("day", "2026-01-01") && !accepts("day", "today"), "text format");
+            check(accepts("slug", R"(["a-b"])") && !accepts("slug", R"(["a+b"])"), "escaped class member");
+            check(accepts("tags", R"(["a\"b\\c"])") && accepts("tags", R"(<![CDATA[["\\"]]]>)") &&
+                  !accepts("tags", R"(["\n"])") && !accepts("tags", R"(["\u000a"])"), "JSON escapes in dot");
+            check(accepts("ids", R"(["ABC"])") && accepts("ids", R"(<![CDATA[["ABC"]]]>)") &&
+                      !accepts("ids", R"(["abc"])") && !accepts("ids", R"(<![CDATA[["abc"]]]>)"), "nested pattern");
+            check(!accepts("tags", R"(["</param>"])") && !accepts("tags", R"(<![CDATA[["]]>"]]]>)") &&
+                      accepts("tags", R"(<![CDATA[["</param>"]]]>)"), "pattern respects JSON framing");
+            check(accepts("obj", R"({"key":"ABC"})") && !accepts("obj", R"({"key":"A-Z"})") &&
+                      !accepts("obj", R"({"key":"</param>"})"), "negated class excludes the delimiter");
+            check(accepts("opt", "null") && accepts("opt", "hello") && accepts("alt", "null") &&
+                      accepts("alt", "<![CDATA[a&b]]>"), "nullable strings use text framing");
+            check(accepts("fixed", "<![CDATA[a&b]]>") && !accepts("fixed", R"("a&b")") &&
+                      !accepts("fixed", "other"), "string constant uses exact text framing");
+            check(accepts("code", "v]>") && accepts("code", ""), "plain text and empty strings");
+            check(!accepts("code", "a<b") && !accepts("code", "x]]>"), "markup requires a section");
+            check(!accepts("meta", R"({"k":["</param>"]})") &&
+                      accepts("meta", R"(<![CDATA[{"k":["</param>"]}]]>)"), "nested JSON respects its enclosing delimiter");
+            check(accepts("data", R"(["\u003c/param>"])"), "escaped JSON delimiter");
+            check(!accepts("data", R"(["</param>"])") && !accepts("data", R"(["</function>"])"), "no raw JSON tags");
+            check(accepts("data", R"(<![CDATA[["</param></function>"]]]>)"), "wrapped JSON with literal tags");
+            check(!accepts("data", "[1]") && !accepts("data", "<![CDATA[[1]]]>"), "both branches enforce item type");
+        }
+        const auto open = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"run","parameters":{"type":"object","$defs":{"text":{"type":"string"}},)"
+            R"("properties":{"x":{"$ref":"#/$defs/text"}},"additionalProperties":{"$ref":"#/$defs/text"}}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        check(bool(open), "referenced text parameters compile");
+        if (open) {
+            gr::GrammarState state(open);
+            check(state.accept(R"(<function name="run"><param name="y">123</param><param name="x">false</param>)") &&
+                      !state.accept(R"(<param name="x">again</param>)"), "extras cannot repeat declared parameters");
+        }
+        gr::set_tool_form(saved);
+    }
     if (const model::ModelAdapter* mt = model::find_adapter("mistral5")) {
         const program::GpuModes gm = mt->gpu_modes();
         check(gm.peer == 6 && gm.split == 0 && gm.tensor == 0,
@@ -255,6 +393,7 @@ int main(int argc, char** argv) {
         {"ernie55", {"fp8", "fp16"}, {}},
         {"gemma4", {"fp16", "fp8"}, {}},
         {"glm5next", {}, {}},
+        {"minicpm5", {"fp16", "int8"}, {"int8"}},
     };
     const auto names_of = [](const model::KvFormats& f, bool experimental_only) {
         std::vector<std::string> out;
@@ -319,7 +458,8 @@ int main(int argc, char** argv) {
         const std::map<std::string, std::string> doc_arch = {
             {"Flash-Next", "qwen4exp"}, {"Qwen4-35B-A3B", "qwen4exp"}, {"DeepSeek", "deepseek41"}, {"Qwen3.8-27B", "qwen35"},
             {"Qwen3.6-35B-A3B", "qwen35moe"}, {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
-            {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}, {"Mistral 5 Nano", "mistral5"}};
+            {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}, {"Mistral 5 Nano", "mistral5"},
+            {"MiniCPM5", "minicpm5"}};
         const auto trim = [](std::string t) {
             const size_t b = t.find_first_not_of(' '), e = t.find_last_not_of(' ');
             return b == std::string::npos ? std::string() : t.substr(b, e - b + 1);

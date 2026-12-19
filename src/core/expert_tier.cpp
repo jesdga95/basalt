@@ -285,10 +285,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const uint64_t cold_ram_total = (any_per_expert && dev_homes > 0) ? cold_ram_bytes(dev_homes) : 0;
         const uint64_t ram_avail = ram_avail_for(avail, main_homes);
         int slots = (int) std::min<uint64_t>(places_in(ram_avail, dev_homes, cold_ram_total), (uint64_t) n_expert_);
+        if (!any_per_expert)
+            return core::policy::ram_slots(slots, n_expert_, one_each_ram, s_.resident_budget, s_.diag_tier_ram);
         if (s_.resident_budget > 0) {
             uint64_t b_slots = s_.resident_budget / one_each_ram;
-            if (any_per_expert && s_.resident_budget >= compact_ram_total) b_slots = (uint64_t) n_expert_;
-            else if (any_per_expert && dev_homes > 0 && s_.resident_budget >= cold_ram_total)
+            if (s_.resident_budget >= compact_ram_total) b_slots = (uint64_t) n_expert_;
+            else if (dev_homes > 0 && s_.resident_budget >= cold_ram_total)
                 b_slots = std::max(b_slots, (uint64_t) (n_expert_ - dev_homes));
             slots = std::min(slots, (int) std::min<uint64_t>(b_slots, (uint64_t) n_expert_));
         }
@@ -343,16 +345,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // On unified memory, carve a small pinned RAM LRU cache from main_homes when experts spill to the file so the
         // async file reader and VRAM promotion stay active (avoiding unpromotable synchronous mmap faults).
         if (unified && s_.diag_tier_ram != 0) {
-            const int left = n_expert_ - std::min(peer_slots, n_expert_);
             const int min_main = std::max(s_.top_k, 1);
-            int want_ram = 0;
-            if (s_.diag_tier_ram > 0) {
-                want_ram = std::min(left, s_.diag_tier_ram);
-            } else {
-                want_ram = core::policy::unified_file_cache_slots(n_expert_, main_homes, peer_slots, s_.top_k);
-                if (s_.resident_budget > 0)
-                    want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / one_each_ram);
-            }
+            const int want_ram = core::policy::unified_ram_target(n_expert_, main_homes, peer_slots, s_.top_k,
+                                                                   s_.diag_tier_ram, s_.resident_budget, one_each_ram);
             const int carve = any_per_expert || reserve.per_off > 0
                 ? core::policy::unified_carve_homes_by_bytes(avail, main_homes, homes_commit, one_each_ram,
                                                              unified_gpu_reserve, tier_reserve, want_ram, min_main)
@@ -768,7 +763,10 @@ void ExpertTier::fill_share_rates() {
 program::ExpertSpill ExpertTier::spill() const {
     uint64_t one_each = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) one_each += e.blob_bytes;
-    return {(int64_t) n_layers_ * homes_.file, (int64_t) n_layers_ * n_expert_, one_each * (uint64_t) homes_.file};
+    int64_t routed = 0;   // a dense layer in the tier holds no routed pairs (the expert map drops it too)
+    for (int l = 0; l < n_layers_; ++l)
+        if (layer_bytes(l) != 0) ++routed;
+    return {routed * homes_.file, routed * (int64_t) n_expert_, one_each * (uint64_t) homes_.file};
 }
 
 bool ExpertTier::has_per_expert(int layer) const {

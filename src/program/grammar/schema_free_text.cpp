@@ -1,4 +1,5 @@
 // src/program/grammar/schema_free_text.cpp - free-text rules for raw XML-style tool parameter values.
+#include "basalt/program/grammar/schema.hpp"
 #include "schema_internal.hpp"
 
 #include <algorithm>
@@ -88,7 +89,12 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
             seen.push_back(a);
             size_t k = (std::min)(seen.size(), n);
             while (k > 0 && !std::equal(chars.begin(), chars.begin() + (std::ptrdiff_t) k, seen.end() - (std::ptrdiff_t) k)) --k;
-            if (k == n) continue;
+            if (k == n) {
+                // Close and reopen before the final character, as in text_literal.
+                if (!tool_form().text_reopen.empty())
+                    alts.push_back(gbnf_format_literal(tag + tool_form().text_reopen + a) + " free-text-0");
+                continue;
+            }
             alts.push_back(gbnf_format_literal(a) + " free-text-" + std::to_string(k));
             if (reserve_object) add_leading_step(lead, brace, "free-text-", a, k);
         }
@@ -96,6 +102,11 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
         alts.push_back("\"\"");
         c.add_rule("free-text-" + std::to_string(i), join_alts(alts, " | "));
         if (reserve_object) add_leading_rule(c, lead, brace, "free-text-", alpha, excluded, i, true);
+    }
+    if (!tool_form().text_reopen.empty()) {
+        // Plain XML text cannot contain markup or the section terminator.
+        return c.add_rule("parameter-text", R"gbnf(([^<&\n\x5d] | "]" [^<&\n\x5d] | "]]" "]"* [^<&\n\x5d>])* "]"* | )gbnf" +
+                          gbnf_format_literal(tool_form().text_reopen) + " free-text-0 " + gbnf_format_literal(tag));
     }
     return reserve_object ? "free-text-lead-0" : "free-text-0";
 }

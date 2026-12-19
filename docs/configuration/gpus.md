@@ -96,7 +96,7 @@ The dry run covers:
   start picks, each card's layers, weights, KV and expert cache of its own layers.
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
-- Gemma 4: one card.
+- Gemma 4 and [MiniCPM5](../models/minicpm5.md) support one card.
 - Mistral 5 Nano: one card, and peer with up to five cards (experts, a block of layers each); split is refused. A decode or batch
   window's pairs for the second cards go from card to card, with no host step, when every second card can reach the main card in
   both directions; otherwise they go through the host. Prompt chunks and the drafter always use the host.

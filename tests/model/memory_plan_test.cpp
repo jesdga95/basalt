@@ -533,6 +533,24 @@ int main() {
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram == 26 && f.file == 0);
         CHECK(f.base == 38 && f.start == 38 + (4096 - 38 * 40 - 1024 - 512) / 40);
+        TierAsk shared = t;
+        shared.unified = true;
+        shared.vram_floor = shared.ram_reserve;
+        shared.host_available = shared.free = 8192 * kMiB;
+        shared.beside_homes = shared.homes - shared.modules;
+        shared.diag_tier_ram = 2;
+        const auto carved = plan_tier(shared);
+        CHECK(carved.main == 35 && carved.start == 35 && carved.ram == 2 && carved.file == 27);
+        t.resident_budget = 3 * f.one_each_ram - 1;
+        f = plan_tier(t);
+        CHECK(f.main == 38 && f.ram == 2 && f.file == 24);
+        t.diag_tier_ram = 5;
+        f = plan_tier(t);
+        CHECK(f.ram == 5 && f.file == 21);
+        t.diag_tier_ram = 0;
+        CHECK(plan_tier(t).file == 26);
+        t.diag_tier_ram = -1;
+        t.resident_budget = 0;
         t.host_available = 4096 * kMiB + 400 * kMiB;   // RAM for a few places past the reserve: the rest in the file
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram + f.file == 26 && f.file > 0);

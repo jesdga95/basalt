@@ -22,7 +22,7 @@ std::string SchemaConverter::Impl::build_object_rule(const std::vector<std::pair
 
         std::string prop_rule_name = visit(*prop_schema, name + (name.empty() ? "" : "-") + prop_name);
         std::string kv_rule_name = add_rule(name + (name.empty() ? "" : "-") + prop_name + "-kv",
-                                            gbnf_format_literal(JsonValue::quote(prop_name)) + " space \":\" space " + prop_rule_name);
+                                            gbnf_format_literal(escape_json(JsonValue::quote(prop_name))) + " space \":\" space " + prop_rule_name);
         const bool is_required = required.find(prop_name) != required.end();
         if (is_required) {
             required_kv_rules.push_back(kv_rule_name);

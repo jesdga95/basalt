@@ -1,5 +1,10 @@
 // src/program/grammar/schema_convert.cpp - the string and primitive rules and the SchemaConverter members.
 #include "schema_convert_internal.hpp"
+#include "basalt/program/grammar/grammar.hpp"
+#include "basalt/log.hpp"
+
+#include <tuple>
+#include "basalt/program/grammar/schema.hpp"
 
 namespace basalt::program::grammar {
 
@@ -29,10 +34,33 @@ void SchemaConverter::Impl::set_excluded_string_tag(const std::string& tag) {
     excl_tag_pts = std::move(pts);
 }
 
+// A one-character delimiter can be escaped directly, including in constant values and property names.
+std::string SchemaConverter::Impl::escape_json(std::string json) const {
+    if (excl_tag_pts.size() != 1 || excl_tag_pts.front() >= 128) return json;
+    const char ch = static_cast<char>(excl_tag_pts.front());
+    const std::string escaped = "\\u00" + class_hex_escape(ch).substr(2);
+    bool quoted = false;
+    for (size_t pos = 0; pos < json.size(); ++pos) {
+        if (json[pos] == '\\') ++pos;
+        else if (json[pos] == '"') quoted = !quoted;
+        else if (quoted && json[pos] == ch) {
+            json.replace(pos, 1, escaped);
+            pos += escaped.size() - 1;
+        }
+    }
+    return json;
+}
+
 std::string SchemaConverter::Impl::ensure_excl_string(bool nonempty) {
     if (!excl_string_rule.empty() && rules.find(excl_string_rule) != rules.end())
         return nonempty ? excl_string1_rule : excl_string_rule;
     const size_t n = excl_tag_pts.size();
+    if (n == 1) {
+        const auto ch = prim("char");
+        excl_string_rule = add_rule("param-string", "\"\\\"\" " + ch + "* \"\\\"\"");
+        excl_string1_rule = add_rule("param-string-1", "\"\\\"\" " + ch + "+ \"\\\"\"");
+        return nonempty ? excl_string1_rule : excl_string_rule;
+    }
     std::vector<uint32_t> alpha;
     for (uint32_t cp : excl_tag_pts) {
         if (std::find(alpha.begin(), alpha.end(), cp) == alpha.end()) alpha.push_back(cp);
@@ -73,9 +101,10 @@ std::string SchemaConverter::Impl::excl_prim(const std::string& name) {
         const std::string num = add_primitive("number", primitive_rules().at("number"));
         const std::string boo = add_primitive("boolean", primitive_rules().at("boolean"));
         const std::string nul = add_primitive("null", primitive_rules().at("null"));
-        excl_object_rule = "param-object";
-        excl_array_rule = "param-array";
-        excl_value_rule = "param-value";
+        const std::string prefix = excl_tag_pts.size() == 1 ? "param-" + std::to_string(excl_tag_pts.front()) + "-" : "param-";
+        excl_object_rule = prefix + "object";
+        excl_array_rule = prefix + "array";
+        excl_value_rule = prefix + "value";
         add_rule(excl_object_rule,
                  "\"{\" space ( " + s + " \":\" space " + excl_value_rule +
                      " (\",\" space " + s + " \":\" space " + excl_value_rule + ")* )? space \"}\"");
@@ -119,6 +148,8 @@ std::string SchemaConverter::Impl::add_primitive(const std::string& name, const 
 }
 
 std::string SchemaConverter::Impl::prim(const std::string& name) {
+    if (name == "char" && excl_tag_pts.size() == 1)
+        return add_rule("param-char", json_char_rule(class_hex_escape(excl_tag_pts.front())));
     if (!excl_tag_pts.empty() && is_excl_prim_name(name)) return excl_prim(name);
     return add_primitive(name, primitive_rules().at(name));
 }
@@ -138,6 +169,10 @@ std::string SchemaConverter::Impl::visit_pattern(const std::string& pattern, con
         return pattern_to_rule(pattern, name);
     } catch (const unsupported_pattern& err) {
         rules = std::move(rules_snapshot);
+        if (excl_tag_pts.size() == 1) {
+            errors.push_back("unsupported pattern in a delimited JSON parameter: " + std::string(err.what()));
+            return "";
+        }
         warnings.push_back("pattern " + pattern + " is not supported (" + err.what() + "), accepting any string");
         return add_rule(name, prim("string"));
     } catch (const invalid_pattern& err) {
@@ -210,6 +245,209 @@ std::string SchemaConverter::add_schema(const std::string& name, const SchemaNod
         }
     } scope(*impl_);
     return impl_->visit(schema, name == "root" ? "" : name);
+}
+
+// For an open upper bound, names already holds the unrestricted suffix at each delimiter state.
+template <class Transitions>
+static void add_length_blocks(SchemaConverter& converter, const std::string& name, const SchemaNode& schema,
+                              std::vector<std::string>& names, const Transitions& transitions) {
+    using Rules = std::vector<std::string>;
+    // Each block consumes exactly this many decoded characters. Carry the delimiter prefix
+    // across blocks, including when the last character needs a section close and reopen.
+    constexpr int block = 64;
+    const size_t n = names.size();
+    size_t count = 0;
+    auto rule = [&](const std::string& body) {
+        if (body.empty()) return std::string{};
+        if (++count > 65536) throw std::invalid_argument("text constraints too complex");
+        return converter.add_rule(name + "-block-" + std::to_string(count), body);
+    };
+    auto prepend = [&](Rules tail, int length, bool optional) {
+        while (length-- > 0) {
+            Rules next(n);
+            for (size_t i = 0; i < n; ++i) next[i] = rule(transitions(i, tail, optional));
+            tail = std::move(next);
+        }
+        return tail;
+    };
+    const int extra = schema.max_length < 0 ? -1 : schema.max_length - schema.min_length;
+    // paths[end][start] matches one full block between these delimiter states.
+    std::vector<Rules> paths;
+    if (schema.min_length >= block || extra >= block) {
+        for (size_t end = 0; end < n; ++end) {
+            Rules target(n);
+            target[end] = "\"\"";
+            paths.push_back(prepend(std::move(target), block, false));
+        }
+    }
+    // An optional block either ends early or consumes a full block and continues.
+    // Right recursion keeps the number of pending delimiter choices independent of length.
+    auto repeat_blocks = [&](int length, const Rules& shorter) {
+        for (int k = 0; k < length / block; ++k) {
+            Rules next(n);
+            for (size_t i = 0; i < n; ++i) {
+                Rules alts;
+                if (!shorter.empty()) alts.push_back(shorter[i]);
+                for (size_t end = 0; end < n; ++end)
+                    if (!paths[end][i].empty()) alts.push_back(paths[end][i] + " " + names[end]);
+                next[i] = rule(join(alts, " | "));
+            }
+            names = std::move(next);
+        }
+    };
+    if (extra >= 0) {
+        const Rules empty(n, "\"\"");
+        names = prepend(empty, extra % block, true);
+        if (extra >= block) repeat_blocks(extra, prepend(empty, block - 1, true));
+    }
+    names = prepend(std::move(names), schema.min_length % block, false);
+    repeat_blocks(schema.min_length, {});
+}
+
+std::string SchemaConverter::add_text_parameter(const std::string& name, const SchemaNode& schema,
+                                                const std::string& free_text) {
+    if (schema.kind == SchemaNode::Ref && schema.target) return add_text_parameter(name, *schema.target, free_text);
+    if (schema.kind == SchemaNode::Null) return "\"null\"";
+    if (schema.kind == SchemaNode::AnyOf || schema.kind == SchemaNode::AllOf) {
+        std::vector<std::string> rules;
+        for (const auto& child : schema.children) {
+            auto rule = add_text_parameter(name, *child, free_text);
+            if (rule == free_text) return rule;
+            rules.push_back(rule);
+        }
+        return add_rule(name, join(rules, " | "));
+    }
+    if (schema.kind != SchemaNode::String) throw std::invalid_argument("expected text or null");
+    const bool bounded = schema.min_length || schema.max_length >= 0;
+    if (!bounded && schema.pattern.empty() && schema.format == SchemaNode::FormatNone) return free_text;
+
+    // Compile constraints in isolation so a failed pattern leaves no partial rules behind.
+    std::vector<GrammarState> constraints;
+    std::set<uint32_t> cuts{0, 0xd800, 0xe000, 0x110000};
+    auto split = [&](uint32_t cp) {
+        cuts.insert(cp);
+        cuts.insert(cp + 1);
+    };
+    auto compile = [&](SchemaConverter& c, const std::string& root) {
+        std::string err;
+        auto g = Grammar::parse(c.format_grammar(), err, ParseOptions{root, {}});
+        if (!g) throw std::invalid_argument(err);
+        for (uint32_t i = 0; i < g->class_count(); ++i) cuts.insert(g->class_rep(i));
+        constraints.emplace_back(g);
+    };
+    if (!schema.pattern.empty()) {
+        SchemaConverter c;
+        try {
+            compile(c, c.impl_->pattern_to_rule(schema.pattern, "root", true));
+        } catch (const unsupported_pattern& err) {
+            basalt::log::warn("basalt grammar", "ignoring unsupported text pattern (%s)", err.what());
+        }
+    }
+    if (schema.format != SchemaNode::FormatNone) {
+        SchemaConverter c;
+        if (schema.format == SchemaNode::FormatUuid) compile(c, c.add_rule("root", uuid_body()));
+        else {
+            const std::string fmt = schema.format == SchemaNode::FormatDate ? "date" :
+                                    schema.format == SchemaNode::FormatTime ? "time" : "date-time";
+            compile(c, c.impl_->add_primitive(fmt, string_format_rules().at(fmt)));
+        }
+    }
+    if (!bounded && constraints.empty()) return free_text;
+
+    if (schema.max_length >= 0 && schema.min_length > schema.max_length)
+        throw std::invalid_argument("incompatible text constraints");
+    // Without a pattern or format, count decoded characters in reusable blocks below.
+    const bool length_only = constraints.empty();
+    // Intersect the decoded languages with a length counter and the matched prefix of the section end.
+    // All characters between adjacent cuts have identical transitions in every input grammar.
+    const auto& form = tool_form();
+    const std::string markup = "<&\n";
+    for (unsigned char ch : markup + form.text_end) split(ch);
+    struct State {
+        std::vector<GrammarState> inputs;
+        int length;
+        size_t prefix;
+        bool wrapped;
+        bool accepts;
+        bool live;
+        std::vector<size_t> parents;
+        std::map<size_t, std::string> classes;
+        std::map<size_t, std::string> escapes;
+    };
+    std::vector<State> states;
+    std::map<std::tuple<std::vector<int32_t>, int, size_t, bool>, size_t> ids;
+    std::vector<size_t> live;
+    auto intern = [&](std::vector<GrammarState> inputs, int length, size_t prefix, bool wrapped) {
+        std::vector<int32_t> sets;
+        for (const auto& input : inputs) sets.push_back(input.set_id_);
+        auto [it, fresh] = ids.emplace(std::make_tuple(sets, length, prefix, wrapped), states.size());
+        if (fresh) {
+            // Bound expansion of the product for untrusted schemas.
+            if (states.size() >= 65536) throw std::invalid_argument("text constraints too complex");
+            const bool accepts = (length_only || length >= schema.min_length) &&
+                std::all_of(inputs.begin(), inputs.end(), [](const auto& input) { return input.accepting(); });
+            if (accepts) live.push_back(states.size());
+            states.push_back({std::move(inputs), length, prefix, wrapped, accepts, accepts, {}, {}, {}});
+        }
+        return it->second;
+    };
+    const auto plain = intern(constraints, 0, 0, false);
+    const auto section = intern(constraints, 0, 0, true);
+    for (size_t i = 0; i < states.size(); ++i) {
+        const int length = states[i].length;
+        if (!length_only && length == schema.max_length) continue;
+        const bool wrapped = states[i].wrapped;
+        const int next_length = length_only || (schema.max_length < 0 && length >= schema.min_length)
+                                    ? length : length + 1;
+        for (auto it = cuts.begin(); std::next(it) != cuts.end(); ++it) {
+            const auto lo = *it, hi = *std::next(it) - 1;
+            if (lo >= 0xd800 && lo < 0xe000) continue;
+            const auto ch = cpt_to_utf8(lo);
+            if (!wrapped && markup.find(ch) != std::string::npos) continue;
+            auto inputs = states[i].inputs;
+            if (!std::all_of(inputs.begin(), inputs.end(), [&](auto& input) { return input.accept(ch); })) continue;
+            auto seen = form.text_end.substr(0, states[i].prefix) + ch;
+            while (!seen.empty() && form.text_end.compare(0, seen.size(), seen) != 0) seen.erase(0, 1);
+            const bool escape = seen == form.text_end;
+            if (escape && !wrapped) continue;
+            const auto next = intern(std::move(inputs), next_length, escape ? 0 : seen.size(), wrapped);
+            if (escape) {
+                states[i].escapes[next] = gbnf_format_literal(form.text_end + form.text_reopen + ch);
+            } else {
+                auto& cls = states[i].classes[next];
+                cls += Impl::class_hex_escape(lo);
+                if (hi > lo) cls += "-" + Impl::class_hex_escape(hi);
+            }
+            states[next].parents.push_back(i);
+        }
+    }
+    using Rules = std::vector<std::string>;
+    auto transitions = [&](size_t i, const Rules& suffix, bool accepts) {
+        Rules alts;
+        if (accepts) alts.push_back("\"\"");
+        for (const auto& [next, cls] : states[i].classes)
+            if (!suffix[next].empty()) alts.push_back("[" + cls + "] " + suffix[next]);
+        for (const auto& [next, literal] : states[i].escapes)
+            if (!suffix[next].empty()) alts.push_back(literal + " " + suffix[next]);
+        return join(alts, " | ");
+    };
+    Rules names(states.size());
+    if (!length_only || schema.max_length < 0) {
+        // Discard prefixes that cannot finish within the bounds, including cycles with no exit.
+        for (size_t j = 0; j < live.size(); ++j) {
+            for (auto parent : states[live[j]].parents) {
+                if (states[parent].live) continue;
+                states[parent].live = true;
+                live.push_back(parent);
+            }
+        }
+        if (!states[section].live) throw std::invalid_argument("incompatible text constraints");
+        for (auto i : live) names[i] = add_rule(name + "-text-" + std::to_string(i), "# reserved");
+        for (auto i : live) impl_->rules[names[i]] = transitions(i, names, states[i].accepts);
+    }
+    if (length_only) add_length_blocks(*this, name, schema, names, transitions);
+    const auto wrapped = gbnf_format_literal(form.text_reopen) + " " + names[section] + " " + gbnf_format_literal(form.text_end);
+    return "(" + (!names[plain].empty() ? names[plain] + " | " : "") + wrapped + ")";
 }
 
 void SchemaConverter::set_excluded_string_tag(const std::string& tag) {

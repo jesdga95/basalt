@@ -29,6 +29,7 @@ const ModelShape kShapes[] = {
     {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8", nullptr},
     {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, "", "glm5-next"},
     {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, "", nullptr},
+    {"MiniCPM5-15B-A2.5B", "minicpm5", "minicpm5", 28, 2048, 160, "", nullptr},
 };
 // registry:end
 
