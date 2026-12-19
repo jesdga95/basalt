@@ -147,7 +147,8 @@ if(BUILD_TESTING)
     tests/kernels/native_expert_parity_cpu.cpp
     tests/kernels/native_expert_parity_gpu_pair.cpp
     tests/kernels/native_expert_parity_mxfp4.cpp
-    tests/kernels/native_expert_parity_gateless.cpp)
+    tests/kernels/native_expert_parity_gateless.cpp
+    tests/kernels/native_expert_gu_bench.cpp)
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
   if(BASALT_BUILD_BENCH)

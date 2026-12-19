@@ -146,6 +146,12 @@ void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 int native_grouped_gu2() { return g_gu2; }
 void native_grouped_set_gu2(int mode) { g_gu2 = mode; }
+static thread_local bool t_gu_overlap = true;
+bool native_grouped_set_gu_overlap(bool on) {
+    const bool prev = t_gu_overlap;
+    t_gu_overlap = on;
+    return prev;
+}
 bool native_grouped_set_dependents(bool on) {
     const bool prev = t_dependents;
     t_dependents = on;
@@ -482,6 +488,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     // capacities, including entry capacity so padded small plans with few entries still fall back.
     const bool mxfp4_cpasync = cap_groups >= 2 && cap_entries >= 8 &&
                               (cap_groups >= 4 || cap_entries >= 4 * cap_groups);
+    const bool gu_ov = t_gu_overlap && !v1 && !g_old_kernels;
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     // a gateless expert's up rows run through the gate/up kernels as two halves: rows [0, n_ff / 2) as the "gate", the
@@ -521,7 +528,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
-#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, gu_rows2_on() && cap_entries <= 16, mxfp4_cpasync); break;
+#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, gu_rows2_on() && cap_entries <= 16, mxfp4_cpasync, gu_ov); break;
         GU_FMTS(GU_CASE)
 #undef GU_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); std::exit(1);
