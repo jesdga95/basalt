@@ -68,6 +68,18 @@ class Template(unittest.TestCase):
         self.assertIn('<atem:parameter name="city">Paris</atem:parameter>', text)
         self.assertIn('<|start|>tool get_weather<|message|><tool_output name="get_weather">\nsunny\n</tool_output>', text)
 
+    def test_openai_unmatched_tool_result_uses_fallback_name(self):
+        body = {"messages": [{"role": "user", "content": "turn on the desk lamp"},
+                             {"role": "assistant", "content": "I checked the room state."},
+                             {"role": "tool", "tool_call_id": "ctx-1", "content": "light.desk_lamp: off"},
+                             {"role": "user", "content": "what about now?"}]}
+        msgs, tools, kwargs = openai_to_messages(body)
+        text = self.render(msgs, tools=tools, **kwargs)
+        self.assertIn("turn on the desk lamp", text)
+        self.assertIn("I checked the room state.", text)
+        self.assertIn('<|start|>tool tool<|message|><tool_output name="tool">\nlight.desk_lamp: off\n</tool_output>', text)
+        self.assertIn("what about now?", text)
+
 
 class Controls(unittest.TestCase):
     def test_forced_opening_parses_as_a_call(self):
