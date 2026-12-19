@@ -13,6 +13,7 @@
     {"id": "Gemma-4-12B", "name": "Gemma 4 12B", "type": "dense", "maxContext": 262144, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": "https://huggingface.co/jesdga/Gemma-4-Basalt", "packs": ["Gemma-4-12B-it-F8.basalt"], "guide": "gemma4.md", "recommend": {"kv": ["fp8"], "context": 131072}},
     {"id": "GLM-5.3-Flash", "name": "GLM-5.3-Flash", "type": "moe", "maxContext": 1048576, "input": ["text"], "maxGpus": 2, "expertsInRam": true, "pack": null, "guide": "glm-5-3-flash.md"},
     {"id": "Mistral-5-Nano", "name": "Mistral 5 Nano", "type": "moe", "maxContext": 1048576, "input": ["text", "image"], "maxGpus": 6, "expertsInRam": true, "pack": "https://huggingface.co/jesdga/Mistral-5-Nano-Basalt", "packs": ["Mistral-5-Nano-Preview-MXFP4.basalt"], "guide": "mistral5.md", "recommend": {"kv": ["fp8"], "context": 262144}},
+    {"id": "Mistral-5-Flash-422B", "name": "Mistral 5 Flash 422B", "type": "moe", "maxContext": 1048576, "input": ["text", "image"], "maxGpus": 6, "expertsInRam": true, "pack": null, "guide": "mistral5.md", "recommend": {"kv": ["fp8"], "context": 262144}},
     {"id": "Muse-Glimmer-1.5-30B", "name": "Muse Glimmer 1.5", "type": "dense", "maxContext": 1048576, "input": ["text", "image", "video"], "maxGpus": 8, "expertsInRam": false, "pack": "https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt", "packs": ["Muse-Glimmer-1.5-30B-NVFP4.basalt"], "guide": "museglimmer.md", "recommend": {"kv": ["int8", "fp8"], "context": 262144}}
   ]
 }

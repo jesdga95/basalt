@@ -297,5 +297,98 @@ class Mxfp8ScaledValidation(unittest.TestCase):
             self.assertEqual(list(base.glob("*.partial")), [])
 
 
+class FlashVariantTest(unittest.TestCase):
+    """Flash-style checkpoint: logit-space router bias, GDP decay lower bound, post-attention MTP without shortcut norm,
+    and native F8_E4M3 + U8 E8M0 dense projections."""
+
+    def test_flash_variant_converts_and_verifies(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root, out = base / "ckpt_flash", base / "flash.basalt"
+            rng = np.random.default_rng(19)
+            prm = params()
+            prm["moe"]["router_bias_space"] = "logit"
+            prm["gdp"]["decay"]["lower_bound"] = -20.0
+            g = M.Geometry(prm)
+            rec = Recorder(prm)
+            M.Plan(rec, g, True)
+            tensors = {}
+            for name, (dtypes, shape) in rec.asked.items():
+                if name == "mtp_layers.0.shortcut_moe_pre_norm.weight":
+                    continue  # Flash MTP uses post-attention MoE without shortcut_moe_pre_norm
+                if name == "mtp_linear.weight":
+                    tensors[name] = ("F8_E4M3", rng.integers(0, 120, size=shape, dtype=np.uint8))
+                    tensors["mtp_linear.qscale_weight"] = ("U8", rng.integers(110, 125, size=[shape[0], shape[1] // 32], dtype=np.uint8))
+                    continue
+                if name == "mtp_linear.qscale_weight":
+                    continue
+                dt = dtypes[0]
+                if "qscale_weight" in name:
+                    tensors[name] = ("F32", np.ldexp(1.0, rng.integers(-6, -3, size=shape)).astype("<f4"))
+                elif dt == "BF16":
+                    tensors[name] = ("BF16", bf16(rng.normal(0, 0.02, size=shape)))
+                else:
+                    tensors[name] = ("F32", (1.0 + 0.1 * rng.normal(size=shape)).astype("<f4"))
+            for p in [f"layers.{i}." for i in g.moe] + ["mtp_layers.0."]:
+                for e in range(g.n_expert):
+                    for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                        tensors[f"{p}experts.{e}.{role}.weight"] = ("U8", rng.integers(0, 256, size=(rows, cols // 2), dtype=np.uint8))
+                        tensors[f"{p}experts.{e}.{role}.weight_scale"] = ("U8", rng.integers(100, 130, size=(rows, cols // 32), dtype=np.uint8))
+            root.mkdir(parents=True, exist_ok=True)
+            write_safetensors(root / "consolidated-00001-of-00001.safetensors", tensors)
+            (root / "params.json").write_text(json.dumps(prm))
+            (root / "tekken.json").write_text(json.dumps(tekken()))
+
+            r = convert(root, out)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            mf = ModelFile(str(out))
+            meta = json.loads(mf.read("meta"))
+            kv = meta["gguf_kv"]
+            self.assertEqual(kv["mistral5.router_bias_space"], "logit")
+            self.assertAlmostEqual(kv["mistral5.gdp.decay_lower_bound"], -20.0, places=5)
+            self.assertNotIn("mtp.moe_norm", meta["tensors"])
+            self.assertIn("mtp.eh_proj", meta["tensors"])
+            rv = verify(out, root)
+            self.assertEqual(rv.returncode, 0, rv.stderr + rv.stdout)
+
+    def test_flash_plain_bf16_without_qscales_converts_and_verifies(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root, out = base / "ckpt_flash_bf16", base / "flash_bf16.basalt"
+            rng = np.random.default_rng(23)
+            prm = params()
+            prm["moe"]["router_bias_space"] = "logit"
+            prm["gdp"]["decay"]["lower_bound"] = -20.0
+            g = M.Geometry(prm)
+            rec = Recorder(prm)
+            M.Plan(rec, g, True)
+            tensors = {}
+            for name, (dtypes, shape) in rec.asked.items():
+                if name == "mtp_layers.0.shortcut_moe_pre_norm.weight" or "qscale_weight" in name:
+                    continue  # official Flash 422B ships BF16 projections without qscale_weight
+                dt = dtypes[0]
+                if dt == "BF16":
+                    tensors[name] = ("BF16", bf16(rng.normal(0, 0.02, size=shape)))
+                else:
+                    tensors[name] = ("F32", (1.0 + 0.1 * rng.normal(size=shape)).astype("<f4"))
+            for p in [f"layers.{i}." for i in g.moe] + ["mtp_layers.0."]:
+                for e in range(g.n_expert):
+                    for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                        tensors[f"{p}experts.{e}.{role}.weight"] = ("U8", rng.integers(0, 256, size=(rows, cols // 2), dtype=np.uint8))
+                        tensors[f"{p}experts.{e}.{role}.weight_scale"] = ("U8", rng.integers(100, 130, size=(rows, cols // 32), dtype=np.uint8))
+            root.mkdir(parents=True, exist_ok=True)
+            write_safetensors(root / "consolidated-00001-of-00001.safetensors", tensors)
+            (root / "params.json").write_text(json.dumps(prm))
+            (root / "tekken.json").write_text(json.dumps(tekken()))
+
+            r = convert(root, out)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertEqual(meta["tensors"]["blk.1.attn_qkv"]["how"], "mxfp8_own")
+            self.assertEqual(meta["tensors"]["mtp.eh_proj"]["how"], "mxfp8_own")
+            rv = verify(out, root)
+            self.assertEqual(rv.returncode, 0, rv.stderr + rv.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

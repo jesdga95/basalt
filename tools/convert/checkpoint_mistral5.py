@@ -128,12 +128,16 @@ class Geometry:
         moe, gdp, dsa = prm["moe"], prm["gdp"], prm["dsa"]
         if not moe.get("shortcut_moe_pos1") or not moe.get("expert_latent_rms_norm"):
             raise S.ConvertError("params.json: a shortcut latent MoE is expected")
-        if moe.get("renorm_strategy") != "NORMALIZED_SIGMOID" or moe.get("router_bias_space") != "score":
-            raise S.ConvertError("params.json: sigmoid routing with a score-space bias is expected")
+        if moe.get("renorm_strategy") != "NORMALIZED_SIGMOID" or moe.get("router_bias_space") not in ("score", "logit"):
+            raise S.ConvertError("params.json: sigmoid routing with a score- or logit-space bias is expected")
+        self.router_bias_space = moe["router_bias_space"]
         if gdp.get("output_gate") != "mamba2" or gdp["n_qk_heads"] != gdp["n_v_heads"]:
             raise S.ConvertError("params.json: GDP with a mamba2 output gate and n_qk_heads == n_v_heads is expected")
-        if (gdp.get("decay") or {}).get("activation") != "softplus" or (gdp.get("decay") or {}).get("lower_bound"):
-            raise S.ConvertError("params.json: a softplus GDP decay without a lower bound is expected")
+        decay = gdp.get("decay") or {}
+        if decay.get("activation") != "softplus":
+            raise S.ConvertError("params.json: a softplus GDP decay is expected")
+        lb = decay.get("lower_bound")
+        self.gdp_decay_lower_bound = float(lb) if lb is not None else None
         sharing = dsa.get("sharing")
         if sharing and any(s not in ("off", "full") for s in sharing.split(",")):
             raise S.ConvertError("params.json: dsa.sharing other than off/full")
@@ -266,13 +270,22 @@ class Plan:
         self.add(name, "F32", [sum(rows), k], lambda: b"".join(_f32(self.ck, s) for s in srcs), "f32")
 
     def mx(self, name, srcs, rows, cols, own=False):
-        """MXFP8 from BF16: the release's qscale_weight when it has one (own=False), else the computed scales."""
+        """MXFP8 from BF16 (with optional F32 qscale_weight) or native F8_E4M3 with U8 E8M0 qscale_weight."""
+        native_fp8 = False
+        has_release_scale = False
         for s, r in zip(srcs, rows):
-            self.ck.need(s, "BF16", [r, cols])
-            if not own:
-                self.ck.need(s.replace(".weight", ".qscale_weight"), "F32", [r, cols // 32])
-        self.add(name, "MXFP8", [sum(rows), cols], ("mx", srcs, rows, cols, own),
-                 "mxfp8_own" if own else "mxfp8_release")
+            info = self.ck.need(s, ("BF16", "F8_E4M3"), [r, cols])
+            is_fp8 = info is not None and info[2] == "F8_E4M3"
+            native_fp8 = native_fp8 or is_fp8
+            qscale = s.replace(".weight", ".qscale_weight")
+            if is_fp8:
+                self.ck.need(qscale, "U8", [r, cols // 32])
+            elif not own and (not self.ck.t or qscale in self.ck.t):
+                self.ck.need(qscale, "F32", [r, cols // 32])
+                has_release_scale = True
+        use_release = native_fp8 or has_release_scale
+        how = "mxfp8_release" if use_release else "mxfp8_own"
+        self.add(name, "MXFP8", [sum(rows), cols], ("mx", srcs, rows, cols, not use_release), how)
 
     def sdsa(self, b, p, H, q_rows, g):
         a = p + "attention."
@@ -292,7 +305,8 @@ class Plan:
         if wide:
             self.port(b + "ffn", p + "ffn_connection")
             self.f32(b + "moe_read", p + "shortcut_moe_reader.read_logit", [3])
-        self.f32(b + "moe_norm", p + "shortcut_moe_pre_norm.weight", [H])
+        if wide or (p + "shortcut_moe_pre_norm.weight") in self.ck.t or not self.ck.t:
+            self.f32(b + "moe_norm", p + "shortcut_moe_pre_norm.weight", [H])
         self.bf16(b + "moe_router", p + "gate.weight", [g.n_expert, H])
         self.f32(b + "moe_router_bias", p + "router_biases", [g.n_expert])
         self.bf16(b + "moe_lat_down", p + "routed_expert_down_proj.weight", [g.latent, H])
@@ -361,7 +375,21 @@ def _job(args):
                 out.append(mxfp4_rows(codes, scales).tobytes())
         return b"".join(out)
     if kind == "mx":
-        _, (wp, woff, _, wshape, _), sc, r0, r1, cols = args
+        _, (wp, woff, wdt, wshape, _), sc, r0, r1, cols = args
+        if wdt == "F8_E4M3":
+            if sc is None:
+                return f"native F8_E4M3 weight lacks qscale_weight"
+            sp, soff, sdt, _, _ = sc
+            if sdt != "U8":
+                return f"native F8_E4M3 weight has {sdt} qscale_weight, expected U8"
+            codes = np.frombuffer(_pread(wp, woff + r0 * cols, (r1 - r0) * cols), np.uint8).reshape(r1 - r0, cols // 128, 128)
+            scales = np.frombuffer(_pread(sp, soff + r0 * (cols // 32), (r1 - r0) * (cols // 32)), np.uint8).reshape(r1 - r0, cols // 128, 4)
+            if (scales == 255).any():
+                return "native F8_E4M3 weight has NaN E8M0 scale (0xFF)"
+            out = np.empty((r1 - r0, cols // 128, 132), dtype=np.uint8)
+            out[:, :, :4] = scales
+            out[:, :, 4:] = codes
+            return out.tobytes()
         w = bf16_to_f32(_pread(wp, woff + r0 * cols * 2, (r1 - r0) * cols * 2), [r1 - r0, cols])
         s = None
         if sc is not None:
@@ -533,6 +561,10 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
         "general.file_type": MXFP4,
         "general.quantization_version": 2,
     })
+    if g.gdp_decay_lower_bound is not None:
+        kv[A + "gdp.decay_lower_bound"] = C.f32(g.gdp_decay_lower_bound)
+    if g.router_bias_space != "score":
+        kv[A + "router_bias_space"] = g.router_bias_space
     if vision:
         ve = prm["vision_encoder"]
         kv.update({
@@ -557,13 +589,14 @@ def build(a, Job, fingerprint, die) -> None:
     out = pathlib.Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    vision = not a.no_vision
     try:
         ck = Checkpoint(a.checkpoint)
         g = Geometry(ck.params)
+        vision = (not a.no_vision) and bool(ck.params.get("vision_encoder"))
         plan = Plan(ck, g, vision)
         experts = Experts(ck, g)
-        name = a.name or "Mistral-5-Nano-Preview MXFP4"
+        default_name = "Mistral-5-Flash-422B MXFP4" if g.n_embd == 5632 else "Mistral-5-Nano-Preview MXFP4"
+        name = a.name or default_name
         kv = model_kv(ck, g, name, vision)
     except S.ConvertError as e:
         die(str(e))
