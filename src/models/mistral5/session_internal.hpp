@@ -41,6 +41,7 @@ struct Work {
     float *xa = nullptr, *xr = nullptr, *xf = nullptr;          // the mixer's, the routed experts' and the shared expert's input
     float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
     float *proj = nullptr;                                      // [R][max(gdp_in, attn_qkv) rows]
+    void* hid = nullptr;                                        // a prompt chunk's: the routed experts' hidden planes' room (over xr, routed, hn, rlog, lat, latn)
     float *conv = nullptr, *ab = nullptr;                       // a prompt slice's convolution and decay rows
     float *go = nullptr, *gn = nullptr;                         // [R][gdp out]
     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
@@ -233,7 +234,10 @@ private:
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
+    // `beside` (a prompt chunk's): the routed experts run on side_ and are joined (join_ev_) before the shared expert;
+    // `at_scan`: they start where the block's recurrence does (experts_beside), not before its mixer
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool at_scan = false);
+    void experts_beside(Work& w, int rows);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
     void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
@@ -259,6 +263,7 @@ private:
     // reads, joined before their merge
     cudaStream_t side_ = nullptr;
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
+    int scan_fork_ = -1;   // the layer of a prompt chunk's routed experts not yet started beside the mixer
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     Work w_;                                  // a window's (the shared BatchScratch::solo)
