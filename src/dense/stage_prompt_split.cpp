@@ -93,6 +93,10 @@ StagePtr make_prompt_split(Model& main, int dev, int l_min, const Weights& w, st
     StagePtr p(new Stage());
     Stage& L = *p;
     const Geometry& g = main.g;
+    if (g.swa_window > 0) {
+        err = "prompt split does not support sliding-window attention";
+        return nullptr;
+    }
     const size_t T = kChunk, H = (size_t) g.n_embd;
     const auto fail = [&](const std::string& what) {
         err = "CUDA" + std::to_string(dev) + ": " + what;

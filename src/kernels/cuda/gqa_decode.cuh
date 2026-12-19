@@ -97,7 +97,8 @@ __device__ __forceinline__ int64_t row_hi(const Range& r, int t) {
     return r.causal ? row_pos0(r) + t + 1 : (r.pos_dev ? row_pos0(r) + r.hi : r.hi);
 }
 __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
-    return r.window > 0 ? max(r.min_pos, row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
+    const int off = r.block ? 0 : (r.tree_mask ? (__popc(r.tree_mask[t]) - 1) : t);
+    return r.window > 0 ? max(r.min_pos, row_pos0(r) + off - r.window + 1) : 0;
 }
 // Chunk base a launch's splits start from: the host-baked base, or - for a captured sliding window (`pos_dev`) - row
 // 0's window start derived on the device, matching the direct launch's chunk-to-split map, merge order, and bits.

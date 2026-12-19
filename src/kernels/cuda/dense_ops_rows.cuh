@@ -63,7 +63,7 @@ __global__ void to_f32_kernel(const __nv_bfloat16* __restrict__ x, float* __rest
     if (i < n) y[i] = __bfloat162float(x[i]);
 }
 
-__global__ void rms_norm_to_bf16_kernel(const float* __restrict__ x, __nv_bfloat16* __restrict__ out, int64_t cols, float eps) {
+__global__ void rms_norm_to_bf16_kernel(const float* x, __nv_bfloat16* __restrict__ out, int64_t cols, float eps) {
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float red[32];
@@ -75,7 +75,7 @@ __global__ void rms_norm_to_bf16_kernel(const float* __restrict__ x, __nv_bfloat
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = __float2bfloat16_rn(xr[c] * inv);
 }
 
-__global__ void __launch_bounds__(512) add_rms_norm_bf16_vec8_kernel(uint4* __restrict__ x, const float4* __restrict__ y,
+__global__ void __launch_bounds__(512) add_rms_norm_bf16_vec8_kernel(uint4* x, const float4* y,
                                                                      const float4* __restrict__ w, int64_t cols, float eps) {
     __shared__ float red[16];
     pdl_launch_dependents();
@@ -137,7 +137,7 @@ __global__ void __launch_bounds__(512) add_rms_norm_bf16_vec8_kernel(uint4* __re
     }
 }
 
-__global__ void __launch_bounds__(512) add_rms_norm_pack_bf16_vec8_kernel(uint4* __restrict__ x, const float4* __restrict__ y,
+__global__ void __launch_bounds__(512) add_rms_norm_pack_bf16_vec8_kernel(uint4* x, const float4* y,
                                                                           const float4* __restrict__ w_post,
                                                                           const float4* __restrict__ w_pre,
                                                                           uint4* __restrict__ out, int64_t cols,

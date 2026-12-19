@@ -474,7 +474,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             need_t = std::max(need_t, t * gr);
         }
     };
-    // a lane's own: a commit's shapes (kv_project's K and V products, up to kMaxMatrices a call), lane 0's also a draft's
+    // a lane's own: a commit's shapes (kv_project's K and V products, up to 3 a call), lane 0's also a draft's
     for (int k = 0; k < 2; ++k) {
         Lane& ln = lane_[k];
         need_p = need_t = 0;

@@ -115,35 +115,40 @@ Result Session::decode_window(const model::DecodeRequest& r) {
             kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, m_.rows, C, HV, tp, s);
             const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
             kernels::KvCompactPlan plan{};
-            auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
-                if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
-                    const int idx = plan.n_planes++;
-                    plan.ptr[idx] = (uint8_t*) ptr;
-                    plan.stride[idx] = st_b;
-                    plan.bytes[idx] = (uint32_t) nb;
+            auto add_plane = [&](void* ptr, size_t st_b, size_t nb, int32_t cap) {
+                if (plan.n_planes == kernels::KvCompactPlan::kMaxPlanes) {
+                    kernels::compact_tree_kv(plan, r.pos, tp, s);
+                    plan.n_planes = 0;
                 }
+                const int idx = plan.n_planes++;
+                plan.ptr[idx] = (uint8_t*) ptr;
+                plan.stride[idx] = st_b;
+                plan.bytes[idx] = (uint32_t) nb;
+                plan.cap[idx] = cap;
             };
             for (int ai = 0; ai < m_.n_attn; ++ai) {
+                const int il = m_.attn_layer[(size_t) ai];
+                const int32_t cap = g_.is_swa(il) ? (int32_t) st_.swa_cap : 0;
                 if (m_.o.kv_quantized()) {
                     const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
                     const size_t cs = q8.cs;
                     if (q8.k8v5) {
                         const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
-                        add_plane(q8.k, cs ? cs : kb, kb);
-                        add_plane(q8.v, cs ? cs : vb, vb);
+                        add_plane(q8.k, cs ? cs : kb, kb, cap);
+                        add_plane(q8.v, cs ? cs : vb, vb, cap);
                     } else {
                         const size_t cb = kernels::kv_code_bytes(kv_row, q8.fp4);
                         const size_t sb = kernels::kv_scale_bytes(kv_row, q8.fp4);
-                        add_plane(q8.k, cs ? cs : cb, cb);
-                        add_plane(q8.v, cs ? cs : cb, cb);
-                        add_plane(q8.ks, cs ? cs : sb, sb);
-                        add_plane(q8.vs, cs ? cs : sb, sb);
+                        add_plane(q8.k, cs ? cs : cb, cb, cap);
+                        add_plane(q8.v, cs ? cs : cb, cb, cap);
+                        add_plane(q8.ks, cs ? cs : sb, sb, cap);
+                        add_plane(q8.vs, cs ? cs : sb, sb, cap);
                     }
                 } else {
                     const size_t rb = (size_t) kv_row * 2;
-                    const size_t st_b = st_.pooled.stride() ? st_.pooled.stride() : rb;
-                    add_plane(st_.kc[(size_t) ai], st_b, rb);
-                    add_plane(st_.vc[(size_t) ai], st_b, rb);
+                    const size_t st_b = st_.kq[(size_t) ai].cs ? st_.kq[(size_t) ai].cs : rb;
+                    add_plane(st_.kc[(size_t) ai], st_b, rb, cap);
+                    add_plane(st_.vc[(size_t) ai], st_b, rb, cap);
                 }
             }
             kernels::compact_tree_kv(plan, r.pos, tp, s);
@@ -319,35 +324,40 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
                                       b.rec_beta + r0v, m_.n_gdn, m_.rows, C, HV, tp, v.stream);
             const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
             kernels::KvCompactPlan plan{};
-            auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
-                if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
-                    const int idx = plan.n_planes++;
-                    plan.ptr[idx] = (uint8_t*) ptr;
-                    plan.stride[idx] = st_b;
-                    plan.bytes[idx] = (uint32_t) nb;
+            auto add_plane = [&](void* ptr, size_t st_b, size_t nb, int32_t cap) {
+                if (plan.n_planes == kernels::KvCompactPlan::kMaxPlanes) {
+                    kernels::compact_tree_kv(plan, r.pos, tp, v.stream);
+                    plan.n_planes = 0;
                 }
+                const int idx = plan.n_planes++;
+                plan.ptr[idx] = (uint8_t*) ptr;
+                plan.stride[idx] = st_b;
+                plan.bytes[idx] = (uint32_t) nb;
+                plan.cap[idx] = cap;
             };
             for (int ai = 0; ai < m_.n_attn; ++ai) {
+                const int il = m_.attn_layer[(size_t) ai];
+                const int32_t cap = g_.is_swa(il) ? (int32_t) st_.swa_cap : 0;
                 if (m_.o.kv_quantized()) {
                     const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
                     const size_t cs = q8.cs;
                     if (q8.k8v5) {
                         const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
-                        add_plane(q8.k, cs ? cs : kb, kb);
-                        add_plane(q8.v, cs ? cs : vb, vb);
+                        add_plane(q8.k, cs ? cs : kb, kb, cap);
+                        add_plane(q8.v, cs ? cs : vb, vb, cap);
                     } else {
                         const size_t cb = kernels::kv_code_bytes(kv_row, q8.fp4);
                         const size_t sb = kernels::kv_scale_bytes(kv_row, q8.fp4);
-                        add_plane(q8.k, cs ? cs : cb, cb);
-                        add_plane(q8.v, cs ? cs : cb, cb);
-                        add_plane(q8.ks, cs ? cs : sb, sb);
-                        add_plane(q8.vs, cs ? cs : sb, sb);
+                        add_plane(q8.k, cs ? cs : cb, cb, cap);
+                        add_plane(q8.v, cs ? cs : cb, cb, cap);
+                        add_plane(q8.ks, cs ? cs : sb, sb, cap);
+                        add_plane(q8.vs, cs ? cs : sb, sb, cap);
                     }
                 } else {
                     const size_t rb = (size_t) kv_row * 2;
-                    const size_t st_b = st_.pooled.stride() ? st_.pooled.stride() : rb;
-                    add_plane(st_.kc[(size_t) ai], st_b, rb);
-                    add_plane(st_.vc[(size_t) ai], st_b, rb);
+                    const size_t st_b = st_.kq[(size_t) ai].cs ? st_.kq[(size_t) ai].cs : rb;
+                    add_plane(st_.kc[(size_t) ai], st_b, rb, cap);
+                    add_plane(st_.vc[(size_t) ai], st_b, rb, cap);
                 }
             }
             kernels::compact_tree_kv(plan, r.pos, tp, v.stream);

@@ -204,6 +204,7 @@ struct KvCompactPlan {
     uint8_t* ptr[kMaxPlanes];
     size_t stride[kMaxPlanes];
     uint32_t bytes[kMaxPlanes];
+    int32_t cap[kMaxPlanes];
     int n_planes;
 };
 void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream);

@@ -58,7 +58,7 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
         if (L.post_ffn_norm != nullptr && !tap_uses_xq(m, il)) {
             if (il + 1 < m.le) {
                 if (can_prepack_attn(m, il + 1)) next_pre = w.layers[(size_t) (il + 1)].attn_norm;
-            } else if (m.lb == 0 && !need_xn && on_wg(w.head.type)) {
+            } else if (m.lb == 0 && !m.split && !need_xn && on_wg(w.head.type)) {
                 next_pre = w.out_norm;
             }
         }

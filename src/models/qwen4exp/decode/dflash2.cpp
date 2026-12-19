@@ -149,11 +149,12 @@ void Dflash2Drafter::gemm(const Mat* const* w, const int64_t* rows, float* const
         }
         return;
     }
-    for (int i0 = 0; i0 < n; i0 += wg::kMaxMatrices) {   // each matrix's rows are its own in any group
+    constexpr int kGroup = 3;
+    for (int i0 = 0; i0 < n; i0 += kGroup) {   // each matrix's rows are its own in any group
         wg::Call cl;
         cl.fmt = w[0]->fmt;
         cl.K = K;
-        cl.n = std::min(wg::kMaxMatrices, n - i0);
+        cl.n = std::min(kGroup, n - i0);
         for (int i = 0; i < cl.n; ++i) cl.m[i] = {w[i0 + i]->w, rows[i0 + i], w[i0 + i]->scale, y[i0 + i], rows[i0 + i]};
         wg::gemm(cl, act, T, ws, s);
     }

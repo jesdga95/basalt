@@ -211,6 +211,10 @@ static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t
         prefill::fp4_dense::product(l.w, l.scale, l.rows, l.cols, m.cs.a4, m.cs.gs, T, y, l.rows, false, s);
         return;
     }
+    if (l.type == kTypeBf16) {
+        kernels::bf16_rows_dot(m.cs.x_f32, (const uint16_t*) l.w, y, T, l.rows, l.cols, s);
+        return;
+    }
     prefill::mmq::Product p;
     p.w = l.w;
     p.type = l.type;
@@ -234,6 +238,7 @@ static inline void chunk_act(Model& m, const float* x, int type, int64_t cols, i
     ChunkScratch& b = m.cs;
     if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
     else if (type == kTypeNvfp4Planes) prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
+    else if (type == kTypeBf16) b.x_f32 = x;
     else prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);
 }
 

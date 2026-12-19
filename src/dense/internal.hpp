@@ -131,6 +131,7 @@ struct MoeScratch {
 /// The prompt chunk's scratch (kChunk rows), its mixer and FFN buffers sharing memory.
 struct ChunkScratch {
     float *x = nullptr, *xn = nullptr, *tmp = nullptr;
+    const float* x_f32 = nullptr;
     void* xq = nullptr;                           // MMQ activations
     float *qkv = nullptr, *z = nullptr, *gate = nullptr, *beta = nullptr, *ab = nullptr;
     float *y = nullptr, *yn = nullptr;
