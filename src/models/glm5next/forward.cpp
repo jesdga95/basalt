@@ -19,6 +19,8 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"   // add_inplace, the drafter block's residual adds
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -59,6 +61,21 @@ constexpr int kHcCoef = kernels::kHcCoef;   // 24: pre(4) + post(4) + comb(16)
 constexpr int kHcMult = kernels::kHcMult;   // the stream count
 
 }  // namespace
+
+bool is_exl3_type(int t) {
+    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+}
+
+size_t expert_scratch_bytes(const Pack& p, int n_embd, int n_ff_exp) {
+    size_t b = kernels::native_expert_scratch_bytes(kMaxSumRows, n_ff_exp);
+    for (const ExpertLayer& e : p.experts)
+        if (e.blob_bytes && is_exl3_type(e.gu_type))
+            b = std::max(b, kernels::exl3_expert_scratch_bytes(kMaxSumRows, n_embd, n_ff_exp));
+    for (const ExpertLayer& e : p.mtp_experts)
+        if (e.blob_bytes && is_exl3_type(e.gu_type))
+            b = std::max(b, kernels::exl3_expert_scratch_bytes(kMaxSumRows, n_embd, n_ff_exp));
+    return b;
+}
 
 /// One KDA layer's saved state and conv window, as kda_first_ keeps them.
 size_t kda_first_floats(const Geometry& g) {
@@ -162,8 +179,9 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     // its link is still copying in). A block is the tier's window, not the prompt chunk's, so these do not grow with
     // the window: they are not part of what grow() allocates and prefillp::window_units bounds.
     if (model_.tier()) {
+        const size_t ex_scr_bytes = expert_scratch_bytes(model_.pack(), E, geo_.n_ff_exp);
         if (!ck(cudaMalloc(&x_q8_, kernels::native_q8_1_bytes(E, kExpertRows)), "expert activations", err) ||
-            !ck(cudaMalloc(&ex_scr_, kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp)),
+            !ck(cudaMalloc(&ex_scr_, ex_scr_bytes),
                 "expert scratch", err) ||
             !ck(cudaMalloc(reinterpret_cast<void**>(&ex_rows_), (size_t) kMaxSumRows * E * sizeof(float)),
                 "expert rows", err) ||
@@ -171,7 +189,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[1]), sizeof(ExpertPlan)), "expert plan 2", err))
             return;
         held_bytes_ += kernels::native_q8_1_bytes(E, kExpertRows) +
-                       kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp) +
+                       ex_scr_bytes +
                        (uint64_t) kMaxSumRows * E * sizeof(float) + 2 * sizeof(ExpertPlan);
         // The word the sums of blocks whose rows the CPU pool or a second card fill queue behind. The card spins on
         // it in host memory, mapped like the rows those writers land.
@@ -641,7 +659,14 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     }
     // The drafter's cache rows this window completes. It runs inside the window's own pass because everything it
     // reads - the collapsed hiddens, the indexer's cells, the scratch - belongs to this window.
-    if (drafts_ && !mtp_rows(tokens, n_tokens, pos, err)) return false;
+    if (drafts_) {
+        if (tokens) {
+            if (!mtp_rows(tokens, n_tokens, pos, err)) return false;
+        } else {
+            mtp_keep_ = 0;
+            mtp_prev_pos_ = -1;
+        }
+    }
     return ck(core::window_sync::host_sync(session_.stream()), "the forward pass", err);
 }
 
@@ -675,7 +700,7 @@ uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p, bool wide) {
     uint64_t bytes = kQ8Slack;
     if (kqmax > 0) bytes += kernels::native_q8_1_bytes(kqmax, kMmvqCols);
     bytes += kernels::native_q8_1_bytes(g.n_embd, kExpertRows);
-    bytes += kernels::native_expert_scratch_bytes(kMaxSumRows, g.n_ff_exp);
+    bytes += expert_scratch_bytes(p, g.n_embd, g.n_ff_exp);
     bytes += (uint64_t) kMaxSumRows * g.n_embd * sizeof(float);
     bytes += 2 * sizeof(ExpertPlan);
     bytes += prompt_moe_fixed_bytes(p);

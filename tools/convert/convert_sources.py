@@ -367,6 +367,10 @@ def from_exl3(a) -> None:
         die(f"missing input: {src}")
     base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
+    if base_meta.get("arch") == "glm5next":
+        import checkpoint_glm5next as G
+        G.build_exl3(a, Job, source_record)
+        return
     q6k = not a.dense_q8_0
     try:
         ck = E.Exl3Checkpoint(a.exl3)

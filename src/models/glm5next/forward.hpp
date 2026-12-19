@@ -38,6 +38,11 @@ struct DevTensor;
 /// the expert tier's reserve both ask here instead.
 uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p, bool wide);
 
+/// Whether an expert type decodes with the EXL3 kernels rather than the native mmvq ones (EXL3, or an STQ pair).
+bool is_exl3_type(int t);
+/// Bytes of grouped-expert scratch the pass needs: the native kernels', or an EXL3 layer's wider one.
+size_t expert_scratch_bytes(const Pack& p, int n_embd, int n_ff_exp);
+
 /// One session's forward pass. `run` takes a window of tokens, advances the caches over it and leaves the last row's
 /// logits in the session's logits buffer, which `copy_logits` brings back.
 class GlmForward final {
