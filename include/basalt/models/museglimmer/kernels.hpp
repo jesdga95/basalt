@@ -47,6 +47,8 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// The cache format. F16: fp16 values. F8: E4M3 values, unit scale (saturating). I8: signed 8-bit codes with an fp16
 /// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it).
 enum class KvType : int { F16 = 0, F8 = 1, I8 = 2 };
+/// --kv's word for the format.
+constexpr const char* kv_name(KvType t) { return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : "fp16"; }
 /// Bytes of one code (I8, F8) or value (F16).
 constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 ? 2 : 1; }
 constexpr int kKvGroup = 64;   ///< I8: channels a scale
