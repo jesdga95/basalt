@@ -45,11 +45,11 @@ class ServicePrompt:
     def effort_tiers(self) -> tuple[list[str], str | None]:
         """(supported efforts, default effort) of this model, read from what its template does with each. Every client
         tier (`EFFORT_TIERS`, highest first) and `none` takes the request's path (`effort_kwargs`, `thinking_kwargs`,
-        `render_text`) on a probe conversation; tiers that render the same prompt are one level, listed under the
-        highest client tier that reaches it (`minimal` is thinking off, so not a level, where the template has no such
-        level), a tier the template refuses is not listed, and `none` comes last. The default is the level a request naming no effort
-        renders as (the server's `--reasoning-effort` when set): `none` when it is thinking off, `None` for a model
-        with no effort levels."""
+        `render_text`) on a probe conversation; tiers that render the same prompt are one level, named by the dialect's
+        resolved tier name where it is a client tier (else the highest client tier that reaches it). `minimal` is
+        thinking off, so not a level, where the template has no such level; a tier the template refuses is not listed,
+        and `none` comes last. The default is the level a request naming no effort renders as (the server's
+        `--reasoning-effort` when set): `none` when it is thinking off, `None` for a model with no effort levels."""
         if not self.dialect.caps["supports_reasoning_effort"]:
             return ["none"], None
         key = (self.template, self.dialect, self.reasoning_effort)
@@ -64,11 +64,14 @@ class ServicePrompt:
                 return kwargs, self.render_text(probe, None, kwargs)[0]
             except ValueError:
                 return kwargs, None
-        levels: dict[str, str] = {}                  # rendered prompt -> the highest client tier that reaches it
+        levels: dict[str, str] = {}                  # rendered prompt -> the dialect's own tier name (highest first)
         for tier in EFFORT_TIERS:
             kwargs, rendered = request(tier)
             if rendered is not None and kwargs.get("enable_thinking") is not False:
-                levels.setdefault(rendered, tier)
+                eff = kwargs.get("reasoning_effort")
+                native = self.dialect.effort_level(eff) if eff not in (None, "") else tier
+                label = native if isinstance(native, str) and native in EFFORT_TIERS else tier
+                levels.setdefault(rendered, label)
         kwargs, rendered = request(None)
         default = "none" if kwargs.get("enable_thinking") is False else levels.get(rendered)
         # a template whose `none` still thinks (`none_effort`) and renders what a listed tier renders, as Mistral 5's does (it has no
