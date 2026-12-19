@@ -191,6 +191,64 @@ void test_open_parameters() {
     CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
 }
 
+// DeepSeek-V4.1's template writes a call with no parameter as `invoke name="N">\n` + no parameter line + `\n</invoke>`.
+// The form's fn_close_empty takes that spelling for a tool with no required parameter; taking only `">\n</invoke>`
+// put the model on a parameter line, where it wrote a parameter the tool does not take.
+void test_empty_invoke_close() {
+    const ToolForm saved = tool_form();
+    std::string err;
+    const std::string dsml = "\xef\xbd\x9c" "DSML\xef\xbd\x9c";
+    ToolForm ds;
+    ds.call_open = "<" + dsml + " calls>\n";
+    ds.call_close = "\n</" + dsml + " calls>";
+    ds.fn_open = "<" + dsml + " invoke name=\"";
+    ds.fn_mid = "\">\n";
+    ds.fn_close = "</" + dsml + " invoke>";
+    ds.fn_close_empty = "\n" + ds.fn_close;
+    ds.param_open = "<" + dsml + " parameter name=\"";
+    ds.param_mid_text = "\" string=\"true\">";
+    ds.param_mid_value = "\" string=\"false\">";
+    ds.param_close = "</" + dsml + " parameter>\n";
+    ds.text_end = "</" + dsml + " parameter>";
+    ds.calls_share_block = true;
+    ds.trigger = "<" + dsml + " calls>";
+    set_tool_form(ds);
+    auto call = [&](const std::string& fn, const std::string& inner) {
+        return ds.call_open + ds.fn_open + fn + ds.fn_mid + inner + ds.call_close;
+    };
+    const std::string close = ds.fn_close, empty = ds.fn_close_empty;
+    const std::string mode = ds.param_open + "mode" + ds.param_mid_text + "x" + ds.param_close;
+    const char* tools = R"([{"name":"compile","parameters":{"type":"object","properties":{}}},
+        {"name":"ping","parameters":{"type":"object"}},
+        {"name":"opt","parameters":{"type":"object","properties":{"mode":{"type":"string"}}}},
+        {"name":"req","parameters":{"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]}}])";
+    ToolGrammarOptions opt;
+    opt.multiple_calls = true;
+    auto g = Grammar::parse(tool_call_gbnf(tools, opt, err), err);
+    CHECK(g);
+    if (g) {
+        CHECK(call_ok(g, call("compile", empty)));                 // the template's spelling
+        CHECK(call_ok(g, call("compile", close)));                 // the one taken before stays valid
+        CHECK(call_ok(g, call("ping", empty)));                    // an open tool too
+        CHECK(call_ok(g, call("opt", empty)));                     // only optional parameters
+        CHECK(call_ok(g, call("opt", mode + close)));
+        CHECK(!call_ok(g, call("opt", mode + empty)));             // after a parameter the gap is param_close's
+        CHECK(!call_ok(g, call("req", empty)));                    // a required parameter cannot be left out
+        CHECK(call_ok(g, call("req", mode + close)));
+        CHECK(!pre(g, call("compile", "\n\n")));                   // one gap, not any whitespace
+        CHECK(call_ok(g, ds.call_open + ds.fn_open + "compile" + ds.fn_mid + empty + "\n" +
+                             ds.fn_open + "ping" + ds.fn_mid + empty + ds.call_close));   // two calls in one block
+    }
+    // a form without fn_close_empty keeps its grammar: no extra newline before the close
+    ToolForm plain = ds;
+    plain.fn_close_empty.clear();
+    set_tool_form(plain);
+    auto gp = Grammar::parse(tool_call_gbnf(tools, opt, err), err);
+    CHECK(gp && call_ok(gp, call("compile", close)));
+    CHECK(gp && !call_ok(gp, call("compile", empty)));
+    set_tool_form(saved);
+}
+
 // An open tool takes its optional parameters and the ones it does not declare in any order. Before, an optional
 // parameter could not follow an undeclared one, and the undeclared name excludes the declared names, so the model was
 // refused the ">" after the name it wanted and went on writing it with its value: <parameter=confirmedtrue>.

@@ -825,7 +825,14 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             else body += "(" + opt_r + " (" + sep + opt_r + ")*)? ";
         }
         }
-        fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + body + literal(form.fn_close)));
+        // A call that writes no parameter may also close as the form's template renders it (fn_close_empty), so the
+        // grammar does not hold the model on a parameter line it would not write.
+        std::string tail = body + literal(form.fn_close);
+        const bool none_required =
+            std::none_of(all_items.begin(), all_items.end(), [](const ParamItem& it) { return it.req; });
+        if (!form.fn_close_empty.empty() && none_required)
+            tail = "(" + literal(form.fn_close_empty) + " | " + tail + ")";
+        fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + tail));
     }
     const std::string one = "(" + join(fns, " | ") + ")";
     const bool shared_block = form.calls_share_block && opt.multiple_calls;
