@@ -881,6 +881,12 @@ void collect_names(const JsonValue& tools, std::vector<std::string>& names) {
         if (nm && nm->is(Type::String)) names.push_back(nm->s);
     }
 }
+
+/// "parallel": false (parallel_tool_calls: false) limits a reply to one call
+bool parallel_calls(const JsonValue& req) {
+    const JsonValue* p = req.get("parallel");
+    return !(p && p->is(Type::Bool) && !p->b);
+}
 }  // namespace
 
 RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err) {
@@ -917,6 +923,7 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
             collect_names(*tools, out.call_names);
             ToolGrammarOptions opt;
             opt.answer_schema = schema;
+            opt.multiple_calls = parallel_calls(req);
             gbnf = tool_call_gbnf(tools->dump(), opt, err);
         } else {
             gbnf = json_schema_to_gbnf(schema, err);
@@ -956,9 +963,12 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
             }
         }
         collect_names(list, out.call_names);
-        gbnf = tool_call_gbnf(list.dump(), ToolGrammarOptions{}, err);
+        ToolGrammarOptions opt;
+        opt.multiple_calls = parallel_calls(req);
+        gbnf = tool_call_gbnf(list.dump(), opt, err);
         if (!tool_form().trigger_pattern.empty()) out.triggers.patterns = {tool_form().trigger_pattern};
         else out.triggers.words = {tool_form().trigger};
+        out.triggers.once = !opt.multiple_calls;   // parallel_tool_calls: false: the call is the last thing before the end
     } else {
         err = "grammar: unknown kind '" + kind->s + "'";
         return out;
