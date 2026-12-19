@@ -13,6 +13,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
@@ -34,8 +35,6 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
 constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMiB;   // the default reserve
-// what a session keeps beside the pool (the sampling buffers and staging)
-constexpr uint64_t kSessionOwn = 16 * kMiB;
 
 // --kv's word as the cache format (the adapter checked it: fp16, fp8 or int8)
 KvType kv_type_of(const std::string& kv) { return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : KvType::F16; }
@@ -52,11 +51,11 @@ uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv) {
 
 }  // namespace
 
-void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap) {
+void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap, int l0, int l1) {
     full.clear();
     ring.clear();
     ring_cap = (int64_t) g.window + kChunk;
-    for (int l = 0; l < g.n_layers; ++l) {
+    for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
         std::vector<uint64_t>& to = g.swa[(size_t) l] ? ring : full;
         to.push_back(cell_bytes(g, kv));
         to.push_back(cell_bytes(g, kv));
@@ -65,17 +64,17 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 
 uint64_t pool_fixed_bytes(const Geometry& g) { return (uint64_t) kRows * g.n_vocab * 4 + 1024; }
 
-core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, uint64_t gran) {
+core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, uint64_t gran, int l0, int l1, bool main) {
     const Geometry& g = pack.geo;
     std::vector<uint64_t> full, ring;
     int64_t ring_cap = 0;
-    pool_cells(g, kv, full, ring, ring_cap);
+    pool_cells(g, kv, full, ring, ring_cap, l0, l1);
     const auto stride = [](const std::vector<uint64_t>& v) {   // add_cells: each cache at a 16-byte offset
         uint64_t n = 0;
         for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;
         return n;
     };
-    const uint64_t fixed = pool_fixed_bytes(g), full_b = stride(full), ring_b = stride(ring);
+    const uint64_t fixed = main ? pool_fixed_bytes(g) : 0, full_b = stride(full), ring_b = stride(ring);
     core::KvFloorShape s;
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;
@@ -133,15 +132,20 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets) {
 MuseGlimmerModel::MuseGlimmerModel() = default;
 
 MuseGlimmerModel::~MuseGlimmerModel() {
-    if (clear_stream_) cudaStreamDestroy(clear_stream_);
-    for (void* p : dev_) cudaFree(p);
+    for (cudaStream_t s : clear_streams_)
+        if (s) cudaStreamDestroy(s);
+    for (const auto& [d, p] : dev_) {
+        const core::OnDevice on(d);
+        cudaFree(p);
+    }
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
 void* MuseGlimmerModel::device_buf(uint64_t bytes) {
+    const core::OnDevice on(load_dev_);
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
-    dev_.push_back(p);
+    dev_.push_back({load_dev_, p});
     return p;
 }
 
@@ -189,7 +193,7 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    it.device = load_dev_;
     reads.add(it);
     return static_cast<float*>(p);
 }
@@ -212,7 +216,7 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    it.device = load_dev_;
     reads.add(it);
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
@@ -237,8 +241,19 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "museglimmer: " + err};
     flags_ = req;
     cudaGetDevice(&device_);
+    load_dev_ = device_;
     kv_ = kv_type_of(req.kv);
     const Geometry& g = pack_.geo;
+    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    // [split] the cut before the weights: each layer's weights and cells on its card
+    cut_ = CardCut{};
+    cut_.n_layers = g.n_layers;
+    cut_.devices = {device_};
+    if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
+        split_want_ = want;
+        split_vision_ = vision_room(pack_, req.vision);
+        if (!split_open(req.gpus, err)) return {model::Status::Error, err};
+    }
     desc_.arch = "museglimmer";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
@@ -252,19 +267,26 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
     if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+    // [split] the final norm runs in the last layer's ffn_end: on that layer's card
+    load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
+    load_dev_ = device_;
     if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
-    // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing)
-    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing), on
+    // every card
     {
         std::vector<float> lo(rope_lo_floats(g.hd)), hi(rope_hi_floats(g.hd, want));
         rope_tables(g.hd, g.hd / 2, g.rope_base, want, lo.data(), hi.data());
-        float* dl = (float*) device_buf(lo.size() * 4);
-        float* dh = (float*) device_buf(hi.size() * 4);
-        if (!dl || !dh || core::device_copy(dl, lo.data(), lo.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-            core::device_copy(dh, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
-            return fail("out of device memory for the rotary tables");
-        rope_swa_ = {dl, dh};
+        rope_swa_.clear();
+        for (int c = 0; c < cut_.cards(); ++c) {
+            load_dev_ = device_of(c);
+            float* dl = (float*) device_buf(lo.size() * 4);
+            float* dh = (float*) device_buf(hi.size() * 4);
+            if (!dl || !dh || core::device_copy(dl, lo.data(), lo.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                core::device_copy(dh, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("out of device memory for the rotary tables");
+            rope_swa_.push_back({dl, dh});
+        }
     }
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.clear();
@@ -272,20 +294,27 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         LayerWeights& w = layers_[(size_t) l];
         const std::string b = "blk." + std::to_string(l) + ".";
         w.sh = g.shape(l);
-        w.rope = w.sh.window > 0 ? rope_swa_ : rope_full_;
+        load_dev_ = device_of(card_of(l));
+        w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
         const uint64_t before = weight_bytes_;
         if (!mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, err) || !mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
             !mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, err) || !mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) ||
             !mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
             return fail(err);
         layer_bytes_.push_back(weight_bytes_ - before);
-        if (!(w.attn_norm = norm(b + "attn_norm.weight", true, err)) || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
+        // [split] a layer's attention norm runs in the layer before's ffn_end (layer 0's in the embedding's step): on that
+        // layer's card
+        load_dev_ = device_of(card_of(std::max(l - 1, 0)));
+        w.attn_norm = norm(b + "attn_norm.weight", true, err);
+        load_dev_ = device_of(card_of(l));
+        if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
             !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
             return fail(err);
         if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
             !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
             return fail(err);
     }
+    load_dev_ = device_;
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
     // region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the
@@ -312,6 +341,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+    pools_.clear();
+    for (int c = 0; c < cut_.cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
+    if (cut_.split()) return split_fit(want, vision_extra);
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     const program::VramReserve reserve =
@@ -320,12 +352,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t spare = (uint64_t) reserve.mib * kMiB;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
-    pool_spare_ = spare + vision_extra;
+    pool_spares_ = {spare + vision_extra};
     const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
     floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, gran);
+    floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) + " MiB available; lower --max-context")};
@@ -333,7 +366,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, floor_shape_.plan.conv(want)}}, laid);
         !e.empty())
         return {model::Status::Error, e};
-    floor_extra_ = laid[0].extra;
+    floor_extras_ = {laid[0].extra};
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of NVFP4 on the card as the release stores them (projections, embedding "
                       "and head); context %lld x %llu sessions, %s KV",
@@ -342,16 +375,26 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 }
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-    {
+    const int cards = cut_.cards();
+    clear_streams_.assign((size_t) cards, nullptr);
+    for (int c = 0; c < cards; ++c) {
+        const core::OnDevice on(device_of(c));
         int lo = 0, hi = 0;
         cudaDeviceGetStreamPriorityRange(&lo, &hi);
-        if (cudaStreamCreateWithPriority(&clear_stream_, cudaStreamNonBlocking, hi) != cudaSuccess)
+        if (cudaStreamCreateWithPriority(&clear_streams_[(size_t) c], cudaStreamNonBlocking, hi) != cudaSuccess)
             return {model::Status::Error, "museglimmer: cannot create a stream"};
     }
+    // what one conversation of the whole context maps on card c, its window graphs counted
+    const auto one_conv = [&](int c) { return floor_shapes_[(size_t) c].plan.conv(ctx_) + kSessionGraphs; };
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
-        // a slot costs only its own small buffers idle: slots past the first are made while the pool keeps one
+        // a slot costs only its own small buffers idle: slots past the first are made while every card's pool keeps one
         // conversation of the whole context
-        if (i > 0 && pool_room() < floor_shape_.plan.conv(ctx_) + kSessionGraphs + kSessionOwn + floor_extra_) {
+        bool short_of = false;
+        for (int c = 0; c < cards && i > 0; ++c) {
+            const core::OnDevice on(device_of(c));
+            short_of |= pool_room(c) < one_conv(c) + (c == 0 ? kSessionOwn : 0) + floor_extras_[(size_t) c];
+        }
+        if (short_of) {
             basalt::log::info("basalt museglimmer", "%d slots of %d: the next would leave the KV pool short of one conversation of the "
                               "whole context", i, req.sessions);
             break;
@@ -363,35 +406,47 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
-    const uint64_t budget = pool_room();
-    const core::KvFloorPlan one{1, ctx_, [&](int64_t p) { return floor_shape_.plan.conv(p) + kSessionGraphs; }};
-    if (std::string e = core::kv_pool_context_refusal("", one, budget); !e.empty()) return {model::Status::Error, e};
-    kv_pool_.pool.set_budget(budget);
-    if (kv_floor_ != 0) {
-        core::KvFloorShape held = floor_shape_;
-        std::string e;
-        if (!core::hold_kv_floor(kv_pool_, kv_floor_, held, budget, e, true) ||
-            !core::check_kv_floors({{&kv_pool_, (uint64_t) held.plan.slots * kSessionGraphs}}, e))
+    std::vector<core::KvFloorCheck> floors;
+    uint64_t all = 0;
+    for (int c = 0; c < cards; ++c) {
+        const core::OnDevice on(device_of(c));
+        const uint64_t budget = pool_room(c);
+        const core::KvFloorPlan one{1, ctx_, [&, c](int64_t p) { return floor_shapes_[(size_t) c].plan.conv(p) + kSessionGraphs; }};
+        if (std::string e = core::kv_pool_context_refusal(cards > 1 ? floor_shapes_[(size_t) c].label : "", one, budget); !e.empty())
             return {model::Status::Error, e};
+        kv_pool(c).pool.set_budget(budget);
+        all += budget;
+        if (kv_floor_ != 0) {
+            core::KvFloorShape held = floor_shapes_[(size_t) c];
+            std::string e;
+            if (!core::hold_kv_floor(kv_pool(c), kv_floor_, held, budget, e, true)) return {model::Status::Error, e};
+            floors.push_back({&kv_pool(c), (uint64_t) held.plan.slots * kSessionGraphs});
+        }
     }
-    basalt::log::info("basalt museglimmer", "KV pool: %.2f GiB for the running slots' logits (%.0f MiB each at least), rings and cells, "
-                      "%lld positions in all (%.1f KiB each)", (double) budget / (double) kGiB, (double) least_ / (double) kMiB,
-                      (long long) (budget / std::max<uint64_t>(position_bytes(), 1)), (double) position_bytes() / 1024.0);
+    if (std::string e; !floors.empty() && !core::check_kv_floors(floors, e)) return {model::Status::Error, e};
+    int64_t positions = INT64_MAX;   // the card that fills first
+    for (int c = 0; c < cards; ++c)
+        if (const uint64_t pb = position_bytes(c)) positions = std::min(positions, (int64_t) (kv_pool(c).pool.budget() / pb));
+    basalt::log::info("basalt museglimmer", "KV pool: %.2f GiB%s for the running slots' logits (%.0f MiB each at least), rings and cells, "
+                      "%lld positions in all (%.1f KiB each)", (double) all / (double) kGiB, cards > 1 ? " over the cards" : "",
+                      (double) least_ / (double) kMiB, (long long) (positions == INT64_MAX ? 0 : positions), (double) position_bytes() / 1024.0);
     return {};
 }
 
-uint64_t MuseGlimmerModel::position_bytes() const {
+uint64_t MuseGlimmerModel::position_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv_);
+        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_);
     return n;
 }
 
-uint64_t MuseGlimmerModel::pool_room() const {
+uint64_t MuseGlimmerModel::pool_room(int card) const {
     size_t free_b = 0, total_b = 0;
+    const core::OnDevice on(device_of(card));
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    return free_b > pool_spare_ ? free_b - pool_spare_ : 0;
+    const uint64_t spare = pool_spares_[(size_t) card];
+    return free_b > spare ? free_b - spare : 0;
 }
 
 // The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table and its context check against
@@ -408,8 +463,9 @@ uint64_t vision_room(const Pack& pack, bool vision) {
 
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
-    if (ask.cards.size() != 1) {
-        p.reason = "museglimmer: the dry run covers one card";
+    const bool split = req.gpus.mode == program::GpuMode::Split && ask.cards.size() > 1;
+    if (ask.cards.size() != 1 && !split) {
+        p.reason = "museglimmer: the dry run covers one card or a split";
         return;
     }
     struct Read {
@@ -429,6 +485,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
+    if (split) {
+        plan_split_memory(ask, pack, want, kv, p);
+        return;
+    }
     model::CardMemory c;
     c.device = ask.cards[0].device;
     c.role = "main";
