@@ -66,6 +66,7 @@ struct Shared {
     float* hraw = nullptr;                                               // the head's rows [R][vocab rows]
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
+    int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
@@ -169,17 +170,24 @@ private:
     void* alloc(size_t bytes, bool& ok);
     static int64_t full_keys_of(int64_t last);
     int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
-    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
+    /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
+                 bool tree = false);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
-    void body(int rows, int head, int64_t full_keys, float* logits);
+    void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
-    void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st);
+    void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false);
+    // session_decode.cpp: a solo window over the drafter's tree (its first r.n_tokens nodes); false when the window is
+    // not one (the caller runs it as a path)
+    bool tree_window(const model::DecodeRequest& r, model::Result& res);
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
-    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
+    // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index
+    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
+                        const int32_t* offsets = nullptr);
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
     void draft_reset(int64_t pos);
@@ -209,6 +217,7 @@ private:
     float* logits_ = nullptr;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
+    int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;

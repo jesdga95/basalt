@@ -217,6 +217,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (!ds_) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     DraftState& ds = *ds_;
     ds.pending = 0;
+    ds.tree_ready = false;
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
     const int B = dg.block, E = g_.n_embd;
@@ -264,6 +265,10 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     }
     spec::dflash2::draft_path(d.hl, g_.n_vocab, B, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, d.sel, w.pred, w.succ, dg.rank, ds.anchor,
                               ds.ids, ds.conf, bk::CandidateDraw{}, s);
+    // the same candidates as a best-first tree for a solo window (tree_window); a batch window takes the path
+    bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1, std::min(B, kTreeNodes),
+                       ds.tree, s);
+    cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
     cudaEventRecord(sh.draft_done, s);
     // a block costs one pass at any count: it offers all its drafts whatever was asked, and the policy picks the
     // window from their chances (asking for the last window's width would keep the windows from growing)
@@ -273,6 +278,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     std::string err;
     if (!check(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
     ds.pending = k;
+    ds.tree_drafts = k;
+    ds.tree_ready = true;
     return {};
 }
 
