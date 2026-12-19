@@ -759,6 +759,9 @@ def main() -> int:
             except ModelError as e:
                 cfgs.append(None)
                 refuse(i, str(e))
+            except Exception as e:                          # a pack the checks did not expect (a truncated file, say)
+                cfgs.append(None)                           # fails alone; the others still serve
+                refuse(i, f"{e.__class__.__name__}: {e}")
         ok = [i for i, c in enumerate(cfgs) if c is not None]
         if not ok:
             return no_models()
@@ -796,6 +799,9 @@ def main() -> int:
                     totals_owner[tp] = s.model
             except ModelError as e:
                 refuse(i, str(e))
+                continue
+            except Exception as e:                          # the same promise, at build time
+                refuse(i, f"{e.__class__.__name__}: {e}")
                 continue
             s.cost_input_per_million = a.cost_in
             s.cost_output_per_million = a.cost_out
