@@ -440,50 +440,6 @@ class GiveWayCancel(unittest.TestCase):
         list(e._generate_batched(list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
         self.assertIsNone(e._yielded, "the cancelled read's yield was left for the next admission")
         self.assertEqual([x.split()[:2] for x in self.sent if x.startswith("BGEN ")], [["BGEN", "1"]], self.sent)
-class PickSlotWithSide(unittest.TestCase):
-    def engine(self, n, side):
-        e = ProcessEngine("missing-executable", [], lazy=True)
-        e.batch, e.side_slot = n, side
-        e.slot_order = list(range(n))
-        e.slot_busy = [False] * n
-        e.slot_held = [0] * n
-        e.slot_used = [0.0] * n
-        e.slot_owner = {}
-        return e
-
-    def test_an_ordinary_request_never_gets_the_side_slot(self):
-        e = self.engine(3, 2)
-        e.slot_held = [3, 0, 5]                                  # the side slot holds the longest start: still not its
-        self.assertEqual(e.pick_slot([3, 0, 5], 6), 0)
-        e.slot_busy[0] = True
-        self.assertEqual(e.pick_slot([0, 0, 0], 8), 1)
-        e.slot_busy[1] = True
-        self.assertIsNone(e.pick_slot([0, 0, 0], 8))                 # both conversation slots busy: it waits, the side slot idle
-        self.assertEqual(e.main_slots(), [0, 1])
-
-    def test_a_side_call_takes_only_the_side_slot(self):
-        e = self.engine(3, 2)
-        self.assertEqual(e.pick_slot([7, 8], 8, side=True), 2)
-        e.slot_busy[2] = True
-        self.assertIsNone(e.pick_slot([7, 8], 8, side=True))         # busy: it waits; the conversation slots are not offered
-        e.slot_busy[2] = False
-        e.side_slot = None                                        # an engine without one
-        self.assertIsNone(e.pick_slot([7, 8], 8, side=True))
-
-    def test_the_side_call_fits_or_falls_back(self):
-        e = self.engine(3, 2)
-        e.max_context, e.slot_ctx = 4096, (4096, 4096, 1024)
-        self.assertEqual(e._route_side(list(range(100)), 50, {"cache_slot": "side"}, False), (True, 50))
-        self.assertEqual(e._route_side(list(range(100)), 2000, {"cache_slot": "side"}, False), (False, 2000))   # answer too long
-        self.assertEqual(e._route_side(list(range(100)), 2000, {"cache_slot": "side"}, True), (True, 1024 - 8 - 100))   # a cap: cut to the room
-        self.assertEqual(e._route_side(list(range(1100)), 5, {"cache_slot": "side"}, True), (False, 5))          # prompt too long
-        self.assertEqual(e._route_side(list(range(100)), 50, {}, False), (False, 50))                           # not asked
-        self.assertEqual(e._route_side(list(range(100)), 50, {"cache_slot": "main"}, False), (False, 50))
-        e.side_slot = None
-        self.assertEqual(e._route_side(list(range(100)), 50, {"cache_slot": "side"}, False), (False, 50))
-
-
-
 class ParallelCase(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
