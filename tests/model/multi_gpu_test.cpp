@@ -144,21 +144,27 @@ int main() {
     }
     {
         // main_first: the main card takes what its room holds (2 GiB + 56 layers past 30 GiB: 56 > 48, so all but the one
-        // the second card keeps), a tighter one fills and the rest goes on; gpu-share still divides by its shares
+        // the second card keeps), a tighter one fills and the rest goes on; gpu-share still divides by its shares; the
+        // start line names no shares
+        GpuCards c = two(GpuMode::Split);
+        c.main_first = true;
         SplitSpec s = spec;
-        s.main_first = true;
-        SplitCut cut = split_cut(two(GpuMode::Split), s);
+        SplitCut cut = split_cut(c, s);
         CHECK(cut.error.empty() && cut.first[1] == 47);
         s.room = {12 * GiB, 16 * GiB};
-        cut = split_cut(two(GpuMode::Split), s);
+        cut = split_cut(c, s);
         CHECK(cut.error.empty() && cut.first[1] == 20 && cut.need[0] == 12 * GiB);
         s.room = {12 * GiB, 4 * GiB};
-        CHECK_EQ(split_cut(two(GpuMode::Split), s).error, "gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 20-47 with the cards before "
-                                                          "it full and needs 15.0 GiB, 4.0 GiB free; lower its gpu-share, max-context or parallel");
-        GpuCards c = two(GpuMode::Split);
+        CHECK_EQ(split_cut(c, s).error, "gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 20-47 with the cards before it full and "
+                                        "needs 15.0 GiB, 4.0 GiB free; lower its gpu-share, max-context or parallel");
+        CHECK_EQ(gpu_start_line(c), "gpus: split; RTX 5090 (nvidia-smi 0) main; RTX 5060 Ti (nvidia-smi 1) split (main card first)");
         c.given = {0.5, 0.5};
         s.room = spec.room;
         CHECK(split_cut(c, s).first[1] == 23);
+        // without main_first the same cards keep the free-VRAM cut
+        c.given.clear();
+        c.main_first = false;
+        CHECK(split_cut(c, spec).first[1] == 32);
     }
     {
         // a card whose share is less than a layer would hold nothing
