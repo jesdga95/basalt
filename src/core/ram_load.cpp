@@ -1,6 +1,7 @@
 // src/core/ram_load.cpp - the RAM tier's memory: allocation, pinning and registration.
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -331,6 +332,17 @@ bool pin_reaches_cma(uint64_t bytes) {
 }
 
 namespace {
+constexpr uint64_t kNvmlHeadroom = 512ull << 20;
+constexpr uint64_t kNvmlPinRatio = 24;
+
+uint64_t host_vmm_cap(uint64_t budget, bool shared) {
+    const uint64_t total_ram = platform::total_physical_memory();
+    const uint64_t safety =
+        shared ? (total_ram > 0 ? std::clamp<uint64_t>(total_ram / 12, 2ull << 30, 16ull << 30) : (4ull << 30))
+               : (3072ull << 20);
+    return budget > safety ? budget - safety : 0;
+}
+
 struct HostVmmTrack {
     uint64_t pinned = 0;
     uint64_t initial_budget = 0;
@@ -349,6 +361,35 @@ std::mutex g_host_vmm_mu;
 HostVmmTrack g_host_vmm_dev[kMaxTrackedDevices]{};
 HostVmmTrack g_host_vmm_shared{};
 }  // namespace
+
+uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit) {
+    if constexpr (!platform::kBoundHostRegistration) return 0;
+    OnDevice on(device);
+    size_t room = 0, nvml = 0, total = 0;
+    if (on.previous < 0 || gpu_mem_info(&room, &total) != cudaSuccess || !nvml_device_memory(nvml, total)) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    if (!unit || room <= reserve || reserve < kNvmlHeadroom || nvml < room) return 0;
+    const uint64_t homes = room - reserve;
+    const uint64_t cap = (nvml - homes - kNvmlHeadroom) * kNvmlPinRatio;
+    if (bytes <= homes + cap) return 0;
+    uint64_t budget = 0;
+    std::string why;
+    if (!host_vmm_pin_budget(budget, why, true)) return 0;
+    const uint64_t host_cap = host_vmm_cap(budget, true);
+    const uint64_t ram = bytes - homes;
+    const uint64_t ram_room = ram_tier_room(platform::pinnable_memory(), platform::ram_reserve(), true);
+    // Each byte given back adds one byte to RAM but raises the peer's pin limit by kNvmlPinRatio bytes.
+    // Stop at the host limit even if part of the tier must remain pageable. Leave one unit for rounding.
+    uint64_t extra = 0;
+    while (cap + extra * kNvmlPinRatio < std::min(host_cap, ram + extra)) {
+        const uint64_t next = extra + unit;
+        if (next > room / 10 || next + unit > homes || ram + next + unit > ram_room) break;
+        extra = next;
+    }
+    return extra;
+}
 
 RamAllocation::~RamAllocation() { reset(); }
 
@@ -387,11 +428,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             uint64_t budget = 0;
             std::string why;
             const bool known = host_vmm_pin_budget(budget, why, /*all_devices=*/shared);
-            const uint64_t total_ram = platform::total_physical_memory();
-            const uint64_t safety =
-                shared ? (total_ram > 0 ? std::clamp<uint64_t>(total_ram / 12, 2ull << 30, 16ull << 30) : (4ull << 30))
-                       : (3072ull << 20);
-            const uint64_t host_cap = known ? (budget > safety ? budget - safety : 0) : ~uint64_t(0);
+            const uint64_t host_cap = known ? host_vmm_cap(budget, shared) : ~uint64_t(0);
             uint64_t cur_safe = host_cap;
             // On WDDM, mapping host VMM pages into a GPU context can hit a hidden local VidMm residency ceiling
             // that cudaMemGetInfo() does not deduct incrementally until it abruptly fails with code 2 (out of memory).
@@ -432,10 +469,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                 return shared ? "shared" : ("CUDA" + std::to_string(cur_dev));
             };
             const auto vram_cap_from = [](uint64_t nvml_vf, uint64_t cuda_vf, bool has_nvml) -> uint64_t {
-                if (has_nvml) {
-                    constexpr uint64_t kNvmlHeadroom = 512ull << 20;
-                    return nvml_vf > kNvmlHeadroom ? (nvml_vf - kNvmlHeadroom) * 24ull : 0;
-                }
+                if (has_nvml) return nvml_vf > kNvmlHeadroom ? (nvml_vf - kNvmlHeadroom) * kNvmlPinRatio : 0;
                 constexpr uint64_t kCudaHeadroom = 256ull << 20;
                 return cuda_vf > kCudaHeadroom ? (cuda_vf - kCudaHeadroom) * 64ull : 0;
             };

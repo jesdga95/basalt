@@ -70,6 +70,32 @@ class RenderTests(unittest.TestCase):
                                          {"role": "user", "content": [picture, {"type": "text", "text": "c"}]}])
         self.assertTrue(out.endswith("[INST]a[IMG]b[IMG]c[/INST]"))
 
+    def test_a_picture_after_all_of_a_user_turns_text_leads_the_turn(self):
+        picture, text = {"type": "image"}, lambda t: {"type": "text", "text": t}
+        user = lambda *content: {"role": "user", "content": list(content)}
+        for messages, want in (([user(text("a"), picture)], "[INST][IMG]a[/INST]"),
+                               ([user(text("a"), text("b"), picture)], "[INST][IMG]ab[/INST]"),
+                               ([user(text("a")), user(text("b"), picture)], "[INST][IMG]a\n\nb[/INST]"),
+                               ([user(text("a")), user(picture)], "[INST][IMG]a[/INST]"),
+                               ([user(picture, text("a"))], "[INST][IMG]a[/INST]"),
+                               ([user(picture)], "[INST][IMG][/INST]"),
+                               ([user(text("a"), picture, text("b"))], "[INST]a[IMG]b[/INST]"),
+                               ([user(text("a"), picture), user(text("b"))], "[INST]a[IMG]b[/INST]"),
+                               ([user(text("a"), picture, picture)], "[INST]a[IMG][IMG][/INST]"),
+                               ([user(picture, text("a"), picture)], "[INST][IMG]a[IMG][/INST]"),
+                               ([user(text("a"), picture), user(text("b"), picture)], "[INST]a[IMG]b[IMG][/INST]")):
+            with self.subTest(messages=messages):
+                self.assertTrue(Mistral5Template().render(messages).endswith(want))
+        prompt, plain, _ = Mistral5Template().render_spans([user(text("say [IMG]"), picture)])
+        self.assertTrue(prompt.endswith("[INST][IMG]say [IMG][/INST]"))
+        self.assertEqual(prompt[slice(*plain[-1])], "say [IMG]")
+
+    def test_a_picture_after_the_text_of_a_tool_result_keeps_its_place(self):
+        call = {"role": "assistant", "content": "", "tool_calls": [tc("a", "f", "{}")]}
+        result = {"role": "tool", "content": [{"type": "text", "text": "a"}, {"type": "image"}]}
+        out = Mistral5Template().render([{"role": "user", "content": "x"}, call, result])
+        self.assertTrue(out.endswith("[TOOL_RESULTS]a[IMG][/TOOL_RESULTS]"))
+
     def test_a_picture_in_a_tool_result_keeps_its_place_and_one_in_a_reply_is_refused(self):
         from serve.frontend import TemplateRequestError
         picture = {"type": "image"}

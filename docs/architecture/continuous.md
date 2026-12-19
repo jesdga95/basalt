@@ -61,10 +61,9 @@ newest-first preemption with preempted requests resuming before new ones) with t
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse. The card's room for
   those cells is not held at start: Mistral 5 sizes its expert tier beside the cells of the first positions only, and the cells
   past them take the tier's slots as the conversation grows (`Session::ensure`) and give them back when it is trimmed.
-- **Skip-ahead.** A long prompt read gives way at its next chunk boundary to a much shorter waiting request (`BYIELD`), so a
-  client's next short turn does not wait for another client's whole read; vLLM's running partial prefill takes the whole
-  leftover budget. Only requests under half its length pass a read that gave way; longer ones wait until it ends, so long
-  reads run one after another. The server and the shared engine do it for every model alike.
+- **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
+  [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
+  request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 

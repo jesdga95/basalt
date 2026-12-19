@@ -43,14 +43,14 @@ class RawRoutes:
             raise ValueError("grammar_schema: a JSON object, or a string holding one")
         return {"kind": "json_schema", "schema": schema}
 
-    def _explicit_grammar(self, req, own: dict | None) -> dict | None:
+    def _explicit_grammar(self, req, own: dict | None, tools=None) -> dict | None:
         """A chat request's grammar for the engine: its own `grammar` / `grammar_schema` when it has one, in
         place of what its response format asks for; else `own`, the grammar its tools and response format
         ask for (Service.grammar_for). A request cannot hold tools and a grammar of its own."""
         explicit = self._request_grammar(req)
         if explicit is None:
             return own
-        if isinstance(own, dict) and own.get("kind") == "tools":
+        if tools or (isinstance(own, dict) and own.get("kind") == "tools"):
             raise ValueError("grammar, grammar_schema: a request cannot hold both tools and a grammar")
         return explicit
 
@@ -72,14 +72,17 @@ class RawRoutes:
                 v = g(k_src)
                 if v is not None:
                     s[k_dst] = v
-            if g("rep_pen_range") == 0 and _num(g("rep_pen")) and float(g("rep_pen")) != 1.0:
+            if (not isinstance(g("rep_pen_range"), bool) and g("rep_pen_range") == 0
+                    and _num(g("rep_pen")) and float(g("rep_pen")) != 1.0):
                 # koboldcpp reads a range of 0 as the whole context; the engine's cap is the window max
                 s["penalty_last_n"] = PENALTY_WINDOW_MAX
             dr = g("dynatemp_range")
             if dr is not None and _num(dr) and float(dr) > 0 and "dynatemp_min" not in s:
-                temp = float(g("temperature") or 1.0)
-                s["dynatemp_min"] = max(0.0, temp - float(dr))
-                s["dynatemp_max"] = max(0.0, temp + float(dr))
+                t = g("temperature")
+                if t is None or _num(t):
+                    temp = 1.0 if t is None else float(t)
+                    s["dynatemp_min"] = max(0.0, temp - float(dr))
+                    s["dynatemp_max"] = max(0.0, temp + float(dr))
         lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
         if _num(lo) and _num(hi) and float(lo) > float(hi):
             raise ValueError("dynatemp_min must not exceed dynatemp_max")
@@ -205,16 +208,17 @@ class RawRoutes:
         prompt = req.get("prompt")
         if not isinstance(prompt, str):
             raise ValueError("prompt: a string")
-        max_new = int(req.get("max_length") or 0)
+        max_new = _checked_max_tokens(req, "max_length")
         sampling = self._sampling_from_raw(req, kobold=True)
         spec = self._request_grammar(req)
         if spec is not None:
             sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
         stop = req.get("stop_sequence")
-        if stop is not None and not isinstance(stop, list):
+        if stop is not None and (not isinstance(stop, list) or not all(isinstance(x, str) for x in stop)):
             raise ValueError("stop_sequence: a list of strings")
         if stop:
             sampling["stop"] = stop
+            stop_strings(sampling)
         trim_stop = req.get("trim_stop")
         if trim_stop is not None and not isinstance(trim_stop, bool):
             raise ValueError("trim_stop: true or false")

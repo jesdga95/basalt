@@ -2,6 +2,7 @@
 #include "basalt/vision/video.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -10,8 +11,10 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <iomanip>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 #include "basalt/vision/ffmpeg_api.hpp"
@@ -143,26 +146,27 @@ int64_t video_nvdec_bytes(const std::string& path) {
 }
 
 bool parse_encv(const std::string& line, std::string& video, std::string& output, VideoOptions& o, std::string& err) {
-    std::vector<std::string> words;
-    size_t at = 0;
-    while ((at = line.find_first_not_of(' ', at)) != std::string::npos) {
-        const size_t end = std::min(line.find(' ', at), line.size());
-        words.push_back(line.substr(at, end - at));
-        at = end;
+    std::istringstream in(line);
+    std::string word;
+    const auto path = [&in](std::string& p) {   // a quoted path ends its field, as an unquoted one does
+        if (!(in >> std::quoted(p)) || p.empty()) return false;
+        const int next = in.peek();
+        return next == std::char_traits<char>::eof() || std::isspace(static_cast<unsigned char>(next));
+    };
+    if (!(in >> word) || word != "ENCV" || !path(video) || !path(output)) {
+        err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]";
+        return false;
     }
-    if (words.size() < 3 || words[0] != "ENCV") { err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]"; return false; }
-    video = words[1];
-    output = words[2];
-    for (size_t i = 3; i < words.size(); ++i) {
-        const size_t eq = words[i].find('=');
-        const std::string k = words[i].substr(0, eq), v = eq == std::string::npos ? "" : words[i].substr(eq + 1);
+    while (in >> word) {
+        const size_t eq = word.find('=');
+        const std::string k = word.substr(0, eq), v = eq == std::string::npos ? "" : word.substr(eq + 1);
         char* end = nullptr;
         const double x = std::strtod(v.c_str(), &end);
-        if (v.empty() || end == nullptr || *end != 0 || !(x > 0)) { err = "ENCV: " + words[i] + " is not a positive number"; return false; }
+        if (v.empty() || end == nullptr || *end != 0 || !(x > 0)) { err = "ENCV: " + word + " is not a positive number"; return false; }
         if (k == "fps" && x <= 60) o.fps = x;
         else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 768) o.max_frames = (int) x;
         else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) o.max_tokens = (int) x;
-        else { err = "ENCV: " + words[i] + " is not a known option in range"; return false; }
+        else { err = "ENCV: " + word + " is not a known option in range"; return false; }
     }
     return true;
 }

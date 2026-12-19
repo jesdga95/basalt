@@ -6,6 +6,7 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -58,7 +59,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (lent && !take_back(err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
-            cudaMemGetInfo(&fr, &tot);
+            if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
             err = "the caches cannot grow to " + std::to_string(positions) + " positions (" + std::to_string(pk_.growth(positions) >> 20) +
                   " MiB, " + std::to_string(fr >> 20) + " MiB free): " + e +
                   "; a smaller --max-context leaves more for the expert tier";
