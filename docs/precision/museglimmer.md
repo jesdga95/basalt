@@ -10,9 +10,14 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
 - **Decode is A16:** every product takes the release's NVFP4 weights against bf16 activations. Teacher-forced on eight chat
   prompts, the engine's decode matches an fp32 reference of the same weights and activations to mean KLD 0.00007 (top-1
   99.6%; the misses are near-ties).
-- **The prompt path is the release's recipe:** the MLP W4A4, its activations rounded to NVFP4 with the release's static
-  input scales; the attention projections, the embedding and the head stay A16, as the model card states.
-- **Greedy tokens do not depend on batching:** alone, in any slot and beside other slots, a request gives the same tokens.
+- **The prompt path runs W4A4:** the MLP's activations rounded to NVFP4 with the release's static input scales (the
+  release's recipe), the attention projections' with per-token scales; the embedding stays A16 and the prompt path runs no
+  head. Reading the attention's projections in 4 bits costs 0.008 KLD on the rows after a prompt and reads a 16K prompt about
+  half again as fast ([guide](../models/museglimmer.md#arithmetic)).
+- **Against the BF16 model** over quality suite v2 (`--kv int8`, decode): mean KLD 0.0484, top-1 93.17%
+  ([below](#quality-suite)).
+- **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
+  request gives the same tokens; a split over several cards gives one card's.
 
 ## Weights
 
@@ -59,3 +64,22 @@ channels (272 bytes per position and layer against 512); `fp8` unit-scale E4M3. 
 | fp16 | 0.0083 | 94.3% |
 | int8 | 0.0098 | 94.5% |
 | fp8 | 0.0168 | 93.3% |
+
+## Quality suite
+
+[Quality suite v2](quality-suite.md) against Meta's BF16 model (meta-models/Muse-Glimmer-1.5-30B; the BF16 model wrote the
+conversations' assistant turns and its own reference), 417 conversations, 322,164 assistant rows, `--kv int8`, `--spec 0`,
+each row scored through decode. Error bars are the conversation bootstrap's.
+
+| | rows | mean KLD | top-1 |
+| --- | ---: | ---: | ---: |
+| chat | 176,421 | 0.0581 | 91.80% |
+| code | 57,777 | 0.0252 | 96.25% |
+| long | 7,007 | 0.0417 | 94.82% |
+| multi | 55,328 | 0.0599 | 92.02% |
+| reason | 17,720 | 0.0106 | 97.77% |
+| tools | 7,911 | 0.0105 | 97.65% |
+| all | 322,164 | 0.0484 +- 0.0012 | 93.17 +- 0.16% |
+
+PPL ratio 1.070 +- 0.002. The reference is in the
+[quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main).

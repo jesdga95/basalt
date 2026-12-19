@@ -1,13 +1,15 @@
 # Muse Glimmer 1.5
 
-Meta's Muse Glimmer 1.5 30B (Apache-2.0), the text model. Runs with the same command as any model: `basalt serve PACK`.
-What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/museglimmer.md).
+Meta's Muse Glimmer 1.5 30B (Apache-2.0): text, images and video, with Meta's DFlash 2 drafter. Runs with the same command
+as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality:
+[precision](../precision/museglimmer.md).
 
 ## Pack
 
-No pack is published. `Muse-Glimmer-1.5-30B-NVFP4.basalt` (14.6 GiB) is built from Meta's NVFP4 release with
-`tools/convert/convert.py --checkpoint DIR` (16.3 GiB with `--drafter DIR`, the release's `assistant` checkpoint), and
-every tensor in it is the release's bytes ([model file](../model-file/museglimmer.md)).
+`Muse-Glimmer-1.5-30B-NVFP4.basalt` ([Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt), 17.98 GiB),
+or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafter) with `tools/convert/convert.py
+--checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
+tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
 ## Architecture
 
@@ -75,6 +77,16 @@ five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 an
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
 so greedy output is the target's token for token.
 
+## Images and video
+
+`--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
+second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
+stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
+model keeps free beside its caches, so the tower holds no VRAM between requests. Pictures are sized and cut as Meta's
+processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
+with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
+([video](../running.md#video)).
+
 ## Several cards
 
 `--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
@@ -92,6 +104,42 @@ and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:inv
 `<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
 other than a string read as JSON. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+## Quality
+
+Against Meta's BF16 model over [quality suite v2](../precision/quality-suite.md) (417 conversations, 322,164 assistant
+rows, `--kv int8`, decode): mean KLD 0.0484, top-1 agreement 93.17%; the prompt path's rows and the per-kind numbers are on
+the [precision](../precision/museglimmer.md) page.
+
+## Speed
+
+`basalt-bench`, `--kv int8`, `--seed 1`, one RTX 5090 at 400 W, each row a cold engine (the mean of two runs). Decode, one
+request at a time, tok/s (the fixtures are `conv`, `struct` and `prose`):
+
+| Drafter | Conversation | Structured output | Prose |
+| --- | ---: | ---: | ---: |
+| off (`--spec 0`) | 88 | 86 | 88 |
+| DFlash 2 (`--spec 16`, the default) | 252 | 864 | 171 |
+
+The drafter's acceptance on the three: 22% of the drafts in conversation, 97% in structured output, 13% in prose, about 15
+drafts a window.
+
+Prompt read, tok/s (`-p`):
+
+| Prompt | 2K | 4K | 8K | 16K | 32K | 64K | 128K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tok/s | 9,637 | 11,715 | 10,964 | 10,339 | 9,162 | 7,409 | 5,295 |
+
+Several requests at once (`--slots`, `tools/batch_identity.py`: each slot decodes 256 tokens of one of the three fixtures,
+all slots together), tok/s of all of them; every slot's tokens are the ones it decodes alone:
+
+| Requests | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| drafter on (`--spec 16`) | 222 | 372 | 455 | 609 | 852 | 1,197 | 1,373 |
+| drafter off (`--spec 0`) | 87 | 169 | 322 | 591 | 936 | 1,253 | 1,417 |
+
+The drafter pays most where its drafts are taken: structured output accepts nearly every draft, conversation about one in
+five, prose about one in eight. At 8 requests the two are level, and from 16 on decoding without the drafter is faster.
 
 ## Not supported
 
