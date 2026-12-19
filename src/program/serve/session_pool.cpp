@@ -156,10 +156,13 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
     if (!keep) ++park_figures.not_stored;   // below the token minimum: never stored, and until now silent
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
+    // --conversation-cache-park-mode stream: the disk tier takes the park, so no RAM is asked for its image. A pool
+    // slot's park is outside the RAM tier's byte budget, so only the mode keeps it out of RAM here.
+    const bool stream_park = park_prefers_stream();
     const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec;
-    bool to_ram = keep && slot_park_fits(est, cks, merge_solo, warm_credit) &&
+    bool to_ram = keep && !stream_park && slot_park_fits(est, cks, merge_solo, warm_credit) &&
         capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
-    if (keep && !to_ram) {
+    if (keep && !stream_park && !to_ram) {
         shed_park_pool();
         to_ram = slot_park_fits(est, cks, merge_solo) && capture_admit_shedding(est + park_prefault_inflight_bytes(), floor);
     }
@@ -199,10 +202,16 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     bool to_disk = false, written = false, beside_failed = false;
     const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
     if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_floor()) {
+        bool refused_before = false;
         if (session().streams_cells()) {
             std::string se;
-            written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true, in_window_ ? nullptr : &beside_failed);
-        } else if (disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
+            written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true,
+                                     in_window_ ? nullptr : &beside_failed, &refused_before);
+        }
+        // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
+        // the single way Basalt had before --conversation-cache-park-mode
+        if (!written && (!session().streams_cells() || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
+            disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
             basalt::core::SavedConversation image;
             std::string e;
             if (capture(image, ids, imgs, {}, cvec, e)) {

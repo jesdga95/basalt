@@ -34,6 +34,7 @@ class ChatRoutes:
         messages, tools, kw = openai_to_messages(req)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
         check_format(req.get("response_format"))
+        kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         self.svc.require_grammar(req.get("response_format"))
         checked_sampling(req)                             # a sampling value out of range is a 400 likewise
         checked_n(req)                                   # and an n other than 1: one choice per request
@@ -42,7 +43,7 @@ class ChatRoutes:
         checked_return_progress(req)                      # and a return_progress that is not a boolean
         max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-            tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")))
+            tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
@@ -204,13 +205,14 @@ class ChatRoutes:
             check_format(responses_api.text_format(req))
         except ValueError as e:
             raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+        kw.update(self.svc.dialect.format_kwargs(responses_api.text_format(req)))
         try:
             self.svc.require_grammar(responses_api.text_format(req))
         except ValueError as e:
             raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
         try:
             req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-                tools, choice, req.get("tools"), responses_api.text_format(req)))
+                tools, choice, req.get("tools"), responses_api.text_format(req)), tools)
         except ValueError as e:
             raise ResponsesError(str(e), "grammar") from None
         noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())   # once per tool (bounded)
@@ -262,12 +264,13 @@ class ChatRoutes:
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
         max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
         response_format = anthropic_format(req)            # structured outputs
+        kw.update(self.svc.dialect.format_kwargs(response_format))
         try:
             self.svc.require_grammar(response_format)
         except ValueError as e:
             raise ValueError(str(e).replace("response_format json_schema and json_object", "output_config.format json_schema")) from None
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-            tools, req.get("tool_choice"), req.get("tools"), response_format))
+            tools, req.get("tool_choice"), req.get("tools"), response_format), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         checked_sampling(req)                             # likewise a sampling value out of range
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for

@@ -89,6 +89,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
+  When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging of
+  the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and
+  elastic KV growth leaves that room free above `--vram-reserve-mib`, less what an open prompt's buffers already hold;
+  16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
+  expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
+  exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
@@ -123,6 +129,9 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 - Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` leaves the tools out of the prompt.
+- Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
+  and `json_object` the schema of any object or array, as the release's tokenizer does. The grammar holds the reply to the
+  format as before.
 - Stops: `</s>` ends a reply. Sampling options are the server's (`temperature`, `top_p`, `min_p`, `seed`, penalties, `logit_bias`,
   `stop`); greedy is `temperature` 0.
 

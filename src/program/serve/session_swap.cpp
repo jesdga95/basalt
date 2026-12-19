@@ -229,8 +229,29 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         vo.group_tokens = geo.max_tokens;
         basalt::vision::Video v;
         const auto te = Clock::now();
-        if (!session().reads_patches()) fail = "this model reads no video";
+        if (!session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
+        if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
         else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
+        } else if (!session().reads_patches()) {   // the model's own processor
+            std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+            const int we = errno;
+            if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+            int groups = 0;
+            basalt::model::ImageGrid grid;
+            std::vector<double> times;
+            const auto put = [&](const std::vector<float>& rows, int n) {
+                if (write_record(fo, rows, n, {0, 0})) return true;
+                fail = "short write to " + opath;
+                return false;
+            };
+            if (fo) {
+                const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
+                if (!er.ok() && fail.empty()) fail = er.message;
+                std::fclose(fo);
+            }
+            if (fail.empty())
+                replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) +
+                                  " " + std::to_string(ms_since(te)) + " " + basalt::vision::times_text(times));
         } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
         } else {
             std::vector<float> patches, rows;

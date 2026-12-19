@@ -271,6 +271,8 @@ class Parse(unittest.TestCase):
             ('tool_names:["m365read__check_new_unread"]', {"tool_names": ["m365read__check_new_unread"]}),
             ('tool_names: ["a", "b"]', {"tool_names": ["a", "b"]}),
             ('o:{"k": ["v1", "v2"]}', {"o": {"k": ["v1", "v2"]}}),
+            (r'o:{"caf\u00e9": ["r\u00E9sum\u00e9"]}', {"o": {"café": ["résumé"]}}),
+            (r'tool_names:["\uD83D\ude00"]', {"tool_names": ["\U0001f600"]}),
         ):
             for chunk in splits(body):
                 events = parse(call("enable_tools", body), chunk)
@@ -332,7 +334,7 @@ class Parse(unittest.TestCase):
 
     def test_a_call_that_makes_no_sense_is_dropped_and_the_answer_goes_on(self):
         for body, args in (("a:1,b:what", {"a": 1}), ("a:[1;2]", {}), ('a:1 b:2', {}), ("a:{x 1}", {}),
-                           ('a:<|"|>x<|"|> junk', {"a": "x"})):
+                           ('a:<|"|>x<|"|> junk', {"a": "x"}), (r'a:"\u12zz"', {}), (r'a:"\u12"', {})):
             reply = "Before." + call("f", body) + "After."
             for chunk in splits(reply):
                 events = parse(reply, chunk)

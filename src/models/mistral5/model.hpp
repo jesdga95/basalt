@@ -145,6 +145,10 @@ public:
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
     bool vram_loan() const { return tier_->free_floor() > ((uint64_t) reserve_mib_ << 20); }
+    /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
+    /// off the card, less what the open prompt path already holds; 0 when the card holds only copies, which a prompt
+    /// borrows instead.
+    uint64_t prompt_room() const;
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -182,6 +186,7 @@ private:
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
+    uint64_t prompt_reserve_bytes_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;
