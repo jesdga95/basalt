@@ -56,15 +56,27 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     if (stopped) return;
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
-        ids_m[i] = has && e >= 0 && has[e] ? -1 : e;   // the peer card's pairs are not the host's
+        const int host = has && e >= 0 && has[e] ? -1 : e;
+        cuda::atomic_ref<int32_t, cuda::thread_scope_system>(ids_m[i]).store(host, cuda::memory_order_relaxed);
     }
     for (int r = 0; r < rows; ++r)
         if (off_rows[r / 32] >> (r % 32) & 1)
-            for (int c = threadIdx.x; c < width; c += kRingThreads) x_m[(size_t) r * width + c] = x[(size_t) r * width + c];
-    if (threadIdx.x == 0) bk::doorbell_store_relaxed(&bell->ticket, ticket);
+            for (int c = threadIdx.x; c < width; c += kRingThreads) {
+                const size_t i = (size_t) r * width + c;
+                cuda::atomic_ref<float, cuda::thread_scope_system>(x_m[i]).store(x[i], cuda::memory_order_relaxed);
+            }
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
+    if (threadIdx.x == 0) {
+        bk::doorbell_store_relaxed(&bell->ticket, ticket);
+        cuda::atomic_thread_fence(cuda::memory_order_seq_cst, cuda::thread_scope_system);
+        // A system-scope fence alone can leave earlier posted writes to ids_m/x_m behind ring on PCIe;
+        // read ticket back from host memory so the non-posted read completion flushes prior posted writes.
+        if (bk::doorbell_load_acquire(&bell->ticket) == ticket)
+            bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
+        else
+            bk::doorbell_store_release(&bell->abort, 1u);
+    }
 }
 
 // Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's pairs stay.
