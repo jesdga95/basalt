@@ -264,13 +264,13 @@ bool GlmForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, i
     }
     if (mmq_ids_n_ != T) {
         mmq::iota(mmq_ids_, T, session_.stream());
+        host_bounds_ = {0, T};  // one matrix, so one expert's rows are all of them; upload once per T to avoid H2D stalls behind ring copy_
+        if (!ck(cudaMemcpyAsync(mmq_bounds_, host_bounds_.data(), host_bounds_.size() * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, session_.stream()), "wide-window bounds", err))
+            return false;
         mmq_ids_n_ = T;
     }
     mmq::quantize(x, nullptr, mmq_xq_, w.type, K, K, T, session_.stream());
-    host_bounds_ = {0, T};  // one matrix, so one expert's rows are all of them
-    if (!ck(cudaMemcpyAsync(mmq_bounds_, host_bounds_.data(), host_bounds_.size() * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, session_.stream()), "wide-window bounds", err))
-        return false;
     mmq::Product p;
     p.w = wdev;
     p.type = w.type;

@@ -52,13 +52,22 @@ public:
 
     /// The per-token buffers of a chunk of up to `tokens` tokens, each block handed to `alloc` (the pass's window
     /// scratch, so its plan bounds them and a resize frees them).
+    uint64_t arena_units(int tokens) const {
+        const Need r = rows_for(tokens);
+        auto a64 = [](uint64_t n) { return (n + 63ull) & ~63ull; };
+        return a64(r.rows) + a64(r.gu) + a64(r.h) + a64(r.xq_tok) + a64(r.xq1) + a64(r.xq2);
+    }
     template <class Alloc>
     bool size(int tokens, Alloc&& alloc) {
+        return size_aliased(tokens, alloc, alloc);
+    }
+    template <class DedAlloc, class ArenaAlloc>
+    bool size_aliased(int tokens, DedAlloc&& ded, ArenaAlloc&& arena) {
         const Need r = rows_for(tokens);
         cap_ = 0;
-        if (!alloc((void**) &rows_, r.rows) || !alloc((void**) &map_, r.map) || !alloc((void**) &ident_, r.ident) ||
-            !alloc((void**) &tok_, r.tok) || !alloc((void**) &gu_, r.gu) || !alloc((void**) &h_, r.h) ||
-            !alloc(&xq_tok_, r.xq_tok) || !alloc(&xq1_, r.xq1) || !alloc(&xq2_, r.xq2))
+        if (!arena((void**) &rows_, r.rows) || !ded((void**) &map_, r.map) || !ded((void**) &ident_, r.ident) ||
+            !ded((void**) &tok_, r.tok) || !arena((void**) &gu_, r.gu) || !arena((void**) &h_, r.h) ||
+            !arena(&xq_tok_, r.xq_tok) || !arena(&xq1_, r.xq1) || !arena(&xq2_, r.xq2))
             return false;
         prefill::mmq::iota(ident_, (int64_t) r.ident, stream_);
         cap_ = tokens;

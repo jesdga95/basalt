@@ -255,11 +255,16 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
         return false;
     // kMlaRows rows a read: a row's attention is its own (its split partials are combined per row), so the rows come
     // out the same however the window is cut, and the workspace stays the size of one read
-    for (int t0 = 0; t0 < T; t0 += prefillp::kMlaRows) {
-        const int nt = std::min(prefillp::kMlaRows, T - t0);
-        mla_sparse(s->q_abs + (size_t) t0 * nH * KV, latent, ids + (size_t) t0 * n_sel, s->cache_len + t0,
-                   s->attn_h + (size_t) t0 * nH * KV, 1.0f / std::sqrt((float) QK), nt, nH, n_sel, s->mla_ws,
-                   session_.stream());
+    if (T >= 16 && (nH % 32) == 0) {
+        mla_sparse(s->q_abs, latent, ids, s->cache_len, s->attn_h, 1.0f / std::sqrt((float) QK), T, nH, n_sel,
+                   s->mla_ws, session_.stream());
+    } else {
+        for (int t0 = 0; t0 < T; t0 += prefillp::kMlaRows) {
+            const int nt = std::min(prefillp::kMlaRows, T - t0);
+            mla_sparse(s->q_abs + (size_t) t0 * nH * KV, latent, ids + (size_t) t0 * n_sel, s->cache_len + t0,
+                       s->attn_h + (size_t) t0 * nH * KV, 1.0f / std::sqrt((float) QK), nt, nH, n_sel, s->mla_ws,
+                       session_.stream());
+        }
     }
     if (!ck(cudaGetLastError(), "mla_sparse", err)) return false;
     // The attention's per-head latents, each through its own [kv_lora][v_dim] matrix, into the [n_head*v_dim] row

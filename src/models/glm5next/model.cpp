@@ -25,7 +25,7 @@ namespace basalt::models::glm5next {
 
 namespace {
 constexpr uint64_t kModuleRoom = 1ull << 28;   // kernel modules still to load when the tier opens (glm5next has few)
-constexpr int kScratchReserveMib = 512;        // the card the forward's per-window scratch keeps for itself
+constexpr int kScratchReserveMib = 256;        // the card the forward's per-window scratch keeps for itself
 /// The piece size the tier maps its card copies in, so a window can borrow part of the arena and the rest of the
 /// experts stay on the card (core::ExpertTier::lend). One expert index spans ~300 MiB of the real pack's arena, so
 /// this is a little under a slot: a lend of a few hundred MiB gives up experts, not the arena.
