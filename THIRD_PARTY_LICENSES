@@ -460,7 +460,8 @@ route to, fitted non-negative on relative error, and draft rows kept while they 
 Licensed under the Apache License, Version 2.0, reproduced above.
 
 The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A8 TMA GEMM
-(src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores.
+(src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores; the
+MXFP8 dense prompt product in src/prefill/mx8_dense.cu follows the same schedule on the block-scaled FP8 tensor cores.
 Licensed under the Apache License, Version 2.0, reproduced above.
 
 The Qwen4 decode windows' dense projections and verify head (src/models/qwen4exp/kernels/dense_w8a8.cu) run on that same

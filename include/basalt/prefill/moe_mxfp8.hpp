@@ -17,6 +17,8 @@ constexpr int kBlockTokensW4 = 96;  ///< GEMM block rows for MXFP4 weights (W4A8
 /// Bytes of activation planes for `rows` rows of `cols` values (cols a multiple of 128): E4M3 codes [rows][cols],
 /// then UE8M0 block scales [rows][cols / 32] (padded to 16 bytes).
 size_t act_bytes(int64_t rows, int64_t cols);
+/// Where the scale plane of those planes starts: the codes rounded up to 16 bytes.
+inline size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
 /// Plans 128-row GEMM blocks per expert into blk_off[0..n] (n <= 1024).
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream);
