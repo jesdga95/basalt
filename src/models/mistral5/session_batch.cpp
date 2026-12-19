@@ -6,6 +6,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -96,6 +97,7 @@ void Session::stage_row_kv(int slot, bool mtp) {
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     Work& w = m_.batch().w;
     try {
+        const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
         body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
     } catch (const std::exception& e) {
