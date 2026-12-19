@@ -15,6 +15,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/kernels/taiji_lora.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -54,6 +55,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
+        if (basalt::kernels::taiji_lora_has_layer(v.layer())) {
+            basalt::kernels::taiji_lora_apply_f16_to_bf16(v.layer(), basalt::kernels::kTaijiLoraProjQ,
+                m.mixed_h, m.Qfb, T, g.n_embd, g.n_head * 2 * g.head_dim, m.cs);
+            basalt::kernels::taiji_lora_apply_f16_to_bf16(v.layer(), basalt::kernels::kTaijiLoraProjV,
+                m.mixed_h, m.Vb, T, g.n_embd, g.n_head_kv * g.head_dim, m.cs);
+        }
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
@@ -68,6 +75,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                           {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                             : indexer_bf16())) {
             return false;
+        }
+        if (basalt::kernels::taiji_lora_has_layer(v.layer())) {
+            basalt::kernels::taiji_lora_apply_f16_to_f32(v.layer(), basalt::kernels::kTaijiLoraProjQ,
+                m.mixed_h, m.Qf, T, g.n_embd, g.n_head * 2 * g.head_dim, m.cs);
+            basalt::kernels::taiji_lora_apply_f16_to_f32(v.layer(), basalt::kernels::kTaijiLoraProjV,
+                m.mixed_h, m.Vc, T, g.n_embd, g.n_head_kv * g.head_dim, m.cs);
         }
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);

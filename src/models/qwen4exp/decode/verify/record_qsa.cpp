@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/kernels/taiji_lora.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -92,7 +93,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
-    const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
+    const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 && !taiji_lora_has_layer(l) &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD));
     // The selection on a branch of its own: both indexer projections in one launch (they read the hc read's output),
     // both posts' indexer halves in one, then the scores and the top-k, each launch after its predecessor. A batch
@@ -146,6 +147,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             PdlScope pz(pdl, true);
             dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
                        n, v_.qs_[1]);
+            if (taiji_lora_has(l, kTaijiLoraProjV))
+                taiji_lora_apply_f32(l, kTaijiLoraProjV, xm, v_.vcur_, n, N, NKV * HD, v_.qs_[1]);
         }
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
         {
@@ -165,8 +168,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             if (qhalf)
                 qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
                                0, cs);
-            else
+            else {
                 dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+                if (taiji_lora_has(l, kTaijiLoraProjQ))
+                    taiji_lora_apply_f32(l, kTaijiLoraProjQ, xm, v_.qfull_, n, N, NH * 2 * HD, cs);
+            }
         }
         for (int i = 7; i <= 9; ++i) stamp(l, i);
         {
@@ -196,6 +202,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         stamp(l, 7);
         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        if (taiji_lora_has(l, kTaijiLoraProjV))
+            taiji_lora_apply_f32(l, kTaijiLoraProjV, xm, v_.vcur_, n, N, NKV * HD, cs);
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);
@@ -245,6 +253,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
         dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
                    (int) (NH * 2 * HD), n, cs);
+        if (taiji_lora_has(l, kTaijiLoraProjQ))
+            taiji_lora_apply_f32(l, kTaijiLoraProjQ, xm, v_.qfull_, n, N, NH * 2 * HD, cs);
         if ((fused_pre || fused_q4) && (qb || fused_q4))
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);
