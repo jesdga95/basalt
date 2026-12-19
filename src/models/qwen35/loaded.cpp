@@ -65,8 +65,8 @@ bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
 }
 
 // The dense stack's options for a run of these flags (the drafter the pack carries, when drafting).
-dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions, int spec, bool draft, bool vision, const std::string& kv,
-                           int64_t kv_resident, bool prefer_mtp) {
+dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions, int spec, bool draft, bool vision,
+                           bool vision_stream, const std::string& kv, int64_t kv_resident, bool prefer_mtp) {
     const auto has = [&](const char* name) {
         for (const TensorInfo& t : gg.tensors())
             if (t.name == name) return true;
@@ -81,6 +81,7 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.draft = draft;
     o.drafter = block ? dense::Drafter::Block : mtp ? dense::Drafter::Mtp : dense::Drafter::None;
     o.vision = vision;
+    o.vision_stream = vision_stream;
     o.kv_int8 = kv == "int8" || kv == "nvfp4";
     o.kv_fp4 = kv == "nvfp4";
     o.kv_k8v5 = kv == "k8v5";
@@ -215,8 +216,8 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     }
     for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
     moe_ = is_moe(gg);
-    dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
-                                   req.diag_mtp_drafter);
+    dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.vision_stream, req.kv,
+                                   req.kv_resident, req.diag_mtp_drafter);
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already

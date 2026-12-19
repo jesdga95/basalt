@@ -156,7 +156,8 @@ a request's tokens are not guaranteed the same alone and batched (as DeepSeek's)
 is staged once in pinned RAM; a request's pictures borrow room on the main card from the expert tier while they are encoded,
 and the tier takes it back. A picture is resized (Pillow's bicubic, as transformers' processor) to 4 to 4,096 merged tokens; one
 more than 200 times longer than wide is refused. Its rows take three-axis rotary positions, and the Engram rows of picture
-positions are masked.
+positions are masked. By default the 928 MiB encoder is staged in pinned RAM; `--vision-stream` streams it from the pack's
+`vision/mmproj` section into the region a request's pictures borrow instead.
 
 ## Chat, thinking and tools
 
