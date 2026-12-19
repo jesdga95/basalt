@@ -1,8 +1,15 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace basalt::prefill::detail {
+
+// A fully resident layer has nothing to copy ahead. Its speculative router and host readback can be skipped.
+inline bool needs_route_guess(const int32_t* slots, int64_t layer, int64_t experts) {
+    const auto* first = slots + layer * experts;
+    return std::any_of(first, first + experts, [](int32_t slot) { return slot < 0; });
+}
 
 struct StreamEntry {
     int32_t l, e;
