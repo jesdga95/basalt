@@ -162,6 +162,113 @@ __global__ void __launch_bounds__(256) native_down_staged_kernel(const unsigned 
     }
 }
 
+// The down row's dot product over the calls j0..j1-1 of a lane's 8 (blocks 16 j + lane / 2 of the row's 128), the weight words
+// read from the row in shared memory with the lane's alignment case settled up front: the 17-byte blocks put each lane's words at
+// one offset modulo 4 in every call, so the funnel shift is one amount and the three words are always read (a shift of 0 leaves
+// the first two). The calls and their order are native_down_staged_kernel's (row_dot_multi's), so the bits are the same.
+template<int NC, bool EXACT_N, int J0, int J1>
+__device__ __forceinline__ void st_down_calls(const uint8_t* __restrict__ wr, const block_q8_1* __restrict__ xs, int n, int lane,
+                                              float (&s)[NC]) {
+    const int kb = lane >> 1, iqs = (lane & 1) << 1;
+    const int base = 17 * kb + 1 + 4 * iqs;
+    const uint32_t sh = (uint32_t) (base & 3) * 8u;
+    const uint32_t* wp = reinterpret_cast<const uint32_t*>(wr + (base & ~3));
+#pragma unroll
+    for (int j = J0; j < J1; ++j) {
+        const uint32_t w0 = wp[68 * j], w1 = wp[68 * j + 1], w2 = wp[68 * j + 2];
+        Split<39>::W w;
+        w.v[0] = get_int_from_table_16((int) __funnelshift_r(w0, w1, sh), kvalues_mxfp4);
+        w.v[1] = get_int_from_table_16((int) __funnelshift_r(w1, w2, sh), kvalues_mxfp4);
+        w.dw = mxfp4_scale(wr[17 * kb + 272 * j]);
+        const int kbx = kb + 16 * j;
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) s[c] += mxfp4_apply_q8_half(w, st_load_q8_half(xs + c * 128 + kbx, iqs));
+    }
+}
+
+// native_down_staged_kernel with the row and the entries' activations staged in two halves (blocks 0..63, then 64..127), the second
+// half in flight while the first is multiplied, and st_down_calls for the arithmetic: each lane adds its calls 0..3 and then 4..7, as
+// before, so the bits are the same. The row buffer has 16 spare bytes: the third word of the last call reads 4 bytes past the row.
+// The same word of the first half's last call reads 4 bytes of the second half, which may still be arriving; every byte a call uses
+// lies inside its own block, and the funnel shift drops the rest, so what arrives there does not reach the result.
+template<bool DEP>
+__global__ void __launch_bounds__(256) native_down_staged_ov_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                    const int32_t* __restrict__ grp_start,
+                                                                    const int32_t* __restrict__ n_groups,
+                                                                    const int32_t* __restrict__ ent_dst,
+                                                                    const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                                    float* __restrict__ out) {
+    __shared__ alignas(16) uint8_t buf[kStBuf + 16];
+    __shared__ alignas(16) uint8_t shq[GRP_NC * (kStNff / 32) * 36];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    uint8_t* wr = buf + warp * kStDnBytes;
+    pdl_wait();
+    const int ng = *n_groups;
+    constexpr int hb = kStNff / 32;
+    constexpr int kEntBytes = hb * 36;
+    constexpr int kHalfRow = (hb / 2) * 17;    // 1088: whole 16-byte chunks
+    constexpr int kHalfEnt = (hb / 2) * 36;    // 2304
+    constexpr int kHalfEntChunks = kHalfEnt / 16;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        __syncthreads();
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off + (size_t) r * L.d_row;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (e != e0) __syncthreads();   // every warp is done with the entries in shared memory
+            const uint8_t* hs = reinterpret_cast<const uint8_t*>(hq) + (size_t) e * kEntBytes;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                if (e == e0)
+                    for (int u = lane; u < kHalfRow / 16; u += 32)
+                        mxfp4_cp_async_ca_16(wr + h * kHalfRow + u * 16, src + h * kHalfRow + u * 16);
+                for (int u = threadIdx.x; u < n * kHalfEntChunks; u += 256) {
+                    const int c = u / kHalfEntChunks, k = u - c * kHalfEntChunks;
+                    mxfp4_cp_async_ca_16(shq + c * kEntBytes + h * kHalfEnt + k * 16, hs + c * kEntBytes + h * kHalfEnt + k * 16);
+                }
+                mxfp4_cp_async_commit();
+            }
+            mxfp4_cp_async_wait<1>();   // the first halves have landed; the second are still in flight
+            __syncthreads();
+            const block_q8_1* xs = reinterpret_cast<const block_q8_1*>(shq);
+            if (n == 1) {
+                float s1[1] = {0.0f};
+                st_down_calls<1, true, 0, 4>(wr, xs, 1, lane, s1);
+                mxfp4_cp_async_wait<0>();
+                __syncthreads();
+                st_down_calls<1, true, 4, 8>(wr, xs, 1, lane, s1);
+                s1[0] = warp_sum(s1[0]);
+                if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+            } else if (n == 2) {
+                float s2[2] = {0.0f, 0.0f};
+                st_down_calls<2, true, 0, 4>(wr, xs, 2, lane, s2);
+                mxfp4_cp_async_wait<0>();
+                __syncthreads();
+                st_down_calls<2, true, 4, 8>(wr, xs, 2, lane, s2);
+                s2[0] = warp_sum(s2[0]);
+                s2[1] = warp_sum(s2[1]);
+                if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
+            } else {
+                float s[GRP_NC];
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c) s[c] = 0.0f;
+                st_down_calls<GRP_NC, false, 0, 4>(wr, xs, n, lane, s);
+                mxfp4_cp_async_wait<0>();
+                __syncthreads();
+                st_down_calls<GRP_NC, false, 4, 8>(wr, xs, n, lane, s);
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[c] = warp_sum(s[c]);
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+            }
+        }
+    }
+}
+
 inline bool mxfp4_gu_staged_usable(const NativeExpertLayout& L) {
     return mxfp4_gu_pair24_usable(L) && L.n_ff % 16 == 0;
 }
