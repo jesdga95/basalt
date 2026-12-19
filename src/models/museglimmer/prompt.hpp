@@ -1,9 +1,9 @@
 // src/models/museglimmer/prompt.hpp - the prompt path of Muse Glimmer: a read of more rows than a decode window runs in
-// chunks of up to kChunk rows, each one forward over chunk-wide row buffers. The attention's products are decode's
-// (window_gemm: the release's NVFP4 weights against bf16 activations, A16); the MLP's are W4A4 on the FP4 block-scaled
-// tensor cores (prefill/fp4_dense.hpp), its activations rounded to NVFP4 with the release's static input scales, as the
-// release's recipe runs it; the attention runs flash style over the caches (attn_prompt); the rest are the decode
-// forward's kernels over all the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
+// chunks of up to kChunk rows, each one forward over chunk-wide row buffers. Every product is W4A4 on the FP4 block-scaled
+// tensor cores (prefill/fp4_dense.hpp) against the release's NVFP4 weights: the attention's activations rounded to NVFP4
+// with per-token scales, the MLP's with the release's static input scales as the release's recipe runs it (decode stays
+// A16); the attention runs flash style over the caches (attn_prompt); the rest are the decode forward's kernels over all
+// the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
 // window and a chunk, so the chunk's keys go straight to their cells.
 #pragma once
 
@@ -58,20 +58,20 @@ public:
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
-    /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and act_rows() (layer l0's attention input,
-    /// bf16). After it, x_rows() holds the residual and, l1 < n_layers, act_rows() layer l1's attention input.
+    /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
+    /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
-    void* act_rows() const { return act_; }    ///< the bf16 rows [kChunk][max(E, qd)]
+    void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
+    float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 
 private:
     struct Carve;
     void layout(Carve& c, const Geometry& g);
-    /// y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor cores.
+    /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
+    /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
-    /// The same product from the matrix's bf16 values already in `wb`.
-    void gemm(const Mat& w, const uint16_t* wb, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
@@ -80,12 +80,10 @@ private:
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]
     float *qg_ = nullptr, *qp_ = nullptr, *att_ = nullptr;      // [C][qgkv rows], [C][n_head hd] x 2
-    void* a4_ = nullptr;                                        // the MLP's FP4 input [C][n_embd]
+    void* a4_ = nullptr;                                        // a product's FP4 input [C][max(n_embd, qd)]
     float* gs_ = nullptr;                                       // and its token scales [C]
     void* a4d_ = nullptr;                                       // the SwiGLU as the down product's FP4 input [C][n_ff]
     float* gsd_ = nullptr;                                      // and its token scales [C]
-    void* act_ = nullptr;                                       // bf16 rows [C][max(E, qd)]
-    uint16_t *wq_ = nullptr, *wo_ = nullptr;                    // the q/gate/k/v and o matrices' values as bf16
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
@@ -101,9 +99,6 @@ private:
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
-    // the side stream writing a layer's bf16 matrices while the chunk computes; wq_/wo_ ready, and read
-    cudaStream_t dq_ = nullptr;
-    cudaEvent_t q_ready_ = nullptr, o_ready_ = nullptr, q_used_ = nullptr, o_used_ = nullptr, start_ = nullptr;
 };
 
 }  // namespace basalt::models::museglimmer
