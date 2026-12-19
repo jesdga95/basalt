@@ -59,7 +59,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+- **Prompt:** a read longer than 320 rows runs in chunks
   of up to 16,384 rows. When a full chunk cannot fit, smaller chunks can share a pass. Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
@@ -78,7 +78,9 @@ tier can give some experts a permanent home on the card.
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
 
-- **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
+- **Decode:** the card computes its resident experts from a table of their weights. When all experts are on the main
+  card, windows skip the host hand-off and the copy of routing choices to the CPU. If the tier gives up slots,
+  subsequent windows resume the hand-off as needed. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card

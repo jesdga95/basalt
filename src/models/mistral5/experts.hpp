@@ -33,8 +33,10 @@ public:
     /// `rows`: mapped host rows [m.window_rows() * n_used][n_latent] the host's pairs land in.
     static std::unique_ptr<TierExperts> make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, std::string& err);
 
-    /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
+    /// The current tables have at least one expert off the main card.
     bool off_card() const;
+    /// Lookups in fully resident windows bypass the tier's host log. Every one is a hit.
+    int64_t resident_hits() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 

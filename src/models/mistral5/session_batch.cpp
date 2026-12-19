@@ -55,7 +55,6 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         any_head_ = any_head_ || v.head[i] > 0;
     }
     key.push_back(any_head_ ? 1u : 0u);
-    key.push_back(m_.experts()->off_card() ? 1u : 0u);
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
@@ -117,7 +116,6 @@ void Session::batch_take(const model::BatchView& v, int i) {
     win_rows_ = sg.rows;
     win_row0_ = sg.row0;
     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
-    lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
     const int h = v.head[i];
     head_rows_ = h;
     if (h == 0) return;

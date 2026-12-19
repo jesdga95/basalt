@@ -16,7 +16,9 @@ namespace basalt::models::mistral5 {
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
     const int E = g_.n_embd;
-    const bool tail = rows <= chunk_from();
+    // Keep the prompt path stable across placement changes. Chunks and windows round differently.
+    constexpr int kWindowLimit = 320;
+    const bool tail = rows <= kWindowLimit;
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
         rows = std::min(kRows, rows);
@@ -88,9 +90,6 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
-
-// Keep the prompt path stable across placement changes. Chunks and windows round differently.
-int Session::chunk_from() const { return 320; }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
 // windows of kRows rows (each window's rows kept before the next one).
