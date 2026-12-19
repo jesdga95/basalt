@@ -23,6 +23,7 @@
 #include <unordered_set>
 #else
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
+#include <sys/file.h>  // ::flock
 #include <sys/stat.h>  // ::stat
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
 #endif
@@ -301,6 +302,29 @@ std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem:
 std::string fs_name(const std::filesystem::path& p) { return to_utf8(p.filename().wstring().c_str()); }
 }  // namespace
 
+bool lock_file(const std::string& path, FileLock& out) {
+    const HANDLE h = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    OVERLAPPED ov{};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov)) {
+        CloseHandle(h);
+        return false;
+    }
+    out.handle = (intptr_t) h;
+    return true;
+}
+
+void unlock_file(FileLock& lock) {
+    if (lock.handle == -1) return;
+    const HANDLE h = (HANDLE) lock.handle;
+    OVERLAPPED ov{};
+    UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+    CloseHandle(h);
+    lock.handle = -1;
+}
+
 bool make_dirs(const std::string& path) {
     // the new directories take the parent's inherited access list
     std::error_code ec;
@@ -432,6 +456,27 @@ namespace {
 std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(utf8); }
 std::string fs_name(const std::filesystem::path& p) { return p.filename().string(); }
 }  // namespace
+
+bool lock_file(const std::string& path, FileLock& out) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    // flock locks the open file description: a second open in the same process waits like another process does
+    int r;
+    do r = ::flock(fd, LOCK_EX);
+    while (r != 0 && errno == EINTR);
+    if (r != 0) {
+        ::close(fd);
+        return false;
+    }
+    out.handle = fd;
+    return true;
+}
+
+void unlock_file(FileLock& lock) {
+    if (lock.handle == -1) return;
+    ::close((int) lock.handle);
+    lock.handle = -1;
+}
 
 bool make_dirs(const std::string& path) {
     // each missing directory is made owner-only; existing ones keep their mode

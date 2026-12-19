@@ -264,6 +264,7 @@
 "  --shared-expert-arena FILE  back the resident arena with one MAP_SHARED file.\n"
 "                       Put this file on /dev/shm, not ordinary SSD storage.\n"
 "                       A small header binds an existing backing file to the same model.\n"
+"                       The first engine fills it; one that finds it filled reads nothing.\n"
 "  --resident-cpu-experts  with mmap and a static profile, keep the experts the GPU cache does not\n"
 "                       hold resident in ordinary RAM (and the prompt path's lend region as far as\n"
 "                       RAM allows); adaptive swaps exchange them, so none is read from the file again.\n"
