@@ -366,6 +366,24 @@ uint64_t ram_guard_drops();
 /// Pauses the guard (`paused`): its readings are not judged, and the level stays the last one judged; for a sleeping
 /// engine, whose GPU state the driver holds in RAM until the wake. Unpausing judges a fresh reading before it returns.
 void ram_guard_pause(bool paused);
+/// On Windows, a new allocation must fit inside both free physical RAM (`avail_phys`) and free commit charge
+/// (`avail_commit`, RAM plus page file). Returning their minimum keeps sizing, parking admission and the RAM guard
+/// from overrunning the commit limit while physical RAM still looks free.
+inline uint64_t capped_commit_available(uint64_t avail_phys, uint64_t avail_commit) {
+    return avail_phys < avail_commit ? avail_phys : avail_commit;
+}
+
+/// Minimum allocation size backed directly by the OS on platforms whose CRT heap retains freed large blocks.
+constexpr size_t kReclaimableAllocThreshold = 256 * 1024;
+
+/// Allocates `bytes` of writable host memory that returns to the OS immediately on `free_reclaimable`.
+/// On Windows, blocks at or above `kReclaimableAllocThreshold` use VirtualAlloc/VirtualFree so releasing parked
+/// conversation buffers returns commit charge instead of stranding it in the CRT heap. Smaller blocks and POSIX
+/// builds (where glibc uses mmap/munmap for large blocks) fall back to `::operator new`.
+/// Throws `std::bad_alloc` on failure.
+void* alloc_reclaimable(size_t bytes);
+void free_reclaimable(void* p, size_t bytes) noexcept;
+
 /// Hands the heap's free pages back to the OS (best effort).
 void release_free_heap();
 /// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then

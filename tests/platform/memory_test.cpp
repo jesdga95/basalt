@@ -89,6 +89,19 @@ int ram_reserve_cases() {
         std::printf("ram guard %-62s -> %s%s\n", c.what, got ? "stop" : "run", got == c.low ? "" : "   <-- WRONG");
         fail |= got != c.low;
     }
+    // Windows commit cap: available memory cannot exceed free commit charge.
+    fail |= capped_commit_available(gib(20), gib(4)) != gib(4);
+    fail |= capped_commit_available(gib(4), gib(20)) != gib(4);
+    fail |= capped_commit_available(gib(8), 0) != 0;
+    // Reclaimable host allocations: small, threshold, large, and zero-byte round-trips.
+    for (size_t n : {size_t{0}, size_t{4096}, kReclaimableAllocThreshold, size_t{16} << 20}) {
+        auto* buf = static_cast<uint8_t*>(alloc_reclaimable(n));
+        if (n == 0) { fail |= buf != nullptr; continue; }
+        if (!buf) { fail = 1; continue; }
+        buf[0] = 0xA5; buf[n - 1] = 0x5A;
+        fail |= buf[0] != 0xA5 || buf[n - 1] != 0x5A;
+        free_reclaimable(buf, n);
+    }
     return fail;
 }
 // The read-ahead seam on a real mapped file view. Whether the OS actually prefetched is not observable portably and

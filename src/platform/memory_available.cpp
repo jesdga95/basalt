@@ -20,7 +20,7 @@ void memory_status(uint64_t& avail, uint64_t& total) {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) { avail = 0; total = 0; return; }
-    avail = (uint64_t) ms.ullAvailPhys;
+    avail = capped_commit_available((uint64_t) ms.ullAvailPhys, (uint64_t) ms.ullAvailPageFile);
     total = (uint64_t) ms.ullTotalPhys;
 }
 
