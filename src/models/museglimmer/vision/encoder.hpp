@@ -16,12 +16,13 @@ namespace basalt::models::museglimmer::vision {
 /// A pack tensor's type id, absolute file offset and bytes; false when the pack has none of that name.
 using TensorFind = std::function<bool(const std::string& name, int& type, uint64_t& offset, uint64_t& bytes)>;
 
-/// --vision dynamic: the tower's weights (v.*) staged once in page-locked RAM; it holds no VRAM at rest. A request's pictures
-/// open one device region (the tower's global weights, two layers streamed through it, the fc1 weights widened to BF16 for
-/// the layer in hand, and the work buffers for the largest picture), its room lent by the model (set_lender); `release`
-/// gives the region back and the lender its room. The MXFP8 products run on the FP8 block-scaled tensor cores with the rows
-/// rounded to MXFP8 per 32 values (W8A8, as the release is served), fc1 with BF16 rows (W4A16), the adapter and projection
-/// on BF16 weights and rows; the residual stream is fp32.
+/// --vision dynamic: the tower's weights (v.*) staged once in page-locked RAM by default, or with `stream=true` read from
+/// the pack file instead (no persistent host image). It holds no VRAM at rest: a request's pictures open one device region
+/// (the tower's global weights, two layers streamed through it, the fc1 weights widened to BF16 for the layer in hand, and
+/// the work buffers for the largest picture), its room lent by the model (set_lender); `release` gives the region back and
+/// the lender its room. The MXFP8 products run on the FP8 block-scaled tensor cores with the rows rounded to MXFP8 per 32
+/// values (W8A8, as the release is served), fc1 with BF16 rows (W4A16), the adapter and projection on BF16 weights and rows;
+/// the residual stream is fp32.
 class ImageEncoder {
 public:
     ImageEncoder();
@@ -29,8 +30,9 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Reads the pack's v.* tensors (from `fd`) into page-locked RAM.
-    bool stage(const Geometry& g, int fd, const TensorFind& find, std::string& err);
+    /// Reads the pack's v.* tensors (from `fd`) into page-locked RAM, or with `stream=true` validates them and records
+    /// their file spans so the global weights are read when a region opens and each layer when it is fetched.
+    bool stage(const Geometry& g, int fd, const TensorFind& find, std::string& err, bool stream = false);
     bool staged() const { return impl_ != nullptr; }
     const Geometry& geometry() const;
     void set_lender(basalt::vision::RegionLender lender);

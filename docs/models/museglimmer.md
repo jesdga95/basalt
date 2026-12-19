@@ -89,9 +89,11 @@ so greedy output is the target's token for token.
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
-second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
+second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. By default the tower's weights are staged in page-locked RAM and
 stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
-model keeps free beside its caches, so the tower holds no VRAM between requests. Pictures are sized and cut as Meta's
+model keeps free beside its caches, so the tower holds no VRAM between requests. `--vision-stream` opts into reading the
+global weights from the pack's `gguf` section when a request opens the region and each layer from the model file into a
+transient pinned layer buffer while it is encoded instead. Pictures are sized and cut as Meta's
 processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
 ([video](../running.md#video)).
