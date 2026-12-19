@@ -51,10 +51,12 @@ void launch_bias_residual(float* x, const float* g, const float* bias, int rows,
 /// (the tensor scale is left to the product).
 void launch_nvfp4_bf16(const uint8_t* planes, int rows, int K, uint16_t* y, cudaStream_t s);
 
-/// The window-order rows of x LayerNormed (fp32 w, b) and shuffled 2 x 2: merged row (bi, bj) of the gh/2 x gw/2 cells,
-/// y[(bi * gw/2 + bj)][c * 4 + dy * 2 + dx] = LN(x at raster patch (2 bi + dy) * gw + 2 bj + dx)[c], as bf16.
-void launch_post_shuffle(const float* x, const int32_t* order, const float* w, const float* b, int n, int W, int gw, float eps,
-                         uint16_t* y, cudaStream_t s);
+/// The window-order rows of x LayerNormed (fp32 w, b), each pool x pool square of the gh x gw patch grid averaged in fp32
+/// (vLLM's _pool_video_features; pool 1: none), and the pooled grid shuffled 2 x 2: merged row (bi, bj) of its cells,
+/// y[(bi * gw/(2 pool) + bj)][c * 4 + dy * 2 + dx] = mean(pooled patch (2 bi + dy, 2 bj + dx))[c], as bf16. `at[r]`: raster
+/// patch r's place in the window order.
+void launch_post_pool_shuffle(const float* x, const int32_t* at, const float* w, const float* b, int gh, int gw, int pool, int W,
+                              float eps, uint16_t* y, cudaStream_t s);
 
 /// y[i] = bf16(gelu_erf(x[i])) for `count` values.
 void launch_gelu_bf16(const float* x, uint16_t* y, int64_t count, cudaStream_t s);

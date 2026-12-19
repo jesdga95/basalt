@@ -16,6 +16,8 @@ Every value is the release's bytes; verify_museglimmer.py undoes each move with 
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 import model_sections as S
@@ -65,6 +67,9 @@ class VisionGeometry:
         self.eps = float(v["layer_norm_eps"])
         self.theta = float(v.get("rope_parameters", {}).get("rope_theta", 10000.0))
         self.kinds = list(v["layer_types"])
+        # a video group's patch grid is averaged over squares of sqrt(ratio) patches before the 2 x 2 merge; vLLM's port
+        # reads the ratio from vision_config, else from the video processor's config
+        self.video_ratio = v.get("video_compression_ratio")
         self.proj_hidden = int(c["projector_hidden_size"])
         self.out_hidden = int(c["out_hidden_size"])
         self.text_w = int(ck.text["hidden_size"])
@@ -172,6 +177,16 @@ def type_bytes(type_name, ne):
     return None
 
 
+def video_ratio(from_config, vid: dict) -> int:
+    """video_compression_ratio as vLLM's port takes it: vision_config's, else the video processor's, else 1; a positive
+    perfect square."""
+    r = from_config if from_config is not None else vid.get("video_compression_ratio", 1)
+    r = int(r or 1)
+    if r < 1 or math.isqrt(r) ** 2 != r:
+        raise S.ConvertError(f"video_compression_ratio {r}: a positive perfect square (1, 4, 16, ...)")
+    return r
+
+
 def kv(ck) -> dict:
     """The tower's GGUF metadata."""
     vg = VisionGeometry(ck)
@@ -197,6 +212,7 @@ def kv(ck) -> dict:
         A + "max_video_frame_tokens": int(vid.get("max_video_frame_tokens", 256)),
         A + "video_fps": float(np.float32(vid.get("fps", 2.0))),
         A + "video_max_frames": int(vid.get("num_frames", 600)),
+        A + "video_compression_ratio": video_ratio(vg.video_ratio, vid),
     }
 
 
