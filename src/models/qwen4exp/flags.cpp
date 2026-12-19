@@ -121,6 +121,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     }
     case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
+    case Flag::no_peer_exclusive: o.peer_exclusive = false; o.peer_exclusive_given = true; break;
     case Flag::no_prompt_split: o.no_prompt_split = true; break;
     case Flag::peer_adapt_swaps: o.peer_adapt_swaps = (int) value.number; break;
     case Flag::expert_profile_save: o.expert_profile_save = text; break;
