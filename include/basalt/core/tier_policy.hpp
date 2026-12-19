@@ -360,6 +360,99 @@ inline PeerSplit split_trim(const PeerSplit& s, int homes) {
     return t;
 }
 
+/// A second card's speed, relative to the others, from the seconds each took for the same probe work (the card's own expert
+/// kernels on a window's worth of pairs): the fastest is 1, the others 1 / (their time over the fastest's, to the nearest
+/// eighth). Cards within kSpeedBand of each other count as equal (all 1), so that run to run noise never moves a deal, and
+/// equal speeds deal as the slot shares do (split_homes_by_speed). Empty when a time is missing or not a positive number:
+/// nothing is known, and the deal then follows the cards' slot shares.
+constexpr double kSpeedBand = 1.15;
+inline std::vector<double> peer_speeds(const std::vector<double>& seconds) {
+    std::vector<double> speed;
+    double best = 0.0, worst = 0.0;
+    for (double t : seconds) {
+        if (!(t > 0.0) || !std::isfinite(t)) return speed;
+        best = best == 0.0 || t < best ? t : best;
+        worst = t > worst ? t : worst;
+    }
+    if (seconds.empty()) return speed;
+    const bool equal = worst < best * kSpeedBand;
+    for (double t : seconds) speed.push_back(equal ? 1.0 : 1.0 / (std::floor(8.0 * t / best + 0.5) / 8.0));
+    return speed;
+}
+
+/// The work of the ranks a layer's second cards hold, as an assumption: the profile file gives only the order of the
+/// experts, not how often each is picked. The pick curve of tier_split_test (the top 32 of 512 experts take 20.6% of a
+/// decode window's picks, the top 64 33.8%, the top 128 53.9%) is a share of 1 / (rank + 50). The second-card homes start
+/// after the main card's copies, taken as about 80 ranks in, so the work of second-card rank n is taken as
+/// 1 / (n + kPeerPickHead). It counts pairs only: a card with many cold ranks also reads more distinct experts. It decides
+/// how much work a card is given when its slots are not the limit; where they are, the deal does not depend on it.
+constexpr int kPeerPickHead = 130;
+
+/// Whether no card is faster than another: the deal then follows the slot shares, as it does without a measurement.
+inline bool peer_speeds_equal(const std::vector<double>& speed) {
+    for (double s : speed)
+        if (s != speed.front()) return false;
+    return true;
+}
+
+/// Split homes dealt by the cards' speed: the fastest card takes the hottest ranks until it has its speed share of the
+/// work of all the ranks or its slots are full, the next fastest the hottest ranks left, and so on. A card that stopped at its
+/// share short of its slots takes the coldest ranks at the end. A slow card with most of the room thereby holds the cold
+/// ranks, and a fast card with little room the hot ones: the card that ends up the longest pole is the one with more to do
+/// than it has speed for, and the deal gives it the least work the slots allow. Each card ends with exactly `per[c]` slots,
+/// numbered in rank order as split_homes does. `speed` as peer_speeds returns it; without one (an empty or a mismatched
+/// vector, or any speed not positive) the deal is split_homes's by slot share, and so it is when all the speeds are equal.
+/// Deterministic: ties go to the lower card.
+inline PeerSplit split_homes_by_speed(const std::vector<int>& per, const std::vector<double>& speed) {
+    const size_t n = per.size();
+    int total = 0;
+    for (int p : per) total += p;
+    bool known = speed.size() == n && n > 0 && total > 0;
+    for (size_t c = 0; known && c < n; ++c) known = speed[c] > 0.0 && std::isfinite(speed[c]);
+    if (!known || peer_speeds_equal(speed)) return split_homes(per);
+    std::vector<double> work((size_t) total);
+    double left = 0.0, speed_left = 0.0;
+    for (int r = 0; r < total; ++r) left += work[(size_t) r] = 1.0 / (double) (r + kPeerPickHead);
+    for (double s : speed) speed_left += s;
+    std::vector<size_t> order(n);
+    for (size_t c = 0; c < n; ++c) order[c] = c;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return speed[a] > speed[b]; });
+    std::vector<int> card((size_t) total, -1), used(n, 0);
+    std::vector<double> load(n, 0.0);
+    int next = 0;   // the hottest rank not dealt yet
+    for (size_t i = 0; i < n; ++i) {
+        const size_t c = order[i];
+        const bool last = i + 1 == n;
+        const double want = last ? left : left * speed[c] / speed_left;
+        double got = 0.0;
+        while (next < total && used[c] < per[c] && (last || got < want)) {
+            card[(size_t) next] = (int) c;
+            got += work[(size_t) next++];
+            ++used[c];
+        }
+        load[c] = got;
+        left -= got;
+        speed_left -= speed[c];
+    }
+    for (; next < total; ++next) {   // the ranks left after the cards that stopped short: to the card that would finish first
+        size_t best = n;
+        for (size_t c = 0; c < n; ++c)
+            if (used[c] < per[c] && (best == n || (load[c] + work[(size_t) next]) / speed[c] < (load[best] + work[(size_t) next]) / speed[best]))
+                best = c;
+        card[(size_t) next] = (int) best;
+        load[best] += work[(size_t) next];
+        ++used[best];
+    }
+    PeerSplit s;
+    s.per = per;
+    std::vector<int> at(n, 0);
+    for (int r = 0; r < total; ++r) {
+        s.card.push_back((uint8_t) card[(size_t) r]);
+        s.at.push_back(at[(size_t) card[(size_t) r]]++);
+    }
+    return s;
+}
+
 /// Exact uniform peer homes per layer when each peer slot is sized to its assigned expert's 256-byte-aligned blob
 /// (`ranked_bytes[layer][rank_offset[layer] + s]`). Each peer card `c` owns `[blocks.lo[c], blocks.hi[c])` and must fit
 /// all `h` slots across its block plus `read_past` within `room[c] - reserve[c]`. Caps at `n_expert - rank_offset[l]`.

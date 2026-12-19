@@ -89,6 +89,9 @@ struct ExpertTierSpec {
     /// instead of a block of layers, so every layer's second-card work runs on all of them. Needs one blob size per
     /// layer; a model with per-expert sizes keeps the blocks.
     bool peer_split = false;
+    /// With split homes, each second card's speed relative to the others (core::policy::peer_speeds, in the order of the cards after
+    /// the main one): the hottest ranks go to the faster cards. Empty: the ranks are dealt by the cards' slot shares.
+    std::vector<double> peer_speed;
     std::vector<int> peer_reserves_mib;
     int peer_reserve_for(size_t peer) const {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;

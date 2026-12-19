@@ -146,6 +146,89 @@ int main() {
                     mild, hot, pole(even), pole(hot));
     }
 
+    // speeds from probe times: the fastest is 1, the others 1 / (time ratio to the nearest eighth), within the band all equal,
+    // anything unusable means nothing is known
+    {
+        const std::vector<double> s = peer_speeds({0.010, 0.021});
+        CHECK(s.size() == 2 && s[0] == 1.0 && std::fabs(s[1] - 1.0 / 2.125) < 1e-12);
+        const std::vector<double> flip = peer_speeds({0.021, 0.010});
+        CHECK(flip.size() == 2 && flip[0] == s[1] && flip[1] == 1.0);
+        const std::vector<double> near = peer_speeds({0.010, 0.0113});   // 13% apart: noise, not a difference
+        CHECK(near.size() == 2 && near[0] == 1.0 && near[1] == 1.0);
+        CHECK(peer_speeds({0.010, 0.0116})[1] < 1.0);
+        CHECK(peer_speeds({}).empty() && peer_speeds({0.01, 0.0}).empty() && peer_speeds({0.01, -1.0}).empty());
+        CHECK(peer_speeds({0.01, std::nan("")}).empty() && peer_speeds({0.01, HUGE_VAL}).empty());
+    }
+
+    // the deal by speed: exact slot counts, dense `at`, the fast card takes the hottest ranks, the same deal every time
+    {
+        auto check_shape = [&](const PeerSplit& s, const std::vector<int>& per) {
+            int total = 0;
+            for (int p : per) total += p;
+            CHECK(s.on() && s.total() == total && s.per == per);
+            std::vector<int> got(per.size(), 0);
+            for (int n = 0; n < s.total(); ++n) {
+                CHECK(s.card[(size_t) n] < per.size());
+                CHECK(s.at[(size_t) n] == got[s.card[(size_t) n]]);   // each card takes its slots in order
+                ++got[s.card[(size_t) n]];
+            }
+            CHECK(got == per);
+        };
+        auto load = [&](const PeerSplit& s, size_t c) {   // the work a card has, on the pick curve the deal assumes
+            double w = 0;
+            for (int n = 0; n < s.total(); ++n)
+                if (s.card[(size_t) n] == c) w += 1.0 / (n + kPeerPickHead);
+            return w;
+        };
+        const std::vector<int> per = {16, 24};
+        const PeerSplit fast0 = split_homes_by_speed(per, {1.0, 0.5});   // card 0 twice as fast, with room for 16 ranks
+        check_shape(fast0, per);
+        for (int n = 0; n < 16; ++n) CHECK(fast0.card[(size_t) n] == 0);   // its slots fill with the hottest ranks
+        for (int n = 16; n < 40; ++n) CHECK(fast0.card[(size_t) n] == 1);
+        const PeerSplit fast1 = split_homes_by_speed(per, {0.5, 1.0});   // the faster card is the one with 24 slots
+        check_shape(fast1, per);
+        CHECK(fast1.card[0] == 1 && fast1.card[1] == 1 && fast1.card[2] == 1);
+        CHECK(load(fast1, 1) > load(fast1, 0));   // and it carries the larger share of the work
+        // slot shares would give the slower card the work of a larger share of the ranks; the deal by speed never makes the
+        // longest pole longer than that does
+        const PeerSplit slots = split_homes(per);
+        auto pole = [&](const PeerSplit& s, double s0, double s1) { return std::max(load(s, 0) / s0, load(s, 1) / s1); };
+        CHECK(pole(fast0, 1.0, 0.5) <= pole(slots, 1.0, 0.5) + 1e-12);
+        CHECK(pole(fast1, 0.5, 1.0) <= pole(split_homes(per), 0.5, 1.0) + 1e-12);
+        // equal speeds (any value, any room): the deal by slot share, exactly as split_homes
+        for (const std::vector<int>& room : {per, std::vector<int>{100, 100}, std::vector<int>{154, 252}, std::vector<int>{3, 40}}) {
+            for (double s : {1.0, 0.5}) {
+                const PeerSplit eq = split_homes_by_speed(room, {s, s});
+                const PeerSplit old = split_homes(room);
+                CHECK(eq.card == old.card && eq.at == old.at && eq.per == old.per);
+            }
+        }
+        CHECK(peer_speeds_equal({1.0, 1.0}) && peer_speeds_equal({0.5}) && !peer_speeds_equal({1.0, 0.727}));
+        // unequal speeds with equal slots: the faster card takes the hottest half and does not take the coldest
+        const PeerSplit even = split_homes_by_speed({20, 20}, {1.0, 0.5});
+        check_shape(even, {20, 20});
+        for (int n = 0; n < 20; ++n) CHECK(even.card[(size_t) n] == 0);
+        // a fast card with little room takes only the hottest few ranks
+        const PeerSplit tiny = split_homes_by_speed({4, 36}, {1.0, 0.5});
+        check_shape(tiny, {4, 36});
+        for (int n = 0; n < 4; ++n) CHECK(tiny.card[(size_t) n] == 0);
+        // three cards, one slower: counts still exact
+        check_shape(split_homes_by_speed({30, 20, 50}, {1.0, 0.5, 0.75}), {30, 20, 50});
+        // deterministic, and a trimmed deal is a prefix of it
+        const PeerSplit again = split_homes_by_speed(per, {1.0, 0.5});
+        CHECK(again.card == fast0.card && again.at == fast0.at);
+        const PeerSplit cut = split_trim(fast0, 25);
+        CHECK(cut.total() == 25 && std::equal(cut.card.begin(), cut.card.end(), fast0.card.begin()));
+        // nothing known: the deal by slot shares, exactly as split_homes
+        for (const std::vector<double>& none : {std::vector<double>{}, std::vector<double>{1.0}, std::vector<double>{1.0, 0.0},
+                                                std::vector<double>{1.0, -0.5}, std::vector<double>{1.0, std::nan("")}}) {
+            const PeerSplit f = split_homes_by_speed(per, none);
+            CHECK(f.card == slots.card && f.at == slots.at && f.per == slots.per);
+        }
+        CHECK(!split_homes_by_speed({}, {}).on());
+        CHECK(!split_homes_by_speed({0, 0}, {1.0, 1.0}).on());
+    }
+
     if (g_fail) return 1;
     std::printf("tier_split_test: ok\n");
     return 0;

@@ -702,7 +702,22 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
         const std::vector<int> per = core::policy::split_counts(p.homes, block_unit, all_unit);
         bool every = true;
         for (int k : per) every = every && k > 0;
-        if (every) split_ = core::policy::split_homes(per);
+        if (every) {
+            split_ = core::policy::split_homes_by_speed(per, s_.peer_speed);
+            if (s_.peer_speed.size() == per.size() && !core::policy::peer_speeds_equal(s_.peer_speed)) {
+                const int hot = std::min(split_.total(), 128);
+                std::string line;
+                for (size_t c = 0; c < per.size(); ++c) {
+                    int in_hot = 0;
+                    for (int n = 0; n < hot; ++n) in_hot += split_.card[(size_t) n] == c;
+                    char b[96];
+                    std::snprintf(b, sizeof b, "%sGPU %d speed %.3f, %d slots, %d of the hottest %d", c ? "; " : "", s_.gpus.cards[c + 1].device,
+                                  s_.peer_speed[c], per[c], in_hot, hot);
+                    line += b;
+                }
+                basalt::log::info(s_.area.c_str(), "second-card homes dealt by speed: %s", line.c_str());
+            }
+        }
     }
     fill_share_rates();
     return true;
