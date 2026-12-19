@@ -494,17 +494,13 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     for (int e = 0; e < 2; ++e) {
         const float L = quad_sum(l[e]);
         if (!rok[e] || !wact) continue;
-        if constexpr (DEC) {   // the chunk's unnormalized output, its max (natural log units) and sum
-            float* out = a.out + (((size_t) rrow[e] * sh.n_head + rhead[e]) * kMaxChunks + ch) * (HD + 2);
-            if (t == 0) {
-                out[0] = m[e] * 0.6931471805599453f;
-                out[1] = L;
-            }
+        if constexpr (DEC) {   // the chunk's unnormalized output, its max (natural log units) and sum (attn_split.cuh)
+            const size_t at = ((size_t) rrow[e] * sh.n_head + rhead[e]) * kMaxChunks + ch;
+            float* out = a.out + at * HD + 2 * t;
+            if (t == 0)
+                *reinterpret_cast<float2*>(a.out + part_ml(rows, sh.n_head) + 2 * at) = make_float2(m[e] * 0.6931471805599453f, L);
 #pragma unroll
-            for (int dt = 0; dt < NT; ++dt) {
-                out[2 + dt * 8 + 2 * t] = o[dt][2 * e];
-                out[3 + dt * 8 + 2 * t] = o[dt][2 * e + 1];
-            }
+            for (int dt = 0; dt < NT; ++dt) *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
         } else {   // normalized and gated
             const float inv = 1.f / L;
             float* out = a.out + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + 2 * t;

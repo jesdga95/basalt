@@ -180,15 +180,18 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
     const Split sp = split_of(a.pos[r], sh.window);
-    const float* part = a.scratch + ((size_t) r * sh.n_head + head) * kMaxChunks * (hd + 2);
+    const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
+    const float* part = a.scratch + at * hd;
+    const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
     const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
     float pv[kMaxChunks];
 #pragma unroll
-    for (int c = 0; c < kMaxChunks; ++c) pv[c] = c < sp.chunks ? part[(size_t) c * (hd + 2) + 2 + d] : 0.f;
+    for (int c = 0; c < kMaxChunks; ++c) pv[c] = c < sp.chunks ? part[(size_t) c * hd + d] : 0.f;
     float m = -INFINITY;
     if (d < kMaxChunks && d < sp.chunks) {
-        m = part[(size_t) d * (hd + 2)];
-        ls[d] = part[(size_t) d * (hd + 2) + 1];
+        const float2 v = *reinterpret_cast<const float2*>(ml + 2 * d);
+        m = v.x;
+        ls[d] = v.y;
     }
     float M = m;
 #pragma unroll
