@@ -298,6 +298,9 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         // The cut estimates a layer at a time. Size the whole stage now that its range is known.
         // Slot 0 is each stage's own session, as on one card (sessions.cpp): the slots after it have state of their own.
         if (floor == 0) size_sessions(m, g, want, floor, o.serve ? std::max(o.batch - 1, 0) : 0, cut.first[i], end);
+        // Each stage backs its own streamed layers in host RAM, including every extra slot.
+        const int copies = o.serve ? std::max(o.batch, 1) : 1;
+        p.host.pinned += (uint64_t) copies * core::session_host_bytes(g, want, cut.first[i], end);
         const int64_t mine = (int64_t) (end - cut.first[i]) * g.n_expert;
         const int64_t room = (int64_t) spec.room[i] - (int64_t) (m.weights + m.kv);
         const int64_t slots = std::min<int64_t>(std::max<int64_t>(room, 0) / (int64_t) slot, mine);
@@ -419,24 +422,24 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
 }  // namespace
 
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
-    const Options& o = static_cast<const Options&>(*ask.o);
+    const Options& raw_o = static_cast<const Options&>(*ask.o);
     const size_t n_cards = ask.cards.size();
-    const bool peer = n_cards > 1 && o.gpus.mode == program::GpuMode::Peer;
-    const bool split = n_cards > 1 && o.gpus.mode == program::GpuMode::Split;
+    const bool peer = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Peer;
+    const bool split = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Split;
     if (n_cards > 1 && !peer && !split) {
-        p.reason = std::string("qwen4exp: gpu-mode ") + program::gpu_mode_name(o.gpus.mode) + " has no dry run";
+        p.reason = std::string("qwen4exp: gpu-mode ") + program::gpu_mode_name(raw_o.gpus.mode) + " has no dry run";
         return;
     }
-    if (o.gpus.diag_same || o.gpus.cards.size() != n_cards) {
+    if (raw_o.gpus.diag_same || raw_o.gpus.cards.size() != n_cards) {
         p.reason = "qwen4exp: the dry run covers the chosen cards, not --diag-gpu-same";
         return;
     }
-    if (const char* reason = cli::kv_streaming_error(ask.kv, o.kv_resident)) {
+    if (const char* reason = cli::kv_streaming_error(ask.kv, raw_o.kv_resident)) {
         p.reason = std::string("qwen4exp: ") + reason;
         return;
     }
     {
-        Options ask_o = o;
+        Options ask_o = raw_o;
         ask_o.kv = ask.kv;
         if (const char* reason = cli::kv_disk_error(ask_o, split)) {
             p.reason = std::string("qwen4exp: ") + reason;
@@ -445,12 +448,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's
-    const KvSwitches kv_switches(ask.kv, o.kv_resident, o.kv_disk);
-    const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, o, split, t); });
+    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk);
+    const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, raw_o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;
         return;
     }
+    Options o = raw_o;
+    if (o.batch != 0 && cli::batch_slots_off_reason(o.serve, o.batch, false, split, ask.kv, (int) o.kv_resident) != nullptr)
+        o.batch = 0;
     const core::ModelSources& srcs = k.srcs;
     const core::ModelGeometry& g = k.g;
     const auto& lay = kernels::cpu::expert_layout();
@@ -605,6 +611,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         pf.prompt_lends = r.prefill_chunk > 0;
         pf.lend_auto = r.prefill_auto;
         pf.kv_tail_bytes = (c.kv_full - c.kv) * (uint64_t) sessions;
+        pf.resident_budget = r.resident_budget;
         pf.ram_known = true;
         pf.pinnable = ask.host_available;
         pf.checkpoints = checkpoints;

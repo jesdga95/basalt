@@ -14,8 +14,8 @@
 // one checkpoint's state.  Both are keyed by the token prefix they belong to and by their bytes, so a conversation
 // written again a few turns on, or another one that starts the same way with the same bytes, refers to the files that
 // are there and writes only the new ones.  Block and state files nobody refers to are removed between writes.
-// A conversation stores the state of its root checkpoint (the end of the system prompt) and of its last kTurnStates
-// turn ends; the checkpoints a stride inside a long prompt and older turn ends are not written.
+// A conversation stores every checkpoint in its image. Earlier images stay available until the disk budget evicts
+// them, including checkpoints that a later image no longer holds.
 #include "basalt/core/conversation_store.hpp"
 #include "conversation_store_format.hpp"
 
@@ -235,6 +235,25 @@ bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector
     for (const auto& e : entries_)
         if (e->mine && e->key == key && e->ids == ids && e->imgs == images && e->cvec == cvec) return true;
     return false;
+}
+
+bool ConversationStore::holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const {
+    if (!open_) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& c : checks) {
+        const int64_t len = (int64_t) c.ids.size();
+        if (len <= 0) return false;
+        const auto covers = [&](const auto& e) {
+            if (!e->mine || e->cvec != cvec || e->ids.size() < c.ids.size()) return false;
+            if (e->ids.size() != c.ids.size() && std::find(e->checks.begin(), e->checks.end(), len) == e->checks.end())
+                return false;
+            return std::equal(c.ids.begin(), c.ids.end(), e->ids.begin()) &&
+                   count_imgs_below(e->imgs, len) == c.imgs.size() &&
+                   std::equal(c.imgs.begin(), c.imgs.end(), e->imgs.begin());
+        };
+        if (std::none_of(entries_.begin(), entries_.end(), covers)) return false;
+    }
+    return true;
 }
 
 

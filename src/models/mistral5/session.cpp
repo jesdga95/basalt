@@ -196,6 +196,8 @@ template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.row_kv = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+    b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
+    b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
 }
 
 uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
@@ -229,6 +231,7 @@ BatchScratch::~BatchScratch() {
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
     if (gseg_h) cudaFreeHost(gseg_h);
+    if (picks_h) cudaFreeHost(picks_h);
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err) {
@@ -269,6 +272,11 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.picks_h, (size_t) kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        b.picks_h = nullptr;
+        err = "cannot pin the batch's picks";
         return false;
     }
     if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * rows * 4, cudaHostAllocDefault) != cudaSuccess) {

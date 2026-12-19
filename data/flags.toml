@@ -359,7 +359,7 @@ vram-reserve-mib.doc = {type = "MiB", default = "unset: each model's own spare (
 peer-exclusive.flag = {models = ["qwen4exp"]}
 peer-exclusive.help = "with --resident-experts: experts on the peer are held only there, not\nalso in RAM (less RAM).  The peer is filled from the file; swaps move\npeer-held experts between the GPUs and RAM through host memory.  Auto when not set\n(on only when it keeps every expert off the SSD)."
 no-prompt-split.flag = {models = ["qwen4exp"]}
-no-prompt-split.help = "peer mode: the peer takes no prompt layers; long prompts are read\nentirely on the main card.  The peer still computes its experts' rows."
+no-prompt-split.help = "Qwen4-35B-A3B peer mode: read long prompts entirely on the main card.\nThe peer still computes its experts' rows."
 peer-reserve-mib.flag = {value = "N[,N..]", form = "list", type = "custom", default = 600}
 peer-reserve-mib.help = [
   {usage = "--peer-reserve-mib N[,N..]", text = "VRAM each peer leaves free on its card; a list gives one value per peer in --gpu order (default {default})", pad = 2},

@@ -68,6 +68,8 @@ public:
     /// block, so every chunk of the pass reads each layer's staged experts and those off the card are copied in once a
     /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
     int pass_cap() const { return (int) pass_streams_.size(); }
+    /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
+    int pass_limit() const;
     /// The work's streams and rows to chunk `s` of the pass.
     void use(int s);
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
@@ -140,6 +142,7 @@ private:
         uint64_t bytes;
         const uint8_t* peer = nullptr;
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
+        bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
@@ -155,9 +158,17 @@ private:
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
+    static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     bool hold_ = false;
+    // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
+    std::vector<void*> batch_dst_;
+    std::vector<const void*> batch_src_;
+    std::vector<size_t> batch_len_;
+    bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
+    std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
+    void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
 };
 
 }  // namespace basalt::models::mistral5

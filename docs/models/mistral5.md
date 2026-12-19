@@ -60,8 +60,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. When a full chunk cannot fit, smaller chunks can share a pass. Each layer stages its experts
+  of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
+  streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions.
+  A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
@@ -71,18 +73,22 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Memory
 
-The projections, the head and the caches sit on the main card; the embedding stays in RAM. Every routed expert has its
-home in page-locked RAM; the card holds copies of as many as its free memory takes beside the caches (about 270 of 512 a
-layer on a 32 GB card), placed by the shared expert tier.
+The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
+can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
+tier can give some experts a permanent home on the card.
 
-- **Decode:** the card computes the experts it holds from a table of their copies; rows routed to the others go to the
-  CPU pool through mapped memory while the card computes its own. Experts a conversation keeps routing to are copied to
-  the card in place of the ones it stopped using.
-- **Prompt:** a chunk reads every expert on the card: each layer's RAM experts are copied to a staging on the card two
-  layers ahead of the products. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and sparse
-  attention share scratch because only one runs in each block. The buffers and staging borrow part of the copies and
-  give them back before the conversation decodes. If even a 512-row chunk cannot fit, the engine returns the borrowed
-  memory and reads the remaining text or image rows in smaller decode windows. This is slower and logs a warning.
+If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
+`--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
+
+- **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
+  through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
+  routing to can replace cached copies of experts it stopped using.
+- **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
+  two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
+  otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
+  sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
+  cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
+  returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
@@ -98,7 +104,7 @@ The v15 Mistral format: `[SYSTEM_PROMPT]`, the tools as JSON in `[AVAILABLE_TOOL
 `[MODEL_SETTINGS]` before the first user turn, `[INST]` user turns, the reply's reasoning between `[THINK]` and `[/THINK]`,
 tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS]`. Earlier replies keep their reasoning.
 Consecutive user messages are one `[INST]` turn and consecutive assistant messages one reply, their texts a blank line
-apart.
+apart. A user turn of text and then one picture is rendered with the picture first.
 
 - Reasoning effort: `low`, `high` (the default) and `max`. `minimal` is `low`, `medium` is `high`, `xhigh` is `max`. The
   model always reasons first; `none` asks for `low`.
@@ -132,11 +138,18 @@ rate that falls with the length.
 
 ## Two cards
 
-`--gpu-mode peer` puts the experts' blocks of layers on up to three peer cards beside the main one; the speed tables below
-use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a fifth card is refused.
+`--gpu-mode peer` puts the experts' blocks of layers on up to five peer cards beside the main one; the speed tables below
+use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
+
+On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
+(`(free - 512 MiB) x 24`). A peer filled to its reserve leaves room for only part of the RAM tier, and the layers left pageable
+are copied to the main card at about half the rate in every prompt chunk and keep their experts on the CPU in decode. So with
+one peer and the default `--peer-reserve-mib`, the start leaves the peer enough extra headroom for the limit to cover the RAM
+tier, or as much of it as the host budget allows (the log line `peer headroom for prompt copies: N MiB extra`). On two 16 GB
+cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-reserve-mib` is used as given.
 
 ## Flags
 

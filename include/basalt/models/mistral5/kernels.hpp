@@ -77,16 +77,64 @@ struct MoeBell {
     uint32_t abort;
 };
 constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
+constexpr int kPeerRows = 64;                ///< rows of a window the card-to-card exchange takes (wider windows use the host)
+constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
+// ---- the peer card's experts without the host: flags and rows go card to card
+//
+// A layer's choices and latent rows are stored into the peer card's memory by a kernel on this card, which then raises the
+// peer's flag for the layer; the peer's chain for the window (queued ahead, a spin on that flag first) computes the
+// experts it holds and stores their rows into this card's `rows` and raises this card's `done` flag; the merge waits for
+// that flag. Both flags count the layer's windows (`sent` is this card's count), so neither side needs the other's epoch.
+// Every wait gives up after kPeerWaitNs and sets `lost` (mapped host memory), which releases every other wait.
+constexpr int kPeerFlagStride = 16;                   ///< u64 words between two layers' flags
+constexpr unsigned long long kPeerWaitNs = 10000000000ull;
+/// One layer's wires as the main card's kernels see them.
+struct PeerLink {
+    unsigned long long* go = nullptr;           ///< the peer's flag for the layer
+    int32_t* ids = nullptr;                     ///< the peer's [kPeerPairs] choices
+    float* lat = nullptr;                       ///< the peer's [kPeerRows][width] latent rows
+    unsigned long long* sent = nullptr;         ///< this card's count of the layer's sends
+    unsigned* arrive = nullptr;                 ///< this card's block counter of the send
+    const unsigned long long* done = nullptr;   ///< this card's flag, raised by the peer to the send count
+    const float* rows = nullptr;                ///< this card's [kPeerPairs][width], the peer's rows by pair
+    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where the peer computes the expert
+    volatile int32_t* lost = nullptr;           ///< mapped: non-zero once a wait gave up
+};
+/// One layer's wires as the peer card's kernels see them.
+struct PeerChain {
+    const unsigned long long* go = nullptr;     ///< this card's flag for the layer
+    unsigned long long* last = nullptr;         ///< the go value the last window took
+    unsigned long long* done = nullptr;         ///< the main card's flag
+    volatile int32_t* lost = nullptr;
+    int layer = 0;
+    int live = 0;                               ///< 0: no waits and no stores (a warm-up launch loads the kernels)
+};
+/// Main card: stores ids [rows * k] and x [rows][width] into the peer and raises its flag for the layer.
+void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int rows, int k, int width, void* stream);
+/// Main card: waits for the peer's flag of the layer's last send (the last layer's, once the window is done). With `warm`,
+/// more blocks pull `warm_bytes` from it into L2 while the flag is awaited (the next weights to read).
+void peer_wait(const PeerLink& link, void* stream, const void* warm = nullptr, size_t warm_bytes = 0);
+/// Peer card: waits for the layer's next go and takes it.
+void peer_take(const PeerChain& c, void* stream);
+/// Peer card: `bytes` of `out` (the grouped kernels' rows by pair) to `rows` on the main card (device `to`) through the copy
+/// engines (a kernel storing across the link is several times slower), then the main card's flag. `from`: this card.
+void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes, int to, int from, void* stream);
+
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
 /// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).
+/// With `peer_has` ([n_expert], non-zero: the peer card computes the expert, see PeerLink; not with `peer_only`) the pairs of
+/// those experts are neither rung nor published (their ids_m entries are -1): the host only sees the pairs the CPU computes.
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
-              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false);
-/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`. With
+              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
+              const uint8_t* peer_has = nullptr);
+/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; with
+/// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
+/// waited for by peer_wait, which the caller launches first). With
 /// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
-               size_t warm_bytes = 0);
+               size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
@@ -215,6 +263,10 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
                  const uint8_t* const* row_kv = nullptr);
+/// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
+void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                      float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
+                      const uint8_t* const* row_kv = nullptr);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

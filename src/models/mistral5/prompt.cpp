@@ -4,6 +4,8 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/memcpy_batch.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -78,6 +80,28 @@ bool PromptPath::open_bounce(std::string& err) {
              cudaEventCreateWithFlags(&bounce_.out[c * 2 + 1], cudaEventDisableTiming) == cudaSuccess;
     }
     cudaSetDevice(prev);
+    // a second card whose memory the main card reaches, and the other way: its experts are copied card to card in one hop in
+    // place of two through the bounce. Peer access is enabled here for each pair that allows it.
+    direct_.assign(peers.size(), 0);
+    const auto reach = [&](int from, int to) {
+        int can = 0;
+        if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || !can) {
+            cudaGetLastError();
+            return false;
+        }
+        int cur = 0;
+        cudaGetDevice(&cur);
+        cudaSetDevice(from);
+        const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
+        cudaGetLastError();
+        cudaSetDevice(cur);
+        return e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
+    };
+    for (size_t c = 0; c < peers.size(); ++c)
+        direct_[c] = reach(m_.device(), peers[c]->device()) && reach(peers[c]->device(), m_.device()) &&
+                     core::peer_copy_verified(peers[c]->device(), copy_);
+    basalt::log::info("basalt mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
+                      (int) std::count(direct_.begin(), direct_.end(), 1), peers.size());
     const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
     if (!ok || cudaHostAlloc((void**) &bounce_.host, bytes, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -170,6 +194,8 @@ void PromptPath::free_all() {
     hold_ = false;
 }
 
+int PromptPath::pass_limit() const { return kPassChunks; }
+
 void PromptPath::use(int s) {
     w_->streams = pass_streams_[(size_t) s];
     w_->io = pass_io_[(size_t) s];
@@ -210,10 +236,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
+    // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
+    uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
     for (int round = 0;; ++round) {
-        const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
+        const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for the prompt path";
             return false;
         }
@@ -223,6 +251,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need);
+        if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
+            extra = 0;
+            round = -1;
+            continue;
+        }
         if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
@@ -239,12 +272,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         tier->settle();
         most = most_off();
     }
-    // Keep the single-chunk row boundaries. Changing the width can change the products' rounding.
-    // Use only the remaining room for extra streams, without another lend or a smaller chunk.
+    // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
+    // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
-    if (most > 0 && rows_ < want) {
+    if (most > 0 && rows > rows_) {
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for prompt passes";
             return false;
         }
@@ -259,7 +292,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (status == cudaSuccess && most > 0) {
         const size_t bytes = 2 * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
         status = cudaMalloc((void**) &staging_, bytes);
-        if (status == cudaSuccess) status = cudaMemset(staging_, 0, bytes);
+        if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, bytes, copy_);
     }
     if (status != cudaSuccess) {
         cudaGetLastError();
@@ -298,6 +331,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
                 Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
                 if (!x.host) {   // a second card's home
                     if (!src.peer || nb >= bounce_.n) {
                         free_all();
@@ -334,7 +368,13 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
     core::ExpertTier* tier = m_.tier();
-    if (!tier->reclaim(err, true)) return false;
+    // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
+    bool no_room = false;
+    if (!tier->reclaim(err, true, &no_room)) {
+        if (!no_room) return false;
+        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
+        err.clear();
+    }
     tier->grow();
     if (!m_.experts()->prompt_begin(st, err)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
@@ -358,31 +398,75 @@ void PromptPath::issue(int l) {
     const int b = l & 1;
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
-    // a second card's homes out to the bounce first, on its own link, once the copies in of this half before have landed
+    // a layer's second-card homes are all on one card; where it reaches the main card they go card to card (below)
     int card = -1;
-    for (const Staged& x : ram_[(size_t) l]) {
-        if (x.host) continue;
-        if (card < 0) {
+    for (const Staged& x : ram_[(size_t) l])
+        if (!x.host) {
             card = x.card;
-            cudaSetDevice(m_.tier()->peers()[(size_t) card]->device());
-            cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0);
+            break;
         }
-        cudaMemcpyAsync(bounce_slot(b, x.bk), x.peer, x.bytes, cudaMemcpyDeviceToHost, bounce_.st[(size_t) card]);
-    }
-    if (card >= 0) {
+    const bool direct = card >= 0 && !direct_.empty() && direct_[(size_t) card];
+    // otherwise a second card's homes go out to the bounce first, on its own link, once the copies in of this half before have landed
+    if (card >= 0 && !direct) {
+        cudaSetDevice(m_.tier()->peers()[(size_t) card]->device());
+        cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0);
+        for (const Staged& x : ram_[(size_t) l]) {
+            if (x.host) continue;
+            batch_dst_.push_back(bounce_slot(b, x.bk));
+            batch_src_.push_back(x.peer);
+            batch_len_.push_back(x.bytes);
+        }
+        flush_copies(cudaMemcpyDeviceToHost, bounce_.st[(size_t) card]);
         cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
         cudaSetDevice(m_.device());
     }
-    for (const Staged& x : ram_[(size_t) l])
-        if (x.host) cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
-    if (card >= 0) {
+    // the RAM homes: the page-locked ones in one call, any other (a file's memory) a call each
+    for (const Staged& x : ram_[(size_t) l]) {
+        if (!x.host) continue;
+        uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
+        if (x.batch) {
+            batch_dst_.push_back(to);
+            batch_src_.push_back(x.host);
+            batch_len_.push_back(x.bytes);
+        } else {
+            cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+        }
+    }
+    flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
+    if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
+        for (const Staged& x : ram_[(size_t) l]) {
+            if (x.host) continue;
+            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+            batch_src_.push_back(x.peer);
+            batch_len_.push_back(x.bytes);
+        }
+        flush_copies(cudaMemcpyDeviceToDevice, copy_);
+    } else if (card >= 0) {
         cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0);
-        for (const Staged& x : ram_[(size_t) l])
-            if (!x.host)
-                cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, bounce_slot(b, x.bk), x.bytes,
-                                cudaMemcpyHostToDevice, copy_);
+        for (const Staged& x : ram_[(size_t) l]) {
+            if (x.host) continue;
+            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+            batch_src_.push_back(bounce_slot(b, x.bk));
+            batch_len_.push_back(x.bytes);
+        }
+        flush_copies(cudaMemcpyHostToDevice, copy_);
     }
     cudaEventRecord(copied_[b], copy_);
+}
+
+// The listed copies on `st` as one batched call: one call for a layer's hundreds of experts costs the host far less than a call
+// each, which leaves the launches of the kernels behind it waiting. Where the runtime has no batched copy, or refuses the list,
+// they go one by one, and so from then on in that direction. The bytes and where they land are the same either way.
+void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
+    if (batch_dst_.empty()) return;
+    bool& ok = batch_ok_[kind == cudaMemcpyDeviceToHost ? 0 : kind == cudaMemcpyHostToDevice ? 1 : 2];
+    if (!(ok && core::memcpy_batch_async(batch_dst_, batch_src_, batch_len_, st))) {
+        ok = false;
+        for (size_t i = 0; i < batch_dst_.size(); ++i) cudaMemcpyAsync(batch_dst_[i], batch_src_[i], batch_len_[i], kind, st);
+    }
+    batch_dst_.clear();
+    batch_src_.clear();
+    batch_len_.clear();
 }
 
 void PromptPath::start(cudaStream_t st) {

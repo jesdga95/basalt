@@ -97,7 +97,9 @@ The dry run covers:
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
-- Mistral 5 Nano: one card, and peer with one second card (experts); split is refused.
+- Mistral 5 Nano: one card, and peer with up to five cards (experts, a block of layers each); split is refused. A decode or batch
+  window's pairs for the second cards go from card to card, with no host step, when every second card can reach the main card in
+  both directions; otherwise they go through the host. Prompt chunks and the drafter always use the host.
 - Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;
   split at the start's cut, each card with every expert of its layers.
 - DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as
@@ -137,7 +139,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
 | [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 6 cards: experts, a block of layers each | 2 cards | refused |
-| [Mistral 5 Nano](../models/mistral5.md#two-cards) | 2 cards: experts | refused | refused |
+| [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a block of layers each; an sm_86 peer with `-DPEER_AMPERE=ON` | refused | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
@@ -154,7 +156,7 @@ sizes. Pool mode has no `gpu-share` setting.
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity. A session ID keeps the conversation on the last replica that served it.
 Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix. Both preferences use a
-less busy replica when the preferred replica is full and the other has room.
+less busy replica when the preferred replica is full and the other has room. Replicas tied on both load and slot count take turns receiving new session IDs.
 
 With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the replica
 with the fewest outstanding requests. If loads are equal, the longest shared prefix still wins. Session routing
@@ -225,9 +227,9 @@ main card that holds every expert a peer holds copies only.
   needs a larger `peer-reserve-mib`, since the start fills the card to it.
 - **Tuning:** `peer-reserve-mib` (default 600) is the VRAM each peer keeps free beside its experts and prompt buffers: one value
   for every peer, or a comma-separated list (a JSON array in a config file) with one value per peer in `gpu` order. `peer-exclusive`
-  keeps the peer's experts out of RAM when RAM is short; `no-prompt-split` gives the peer no prompt layers at all — long prompts
-  read entirely on the main card while the peer still computes its experts' rows, for a rig where the stage costs more than the
-  layers it takes; `gpu 0` keeps everything on the main card.
+  keeps the peer's experts out of RAM when RAM is short. For Qwen4-35B-A3B, `no-prompt-split` reads long prompts entirely on the
+  main card while the peer still computes its experts' rows. This helps when the peer takes longer to read its share of the layers.
+  `gpu 0` keeps everything on the main card.
 
 What a peer does and does not change:
 
