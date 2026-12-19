@@ -101,6 +101,7 @@ struct WindowScratch {
     float *battn = nullptr, *blp = nullptr, *bsel = nullptr;
     float* bpairs = nullptr;                     // the draft tree's selector dots of every candidate pair
     int32_t* bpos = nullptr;
+    kernels::CandidateDraw* bdraw = nullptr;
 };
 
 /// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or Model::rows (a decode window's).

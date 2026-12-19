@@ -259,6 +259,24 @@ int main() {
                 want[(size_t) t * H + c] = a;
             }
         report("dyn_conv2", y, want, 1e-5);
+        std::vector<uint16_t> res0((size_t) T * H);
+        for (size_t i = 0; i < res0.size(); ++i) res0[i] = bf(0.5f * nd(rng));
+        uint16_t *dr0 = up(res0), *dr1 = up(res0);
+        basalt::kernels::dyn_conv2(dx, dd + 2 * groups, LD, db, dy, T, H, G, S);
+        basalt::kernels::add_scaled(dr0, dy, nullptr, (int64_t) T * H, S);
+        basalt::kernels::dyn_conv2_add_bf16(dx, dd + 2 * groups, LD, db, dr1, T, H, G, S);
+        auto r0 = down(dr0, res0.size()), r1 = down(dr1, res0.size());
+        std::vector<float> got16(res0.size());
+        std::vector<double> want16(res0.size());
+        for (size_t i = 0; i < res0.size(); ++i) {
+            got16[i] = fb(r1[i]);
+            want16[i] = (double) fb(res0[i]) + want[i];
+        }
+        report("dyn_conv2_add_bf16", got16, want16, 2e-2);
+        const bool bit_conv = r0 == r1;
+        std::printf("dyn_conv2_add_bf16      bitwise dyn_conv2 + add_scaled: %s\n", bit_conv ? "yes" : "NO");
+        if (!bit_conv) ++fails;
+        cudaFree(dr0); cudaFree(dr1);
     }
     {   // candidate_path against the same walk on the CPU
         const int V = 4096, R = 256, K = 64, P = 7;
@@ -483,6 +501,44 @@ int main() {
                 if (d) std::printf("candidate_path_slots shortlist: FAIL\n");
                 bad += d;
                 ++cases;
+            }
+            {
+                std::vector<float> us(P, 1.15f), cs(P, 0.85f);
+                float *dus = up(us), *dcs = up(cs);
+                basalt::kernels::CandidateDraw* ddraw = nullptr;
+                cudaMalloc(&ddraw, sizeof(basalt::kernels::CandidateDraw));
+                int slot_diff = 0;
+                for (float temp : {0.0f, 0.8f})
+                    for (int scaled = 0; scaled < 2; ++scaled) {
+                        basalt::kernels::CandidateDraw dr{temp, 98765ull, 42, dq_ids, dq_p};
+                        cudaMemcpyAsync(ddraw, &dr, sizeof dr, cudaMemcpyHostToDevice, S);
+                        std::vector<int32_t> ri[2], rq[2];
+                        std::vector<float> rc[2], rp[2];
+                        for (int pass = 0; pass < 2; ++pass) {
+                            cudaMemset(dids, 0xff, P * 4);
+                            cudaMemset(dconf, 0xff, P * 4);
+                            cudaMemset(dq_ids, 0xff, (size_t) P * K * 4);
+                            cudaMemset(dq_p, 0xff, (size_t) P * K * 4);
+                            if (pass == 0)
+                                basalt::kernels::candidate_path(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, dan, P,
+                                                                dids, dconf, dr, S, scaled ? dus : nullptr, scaled ? dcs : nullptr);
+                            else
+                                basalt::kernels::candidate_path_slots(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, dan, P,
+                                                                      dids, dconf, 1, 0, 0, 0, 0, S, {}, ddraw,
+                                                                      scaled ? dus : nullptr, scaled ? dcs : nullptr);
+                            ri[pass] = down(dids, P);
+                            rc[pass] = down(dconf, P);
+                            rq[pass] = down(dq_ids, (size_t) P * K);
+                            rp[pass] = down(dq_p, (size_t) P * K);
+                        }
+                        if (ri[0] != ri[1] || std::memcmp(rc[0].data(), rc[1].data(), P * 4) != 0 || rq[0] != rq[1] ||
+                            std::memcmp(rp[0].data(), rp[1].data(), rp[0].size() * 4) != 0)
+                            ++slot_diff;
+                    }
+                std::printf("candidate_path_slots    device draw + scales bitwise candidate_path: %s (%d differ)\n",
+                            slot_diff ? "NO" : "yes", slot_diff);
+                if (slot_diff) ++fails;
+                cudaFree(ddraw); cudaFree(dus); cudaFree(dcs);
             }
             std::printf("candidate_path shortlist cases differing from the whole tables: %d of %d (%d of %d candidates "
                         "unlisted)\n", bad, cases, unlisted, P * K);

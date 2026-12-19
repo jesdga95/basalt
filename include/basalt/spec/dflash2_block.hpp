@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace basalt::spec::dflash2 {
 
@@ -136,8 +137,13 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
         kernels::gqa_window_attn_segs(b.bqo, sh.n_head, sh.n_kv, sh.head_dim, gs, S, b.battn, cells, b.bao, s, true);
         ops.prod(Kind::O, l, ops.act(Kind::O, l, b.bao, AQ, R), b.tmp, R);
         if (has_conv) {
-            conv(b.tmp, b.dyn + 2 * groups, D.base_a + 2 * H);
-            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+            if constexpr (std::is_same_v<X, uint16_t>) {
+                kernels::dyn_conv2_add_bf16(b.tmp, b.dyn + 2 * groups, sh.ld_dyn, D.base_a + 2 * H, b.x, R, H,
+                                            sh.conv_group, s, &wsegs);
+            } else {
+                conv(b.tmp, b.dyn + 2 * groups, D.base_a + 2 * H);
+                kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+            }
         } else {
             kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
         }
@@ -152,8 +158,13 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
         }
         ops.prod(Kind::Down, l, ops.act(Kind::Down, l, b.h, ops.ff(), R), b.tmp, R);
         if (has_conv) {
-            conv(b.tmp, b.dyn + 2 * groups, D.base_f + 2 * H);
-            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+            if constexpr (std::is_same_v<X, uint16_t>) {
+                kernels::dyn_conv2_add_bf16(b.tmp, b.dyn + 2 * groups, sh.ld_dyn, D.base_f + 2 * H, b.x, R, H,
+                                            sh.conv_group, s, &wsegs);
+            } else {
+                conv(b.tmp, b.dyn + 2 * groups, D.base_f + 2 * H);
+                kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+            }
         } else {
             kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
         }

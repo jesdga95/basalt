@@ -52,11 +52,19 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     cudaMemcpyAsync(b.tok, tok, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.bpos, p3, (size_t) R * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const bool use_tree0 = S == 1 && bd.sel_u_scale != nullptr && sts[0]->dtree != nullptr && sts[0]->dgreedy;
-    const bool can_capture = S == 1 && on_wg(m.w.head.type) && bd.window >= m.o.max_context && sts[0]->dctx_from == 0 &&
-                             widths[0] == bd.block && sts[0]->dtemp == 0.0f;
+    const bool can_capture = S == 1 && on_wg(m.w.head.type) && sts[0]->dctx_from == 0 && widths[0] == bd.block;
     if (can_capture) {
         const int32_t first[2] = {(int32_t) pos[0], 0};
         cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
+        if (!use_tree0) {
+            kernels::CandidateDraw draw;
+            draw.temperature = sts[0]->dtemp;
+            draw.seed = sts[0]->dseed;
+            draw.pos0 = pos[0] + 1;
+            draw.q_ids = sts[0]->dq_ids;
+            draw.q_p = sts[0]->dq_p;
+            cudaMemcpyAsync(b.bdraw, &draw, sizeof draw, cudaMemcpyHostToDevice, s);
+        }
     }
     auto run_body = [&](bool captured) {
     kernels::PdlScope pdl(true, true);   // after the uploads: each product stages its weights during the kernel before
@@ -112,6 +120,11 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             kernels::candidate_tree(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred,
                                     bd.succ, bd.rank, sts[k]->win_tok, B - 1, std::clamp(m.o.spec, 2, kWindow), sts[k]->dtree, s, bd.sel_u_scale,
                                     bd.sel_c_scale, b.bpairs);
+        } else if (captured) {
+            kernels::row_logprobs(b.hl + h0 * (size_t) nv, B - 1, nv, b.tok + q0 + 1, bd.top_k, b.blp, b.lp_scratch, s);
+            kernels::candidate_path_slots(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred,
+                                          bd.succ, bd.rank, sts[k]->win_tok, B - 1, sts[k]->dids, sts[k]->dconf, 1, 0, 0, 0, 0,
+                                          s, {}, b.bdraw, bd.sel_u_scale, bd.sel_c_scale);
         } else {
             kernels::CandidateDraw draw;
             draw.temperature = sts[k]->dtemp;
