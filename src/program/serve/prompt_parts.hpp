@@ -144,8 +144,8 @@ void mark_turn_anchor(std::vector<Checkpoint>& checks, int64_t to) {
 }
 
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
-/// which other requests may share) and its longest ones, conv_cache::kSlotCheckpoints in all (its next turn, and the
-/// turn before it, where the next turn resumes when a side request ran in between), and the anchor (one more), where
+/// which other requests may share) and its longest ones, `slot_checkpoints` in all (its next turn, and the
+/// turns before it, where the next turn resumes when a side request ran in between), and the anchor (one more), where
 /// the next user turn resumes after tool calls whose reasoning its history drops.  Includes a checkpoint whose length
 /// equals `live.size()`, which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1`
 /// before any decode step runs.  `out` takes them shortest first, as a chain holds them (conv_cache.hpp); the others
@@ -154,7 +154,7 @@ void mark_turn_anchor(std::vector<Checkpoint>& checks, int64_t to) {
 /// admission waits for its copy.
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
-                             std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1) {
+                             std::vector<Checkpoint>& out, size_t slot_checkpoints, int64_t media_a = -1, int64_t media_b = -1) {
     std::vector<size_t> on;   // the checkpoints on live's path
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
@@ -166,7 +166,7 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
                      [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
     // the root and the longest ones; with an anchor past the root, one more
     const bool anchored = std::any_of(on.begin() + 1, on.end(), [&](size_t i) { return checks[i].anchor; });
-    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (anchored ? 1 : 0);
+    const size_t most = slot_checkpoints + (anchored ? 1 : 0);
     std::vector<size_t> keep{on.front()};
     for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
     // Optional media anchors share the existing checkpoint pool; pressure may evict them as usual.

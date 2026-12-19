@@ -33,6 +33,8 @@ CASES = [
     ("qwen4exp", ["--prefill", "4096"], None, "qwen4exp.prefill_chunk=4096"),
     ("qwen4exp", ["--control-vector-layer-range", "4", "x"], 2, "--control-vector-layer-range needs an integer within range"),
     ("qwen4exp", ["--cvec-dir", "single:x"], 2, "--cvec-dir needs an integer within range"),
+    ("-", ["--slot-checkpoints", "1"], None, "slot_checkpoints=2"),
+    ("-", ["--slot-checkpoints", "16"], None, "slot_checkpoints=16"),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum
     ("qwen4exp", ["--suffix-draft", "-3"], None, "suffix_draft=0"),                   # a minimum some models have
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),

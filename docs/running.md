@@ -48,7 +48,7 @@ last bits between runs and between alone and batched ([batching](architecture/ba
 GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
 with a 400 that names the length.
 
-Each slot keeps three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
+Each slot keeps three checkpoints (end of the system prompt, last two turns; `--slot-checkpoints` sets how many), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
 from the turn before it. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
 prefix moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of
