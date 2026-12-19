@@ -538,6 +538,36 @@ ConversationStore::Stats ConversationStore::stats() const {
     return s;
 }
 
+bool ConversationStore::within_volume(uint64_t bytes, uint64_t queued, uint64_t free_bytes) {
+    return free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
+           bytes <= free_bytes - kSpaceFloor - queued;
+}
+
+ConversationStore::PutRoom ConversationStore::put_room(uint64_t bytes, uint64_t queue_cap) const {
+    if (!open_) return PutRoom::Closed;
+    if (bytes > budget_) return PutRoom::Budget;
+    if (bytes > queue_cap) return PutRoom::QueueCap;
+    const uint64_t queued = queued_bytes();
+    if (!within_volume(bytes, queued, basalt::platform::disk_free_bytes(dir_))) return PutRoom::Volume;
+    if (!conversation_queue_takes(queued, bytes, queue_cap)) return PutRoom::QueueFull;
+    return PutRoom::Ok;
+}
+
+const char* ConversationStore::room_text(PutRoom room) {
+    switch (room) {
+        case PutRoom::Ok: return "room";
+        case PutRoom::Closed: return "the disk tier is not open";
+        case PutRoom::Budget: return "it is larger than the disk budget (--conversation-cache-disk-mib)";
+        case PutRoom::QueueCap: return "it is larger than the RAM one write may hold "
+                                       "(--conversation-cache-disk-queue-mib)";
+        case PutRoom::Volume: return "its files would leave less of the volume free than the floor keeps";
+        case PutRoom::QueueFull: return "the conversations waiting for the writer fill that RAM";
+    }
+    return "it is not written";
+}
+
+uint64_t ConversationStore::volume_free() const { return basalt::platform::disk_free_bytes(dir_); }
+
 uint64_t ConversationStore::counted_bytes_locked() const {
     uint64_t t = 0;
     // The active reservation survives superseding its queued entry. Parts already held by the writer
@@ -631,8 +661,7 @@ bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
         return false;
     }
     const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
-    const bool room = free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
-                      bytes <= free_bytes - kSpaceFloor - queued;
+    const bool room = within_volume(bytes, queued, free_bytes);
     if (!room) ++refused_volume_;
     if (!room && !full_said_.exchange(true))
         basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, so conversations are not written "

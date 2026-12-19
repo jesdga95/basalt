@@ -546,6 +546,7 @@ int main() {
     xxh64_and_parallel_hash_parity();
     write_within_a_write(dir + "-within", id);
     ram_tier_to_store(dir + "-tiers", id);
+    put_room_names_the_check(dir + "-room", id);
     read_without_buffers(dir + "-buffers", id);
     bad_block_after_its_reader_left(dir + "-reader-left", id);
     shared_by_stores(dir + "-shared", id);
