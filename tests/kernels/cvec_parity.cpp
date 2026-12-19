@@ -659,6 +659,52 @@ int main() {
         std::filesystem::remove(path);
     }
 
+    // ---- the FP32 path at DeepSeek-V4.1-Flash's width: 40 layers, 5120 values a stream, 4 residual streams - the
+    // shape the deepseek41 kernels are built for.  Its row is the K = 24 band (5120 / 256 = 20 value ranges, the
+    // next band up); the vector a deepseek41 run loads is 32 directions of 5120 over layers 1..32 - the source
+    // ablation's non-zero scales - so the range and the layer count here are the real model's.
+    std::printf("project, fp32 streams at DeepSeek-V4.1-Flash's width (5120, hc 4)\n");
+    {
+        constexpr int64_t N4 = 5120, L4 = 40, HC4 = 4, T4 = 3, D4 = HC4 * N4;
+        constexpr int64_t kSteer4 = 25;   // a steered layer of the vector's 1..32
+        constexpr float S4 = 1.375f;
+        std::vector<float> dir4((size_t) (L4 * N4), 0.0f), s4((size_t) L4, 0.0f);
+        {
+            double nrm = 0.0;
+            std::vector<float> v((size_t) N4);
+            for (auto& x : v) { x = nd(rng); nrm += (double) x * x; }
+            nrm = std::sqrt(nrm);
+            for (int64_t j = 0; j < N4; ++j) dir4[(size_t) (kSteer4 * N4 + j)] = (float) (v[(size_t) j] / nrm);
+            s4[(size_t) kSteer4] = S4;
+        }
+        if (!k::cvec_upload(dir4, s4, /*project*/ 0, 1, 39, N4, HC4, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        k::cvec_set_enabled(true);
+        check(k::cvec().covers(kSteer4) && !k::cvec().covers(kSteer4 - 1) && !k::cvec().covers(40),
+              "n_embd 5120: the steered layer is covered, its neighbours are not");
+        std::vector<float> R4((size_t) (T4 * D4));
+        for (auto& x : R4) x = nd(rng) * 3.0f;
+        float* dR4 = dalloc<float>(R4.size());
+        up(dR4, R4);
+        k::cvec_apply(dR4, kSteer4, T4, D4, nullptr, 0, nullptr, 0, false, HC4, nullptr);
+        ck(cudaDeviceSynchronize(), "project 5120");
+        {
+            const auto got4 = down(dR4, R4.size());
+            double worst4 = 0.0;
+            for (int64_t t = 0; t < T4; ++t)
+                for (int64_t c = 0; c < HC4; ++c) {
+                    const float* h = R4.data() + t * D4 + c * N4;
+                    const float* v = dir4.data() + kSteer4 * N4;
+                    double dot = 0.0;
+                    for (int64_t j = 0; j < N4; ++j) dot += (double) h[j] * v[j];
+                    for (int64_t j = 0; j < N4; ++j)
+                        worst4 = std::fmax(worst4, std::fabs(got4[(size_t) (t * D4 + c * N4 + j)] - (h[j] - (double) S4 * dot * v[j])));
+                }
+            std::printf("    max |err| %.3g\n", worst4);
+            check(worst4 < 1e-4, "n_embd 5120: project matches h - s (h.v) v (s = 1.375)");
+        }
+        ck(cudaFree(dR4), "free the 5120 buffer");
+    }
+
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
