@@ -58,9 +58,10 @@ struct Layer {
     Linear qkv, z, out;
     const uint16_t* w_ab = nullptr;     ///< bf16 [2 v_heads][n_embd]: the alpha rows, then the beta rows
     const float *dt = nullptr, *ssm_a = nullptr, *conv = nullptr, *gamma = nullptr;
-    // attention: q gives [query | gate] per head
-    Linear q, k, v, o;
+    // attention: q gives [query | gate] per head, or attn_gate holds the gate when separate
+    Linear q, k, v, o, attn_gate;
     const float *q_norm = nullptr, *k_norm = nullptr;
+    const float *post_attn_norm = nullptr, *post_ffn_norm = nullptr;
     // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: n_ff wide)
     Linear gate, up, down;
     // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
@@ -108,10 +109,22 @@ struct Geometry {
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
+    float post_norm_eps = 1e-8f;
+    bool embd_norm = false;
+    float logit_scale = 1.0f, logit_softcap = 0.0f;
+    int swa_window = 0;
+    bool separate_attn_gate = false;
+    int64_t head_rows_pad = 0;
     std::vector<Mixer> kinds;
+    std::vector<bool> swa, nope;
     int64_t context_length = 0;          ///< the longest context the model supports
     int gdn_layers() const;
     int attn_layers() const;
+    int global_attn_layers() const;
+    int swa_attn_layers() const;
+    bool is_swa(int il) const { return swa_window > 0 && il >= 0 && il < (int) swa.size() && swa[(size_t) il]; }
+    bool is_nope(int il) const { return il >= 0 && il < (int) nope.size() && nope[(size_t) il]; }
+    int64_t head_rows() const { return head_rows_pad > 0 ? head_rows_pad : n_vocab; }
     int conv_channels() const { return 2 * gdn_k_heads * gdn_state + gdn_v_heads * gdn_state; }
     int value_width() const { return gdn_v_heads * gdn_state; }
     /// Empty when the shared kernels take this geometry, else why not.

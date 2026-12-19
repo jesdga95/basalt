@@ -49,7 +49,7 @@ namespace wg = kernels::wgemm;
 // window's rows (up to Model::rows) and which applies the tensor scale; others (the drafters' Q8_0) on MMQ with the tile of
 // kNarrow or Model::rows rows whatever the window's rows (activations quantized for the whole tile, the bounds {0, T} saying
 // which rows are written), the scale applied after.  The window gemm's activations go to m.ws.xq, MMQ's to m.ws.x8.
-static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P; }
+static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P || type == kTypeBf16; }
 // the scale the step after a prompt chunk product applies: an NVFP4 matrix's on MMQ (its product leaves it out), none after
 // F8 and NVFP4 planes (their products apply it)
 static inline const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
@@ -89,11 +89,11 @@ static inline const void* wnorm(Model& m, const uint16_t* x, const float* w, flo
     kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
     return wact(m, xn, type, cols, T, s);
 }
-// the window's first rows: the embedding (BF16 in the pack) into the BF16 residual, exactly
-static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
+static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s, bool apply_embd_norm = true) {
     const int H = m.g.n_embd;
     kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, T, H, m.ws.tmp, s);
-    kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
+    if (apply_embd_norm && m.g.embd_norm) kernels::rms_norm_to_bf16(m.ws.tmp, m.ws.x, T, H, m.g.eps, s);
+    else kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
     prefill::mmq::Product p;
@@ -115,7 +115,10 @@ static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, 
 }
 static inline wg::Call wcall(const Linear& l, wg::Epilogue epi = wg::Epilogue::Store) {
     wg::Call c;
-    c.fmt = l.type == kTypeF8 ? wg::Format::F8 : l.type == kTypeQ8P ? wg::Format::Q8 : wg::Format::Nvfp4;
+    c.fmt = l.type == kTypeF8 ? wg::Format::F8
+          : l.type == kTypeQ8P ? wg::Format::Q8
+          : l.type == kTypeBf16 ? wg::Format::Bf16
+                                : wg::Format::Nvfp4;
     c.K = l.cols;
     c.epi = epi;
     return c;
@@ -244,17 +247,32 @@ static inline void text_positions(std::vector<int32_t>& p3, int T, int64_t pos, 
 
 // the gated attention output's product: gate, ready and add into the residual rows (on the window gemm the attention
 // merge left the gated bf16 rows in m.ws.xq)
-static inline void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s, bool k8v5 = false) {
+static inline bool win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s, bool k8v5 = false,
+                                const float* next_pre_norm = nullptr) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
+    const int AQ = g.n_head * g.head_dim;
+    const bool sep = g.separate_attn_gate && L.attn_gate.w != nullptr;
     const void* yq;
-    if (on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
+    if (on_wg(L.o.type) && !k8v5) {
         yq = b.xq;
     } else {
-        kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
-        yq = wact(m, b.ag, L.o.type, (int64_t) g.n_head * g.head_dim, T, s);
+        const float* gate_ptr = sep ? b.qfull + (size_t) T * AQ : b.qfull;
+        kernels::attn_gate(b.ao, gate_ptr, b.ag, T, g.n_head, s, g.head_dim, sep);
+        yq = wact(m, b.ag, L.o.type, AQ, T, s);
+    }
+    if (L.post_attn_norm != nullptr) {
+        prod(m, L.o, yq, b.tmp, T, s);
+        if (next_pre_norm != nullptr) {
+            kernels::add_rms_norm_pack_bf16(b.x, b.tmp, L.post_attn_norm, next_pre_norm, b.xq, T, g.n_embd,
+                                            g.post_norm_eps, g.eps, s);
+            return true;
+        }
+        kernels::add_rms_norm_bf16(b.x, b.tmp, L.post_attn_norm, T, g.n_embd, g.post_norm_eps, s);
+        return false;
     }
     prod_add(m, L.o, yq, b.x, T, s);
+    return false;
 }
 
 // a GDN layer's recurrence arguments but its rows and state (the window's: the qkv rows, b.xn, b.z in, b.y out)
@@ -296,24 +314,36 @@ static inline kernels::KvInt8 mtp_cells(const SessionState& st) {
     return q;
 }
 
-static inline void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
-              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}, const uint32_t* tree_mask = nullptr) {
+static inline bool win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
+              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}, const uint32_t* tree_mask = nullptr,
+              bool is_swa = false, bool is_nope = false, int64_t swa_cap = 0, bool pre_packed = false) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
-    const int H = g.n_embd;
-    const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
-    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
-    prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
-    kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
-                             pos, s, 256, true, 0, b.pos0, q8, far_kv);
-    // K8V5 stores V rotated: the merge cannot gate, so the output is rotated back here and the gate runs in the epilogue.
-    // The MTP drafter's own cache is fp16 and takes no part in this.
+    const int H = g.n_embd, AQ = g.n_head * g.head_dim;
+    const bool sep = g.separate_attn_gate && L.attn_gate.w != nullptr;
+    const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type && (!sep || L.attn_gate.type == L.q.type);
+    const void* xq = (pre_packed && all_wg) ? b.xq : wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
+    if (sep) {
+        prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type,
+                   {{&L.q, b.qfull}, {&L.attn_gate, b.qfull + (size_t) T * AQ}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
+    } else {
+        prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
+    }
+    const kernels::RopeSpec rope = is_nope ? kernels::RopeSpec{} : g.rope;
+    const int64_t cap = is_swa ? swa_cap : 0;
+    const int64_t win = is_swa ? g.swa_window : 0;
+    const int64_t max_cells = is_swa ? swa_cap : m.o.max_context;
+    kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
+                             pos, s, g.head_dim, !sep, cap, b.pos0, q8, far_kv);
     const bool k5 = q8.k8v5;
     const bool gated = on_wg(L.o.type) && !k5;
-    kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
-                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask);
+    const float* gate_ptr = sep ? b.qfull + (size_t) T * AQ : b.qfull;
+    kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, max_cells, gated ? nullptr : b.ao, s, b.pos0, q8,
+                             gated ? gate_ptr : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask, g.head_dim,
+                             win, sep);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
-    win_attn_out(m, L, T, s, k5);
+    const bool pack_ffn = g.moe_experts == 0 && on_wg(L.gate.type) && L.up.type == L.gate.type;
+    return win_attn_out(m, L, T, s, k5, pack_ffn ? L.ffn_norm : nullptr);
 }
 
 static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s, const int32_t* tree_parent = nullptr) {
@@ -408,7 +438,8 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     }
 }
 
-static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
+static inline bool win_ffn(Model& m, const Layer& L, int T, cudaStream_t s, bool pre_packed = false,
+                           const float* next_pre_norm = nullptr) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
@@ -423,17 +454,29 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         }
         cudaEventRecord(m.ffn_join, m.ffn_side);
         moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
-        return;
+        return false;
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
-    const void* xq = wnorm(m, b.x, L.ffn_norm, all_wg ? nullptr : b.xn, L.gate.type, H, T, g.eps, s);
-    if (on_wg(L.down.type)) {   // h straight into the down product's bf16 rows
+    const void* xq = (pre_packed && all_wg) ? b.xq : wnorm(m, b.x, L.ffn_norm, all_wg ? nullptr : b.xn, L.gate.type, H, T, g.eps, s);
+    const void* dq = nullptr;
+    if (on_wg(L.down.type)) {
         prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, nullptr, T, s, b.hq);
-        prod_add(m, L.down, b.hq, b.x, T, s);
-        return;
+        dq = b.hq;
+    } else {
+        prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, b.h, T, s);
+        dq = wact(m, b.h, L.down.type, g.n_ff, T, s);
     }
-    prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, b.h, T, s);
-    prod_add(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, s), b.x, T, s);
+    if (L.post_ffn_norm != nullptr) {
+        prod(m, L.down, dq, b.tmp, T, s);
+        if (next_pre_norm != nullptr) {
+            kernels::add_rms_norm_pack_bf16(b.x, b.tmp, L.post_ffn_norm, next_pre_norm, b.xq, T, H, g.post_norm_eps, g.eps, s);
+            return true;
+        }
+        kernels::add_rms_norm_bf16(b.x, b.tmp, L.post_ffn_norm, T, H, g.post_norm_eps, s);
+        return false;
+    }
+    prod_add(m, L.down, dq, b.x, T, s);
+    return false;
 }
 
 // ---- prompt chunk layers: the residual rows are m.cs.x
@@ -531,14 +574,18 @@ static inline kernels::KvInt8 prompt_cells(Model& m, const kernels::KvInt8& q8, 
 // and v products and the same cache write, without the queries, the attention and the output projection.  `far`: a
 // streamed cache's far cells (the chunk's rows are written there and read from the stage; stage_prefetch has run).
 static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
-                kernels::KvInt8 q8 = {}, bool cells_only = false, kernels::KvFar far_kv = {}) {
+                kernels::KvInt8 q8 = {}, bool cells_only = false, kernels::KvFar far_kv = {},
+                bool is_swa = false, bool is_nope = false, int64_t swa_cap = 0) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, AQ = g.n_head * g.head_dim;
-    const bool f8 = all_f8({&L.q, &L.k, &L.v, &L.o}), nvfp4 = all_nvfp4({&L.q, &L.k, &L.v, &L.o});
+    const bool sep = g.separate_attn_gate && L.attn_gate.w != nullptr;
+    const kernels::RopeSpec rope = is_nope ? kernels::RopeSpec{} : g.rope;
+    const int64_t cap = is_swa ? swa_cap : 0;
+    const int64_t win = is_swa ? g.swa_window : 0;
+    const bool f8 = all_f8({&L.q, &L.k, &L.v, &L.o}) && (!sep || L.attn_gate.type == kTypeF8);
+    const bool nvfp4 = all_nvfp4({&L.q, &L.k, &L.v, &L.o}) && (!sep || L.attn_gate.type == kTypeNvfp4Planes);
     if (f8 || nvfp4) {
-        // the norm in the quantizer, the q, k and v products BF16 out (F8: one product), the gate's rows straight to E4M3 for
-        // an F8 o, else to BF16 rows with each row's amax, read once by o's FP4 quantizer
         const auto product = [&](const Linear& l, float* dst) {
             prefill::fp4_dense::product_bf16(l.w, l.scale, l.rows, H, b.a4, b.gs, T, bf(dst), l.rows, s);
         };
@@ -552,39 +599,59 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
                 product(L.k, b.k);
                 product(L.v, b.v);
             }
-            kernels::attn_qk_prepare_bf16(nullptr, bf(b.k), bf(b.v), nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr,
-                                          pos, s, q8, kc, vc, far_kv);
+            kernels::attn_qk_prepare_bf16(nullptr, bf(b.k), bf(b.v), nullptr, L.k_norm, g.eps, rope, b.pos, T, 0, g.n_kv, nullptr,
+                                          pos, s, q8, kc, vc, far_kv, g.head_dim, !sep, cap);
             return;
         }
+        uint16_t* gate_bf = sep ? bf(b.qfull) + (size_t) T * AQ : bf(b.qfull);
         if (f8) {
             const prefill::fp8::Segment seg[3] = {f8_seg(L.q, b.qfull), f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
             prefill::fp8::gemm_segmented(seg, 3, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
+            if (sep)
+                prefill::fp8::gemm((const uint8_t*) L.attn_gate.w, L.attn_gate.rows, H, L.attn_gate.scale, b.xq, T, gate_bf,
+                                   L.attn_gate.rows, prefill::fp8::Epilogue::StoreBf16, s);
         } else {
             product(L.q, b.qfull);
             product(L.k, b.k);
             product(L.v, b.v);
+            if (sep)
+                prefill::fp4_dense::product_bf16(L.attn_gate.w, L.attn_gate.scale, L.attn_gate.rows, H, b.a4, b.gs, T, gate_bf,
+                                                 L.attn_gate.rows, s);
         }
-        kernels::attn_qk_prepare_bf16(bf(b.qfull), bf(b.k), bf(b.v), L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv,
-                                      bf(b.qo), pos, s, q8, kc, vc, far_kv);
+        kernels::attn_qk_prepare_bf16(bf(b.qfull), bf(b.k), bf(b.v), L.q_norm, L.k_norm, g.eps, rope, b.pos, T, g.n_head, g.n_kv,
+                                      bf(b.qo), pos, s, q8, kc, vc, far_kv, g.head_dim, !sep, cap);
         const kernels::KvFar read = stage_far(m, far_kv, pos, T, s);
-        const size_t split = kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits);
+        const size_t split = kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits, g.head_dim);
         uint8_t* e4 = (uint8_t*) b.xq;
         float* e4s = prefill::fp8::act_scales(b.xq, T, AQ);
-        if (q8.k) {   // BF16 queries and output rows
+        if (q8.k) {
             const kernels::KvInt8 r8 = prompt_cells(m, q8, pos + T, s);
-            kernels::gqa_prompt_attn_bf16(bf(b.qo), g.n_head, g.n_kv, pos, T, bf(b.ao), s, r8, b.attn_split, split, read);
+            kernels::gqa_prompt_attn_bf16(bf(b.qo), g.n_head, g.n_kv, pos, T, bf(b.ao), s, r8, b.attn_split, split, read,
+                                          g.head_dim, win, cap);
             if (q8.k8v5) kernels::kv8_rotate_rows(bf(b.ao), (int64_t) T * g.n_head, s);
-            if (f8) kernels::attn_gate_e4m3(bf(b.ao), bf(b.qfull), T, g.n_head, e4, e4s, s);
-            else kernels::attn_gate_bf16(bf(b.ao), bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
-        } else {      // an fp16 cache's prompt kernel reads FP32 queries (the gate's BF16 rows reuse their buffer)
+            if (f8) kernels::attn_gate_e4m3(bf(b.ao), gate_bf, T, g.n_head, e4, e4s, s, g.head_dim, sep);
+            else kernels::attn_gate_bf16(bf(b.ao), gate_bf, T, g.n_head, bf(b.ag), b.hmax, s, g.head_dim, sep);
+        } else {
             kernels::to_f32(bf(b.qo), b.ag, (int64_t) T * AQ, s);
-            kernels::gqa_prompt_attn(b.ag, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read);
+            kernels::gqa_prompt_attn(b.ag, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read,
+                                     g.head_dim, win, cap);
             if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
-            if (f8) kernels::attn_gate_e4m3(b.ao, bf(b.qfull), T, g.n_head, e4, e4s, s);
-            else kernels::attn_gate_bf16(b.ao, bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
+            if (f8) kernels::attn_gate_e4m3(b.ao, gate_bf, T, g.n_head, e4, e4s, s, g.head_dim, sep);
+            else kernels::attn_gate_bf16(b.ao, gate_bf, T, g.n_head, bf(b.ag), b.hmax, s, g.head_dim, sep);
         }
-        if (f8) chunk_residual_f8(m, L.o, T, s);
-        else chunk_residual_fp4(m, L.o, bf(b.ag), b.hmax, AQ, T, s);
+        if (L.post_attn_norm != nullptr) {
+            if (f8) {
+                prefill::fp8::gemm((const uint8_t*) L.o.w, L.o.rows, L.o.cols, L.o.scale, b.xq, T, b.tmp, L.o.rows,
+                                   prefill::fp8::Epilogue::Store, s);
+            } else {
+                prefill::fp4_dense::quantize_amax(bf(b.ag), b.hmax, T, AQ, AQ, b.a4, b.gs, s);
+                prefill::fp4_dense::product(L.o.w, L.o.scale, L.o.rows, AQ, b.a4, b.gs, T, b.tmp, H, false, s);
+            }
+            kernels::add_rms_norm_bf16(residual(b), b.tmp, L.post_attn_norm, T, H, g.post_norm_eps, s);
+        } else {
+            if (f8) chunk_residual_f8(m, L.o, T, s);
+            else chunk_residual_fp4(m, L.o, bf(b.ag), b.hmax, AQ, T, s);
+        }
         return;
     }
     kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
@@ -593,23 +660,36 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
         gemm(m, L.k, b.k, T, s);
         if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
         gemm(m, L.v, b.v, T, s);
-        kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
-                                 256, true, 0, nullptr, q8, far_kv);
+        kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
+                                 g.head_dim, !sep, cap, nullptr, q8, far_kv);
         return;
     }
     chunk_act(m, b.xn, L.q.type, H, T, s);
     gemm(m, L.q, b.qfull, T, s);
-    if (L.k.type != L.q.type) chunk_act(m, b.xn, L.k.type, H, T, s);
+    float* gate_f = sep ? b.qfull + (size_t) T * AQ : b.qfull;
+    if (sep) {
+        if (L.attn_gate.type != L.q.type) chunk_act(m, b.xn, L.attn_gate.type, H, T, s);
+        gemm(m, L.attn_gate, gate_f, T, s);
+    }
+    if (L.k.type != (sep ? L.attn_gate.type : L.q.type)) chunk_act(m, b.xn, L.k.type, H, T, s);
     gemm(m, L.k, b.k, T, s);
     if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
     gemm(m, L.v, b.v, T, s);
-    kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
-                             pos, s, 256, true, 0, nullptr, q8, far_kv);
+    kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
+                             pos, s, g.head_dim, !sep, cap, nullptr, q8, far_kv);
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
-                             kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
+                             kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits, g.head_dim),
+                             stage_far(m, far_kv, pos, T, s), g.head_dim, win, cap);
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
-    kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
-    chunk_residual(m, L.o, b.ag, AQ, T, s);
+    kernels::attn_gate(b.ao, gate_f, b.ag, T, g.n_head, s, g.head_dim, sep);
+    if (L.post_attn_norm != nullptr) {
+        chunk_act(m, b.ag, L.o.type, AQ, T, s);
+        gemm(m, L.o, b.tmp, T, s);
+        if (post_scale(L.o)) kernels::scale_values(b.tmp, post_scale(L.o), (int64_t) T * H, s);
+        kernels::add_rms_norm_bf16(residual(b), b.tmp, L.post_attn_norm, T, H, g.post_norm_eps, s);
+    } else {
+        chunk_residual(m, L.o, b.ag, AQ, T, s);
+    }
 }
 
 static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
@@ -675,24 +755,32 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         return;
     }
     if (all_nvfp4({&L.gate, &L.up, &L.down})) {
-        // NVFP4 planes: the norm in the quantizer, W4A4 on the TMA products, gate and up as one SwiGLU product, the residual
-        // added by down's; H is BF16 (in b.h's buffer), read once by its quantizer
         uint16_t* h16 = reinterpret_cast<uint16_t*>(b.h);
         prefill::fp4_dense::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
         prefill::fp4_dense::swiglu(L.gate.w, L.up.w, L.gate.scale, L.up.scale, L.gate.rows, H, b.a4, b.gs, T, h16, g.n_ff, s,
                                    b.hmax);
         prefill::fp4_dense::quantize_amax(h16, b.hmax, T, g.n_ff, g.n_ff, b.a4, b.gs, s);
-        prefill::fp4_dense::product_add_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, residual(b), H, s);
+        if (L.post_ffn_norm != nullptr) {
+            prefill::fp4_dense::product(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, b.tmp, H, false, s);
+            kernels::add_rms_norm_bf16(residual(b), b.tmp, L.post_ffn_norm, T, H, g.post_norm_eps, s);
+        } else {
+            prefill::fp4_dense::product_add_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, residual(b), H, s);
+        }
         return;
     }
     if (all_f8({&L.gate, &L.up, &L.down})) {
-        // FP8: the norm in the quantizer, gate and up as one segmented product (scales applied), down added directly into residual
         prefill::fp8::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.xq, nullptr, s);
         const prefill::fp8::Segment seg[2] = {f8_seg(L.gate, b.g), f8_seg(L.up, b.u)};
         prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::Store, s);
         kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, b.h, T, g.n_ff, g.n_ff, s);
         prefill::fp8::quantize(b.h, T, g.n_ff, g.n_ff, b.xq, s);
-        chunk_residual_f8(m, L.down, T, s);
+        if (L.post_ffn_norm != nullptr) {
+            prefill::fp8::gemm((const uint8_t*) L.down.w, L.down.rows, L.down.cols, L.down.scale, b.xq, T, b.tmp, L.down.rows,
+                               prefill::fp8::Epilogue::Store, s);
+            kernels::add_rms_norm_bf16(residual(b), b.tmp, L.post_ffn_norm, T, H, g.post_norm_eps, s);
+        } else {
+            chunk_residual_f8(m, L.down, T, s);
+        }
         return;
     }
     kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
@@ -701,7 +789,14 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
     gemm(m, L.up, b.u, T, s);
     kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
-    chunk_residual(m, L.down, b.h, g.n_ff, T, s);
+    if (L.post_ffn_norm != nullptr) {
+        chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
+        gemm(m, L.down, b.tmp, T, s);
+        if (post_scale(L.down)) kernels::scale_values(b.tmp, post_scale(L.down), (int64_t) T * H, s);
+        kernels::add_rms_norm_bf16(residual(b), b.tmp, L.post_ffn_norm, T, H, g.post_norm_eps, s);
+    } else {
+        chunk_residual(m, L.down, b.h, g.n_ff, T, s);
+    }
 }
 
 // The block drafter's rope: plain positions over the whole head.
@@ -723,6 +818,20 @@ static inline void mtp_input(Model& m, const float* emb, const float* hid, float
 
 // The block drafter's features of target layer j: its rows (`rows16`, the BF16 residual after it) through its block of the
 // projection into `dacc` (j == 0 writes it, later ones add).
+static inline bool can_prepack_attn(const Model& m, int il) {
+    const Geometry& g = m.g;
+    const Layer& N = m.wd.layers[(size_t) il];
+    if (N.kind != Mixer::Attention) return false;
+    const bool sep = g.separate_attn_gate && N.attn_gate.w != nullptr;
+    return on_wg(N.q.type) && N.k.type == N.q.type && N.v.type == N.q.type && (!sep || N.attn_gate.type == N.q.type);
+}
+static inline bool tap_uses_xq(const Model& m, int il) {
+    if (m.o.drafter != Drafter::Block) return false;
+    const BlockDrafter& bd = m.bd_dec;
+    for (size_t j = 0; j < bd.target_layers.size(); ++j)
+        if (bd.target_layers[j] == il) return !on_wg(bd.fc[j].type);
+    return false;
+}
 static inline void win_tap(Model& m, size_t j, const uint16_t* rows16, float* dacc, int T, cudaStream_t s) {
     const Linear& fc = m.bd_dec.fc[j];
     const void* xq = rows16;
@@ -812,32 +921,47 @@ static inline int batch_attn_ntl(const Model& m, const BatchSeg* segs, int S, bo
     const int t2 = batch_total_tiles(m.g, segs, S, 2);
     const bool i8 = !mtp && m.o.kv_quantized();
     const bool f4 = i8 && m.o.kv_fp4;
-    return kernels::gqa_decode_segs_dev_ntl(t1, t2, m.o.max_context, i8, f4);
+    return kernels::gqa_decode_segs_dev_ntl(t1, t2, m.o.max_context, i8, f4, m.g.head_dim);
 }
 
-static inline void batch_attn(Model& m, const Layer& L, int ai, int rows, int total_tiles, int ntl, cudaStream_t s) {
+static inline bool batch_attn(Model& m, const Layer& L, int ai, int rows, int total_tiles, int ntl, cudaStream_t s,
+                              int64_t swa_cap = 0, bool pre_packed = false) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
-    const int H = g.n_embd;
-    const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
-    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, rows, g.eps, s);
-    prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
-    // every segment's queries and cache cells in one launch, then every segment's attention in one launch
-    const kernels::AttnBatchMeta* meta = batch_ameta(m);
+    const int H = g.n_embd, AQ = g.n_head * g.head_dim;
     const bool mtp = ai < 0;
+    const int il = mtp ? -1 : m.attn_layer[(size_t) ai];
+    const bool is_swa = !mtp && g.is_swa(il);
+    const bool is_nope = !mtp && g.is_nope(il);
+    const bool sep = !mtp && g.separate_attn_gate && L.attn_gate.w != nullptr;
+    const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type && (!sep || L.attn_gate.type == L.q.type);
+    const void* xq = (pre_packed && all_wg) ? b.xq : wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, rows, g.eps, s);
+    if (sep) {
+        prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type,
+                   {{&L.q, b.qfull}, {&L.attn_gate, b.qfull + (size_t) rows * AQ}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
+    } else {
+        prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
+    }
+    const kernels::AttnBatchMeta* meta = batch_ameta(m);
     const kernels::AttnSegKv* kv = mtp ? b.attn_kv : (b.attn_kv + ai);
     const int kv_stride = mtp ? 1 : m.n_attn;
-    kernels::attn_qk_prepare_segs_dev(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, rows, g.n_head, g.n_kv,
-                                      b.qo, meta, kv, kv_stride, s);
-    const bool k5 = !mtp && m.o.kv_k8v5;   // the MTP drafter's own cache is fp16
+    const kernels::RopeSpec rope = is_nope ? kernels::RopeSpec{} : g.rope;
+    const int64_t cap = is_swa ? swa_cap : 0;
+    const int64_t win = is_swa ? g.swa_window : 0;
+    const int64_t max_cells = is_swa ? swa_cap : m.o.max_context;
+    kernels::attn_qk_prepare_segs_dev(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, rows, g.n_head, g.n_kv,
+                                      b.qo, meta, kv, kv_stride, s, g.head_dim, !sep, cap);
+    const bool k5 = !mtp && m.o.kv_k8v5;
     const bool i8 = !mtp && m.o.kv_quantized();
     const bool f4 = i8 && m.o.kv_fp4;
     const bool gated = on_wg(L.o.type) && !k5;
+    const float* gate_ptr = sep ? b.qfull + (size_t) rows * AQ : b.qfull;
     kernels::gqa_decode_attn_segs_dev(b.qo, g.n_head, g.n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, b.attn,
-                                      m.o.max_context, gated ? nullptr : b.ao, s, gated ? b.qfull : nullptr,
-                                      gated ? (uint16_t*) b.xq : nullptr, ntl);
+                                      max_cells, gated ? nullptr : b.ao, s, gated ? gate_ptr : nullptr,
+                                      gated ? (uint16_t*) b.xq : nullptr, ntl, g.head_dim, win, sep);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
-    win_attn_out(m, L, rows, s, k5);
+    const bool pack_ffn = !mtp && g.moe_experts == 0 && on_wg(L.gate.type) && L.up.type == L.gate.type;
+    return win_attn_out(m, L, rows, s, k5, pack_ffn ? L.ffn_norm : nullptr);
 }
 
 }  // namespace forward_detail

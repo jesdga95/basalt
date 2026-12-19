@@ -89,17 +89,30 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
     {
         kernels::PdlScope pdl(true);
         if (m.lb == 0) embed_rows(m, b.tok, rows, s);
-        // the block drafter's features packed in b.dacc until Session::batch_take copies each session's rows
-        window_layers(m, rows, b.dacc, [&](int il) {
-            const Layer& L = w.layers[(size_t) il];
-            if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
-            else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
-            win_ffn(m, L, rows, s);
-        }, s);
-        if (m.lb > 0) return;   // the second card of a split has no head
         bool need_xn = !on_wg(w.head.type);
         for (int k = 0; k < S && !need_xn; ++k) need_xn = segs[k].st->hid != nullptr;
-        prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
+        const int64_t swa_cap = segs[0].st->swa_cap;
+        bool xq_ready = false;
+        window_layers(m, rows, b.dacc, [&](int il) {
+            const Layer& L = w.layers[(size_t) il];
+            bool ffn_ready = false;
+            if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
+            else ffn_ready = batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s, swa_cap, xq_ready);
+            const float* next_pre = nullptr;
+            if (L.post_ffn_norm != nullptr && !tap_uses_xq(m, il)) {
+                if (il + 1 < m.le) {
+                    if (can_prepack_attn(m, il + 1)) next_pre = w.layers[(size_t) (il + 1)].attn_norm;
+                } else if (m.lb == 0 && !need_xn && on_wg(w.head.type)) {
+                    next_pre = w.out_norm;
+                }
+            }
+            xq_ready = win_ffn(m, L, rows, s, ffn_ready, next_pre);
+        }, s);
+        if (m.lb > 0) return;
+        const void* hq = xq_ready ? b.xq : wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s);
+        prod(m, w.head, hq, b.hl, rows, s);
+        if (g.logit_scale != 1.0f || g.logit_softcap > 0.0f)
+            kernels::scale_softcap_strided(b.hl, w.head.rows, b.hl, w.head.rows, rows, g.n_vocab, g.logit_scale, g.logit_softcap, s);
     }
 }
 

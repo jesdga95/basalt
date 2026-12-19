@@ -42,13 +42,17 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.gdn = st.gdn_first = st.arena.take<float>(ng * st.gdn_floats);
         st.gdn_alt = alt ? st.arena.take<float>(ng * st.gdn_floats) : nullptr;
     }
+    st.swa_cap = swa_ring_cap(g);
     const size_t cells = (size_t) m.o.max_context * g.n_kv * g.head_dim;
-    // with K/V streaming each layer keeps its first `near` cells here and the rest in page-locked host memory
     const int64_t near_cells = resident_cells(m.o.max_context, m.o.kv_resident);
     const size_t n_near = (size_t) near_cells * g.n_kv * g.head_dim, n_far = cells - n_near;
+    int n_global = 0;
+    for (int i = 0; i < m.n_attn; ++i)
+        if (!g.is_swa(m.attn_layer[(size_t) i])) ++n_global;
     uint8_t* host = nullptr;
-    if (n_far > 0 && m.n_attn > 0) {
-        const uint64_t hb = session_host_bytes(g, m.o.max_context, m.o.kv_format(), m.o.kv_resident) / (uint64_t) g.attn_layers() * m.n_attn;
+    if (n_far > 0 && n_global > 0) {
+        const uint64_t hb = session_host_bytes(g, m.o.max_context, m.o.kv_format(), m.o.kv_resident) /
+                            (uint64_t) std::max(1, g.global_attn_layers()) * (uint64_t) n_global;
         if (cudaHostAlloc(&st.far_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             cudaGetLastError();
             st.far_host = nullptr;
@@ -88,21 +92,25 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         return cells_at[cell_next++];
     };
     for (int i = 0; i < m.n_attn; ++i) {
+        const bool swa = g.is_swa(m.attn_layer[(size_t) i]);
+        const auto layer_buf = [&](uint64_t per_cell) -> void* {
+            return swa ? st.arena.take_bytes((size_t) (per_cell * (uint64_t) st.swa_cap)) : cache(per_cell, (uint64_t) near_cells);
+        };
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
-        if (n_far > 0) far_view(st.far_kv.back());
+        if (!swa && n_far > 0) far_view(st.far_kv.back());
         if (m.o.kv_quantized()) {
             const bool f4 = m.o.kv_fp4;
             q8.fp4 = f4;
             q8.k8v5 = m.o.kv_k8v5;
             if (m.o.kv_k8v5) {
-                q8.k = (int8_t*) cache(kernels::kv8_key_bytes(kv_row), (uint64_t) near_cells);
-                q8.v = (int8_t*) cache(kernels::kv8_value_bytes(kv_row), (uint64_t) near_cells);
+                q8.k = (int8_t*) layer_buf(kernels::kv8_key_bytes(kv_row));
+                q8.v = (int8_t*) layer_buf(kernels::kv8_value_bytes(kv_row));
             } else {
-                q8.k = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.v = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.ks = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.vs = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.k = (int8_t*) layer_buf(kernels::kv_code_bytes(kv_row, f4));
+                q8.v = (int8_t*) layer_buf(kernels::kv_code_bytes(kv_row, f4));
+                q8.ks = (uint16_t*) layer_buf(kernels::kv_scale_bytes(kv_row, f4));
+                q8.vs = (uint16_t*) layer_buf(kernels::kv_scale_bytes(kv_row, f4));
             }
             st.kc.push_back(nullptr);
             st.vc.push_back(nullptr);
@@ -111,10 +119,10 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
                 return false;
             }
         } else {
-            st.kc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
-            st.vc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
+            st.kc.push_back((uint16_t*) layer_buf(kv_row * 2));
+            st.vc.push_back((uint16_t*) layer_buf(kv_row * 2));
         }
-        q8.cs = st.pooled.stride();   // (the fp16 caches' too)
+        q8.cs = swa ? 0 : st.pooled.stride();
         st.kq.push_back(q8);
     }
     if (mtp) {

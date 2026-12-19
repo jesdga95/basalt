@@ -265,7 +265,13 @@ void Session::batch_take(const model::BatchView& v, int i) {
         cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     if (st_.hid)
         cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
-    cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+    if (m_.wd.head.rows == g_.n_vocab) {
+        cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+    } else {
+        cudaMemcpy2DAsync(st_.logits, (size_t) g_.n_vocab * sizeof(float), b.hl + row * (size_t) m_.wd.head.rows,
+                          (size_t) m_.wd.head.rows * sizeof(float), (size_t) g_.n_vocab * sizeof(float), T,
+                          cudaMemcpyDeviceToDevice, v.stream);
+    }
     pend_pos_ = r.pos;
     pend_T_ = r.n_tokens;
     if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);

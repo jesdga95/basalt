@@ -109,8 +109,13 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
 
 size_t Session::running_bytes() const {
     size_t ng = (size_t) m_.n_gdn;
-    for (const Model* c = m_.split_model; c != nullptr; c = c->split_model) ng += (size_t) c->n_gdn;
-    return kHeadBytes + ng * st_.gdn_floats * 4 + (drafter_ ? (size_t) g_.n_embd * 4 : 0) +
+    size_t nswa = 0;
+    for (const Model* c = &m_; c != nullptr; c = c->split_model) {
+        if (c != &m_) ng += (size_t) c->n_gdn;
+        for (int ai = 0; ai < c->n_attn; ++ai)
+            if (c->g.is_swa(c->attn_layer[(size_t) ai])) ++nswa;
+    }
+    return kHeadBytes + ng * st_.gdn_floats * 4 + nswa * swa_layer_bytes() + (drafter_ ? (size_t) g_.n_embd * 4 : 0) +
            (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0);
 }
 

@@ -61,14 +61,30 @@ void* Arena::take_bytes(size_t n) {
 
 int Geometry::gdn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Gdn); }
 int Geometry::attn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Attention); }
+int Geometry::global_attn_layers() const {
+    int n = 0;
+    for (int il = 0; il < (int) kinds.size(); ++il)
+        if (kinds[(size_t) il] == Mixer::Attention && !is_swa(il)) ++n;
+    return n;
+}
+int Geometry::swa_attn_layers() const {
+    int n = 0;
+    for (int il = 0; il < (int) kinds.size(); ++il)
+        if (kinds[(size_t) il] == Mixer::Attention && is_swa(il)) ++n;
+    return n;
+}
 
 std::string Geometry::check() const {
     if ((int) kinds.size() != n_layers || n_layers <= 0) return "the layer kinds do not cover the layers";
     if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
     if (attn_layers() > 0) {
-        if (head_dim != 256) return "attention heads must be 256 wide";
+        if (head_dim != 128 && head_dim != 256) return "attention heads must be 128 or 256 wide";
         if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > kernels::kGqaMaxGroup) return "attention head grouping not supported";
-        if (rope.rot <= 0 || rope.rot > head_dim || rope.rot % 2 || rope.rot / 2 > 64) return "rotary width not supported";
+        bool any_rot = false;
+        for (int il = 0; il < n_layers; ++il)
+            if (kinds[(size_t) il] == Mixer::Attention && !is_nope(il)) any_rot = true;
+        if (rope.rot < 0 || (any_rot && rope.rot <= 0) || rope.rot > head_dim || rope.rot % 2 || rope.rot / 2 > 64)
+            return "rotary width not supported";
     }
     if (moe_experts > 0 && (moe_used <= 0 || moe_used > moe_experts || moe_used > 16 || moe_experts > 512 || moe_ff % 64 || n_embd % 64))
         return "routed experts: used 1-16 of at most 512, widths in 64-value blocks";
@@ -107,17 +123,19 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
     const int64_t H = g.n_embd, AQ = (int64_t) g.n_head * g.head_dim, KV = (int64_t) g.n_kv * g.head_dim;
     const int64_t C = g.conv_channels(), VD = g.value_width(), F = g.n_ff;
     struct Shape {
-        int64_t rows[3];
+        int64_t rows[4];
         int n;
         int64_t K;
         wg::Epilogue epi;
     };
     std::vector<Shape> shapes = {{{2 * AQ, KV, KV}, 3, H, wg::Epilogue::Store}, {{2 * AQ}, 1, H, wg::Epilogue::Store},
-                                 {{KV}, 1, H, wg::Epilogue::Store},          {{H}, 1, AQ, wg::Epilogue::Add},
-                                 {{F, F}, 2, H, wg::Epilogue::SwiGLU},       {{F}, 1, H, wg::Epilogue::Store},
-                                 {{H}, 1, F, wg::Epilogue::Add},             {{g.n_vocab}, 1, H, wg::Epilogue::Store},
-                                 {{256}, 1, H, wg::Epilogue::Store},   // the block drafter's selector (its rank)
-                                 {{kDraftVocab}, 1, H, wg::Epilogue::Store}};   // and its head's rows
+                                 {{AQ, AQ, KV, KV}, 4, H, wg::Epilogue::Store}, {{AQ, KV, KV}, 3, H, wg::Epilogue::Store},
+                                 {{AQ}, 1, H, wg::Epilogue::Store},             {{KV}, 1, H, wg::Epilogue::Store},
+                                 {{H}, 1, AQ, wg::Epilogue::Add},               {{H}, 1, AQ, wg::Epilogue::Store},
+                                 {{F, F}, 2, H, wg::Epilogue::SwiGLU},          {{F}, 1, H, wg::Epilogue::Store},
+                                 {{H}, 1, F, wg::Epilogue::Add},                {{H}, 1, F, wg::Epilogue::Store},
+                                 {{g.head_rows()}, 1, H, wg::Epilogue::Store},  {{256}, 1, H, wg::Epilogue::Store},
+                                 {{kDraftVocab}, 1, H, wg::Epilogue::Store}};
     if (g.gdn_layers() > 0) {
         shapes.push_back({{C, VD}, 2, H, wg::Epilogue::Store});
         shapes.push_back({{C}, 1, H, wg::Epilogue::Store});
@@ -149,16 +167,17 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
 size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_context, int rows) {
     const size_t W = (size_t) rows, H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim;
     size_t f = 4 * W * H + W * g.value_width() + W * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) + 3 * W * g.n_ff;
-    if (g.attn_layers() > 0) f += kernels::gqa_decode_scratch_floats(max_context, rows, g.n_head);
+    if (g.attn_layers() > 0)
+        f += kernels::gqa_decode_scratch_floats(std::max<int64_t>(max_context, swa_ring_cap(g)), rows, g.n_head, g.head_dim);
     f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4;
     f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
-    f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);   // the rows until their commit
-    f += W * 2 * H + kernels::row_logprobs_scratch_floats(rows, g.n_vocab) + W * g.value_width() + W * (size_t) g.n_vocab +
+    f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);
+    f += W * 2 * H + kernels::row_logprobs_scratch_floats(rows, g.n_vocab) + W * g.value_width() + W * (size_t) g.head_rows() +
          W * kernels::kLogprobStride;
     f += block_scratch_floats(g, bd, rows);
     size_t wp, wt;
     wgemm_need(g, rows, wp, wt);
-    return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256;
+    return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 80 * 256;
 }
 
 size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
@@ -170,7 +189,7 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
                         prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
-                                              kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
+                                              kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits, g.head_dim) * 4
                                         : 0;
     const size_t ffn = 3 * T * g.n_ff * 4;
     return keep + std::max({gdn, attn, ffn}) + T * 4 * 6 + 32 * 256;
@@ -208,13 +227,13 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
-    const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
+    const uint64_t stage = g.global_attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
     return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
-    return (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * g.attn_layers() * cell_bytes(g, kv);
+    return (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * (uint64_t) g.global_attn_layers() * cell_bytes(g, kv);
 }
 
 uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident) {
@@ -222,6 +241,7 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
         const uint64_t C = (uint64_t) g.conv_channels();
         return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4;
     }
+    if (g.is_swa(il)) return (uint64_t) swa_ring_cap(g) * cell_bytes(g, kv) + 4 * 256;
     return (uint64_t) resident_cells(max_context, kv_resident) * cell_bytes(g, kv) + 4 * 256;
 }
 
@@ -343,10 +363,10 @@ bool Model::ready_products(std::string& err) {
                 if (l->w) ls.push_back(l);
     }
     for (const Layer* Lp : all)
-        for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})
+        for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->attn_gate, &Lp->gate, &Lp->up, &Lp->down})
             if (l->w) ls.push_back(l);
     for (const Linear* l : ls) {
-        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes) continue;   // the window gemm's, not MMQ's
+        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes || l->type == kTypeBf16) continue;
         if (!prefill::mmq::fits(l->type, l->rows)) {
             err = o.arch + ": the products have no tile for a " + std::to_string(l->rows) + "-row matrix";
             return false;
@@ -419,7 +439,7 @@ bool Model::ensure_chunk(std::string& err) {
         b.qo = pre_arena.take<float>(T * AQ);
         b.ao = pre_arena.take<float>(T * AQ);
         b.ag = pre_arena.take<float>(T * AQ);
-        b.attn_split = pre_arena.take<float>(kernels::gqa_prompt_split_floats((int64_t) T, gg.n_head, kAttnSplits));
+        b.attn_split = pre_arena.take<float>(kernels::gqa_prompt_split_floats((int64_t) T, gg.n_head, kAttnSplits, gg.head_dim));
         pre_arena.rewind(phase);
     }
     b.g = pre_arena.take<float>(T * gg.n_ff);
@@ -489,7 +509,7 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
 uint64_t position_bytes(const Geometry& g, const Options& o) {
     int n_attn = 0;
     for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il)
-        n_attn += g.kinds[(size_t) il] == Mixer::Attention;
+        n_attn += g.kinds[(size_t) il] == Mixer::Attention && !g.is_swa(il);
     return (uint64_t) n_attn * cell_bytes(g, o.kv_format()) + (o.drafter == Drafter::Mtp ? cell_bytes(g, 0) : 0);
 }
 
@@ -532,7 +552,7 @@ std::vector<uint64_t> pool_cells(const Geometry& g, const Options& o) {
     const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
     std::vector<uint64_t> per;
     for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il) {
-        if (g.kinds[(size_t) il] != Mixer::Attention) continue;
+        if (g.kinds[(size_t) il] != Mixer::Attention || g.is_swa(il)) continue;
         if (o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
         else if (o.kv_quantized())
             per.insert(per.end(), {kernels::kv_code_bytes(kv_row, o.kv_fp4), kernels::kv_code_bytes(kv_row, o.kv_fp4),
@@ -643,7 +663,12 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         const bool here = il >= m->lb && il < m->le;
         const Mixer k = g.kinds[(size_t) il];
         m->gdn_index.push_back(here && k == Mixer::Gdn ? m->n_gdn++ : -1);
-        m->attn_index.push_back(here && k == Mixer::Attention ? m->n_attn++ : -1);
+        if (here && k == Mixer::Attention) {
+            m->attn_index.push_back(m->n_attn++);
+            m->attn_layer.push_back(il);
+        } else {
+            m->attn_index.push_back(-1);
+        }
     }
     if (o.vision) {   // the projector stays in page-locked RAM; each request's pictures take it to the card
         m->mmproj = std::make_unique<vision::Mmproj>();
@@ -696,7 +721,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.g = a.take<float>(W * g.n_ff);
     b.u = a.take<float>(W * g.n_ff);
     b.h = a.take<float>(W * g.n_ff);
-    if (g.attn_layers() > 0) b.attn = a.take<float>(kernels::gqa_decode_scratch_floats(o.max_context, m->rows, g.n_head));
+    if (g.attn_layers() > 0)
+        b.attn = a.take<float>(kernels::gqa_decode_scratch_floats(std::max<int64_t>(o.max_context, swa_ring_cap(g)),
+                                                                  m->rows, g.n_head, g.head_dim));
     b.tok = a.take<int32_t>(W);
     b.pos = a.take<int32_t>(W * 3);
     b.cat = a.take<float>(W * 2 * H);
@@ -718,7 +745,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         b.battn = a.take<float>(kernels::gqa_decode_scratch_floats(bd.window + 256, m->rows, bd.n_head, bd.head_dim));
     }
     b.y = a.take<float>(W * g.value_width());
-    b.hl = a.take<float>(W * (size_t) g.n_vocab);
+    b.hl = a.take<float>(W * (size_t) g.head_rows());
     b.iota = a.take<int32_t>(W);
     b.bounds = a.take<int32_t>(2);
     b.pos0 = a.take<int32_t>(2);

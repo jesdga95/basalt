@@ -21,7 +21,8 @@ void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float*
         cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
         kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, T, H, b.tmp, s);
     }
-    kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
+    if (g.embd_norm) kernels::rms_norm_to_bf16(b.tmp, residual(b), T, H, g.eps, s);
+    else kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
     // the drafter's history needs the chunk's inputs: its next-token embeddings are the chunk's own rows 1..T-1
     if (st.mtp_kc != nullptr) cudaMemcpyAsync(b.cat, b.tmp, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
 }
@@ -41,7 +42,7 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     const auto prefetch_from = [&](int il0) {
         if (m.stage.at >= pos) return;
         for (int j = il0; j < l1; ++j)
-            if (w.layers[(size_t) j].kind == Mixer::Attention) {
+            if (w.layers[(size_t) j].kind == Mixer::Attention && !g.is_swa(j)) {
                 if (j < g.n_layers - 1 || last_read) stage_prefetch(m, st.far_kv[(size_t) m.attn_index[(size_t) j]], pos, s);
                 return;
             }
@@ -57,8 +58,9 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
             chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
         } else {
             const int ai = m.attn_index[(size_t) il];
-            chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai]);
-            if (!unread) prefetch_from(il + 1);
+            chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai],
+                       g.is_swa(il), g.is_nope(il), st.swa_cap);
+            if (!unread && !g.is_swa(il)) prefetch_from(il + 1);
         }
         if (unread) break;
         chunk_ffn(m, L, T, s);
@@ -91,9 +93,9 @@ void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64
     kernels::RopeSpec rope = block_rope(bd);
     for (size_t l = 0; l < bd.layers.size(); ++l) {
         const BlockDrafter::Layer& D = bd.layers[l];
-        gemm(m, D.k, b.k, n, s);
-        gemm(m, D.v, b.v, n, s);
-        kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, D.k_norm, bd.eps, rope, b.pos, n, 0, bd.n_kv, nullptr,
+        gemm(m, D.k, b.g, n, s);
+        gemm(m, D.v, b.u, n, s);
+        kernels::attn_qk_prepare(nullptr, b.g, b.u, nullptr, D.k_norm, bd.eps, rope, b.pos, n, 0, bd.n_kv, nullptr,
                                  st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap);
     }
 }

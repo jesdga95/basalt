@@ -130,6 +130,7 @@ public:
     size_t q_per_scale() const { return m_.o.kv_fp4 ? 8 : 32; }
     // the format a parked conversation's layer records: fp16 1, int8 2, NVFP4 3, K8V5 4
     int q_format() const { return m_.o.kv_k8v5 ? 4 : m_.o.kv_fp4 ? 3 : 2; }
+    size_t swa_layer_bytes() const;
     size_t kv_layers() const;
     const SessionState& kv_state(size_t& i) const;
     Result kv_back(int64_t positions) override;

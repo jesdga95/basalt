@@ -31,9 +31,14 @@ constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at mos
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
+constexpr int kTypeBf16 = 30;
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
+
+inline int64_t swa_ring_cap(const Geometry& g) {
+    return g.swa_window > 0 ? (((int64_t) g.swa_window + kChunk + 255) & ~(int64_t) 255) : 0;
+}
 
 /// The priority of every stream a decode window runs on: the lowest. A prompt chunk read beside windows (pre_stream, the
 /// greatest) takes the card first, so a newcomer's prompt reads about as fast as alone; the windows run in what it leaves,
@@ -195,6 +200,7 @@ public:
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
+    std::vector<int> attn_layer;
     // the batch windows' graphs, one per composition (model/batch_driver.hpp captures them on one card; a layer split's
     // forward_batch keeps each card's here itself)
     model::BatchShared batch;
@@ -268,6 +274,7 @@ struct SessionState {
     size_t gdn_floats = 0;                       // per layer
     std::vector<uint16_t*> kc, vc;               // per attention layer: [cell][n_kv][head_dim] fp16 (null with int8)
     std::vector<kernels::KvInt8> kq;             // per attention layer: the int8 cache ({} with fp16)
+    int64_t swa_cap = 0;
     // per attention layer, with K/V streaming: the cells from Options::kv_resident on, in page-locked host memory
     // (device-mapped); {} without.  kc/vc/kq then hold only the first kv_resident cells
     std::vector<kernels::KvFar> far_kv;

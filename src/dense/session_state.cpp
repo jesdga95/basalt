@@ -15,8 +15,28 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
         if (!join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
         s.head.assign(kHeadBytes, 0);
     }
+    auto push_swa = [&](const Model& card, const SessionState& ss, std::vector<core::DeviceRegion>& out) {
+        if (ss.swa_cap <= 0) return;
+        const size_t cap = (size_t) ss.swa_cap;
+        for (int ai = 0; ai < card.n_attn; ++ai) {
+            if (!card.g.is_swa(card.attn_layer[(size_t) ai])) continue;
+            if (m_.o.kv_quantized()) {
+                const kernels::KvInt8& q = ss.kq[(size_t) ai];
+                out.push_back({q.k, cap * q_row()});
+                out.push_back({q.v, cap * v_row()});
+                if (!m_.o.kv_k8v5) {
+                    out.push_back({q.ks, cap * (q_row() / q_per_scale())});
+                    out.push_back({q.vs, cap * (q_row() / q_per_scale())});
+                }
+            } else {
+                out.push_back({ss.kc[(size_t) ai], cap * row_bytes(false)});
+                out.push_back({ss.vc[(size_t) ai], cap * row_bytes(false)});
+            }
+        }
+    };
     s.regions.clear();
     if (const size_t n = (size_t) m_.n_gdn * st_.gdn_floats * 4) s.regions.push_back({st_.gdn, n});
+    push_swa(m_, st_, s.regions);
     if (drafter_) s.regions.push_back({st_.tail, (size_t) g_.n_embd * 4});
     if (block_)
         for (size_t l = 0; l < st_.dk.size(); ++l) {
@@ -28,17 +48,19 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     s.further.clear();
     bool first_later = true;
     if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
-        if (card.n_gdn == 0) return;
-        const core::DeviceRegion region{ss.gdn, (size_t) card.n_gdn * ss.gdn_floats * 4};
+        std::vector<core::DeviceRegion> regs;
+        if (card.n_gdn > 0) regs.push_back({ss.gdn, (size_t) card.n_gdn * ss.gdn_floats * 4});
+        push_swa(card, ss, regs);
+        if (regs.empty()) return;
         if (first_later) {
-            s.peer_regions.push_back(region);
+            s.peer_regions.insert(s.peer_regions.end(), regs.begin(), regs.end());
             s.peer_stream = ss.stream;
             s.peer_device = dev;
             first_later = false;
             return;
         }
         core::RunningState::LaterCard later;
-        later.regions.push_back(region);
+        later.regions = std::move(regs);
         later.stream = ss.stream;
         later.device = dev;
         s.further.push_back(std::move(later));
@@ -75,21 +97,38 @@ size_t Session::q_row() const {
     return m_.o.kv_k8v5 ? kernels::kv8_key_bytes(values) : kernels::kv_code_bytes(values, m_.o.kv_fp4);
 }
 
-// the conversation's attention layers: the main card's, then the second card's (a layer split); kv_state maps i to its
-// card's state and its index there
+size_t Session::swa_layer_bytes() const {
+    if (st_.swa_cap <= 0) return 0;
+    const size_t cell = m_.o.kv_k8v5 ? q_row() + v_row()
+                      : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
+                                     : 2 * row_bytes(false);
+    return (size_t) st_.swa_cap * cell;
+}
+
 size_t Session::kv_layers() const {
-    size_t n = st_.kc.size();
-    for (const SessionState* p = st_.peer.get(); p != nullptr; p = p->peer.get()) n += p->kc.size();
+    size_t n = 0;
+    for (const Model* c = &m_; c != nullptr; c = c->split_model)
+        for (int ai = 0; ai < c->n_attn; ++ai)
+            if (!c->g.is_swa(c->attn_layer[(size_t) ai])) ++n;
     return n;
 }
 
 const SessionState& Session::kv_state(size_t& i) const {
+    const Model* c = &m_;
     const SessionState* s = &st_;
-    while (s->peer && i >= s->kc.size()) {
-        i -= s->kc.size();
+    while (c != nullptr && s != nullptr) {
+        for (int ai = 0; ai < c->n_attn; ++ai) {
+            if (c->g.is_swa(c->attn_layer[(size_t) ai])) continue;
+            if (i == 0) {
+                i = (size_t) ai;
+                return *s;
+            }
+            --i;
+        }
+        c = c->split_model;
         s = s->peer.get();
     }
-    return *s;
+    return st_;
 }
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp): the caches' first `positions` cells backed from the model's pool

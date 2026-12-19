@@ -62,7 +62,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     }
     auto run_body = [&](bool captured) {
     kernels::PdlScope pdl(true, true);   // after the uploads: each product stages its weights during the kernel before
-    embed_rows(m, b.tok, R, s);
+    embed_rows(m, b.tok, R, s, false);
     const kernels::RopeSpec rope = block_rope(bd);
     // the dynamic convolution runs along each block's own rows into b.bh
     kernels::WindowSegs wsegs;
@@ -158,11 +158,12 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
         if (!head_wg) wg::pack(b.xn, H, H, Rh, b.xq, s);
         wg::gemm(c, b.xq, Rh, m.ws.w8, s);
     }
+    const int64_t hl_ld = nv < g.n_vocab ? nv : m.w.head.rows;
     for (int k = 0; k < S; ++k) {
         const size_t q0 = (size_t) r0[k];
         const size_t h0 = skip0 ? 0 : q0 + 1;
         const int B = widths[k];
-        kernels::row_logprobs(b.hl + h0 * (size_t) nv, B - 1, nv, b.tok + q0 + 1, bd.top_k, b.blp, b.lp_scratch, s);
+        kernels::row_logprobs(b.hl + h0 * (size_t) hl_ld, B - 1, (int) nv, b.tok + q0 + 1, bd.top_k, b.blp, b.lp_scratch, s, hl_ld);
         if (bd.sel_u_scale != nullptr && sts[k]->dtree != nullptr && sts[k]->dgreedy) {
             kernels::candidate_tree(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred,
                                     bd.succ, bd.rank, sts[k]->win_tok, B - 1, std::clamp(m.o.spec, 2, kWindow), sts[k]->dtree, s, bd.sel_u_scale,

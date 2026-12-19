@@ -41,20 +41,37 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
     const int H = g.n_embd;
     kernels::PdlScope pdl(true);   // the window gemm and its packs start early: their weights are read meanwhile
     if (m.lb == 0) embed_rows(m, b.tok, T, s);
+    const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
+    bool xq_ready = false;
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) il];
+        bool ffn_ready = false;
         if (L.kind == Mixer::Gdn) {
             win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s, tree ? tree->parent : nullptr);
         } else {
             const int ai = m.attn_index[(size_t) il];
-            win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
-                     tree ? tree->mask : nullptr);
+            ffn_ready = win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai],
+                                 st.far_kv[(size_t) ai], tree ? tree->mask : nullptr, g.is_swa(il), g.is_nope(il),
+                                 st.swa_cap, xq_ready);
         }
-        win_ffn(m, L, T, s);
+        const float* next_pre = nullptr;
+        if (L.post_ffn_norm != nullptr && !tap_uses_xq(m, il)) {
+            if (il + 1 < m.le) {
+                if (can_prepack_attn(m, il + 1)) next_pre = w.layers[(size_t) (il + 1)].attn_norm;
+            } else if (m.lb == 0 && !need_xn && on_wg(w.head.type)) {
+                next_pre = w.out_norm;
+            }
+        }
+        xq_ready = win_ffn(m, L, T, s, ffn_ready, next_pre);
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
-    const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
-    prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s), st.logits, T, s);
+    const void* hq = xq_ready ? b.xq : wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s);
+    if (w.head.rows != g.n_vocab || g.logit_scale != 1.0f || g.logit_softcap > 0.0f) {
+        prod(m, w.head, hq, b.hl, T, s);
+        kernels::scale_softcap_strided(b.hl, w.head.rows, st.logits, g.n_vocab, T, g.n_vocab, g.logit_scale, g.logit_softcap, s);
+    } else {
+        prod(m, w.head, hq, st.logits, T, s);
+    }
     if (st.hid) cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the drafter's
 }
 
