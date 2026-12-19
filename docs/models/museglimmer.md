@@ -6,8 +6,8 @@ What it supports next to the others: [models](index.md). Rounding and quality: [
 ## Pack
 
 No pack is published. `Muse-Glimmer-1.5-30B-NVFP4.basalt` (14.6 GiB) is built from Meta's NVFP4 release with
-`tools/convert/convert.py --checkpoint DIR`, and every tensor in it is the release's bytes
-([model file](../model-file/museglimmer.md)).
+`tools/convert/convert.py --checkpoint DIR` (16.3 GiB with `--drafter DIR`, the release's `assistant` checkpoint), and
+every tensor in it is the release's bytes ([model file](../model-file/museglimmer.md)).
 
 ## Architecture
 
@@ -47,6 +47,13 @@ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with 
 The slots' caches come from the KV pool ([continuous batching](../architecture/continuous.md)); one request runs at a
 time unless `--max-running N` asks for up to 64.
 
+## Drafter
+
+A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
+five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
+pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
+so greedy output is the target's token for token.
+
 ## Several cards
 
 `--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
@@ -59,13 +66,13 @@ with fp16 cells), or two 16 GB cards for the pack.
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included. A reply
-is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` a tool call
-written as `<atem:function_calls>`, `<atem:invoke name="...">` and `<atem:parameter name="...">` blocks; the parser turns
-them into JSON arguments. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
+is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
+and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
+`<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
+other than a string read as JSON. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
 ## Not supported
 
 - Images and video: the vision tower is not converted.
-- A drafter: `--spec` is 0.
 - `--gpu-mode peer`: a dense model has no experts to lend; it runs split.
