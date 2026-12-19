@@ -390,6 +390,22 @@ class Inkling2Forcing(unittest.TestCase):
         spec = samplings[0].get(GRAMMAR_KEY) or {}
         self.assertIsNot(spec.get("think"), False, spec)
 
+    def test_forced_tool_choice_with_effort_none_uses_one_pass_and_no_leaked_content(self):
+        named = {"type": "function", "function": {"name": "search"}}
+        for grammar in (False, True):
+            with self.subTest(grammar=grammar):
+                res, prompts, samplings = self.ask("", named, grammar=grammar, effort="none")
+                ch = res["choices"][0]
+                self.assertEqual(len(prompts), 1)
+                self.assertEqual(ch["finish_reason"], "tool_calls")
+                self.assertFalse(ch["message"].get("content"))
+                self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"]))
+                                  for c in ch["message"]["tool_calls"]], [("search", {"q": "2+2"})])
+                if grammar:
+                    gp = samplings[0].get("_gprompt")
+                    self.assertIsNotNone(gp)
+                    self.assertEqual(self.tok.decode(prompts[0][gp:]), self.dialect.forced_opening("search"))
+
     def test_end_turn_after_thinking_does_not_bypass_forcing(self):
         H, TH, E, ET = self.HEADER, self.THINK, self.END, self.END_TURN
         named = {"type": "function", "function": {"name": "search"}}

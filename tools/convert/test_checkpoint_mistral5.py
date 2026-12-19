@@ -236,5 +236,55 @@ class TestMistral5Pack(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
 
 
+class Mxfp8ScaledValidation(unittest.TestCase):
+    def test_rejects_zero_inf_negative_and_nan_scales(self):
+        x = np.ones((1, 128), dtype=np.float32)
+        for bad in (0.0, np.inf, -1.0, np.nan):
+            with self.subTest(scale=bad):
+                scales = np.full((1, 4), bad, dtype=np.float32)
+                with self.assertRaises(S.ConvertError):
+                    M.mxfp8_scaled(x, scales)
+
+    def test_rejects_non_finite_weights_with_explicit_scales(self):
+        scales = np.ones((1, 4), dtype=np.float32)
+        for bad in (np.nan, np.inf, -np.inf):
+            with self.subTest(weight=bad):
+                x = np.ones((1, 128), dtype=np.float32)
+                x[0, 7] = bad
+                with self.assertRaises(S.ConvertError):
+                    M.mxfp8_scaled(x, scales)
+
+    def test_build_reports_failing_early_mxfp8_tensor_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root, out = base / "ckpt", base / "bad.basalt"
+            make_release(root, np.random.default_rng(7))
+            # Inject a NaN into an early release-scaled MXFP8 tensor (blk.1.attn_qkv, well before the end of plan.items).
+            target = "layers.1.attention.wq.weight"
+            patched = False
+            for sf in sorted(root.glob("consolidated-*.safetensors")):
+                raw = sf.read_bytes()
+                hlen = struct.unpack_from("<Q", raw, 0)[0]
+                hdr = json.loads(raw[8:8 + hlen])
+                if target not in hdr:
+                    continue
+                entry = hdr[target]
+                start, end = entry["data_offsets"]
+                body = bytearray(raw[8 + hlen:])
+                arr = np.frombuffer(bytes(body[start:end]), dtype=np.uint16).copy()
+                arr[0] = 0x7FC0  # BF16 quiet NaN
+                body[start:end] = arr.tobytes()
+                sf.write_bytes(raw[:8 + hlen] + bytes(body))
+                patched = True
+                break
+            self.assertTrue(patched, target)
+            r = convert(root, out)
+            self.assertNotEqual(r.returncode, 0)
+            msg = r.stderr + r.stdout
+            self.assertIn("blk.1.attn_qkv", msg)
+            self.assertIn("non-finite weight", msg)
+            self.assertFalse(out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

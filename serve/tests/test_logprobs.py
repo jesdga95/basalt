@@ -466,5 +466,104 @@ class Api(unittest.TestCase):
         self.assertEqual(self.post({})["choices"][0]["message"]["content"], "ok, done.")   # the engine serves on
 
 
+class ToolMarkupHoldLogprobs(unittest.TestCase):
+    """ToolMarkupHold defers parser.finish() and hold.release() until lp_channels.finish() runs, and clears dropped
+    dead-markup logprobs on retry."""
+
+    TOOLS = [{"name": "ping", "description": "d", "parameters": {"type": "object", "properties": {}}}]
+
+    def _run_service(self, scripts, stream=False):
+        from pathlib import Path
+        from serve.frontend import ChatTemplate
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        root = Path(__file__).resolve().parents[2]
+        tok = ByteTokenizer()
+        queue = list(scripts)
+        prompts = []
+
+        class LpEngine:
+            max_context = 200000
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                prompts.append(list(ids))
+                text = queue.pop(0)
+                for tid in tok.encode(text, parse_special=True)[:max_new]:
+                    t = logprobs.Token(tid)
+                    t.lp = (-0.25, [(tid, -0.25)])
+                    yield t
+
+        svc = Service(LpEngine(), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        req = {"stream": stream, logprobs.REQUEST_KEY: 1}
+        chunks = openai_chunks(svc, req, tok.encode("hi"), False, self.TOOLS, 2000, threading.Event())
+        out = list(chunks) if stream else openai_collect(chunks)
+        return out, prompts
+
+    def test_trailing_bracket_after_tool_call_stays_in_content_logprobs(self):
+        call = "<tool_call>\n<function=ping>\n</function>\n</tool_call><"
+        out, _ = self._run_service([call], stream=False)
+        choice = out["choices"][0]
+        self.assertEqual(choice["message"]["content"], "<")
+        self.assertEqual([e["token"] for e in choice["logprobs"]["content"]], ["<"])
+        tc_tokens = [e["token"] for e in choice["logprobs"]["tool_calls"][0]["content"]]
+        self.assertEqual(tc_tokens[-1], ">")
+        self.assertNotIn("<", tc_tokens[-2:])
+
+    def test_streaming_partial_opener_carries_logprobs_on_its_content_chunk(self):
+        chunks, _ = self._run_service(["hi <tool"], stream=True)
+        seen = []
+        for c in chunks:
+            ch = c["choices"][0]
+            txt = ch["delta"].get("content") or ""
+            lps = [e["token"] for e in ((ch.get("logprobs") or {}).get("content") or [])]
+            if txt == "<tool":
+                self.assertEqual(lps, ["<", "t", "o", "o", "l"])
+            elif not txt and lps:
+                self.fail(f"unexpected empty-delta chunk carrying content logprobs: {c}")
+            seen.append((txt, lps))
+        self.assertIn("<tool", [t for t, _ in seen])
+
+    def test_dead_markup_retry_drops_dead_tokens_and_keeps_prose_logprobs(self):
+        call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>"
+        # Pure dead markup (dead[0] == 0): dropped markup tokens must not leak into retry reply logprobs.
+        pure_dead = "<tool_call>\nnot-a-call\n</tool_call>"
+        out, prompts = self._run_service([pure_dead, call], stream=False)
+        self.assertEqual(len(prompts), 2)
+        choice = out["choices"][0]
+        self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"], "ping")
+        self.assertEqual(choice["logprobs"]["content"], [])
+        self.assertEqual("".join(e["token"] for e in choice["logprobs"]["tool_calls"][0]["content"]), call)
+
+        # Prose before dead markup: prose logprobs stay aligned with prose; dead markup logprobs are dropped.
+        with_prose = (
+            "first part.\n```\n```python\ncode\n```\n<tool_call>...</tool_call>\n```\nsecond part.\n\n"
+            "<tool_call>\nnot-a-call\n</tool_call>"
+        )
+        out2, prompts2 = self._run_service([with_prose, "ok"], stream=False)
+        self.assertEqual(len(prompts2), 2)
+        choice2 = out2["choices"][0]
+        content = choice2["message"]["content"]
+        self.assertNotIn("not-a-call", content)
+        self.assertIn("first part.", content)
+        self.assertIn("second part.", content)
+        self.assertTrue(content.endswith("ok"))
+        lp_text = "".join(e["token"] for e in choice2["logprobs"]["content"])
+        self.assertEqual(lp_text, content)
+
+        # dead[0] > 0 inside hold.held: hold.split(dead[0]) emits held prose before the dead block while drop() drops it.
+        held_prose = "<tool_call>\nprose\n<tool_call>\nnot-a-call\n</tool_call>"
+        out3, prompts3 = self._run_service([held_prose, "ok"], stream=False)
+        self.assertEqual(len(prompts3), 2)
+        choice3 = out3["choices"][0]
+        content3 = choice3["message"]["content"]
+        self.assertIn("prose", content3)
+        self.assertNotIn("not-a-call", content3)
+        self.assertTrue(content3.endswith("ok"))
+        lp_text3 = "".join(e["token"] for e in choice3["logprobs"]["content"])
+        self.assertEqual(lp_text3, content3)
+        self.assertNotIn("not-a-call", lp_text3)
+
+
 if __name__ == "__main__":
     unittest.main()
