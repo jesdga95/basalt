@@ -38,7 +38,7 @@ endif()
 
 # the platform seams below the engine: thread placement and topology, the compiler helpers, large host regions, the
 # piped child, the system questions, the dynamic loader and the file writes and directory calls (CPU only, both platforms).
-foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test)
+foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test direct_file_rw_test)
   add_executable(platform_${_t} tests/platform/${_t}.cpp)
   target_link_libraries(platform_${_t} PRIVATE platform Threads::Threads)
   target_include_directories(platform_${_t} PRIVATE include)
@@ -63,6 +63,16 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/exec_interrupt_test.py
                           $<TARGET_FILE:platform_process_pipe_test>)
   set_tests_properties(platform_exec_interrupt_test PROPERTIES TIMEOUT 30)
+endif()
+
+# An explicit dynamic runtime selection intentionally imports the redistributable DLLs.
+if(MSVC AND Python3_Interpreter_FOUND AND CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "^MultiThreaded"
+   AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
+  basalt_cpu_test(NAME windows_crt_imports_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/crt_imports_test.py
+                          $<TARGET_FILE:basalt> $<TARGET_FILE:basalt-bench>
+                          $<TARGET_FILE:basalt-device> $<TARGET_FILE:basalt-vision>)
+  set_tests_properties(windows_crt_imports_test PROPERTIES TIMEOUT 30)
 endif()
 
 # the engine's load lines condensed for basalt-bench: lines, throttling, terminal mode (CPU only)
@@ -121,6 +131,13 @@ target_link_libraries(expert_tier_test PRIVATE expert_tier ${_gpu_runtime_target
 basalt_embed_manifest(expert_tier_test)
 basalt_gpu_test(NAME expert_tier_test COMMAND expert_tier_test)
 set_tests_properties(expert_tier_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# core::memcpy_batch_async lands the bytes of one copy a source, from a card, a second card and page-locked RAM (needs a GPU)
+add_executable(memcpy_batch_test tests/core/memcpy_batch_test.cpp)
+target_include_directories(memcpy_batch_test PRIVATE include ${_gpu_include_directories})
+target_link_libraries(memcpy_batch_test PRIVATE ${_gpu_runtime_target})
+basalt_embed_manifest(memcpy_batch_test)
+basalt_gpu_test(NAME memcpy_batch_test COMMAND memcpy_batch_test)
+set_tests_properties(memcpy_batch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 # tiered multi-class v8 main-card homes: partial spill + swaps and full-resident zero-slack sizing (needs a GPU)
 add_executable(expert_tier_v8_homes_test tests/core/expert_tier_v8_homes_test.cpp)
 target_include_directories(expert_tier_v8_homes_test PRIVATE include ${_gpu_include_directories})
@@ -278,6 +295,12 @@ target_link_libraries(pipe_gate_test PRIVATE warnings Threads::Threads)
 basalt_embed_manifest(pipe_gate_test)
 basalt_cpu_test(NAME pipe_gate_test COMMAND pipe_gate_test)
 set_tests_properties(pipe_gate_test PROPERTIES TIMEOUT 60)
+add_executable(qwen4exp_kv_disk_options_test tests/models/qwen4exp/kv_disk_options_test.cpp)
+target_include_directories(qwen4exp_kv_disk_options_test PRIVATE src)
+target_link_libraries(qwen4exp_kv_disk_options_test PRIVATE model_qwen4exp warnings)
+basalt_embed_manifest(qwen4exp_kv_disk_options_test)
+basalt_cpu_test(NAME qwen4exp_kv_disk_options_test COMMAND qwen4exp_kv_disk_options_test)
+set_tests_properties(qwen4exp_kv_disk_options_test PROPERTIES TIMEOUT 60)
 endif()
 # the rows a verify window keeps when it ends the reply or not (CPU only)
 add_executable(reply_rows_test tests/program/reply_rows_test.cpp)

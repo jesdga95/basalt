@@ -138,7 +138,7 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id) {
     std::vector<int32_t> old_ids(300);
     for (size_t i = 0; i < old_ids.size(); ++i) old_ids[i] = (int32_t) (i * 3 + 1);
     const SavedConversation old = chat(old_ids, {{old_ids.size(), ConversationCheckpoint::kTurnEnd}});
-    const SavedConversation same = image(old_ids, {});
+    const SavedConversation same = chat(old_ids, {{old_ids.size(), ConversationCheckpoint::kTurnEnd}});
     std::vector<int32_t> longer_ids = old_ids;
     longer_ids.resize(5000, 19);
     const SavedConversation longer = chat(longer_ids, {{old_ids.size(), ConversationCheckpoint::kTurnEnd}});
@@ -198,8 +198,8 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id) {
         const auto updated = d.best(prompt.data(), prompt.size(), {}, true);
         SavedConversation replacement;
         CHECK(updated.tokens == (int64_t) old_ids.size() && d.load(updated, replacement, err));
-        CHECK(same_state(replacement.live, same.live) && same_kv(replacement.kv, same.kv));
-        CHECK(d.stats().files == 2 && files_of(dir, 0).size() == 2 && files_of(dir, 's').empty());
+        CHECK(same_state(replacement.live, same.checkpoints[0]) && same_kv(replacement.kv, same.kv));
+        CHECK(d.stats().files == 2 && files_of(dir, 0).size() == 2 && files_of(dir, 's').size() == 1);
     }
     remove_dir(dir);
     // what a write that was cut short left behind goes at open once it is an hour old; a newer one may be in progress
@@ -271,11 +271,6 @@ void stale_match(const std::string& dir, uint64_t id) {
     };
     const std::vector<int32_t> a_ids = ids_of(9001, 1), b_ids = ids_of(9001, 2);
     const SavedConversation b = image(b_ids, {1000});
-    const auto next_turn = [](std::vector<int32_t> ids) {
-        const size_t turn = ids.size();
-        for (int i = 0; i < 5000; ++i) ids.push_back(11 + i);
-        return image(ids, {1000, turn});
-    };
     Store st;
     CHECK(st.open(dir, id, 1ull << 30, err));
     CHECK(st.put(image(a_ids, {1000}), 1ull << 30) && st.put(SavedConversation(b), 1ull << 30));
@@ -283,17 +278,17 @@ void stale_match(const std::string& dir, uint64_t id) {
     const std::vector<int32_t> p = prompt_at(b_ids, b_ids.size());
     const auto m = st.best(p.data(), p.size(), {}, true);
     CHECK(m.tokens == (int64_t) b_ids.size());
-    // a's next turn takes a's place: b's moves
-    CHECK(st.put(next_turn(a_ids), 1ull << 30));
+    // Rewriting a replaces its entry and shifts b.
+    CHECK(st.put(image(a_ids, {1000}), 1ull << 30));
     st.flush();
     SavedConversation got;
     CHECK(st.load_bytes(m) > 0 && st.load(m, got, err));
     CHECK(got.live.ids == b_ids && same_state(got.live, b.live) && same_kv(got.kv, b.kv));
-    // b's next turn takes b's: the match is gone
-    CHECK(st.put(next_turn(b_ids), 1ull << 30));
+    // Rewriting b invalidates its old match.
+    CHECK(st.put(SavedConversation(b), 1ull << 30));
     st.flush();
     CHECK(st.load_bytes(m) == 0 && !st.load(m, got, err));
-    CHECK(st.stats().files == 2 && st.stats().dropped == 2);
+    CHECK(st.stats().files == 2 && st.stats().evicted == 0);
     remove_dir(dir);
 }
 

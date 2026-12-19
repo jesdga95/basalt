@@ -20,7 +20,7 @@ import zipfile
 from collections import OrderedDict
 from xml.etree import ElementTree
 
-from serve.engine.image_source import ImageRefused, ImageSources, load_image
+from serve.engine.image_source import _WS, ImageRefused, ImageSources, load_image
 
 DOCUMENT_PARTS = ("document", "file", "input_file")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
@@ -197,6 +197,7 @@ def _data_url(value, kind: str) -> tuple[str, bytes]:
 def _b64(value, what: str) -> bytes:
     if not isinstance(value, str):
         raise ValueError(f"{what} must be a base64 string")
+    value = value.translate(_WS)                        # line-wrapped base64, as an image's data: URL is read
     if len(value) > MAX_DOCUMENT_BYTES * 4 // 3 + 4:
         raise ValueError(f"{what}: a document is limited to {MAX_DOCUMENT_BYTES >> 20} MiB")
     try:
