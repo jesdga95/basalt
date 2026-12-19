@@ -26,7 +26,7 @@ namespace cg = cooperative_groups;
 constexpr int kSplit = 8;      // blocks a row: a cluster, their norms' sums through each other's shared memory
 constexpr int kThreads = 128;
 constexpr int kStepRowsFrom = 256;   // rows from which stream_step runs a block a row
-constexpr int kPer = 4;        // values a thread at most: rows of up to kSplit * kThreads * kPer = 4,096
+constexpr int kPer = 6;        // values a thread at most: rows of up to kSplit * kThreads * kPer = 6,144 (Flash 5,632)
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 
