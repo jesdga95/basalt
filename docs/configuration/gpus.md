@@ -225,9 +225,9 @@ main card that holds every expert a peer holds copies only.
   needs a larger `peer-reserve-mib`, since the start fills the card to it.
 - **Tuning:** `peer-reserve-mib` (default 600) is the VRAM each peer keeps free beside its experts and prompt buffers: one value
   for every peer, or a comma-separated list (a JSON array in a config file) with one value per peer in `gpu` order. `peer-exclusive`
-  keeps the peer's experts out of RAM when RAM is short; `no-prompt-split` gives the peer no prompt layers at all — long prompts
-  read entirely on the main card while the peer still computes its experts' rows, for a rig where the stage costs more than the
-  layers it takes; `gpu 0` keeps everything on the main card.
+  keeps the peer's experts out of RAM when RAM is short. For Qwen4-35B-A3B, `no-prompt-split` reads long prompts entirely on the
+  main card while the peer still computes its experts' rows. This helps when the peer takes longer to read its share of the layers.
+  `gpu 0` keeps everything on the main card.
 
 What a peer does and does not change:
 

@@ -63,6 +63,7 @@ public:
         f.fn_open = "<" + dsml + " invoke name=\"";
         f.fn_mid = "\">\n";
         f.fn_close = "</" + dsml + " invoke>";
+        f.fn_close_empty = "\n" + f.fn_close;   // the template's call with no parameter: ">\n\n</invoke>"
         f.param_open = "<" + dsml + " parameter name=\"";
         f.param_mid_text = "\" string=\"true\">";
         f.param_mid_value = "\" string=\"false\">";
