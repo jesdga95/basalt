@@ -88,7 +88,8 @@ python3 tools/convert/convert.py --checkpoint CKPT --splice BASE.basalt --head-i
 python3 tools/convert/convert.py --one-copy --splice HEAD.basalt --out PACK.basalt
 ```
 
-The engine reads the MXFP8 blocks in place; the prompt path dequantizes them to FP16 for its products.
+The engine reads the MXFP8 blocks in place; the prompt path runs them on the block-scaled FP8 tensor cores, its
+activations rounded to MXFP8 ([precision](../precision/qwen4-35b-a3b.md#a-checkpoints-own-mxfp8-projections)).
 
 ## Sections
 
