@@ -156,7 +156,7 @@ sizes. Pool mode has no `gpu-share` setting.
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity. A session ID keeps the conversation on the last replica that served it.
 Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix. Both preferences use a
-less busy replica when the preferred replica is full and the other has room.
+less busy replica when the preferred replica is full and the other has room. Replicas tied on both load and slot count take turns receiving new session IDs.
 
 With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the replica
 with the fewest outstanding requests. If loads are equal, the longest shared prefix still wins. Session routing
