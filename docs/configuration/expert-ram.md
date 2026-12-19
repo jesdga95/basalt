@@ -12,14 +12,21 @@ setting omitted and with `auto` enabled.
 
 ## How automatic sizing works
 
-At startup a separate process measures how much expert RAM the GPUs can access
-while pinned. Basalt subtracts the pin reserve (1,536 MiB by default) and takes
-the larger of that usable capacity and one quarter of physical RAM. Available
-memory, the RAM floor and whole expert slots can limit the final allocation.
+Basalt first checks whether the GPUs and available RAM can hold all experts.
+If so, it keeps them resident and pins as many layers as possible. The rest of
+the RAM tier stays pageable.
 
-For example, on a machine with 96 GiB of physical RAM and a measured peak of
-35.5 GiB, the target is 34 GiB because that exceeds the 24 GiB minimum.
-If the peak falls to 20 GiB, the target is 24 GiB and some layers may be pageable.
+When some experts must stay on disk, Basalt starts near maximum residency for a
+small shortfall. A smoothstep curve reduces the budget as the shortfall grows.
+Once the shortfall reaches one quarter of physical RAM, the target is the larger of
+usable pinned RAM (measured peak minus the reserve, 1,536 MiB by default) and
+half of Windows-visible physical RAM rounded to the nearest GiB. Available
+expert RAM always caps the budget.
+
+For example, with 93.6 GiB of physical RAM and 34.43 GiB of usable pinned RAM,
+a shortfall of at least 23.4 GiB gives a 47 GiB target if that much RAM is
+available. As with a numeric budget, expert weights occupy whole slots and
+the planner reserves space for swaps separately.
 
 Fewer resident experts per layer can let the engine pin the RAM portion of every
 layer. Experts outside the GPU and RAM tiers must still come from storage.
@@ -39,7 +46,7 @@ layer. Experts outside the GPU and RAM tiers must still come from storage.
 | System or workload | Trade-off |
 | --- | --- |
 | Slow SATA SSD or hard drive | Extra disk reads can outweigh the gain from pinning more layers. |
-| Large physical RAM but limited pin capacity | The quarter-RAM minimum can leave layers pageable, especially if other processes already pin memory. |
+| Large physical RAM but limited pin capacity | The half-RAM target can leave layers pageable, especially if other processes already pin memory. |
 | Requests frequently use different experts | A smaller resident tier can require frequent reads from storage. |
 
 ## Compare settings

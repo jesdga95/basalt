@@ -274,7 +274,7 @@
 "                       and the OS file cache's floor while some experts stay in the file.\n"
 "  --resident-budget-gib N|auto  at most N GiB of experts in RAM, hottest first.\n"
 "                       Omit to use what fits. On Windows with pin calibration, select auto\n"
-"                       to size the tier from pinnable RAM and a floor of one quarter of physical RAM.\n"
+"                       to keep all experts resident when possible and adjust for disk spill otherwise.\n"
 "  --reuse-pin-calibration  Windows server: reuse a matching expert pin measurement (default false)\n"
 "  --pin-ram-reserve-mib N  Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 1536)\n"
 "  --image FILE         a picture for the one-shot prompt: its embedding block goes before the prompt\n"
