@@ -237,7 +237,7 @@ bool Session::copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>
     copies.reserve(to.size());
     for (const auto& [e, dst] : to) copies.push_back({base + (uint64_t) e * el.blob_bytes, el.blob_bytes, dst});
     if (!file_.copy(copies, s, card, err)) {
-        err = "experts of layer " + std::to_string(l) + " from the pack: " + err;
+        err = "experts of layer " + std::to_string(l) + ": " + err;
         return false;
     }
     n_stage_file_ += (int64_t) to.size();

@@ -2,16 +2,14 @@
 #include "basalt/core/file_staging.hpp"
 
 #include "basalt/core/on_device.hpp"
-#include "basalt/platform/direct_file.hpp"
 
 #include <algorithm>
 
 namespace basalt::core {
 
-bool FileStaging::open(const std::string& path, int fd, uint64_t blob_bytes, int batch, std::string& err) {
+bool FileStaging::open(const std::string& path, int fd, uint64_t stride, int batch, std::string& err) {
     if (is_open()) return true;
-    const uint64_t a = platform::DirectFile::alignment();
-    stride_ = (blob_bytes + a - 1) / a * a;
+    stride_ = stride;
     batch_ = std::max(batch, 1);
     for (int i = 0; i < 2; ++i) {
         if (host_[i]) continue;
@@ -70,7 +68,13 @@ bool FileStaging::copy(const std::vector<Copy>& to, cudaStream_t s, int card, st
             cudaGetDevice(&device_[card]);
         }
         blobs_.clear();
-        for (size_t i = 0; i < n; ++i) blobs_.push_back({to[b0 + i].off, to[b0 + i].bytes, host_[h] + stride_ * i});
+        for (size_t i = 0; i < n; ++i) {
+            if (to[b0 + i].bytes > stride_) {
+                err = "an expert read from the pack is larger than its pinned buffer slot";
+                return false;
+            }
+            blobs_.push_back({to[b0 + i].off, to[b0 + i].bytes, host_[h] + stride_ * i});
+        }
         reads_.start(blobs_);
         if (!reads_.wait(err)) return false;
         for (size_t i = 0; i < n; ++i) {
@@ -78,6 +82,7 @@ bool FileStaging::copy(const std::vector<Copy>& to, cudaStream_t s, int card, st
                                                    cudaMemcpyHostToDevice, s);
             if (ce != cudaSuccess) {
                 cudaGetLastError();
+                cudaEventRecord(copied_[card][h], s);   // the copies already queued from the buffer are waited for
                 err = std::string("copying experts read from the pack failed: ") + cudaGetErrorString(ce);
                 return false;
             }

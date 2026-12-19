@@ -33,6 +33,12 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 constexpr int kFileExperts = 16;            // experts a batch of reads from the pack holds
 
+// the experts read from the pack sit this far apart in a pinned buffer: aligned, so a read lands without a staging copy
+uint64_t file_stride(uint64_t slot) {
+    const uint64_t a = platform::DirectFile::alignment();
+    return (slot + a - 1) / a * a;
+}
+
 }  // namespace
 
 PromptPath::PromptPath(Mistral5Model& m, Session& s) : m_(m), s_(s), w_(std::make_unique<Work>()) {}
@@ -228,7 +234,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
                     k++;
                     file_[(size_t) l].push_back({m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes,
                                                  el.blob_bytes, at});
-                    if (!pack_reads_.open(m_.pack().experts_range.path, m_.fd(), slot, kFileExperts, err)) return give_back();
+                    if (!pack_reads_.open(m_.pack().experts_range.path, m_.fd(), file_stride(slot), kFileExperts, err))
+                        return give_back();
                 }
             }
             up[(size_t) l * NE + e] = dev;
@@ -284,7 +291,7 @@ void PromptPath::from_file(int l) {
     if (file_[(size_t) l].empty()) return;
     std::string err;
     if (!pack_reads_.copy(file_[(size_t) l], copy_, 0, err))
-        throw std::runtime_error("mistral5 prompt: experts of layer " + std::to_string(l) + " from the pack: " + err);
+        throw std::runtime_error("mistral5 prompt: experts of layer " + std::to_string(l) + ": " + err);
 }
 
 void PromptPath::start(cudaStream_t st) {

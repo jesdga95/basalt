@@ -29,12 +29,13 @@ public:
     FileStaging(const FileStaging&) = delete;
     FileStaging& operator=(const FileStaging&) = delete;
 
-    /// Pins two buffers of `batch` blobs of up to `blob_bytes` each and opens the reader on `path` (`fd` reads it through
-    /// the file cache, see FileReads::open). Once open, it stays open until close.
-    bool open(const std::string& path, int fd, uint64_t blob_bytes, int batch, std::string& err);
+    /// Pins two buffers of `batch` blobs `stride` bytes apart and opens the reader on `path` (`fd` reads it through the
+    /// file cache, see FileReads::open). A stride that is a multiple of platform::DirectFile::alignment() lets an aligned
+    /// blob land without a staging copy. Once open, it stays open until close.
+    bool open(const std::string& path, int fd, uint64_t stride, int batch, std::string& err);
     bool is_open() const { return host_[0] != nullptr && reads_.is_open(); }
     /// Reads `to` and queues its copies on `s`, a stream of card `card` (0 or 1; a buffer's earlier copies are waited for
-    /// on either card). Returns once the last batch's copies are queued; the caller never touches the buffers.
+    /// on either card). A blob longer than the stride is an error. Returns once the last batch's copies are queued.
     bool copy(const std::vector<Copy>& to, cudaStream_t s, int card, std::string& err);
     /// Waits for the queued copies and frees the buffers and events. The reader stays open.
     void close();
