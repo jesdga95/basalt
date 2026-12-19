@@ -26,7 +26,7 @@ from pathlib import Path
 
 from serve import ROOT
 from serve import manage_config
-from serve.config import config_dir
+from serve.config import config_dir, engine_flags_of
 from serve.manage_config import FILE_RE, PACK_RE
 
 HF = "https://huggingface.co"
@@ -402,6 +402,7 @@ class Manage:
         self.config_path = config_path
         self.engine_bin = engine_bin
         self.restart_argv: list[str] | None = None
+        self._options: dict | None = None                  # the flag table's catalog, once the engine's list is read
         self.catalog = Catalog(lambda: manage_config.configured_paths(config_path), models_dir)
         self.puller = Puller(self.catalog, models_dir)
 
@@ -410,6 +411,19 @@ class Manage:
 
     def delete_pack(self, name: str) -> dict:
         return delete_pack(self.models_dir, self.config_path, name, self.engine_bin)
+
+    def option_catalog(self) -> dict:
+        """The settings each section may hold. The engine binary's own flag list is asked once and kept: the catalog
+        offers only what this engine accepts."""
+        if self._options is None:
+            known = None
+            if self.engine_bin:
+                try:
+                    known = engine_flags_of(self.engine_bin)
+                except ValueError:
+                    known = None
+            self._options = option_catalog(known)
+        return self._options
 
 
 def restart(argv: list[str], router, delay_s: float = 0.5) -> None:
@@ -426,6 +440,31 @@ def restart(argv: list[str], router, delay_s: float = 0.5) -> None:
             pass
         os.execv(argv[0], argv)          # noqa: S606 - the argv is this process's own start command
     threading.Thread(target=run, daemon=True, name="manage-restart").start()
+
+
+def option_catalog(known: set[str] | None = None) -> dict:
+    """The settings each section may hold, from the flag table: a model entry's own options and the engine flags it may
+    carry, the engine defaults, and the server's own. `known` is the engine binary's own flag list, so a flag the
+    running engine does not take is not offered; None offers every flag the table declares. Each item carries its
+    type, choices and default as the table spells them, for the page's add-a-setting rows."""
+    from serve.config import ENGINE_FLAGS, SERVER_FLAGS, flag_table
+
+    def items(keys, table):
+        out = []
+        for k in keys:
+            f = flag_table.facts(table[k])
+            out.append({"key": k, "type": f.get("type") or "", "choices": f.get("choices"),
+                        "default": f.get("default"), "action": f.get("action")})
+        return out
+
+    entry = sorted(k for k, e in SERVER_FLAGS.items()
+                   if flag_table.facts(e).get("scope") in ("model-entry", "entry"))
+    engine = sorted(f for f in ENGINE_FLAGS if known is None or ("--" + f) in known)
+    server = sorted(k for k, e in SERVER_FLAGS.items()
+                    if flag_table.facts(e).get("scope") not in ("command-line", "model-entry", "entry")
+                    and not flag_table.facts(e).get("hidden")
+                    and k not in ("api-key", "api-key-file", "engine-bin", "config"))
+    return {"entry": items(entry, SERVER_FLAGS), "engine": items(engine, ENGINE_FLAGS), "server": items(server, SERVER_FLAGS)}
 
 
 def models_dir_of(a) -> Path:

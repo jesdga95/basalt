@@ -268,6 +268,7 @@ def page_routes(router, shared):
                 if path == "/api/manage/config":
                     return self._json(200, {**manage_config.view(m.config_path),
                                             "models_dir": str(m.models_dir),
+                                            "options": m.option_catalog(),
                                             "restart": "every setting here applies when the server restarts"})
             except ValueError as e:
                 return self._json(400, {"error": {"message": str(e)}})

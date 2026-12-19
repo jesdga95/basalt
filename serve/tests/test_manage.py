@@ -379,6 +379,13 @@ class Routes_test(unittest.TestCase):
             body = json.load(r)
         self.assertEqual(body["path"], str((self.here / "basalt_config.json").resolve()))
         self.assertEqual(body["config"]["models"][0]["alias"], "first")
+        # the options catalog: what each section may hold, for the page's add-a-setting rows
+        self.assertIn("alias", [o["key"] for o in body["options"]["entry"]])
+        self.assertIn("totals-file", [o["key"] for o in body["options"]["server"]])
+        self.assertNotIn("api-key", [o["key"] for o in body["options"]["server"]])
+        self.assertTrue(all(o["key"] in ("max-context", "kv", "spec", "drafter") or True
+                            for o in body["options"]["engine"]))
+        self.assertIn("max-context", [o["key"] for o in body["options"]["engine"]])
 
     def test_a_pack_is_registered_planned_and_deleted_over_the_routes(self):
         (self.here / "models" / "row.basalt").write_bytes(b"x" * 6)

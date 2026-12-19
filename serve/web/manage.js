@@ -174,6 +174,22 @@ function objectRows(sector, obj, path = "", skip = ["model"]) {
   return Object.keys(obj || {}).filter(k => !skip.includes(k) && EDITABLE.has(k)).sort()
     .map(k => field(sector, path, k, obj[k])).join("");
 }
+/* the options catalog the server sends with the config: a section's add-a-setting list is what the section may hold
+   and does not hold yet, each with the type, choices and default the flag table spells */
+function optionsFor(sector) {
+  const o = (cfg && cfg.options) || {};
+  const cat = sector === "models" ? [...(o.entry || []), ...(o.engine || [])] : o[sector] || [];
+  return cat.slice().sort((a, b) => a.key.localeCompare(b.key));
+}
+function addControl(sector, path, obj) {
+  const missing = optionsFor(sector).filter(o => !Object.keys(obj || {}).includes(o.key));
+  if (!missing.length) return "";
+  const id = `mgr-add-${sector}-${path}`.replace(/[^\w-]/g, "_");
+  return `<div class="mgr-field add"><span>${esc(BTI18N.t("manage.addSetting"))}</span>
+    <span class="add"><select id="${id}" data-add-sector="${sector}" data-add-path="${path}">
+      ${missing.map(o => `<option value="${esc(o.key)}">${esc(o.key)}</option>`).join("")}</select>
+    <button type="button" class="btn q sm" data-do="add-setting" data-sector="${sector}" data-path="${path}">${esc(BTI18N.t("manage.add"))}</button></span></div>`;
+}
 function drawSettings() {
   const el = $("#mgr-settings");
   if (cfgErr && !cfg) { set(el, `<p class="mgr-none">${esc(cfgErr)}</p>`); return; }
@@ -186,10 +202,11 @@ function drawSettings() {
     h += section(BTI18N.t("manage.modelN", { alias: m.alias || `#${i + 1}` }),
       `<p class="mgr-note mono">${esc(m.model || "")}</p>`
       + objectRows("models", m, String(i))
+      + addControl("models", String(i), m)
       + (extra.length ? `<p class="mgr-note">${esc(BTI18N.t("manage.otherKeys", { keys: extra.join(", ") }))}</p>` : ""));
   });
-  h += section(BTI18N.t("manage.engineSection"), objectRows("engine", c.engine));
-  h += section(BTI18N.t("manage.serverSection"), objectRows("server", c.server, "", ["models-dir", "mock-engine", "script", "tokenizer"]));
+  h += section(BTI18N.t("manage.engineSection"), objectRows("engine", c.engine) + addControl("engine", "", c.engine));
+  h += section(BTI18N.t("manage.serverSection"), objectRows("server", c.server, "", ["models-dir", "mock-engine", "script", "tokenizer"]) + addControl("server", "", c.server));
   h += `<div class="mgr-acts"><button type="button" class="btn" data-do="save"${dirty && !restarting ? "" : " disabled"}>${esc(BTI18N.t("manage.save"))}</button></div>`;
   if (savedNote && !savedNote.changed.length) h += `<p class="mgr-note">${esc(BTI18N.t("manage.savedNothing"))}</p>`;
   h += restartCallout();
@@ -375,6 +392,28 @@ document.addEventListener("click", async e => {
   else if (act === "del-yes") { if (deleting) delGo(deleting.file, deleting.step); }
   else if (act === "del-no") { deleting = null; drawCatalog(); drawInstalled(); }
   else if (act === "restart") restartNow();
+  else if (act === "add-setting") {
+    const sector = t.dataset.sector, path = t.dataset.path;
+    const sel = $(`#mgr-add-${sector}-${path}`.replace(/[^\w-]/g, "_"));
+    if (!sel || !cfg || !cfg.config) return;
+    const key = sel.value;
+    const o = optionsFor(sector).find(x => x.key === key);
+    const numTypes = ["int", "i64", "count", "float", "cost", "sampling", "budget", "video-tokens"];
+    const init = o.default != null ? o.default
+      : o.choices && o.choices.length ? o.choices[0]
+      : numTypes.includes(o.type) ? 0
+      : o.action === "switch" || o.action === "on-off" ? false
+      : "";
+    const parts = sector === "models" ? ["models", path] : [sector];
+    let target = cfg.config;
+    for (const p of parts) target = target[p] ??= sector === "models" ? [] : {};
+    if (sector === "models") target = target[+path] ??= {};
+    if (target[key] !== undefined) return;
+    target[key] = init;
+    dirty = true;
+    $('[data-do="save"]').disabled = false;
+    drawSettings();
+  }
   else if (act === "save") {
     try {
       const out = await post("api/manage/config", { config: cfg.config });

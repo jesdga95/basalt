@@ -345,6 +345,8 @@ window.BASALT_LOCALES.tr = {
   "manage.restartNote": "The config is saved. The model set and each engine's settings are read at start, so these changes wait for a restart.",
   "manage.footLine": "{n} packs offered",
   "manage.footDownloading": "Downloading {percent}% \u00b7 {speed}",
+  "manage.addSetting": "Add a setting",
+  "manage.add": "Add",
   "manage.delete": "Delete",
   "manage.deleteKeep": "Keep",
   "manage.deleteNext": "Delete: are you sure?",
