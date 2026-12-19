@@ -7,6 +7,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill.hpp"
 
@@ -112,10 +113,12 @@ public:
             int can = 0;
             cudaDeviceCanAccessPeer(&can, dev_[0], dev_[1]);
             peer_ = can != 0;
-            if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
-                cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
-                err = "out of pinned memory for the split hand-off";
-                return false;
+            if (!peer_ && dev_[0] != dev_[1]) {
+                if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
+                    cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
+                    err = "out of pinned memory for the split hand-off";
+                    return false;
+                }
             }
         }
         const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), 8), 1 << 16);
@@ -406,6 +409,7 @@ public:
                     next_T = std::min(cap_, next_n);
                 }
             }
+            core::progress_at("deepseek41 prefill: preparing chunk from token", pos0 + off);
             if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
                        off, hist, next_ptr, next_T)) {
                 sync_streams();   // the layer ticks queued so far still point at this object
@@ -766,6 +770,7 @@ private:
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         for (int il = 0; il < n_run; ++il) {
+            core::progress_at("deepseek41 prefill: submitting layer", il, pos0);
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];
@@ -856,11 +861,14 @@ private:
             cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
             if (live && il + 1 < n_run) {   // the chunk's end is reported by `progress`
                 ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
-                cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);
+                DS_CUDA(cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]));
             }
         }
-        DS_CUDA(cudaStreamSynchronize(st_[0]));
-        if (nc_ > 1) DS_CUDA(cudaStreamSynchronize(st_[1]));
+        for (int c = 0; c < nc_; ++c) {
+            core::progress_at("deepseek41 prefill: waiting for CUDA device", dev_[c], pos0);
+            DS_CUDA(cudaStreamSynchronize(st_[c]));
+        }
+        core::progress_at("deepseek41 prefill: finishing chunk from token", pos0);
         auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
             float ms = 0.f;
             if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) {

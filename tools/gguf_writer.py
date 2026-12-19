@@ -183,6 +183,9 @@ class GGUFWriter:
             if pad:
                 yield b"\0" * pad
 
+    def to_bytes(self) -> bytes:
+        return b"".join(self.chunks())
+
     def size(self) -> int:
         """The bytes `chunks` yields."""
         head = next(self.chunks())

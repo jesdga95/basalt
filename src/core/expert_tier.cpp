@@ -103,6 +103,22 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         compact_ram_total += layer_bytes(l);
     }
     fetch_scratch_max_blob_ = max_blob;
+    // On platforms with bounded host registration, hold a temporary VRAM guard matching fetch_scratch across
+    // open_base()/load_ram() so large host VMM mappings do not starve peer/split device allocations, then release it
+    // before attach()/open_fetch_scratch().
+    void* early_vram_guard = nullptr;
+    if constexpr (platform::kBoundHostRegistration) {
+        if (s_.fetch_scratch > 0 && max_blob > 0) {
+            if (cudaMalloc(&early_vram_guard, (size_t) s_.fetch_scratch * (size_t) max_blob) != cudaSuccess) {
+                (void) cudaGetLastError();
+                early_vram_guard = nullptr;
+            }
+        }
+    }
+    struct EarlyGuardRelease {
+        void*& p;
+        ~EarlyGuardRelease() { if (p) { cudaFree(p); p = nullptr; } }
+    } early_guard_release{early_vram_guard};
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) {
@@ -469,6 +485,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         file_ = std::move(*mf);
         platform::ram_guard_reclaim_view(file_.data(), file_.size());
     }
+    // The adapters using this tier apply the NVFP4 scale tail to all three projections during prefill.
+    auto uniform_scales = [&](int gu, int down) {
+        if ((gu == GGML_TYPE_NVFP4) == (down == GGML_TYPE_NVFP4)) return true;
+        err = "expert tier: prefill requires NVFP4 on all three projections or none";
+        return false;
+    };
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         // A layer with no expert blob (a model's dense lead layers, which the model itself never looks up) has no
@@ -479,11 +501,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             continue;
         }
         kernels::cpu::NativeFmt f;
-        if (!kernels::cpu::native_fmt(el.gu_type, el.d_type, s_.n_embd, s_.n_ff, f, err, el.clamp))
+        if (!uniform_scales(el.gu_type, el.d_type) ||
+            !kernels::cpu::native_fmt(el.gu_type, el.d_type, s_.n_embd, s_.n_ff, f, err, el.clamp))
             return false;
         f.gate_softcap = el.gate_softcap;
         f.up_softcap = el.up_softcap;
         f.gelu = el.gelu;
+        if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
         fmt_.push_back(f);
     }
     // v8: a layer whose experts have types of their own gets one format per expert; a uniform model keeps this empty.
@@ -502,10 +526,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 const int up = from_spec ? (el.expert_up_type.empty() ? gu : el.expert_up_type[(size_t) e])
                                          : lay.up_type(l, e);
                 kernels::cpu::NativeFmt f;
-                if (!kernels::cpu::native_fmt(gu, dt, s_.n_embd, s_.n_ff, f, err, el.clamp, up)) return false;
+                if (!uniform_scales(gu, dt) ||
+                    !kernels::cpu::native_fmt(gu, dt, s_.n_embd, s_.n_ff, f, err, el.clamp, up)) return false;
                 f.gate_softcap = el.gate_softcap;
                 f.up_softcap = el.up_softcap;
                 f.gelu = el.gelu;
+                if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
                 fmt_at_[(size_t) l * (size_t) n_expert_ + (size_t) e] = f;
             }
         }
@@ -523,8 +549,20 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
+    // Host VMM spans physically commit RAM during load_ram(), so the OS already deducts them from subsequent
+    // free-RAM readings; leave only uncommitted bytes in planned_ram_bytes so later split tiers do not double-count.
+    uint64_t committed_vmm = 0;
+    for (const core::RamAllocation& a : ram_allocations_)
+        if (a.allocation_pinned()) committed_vmm += a.capacity();
+    const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
+    reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && cover_ > 0) {
-        if (!reads_.open(s_.path, s_.fd, err)) return false;
+        // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
+        // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
+        // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
+        // user's to choose, and the reads stay cached and concurrent.
+        const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
+        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);

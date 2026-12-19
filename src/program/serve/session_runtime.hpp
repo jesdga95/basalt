@@ -108,6 +108,7 @@ public:
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+    bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                             const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
     bool writes_beside(const basalt::core::ConversationSource& src) const;
@@ -126,6 +127,7 @@ public:
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
+    int64_t idle_copy_limit() const override { return sessions_[0]->idle_copy_limit(); }
     bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
     bool slot_copy_possible(int b, int64_t positions) override {
         return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
@@ -245,7 +247,10 @@ public:
     bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
+        drafter_before_ = drafter_after_;
+        drafter_after_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
+        if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
         // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
@@ -267,6 +272,7 @@ public:
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
+        drafter_after_ = dr.ok();
         if (!dr.ok()) {
             if (dr.status == basalt::model::Status::NotImplemented) return true;
             runtime_.err = dr.message;
@@ -353,6 +359,7 @@ private:
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
+    bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;

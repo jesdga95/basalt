@@ -14,13 +14,33 @@ namespace basalt::kernels::mxmma {
 
 /// MXFP8's UE8M0 block scale: 2^(u - 127), 0xFF (NaN) as 0, 0 as 2^-127.
 __device__ __forceinline__ float ue8m0_f32(uint32_t u) {
-    return u == 0xFFu ? 0.0f : u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
+    uint32_t bits = u << 23;
+    bits = u == 0u ? 0x00400000u : bits;
+    bits = u == 0xFFu ? 0u : bits;
+    return __uint_as_float(bits);
 }
 
 /// Two int8 (the low 16 bits, the lower byte the lower half) as an f16 pair, exactly.
+/// Biasing each byte by +128 into [0, 255], inserting into the low mantissa bits of f16 1024.0 (0x6400, ULP 1.0),
+/// and subtracting 1152.0 (0x6480) recovers every signed int8 value with exact IEEE-754 rounding.
 __device__ __forceinline__ uint32_t s8x2_half2(uint32_t w) {
-    const __half2 h = __halves2half2(__short2half_rn((short) (int8_t) (w & 0xFFu)), __short2half_rn((short) (int8_t) (w >> 8)));
+    const uint32_t shifted = w ^ 0x80808080u;
+    const uint32_t packed = __byte_perm(shifted, 0x6464u, 0x5140u);
+    const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&packed),
+                              __halves2half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480)));
     return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+/// Four int8 packed in `w` as two exact f16 pairs (`lo`: bytes 0, 1; `hi`: bytes 2, 3), sharing one sign-bias XOR.
+__device__ __forceinline__ void s8x4_half2(uint32_t w, uint32_t& lo, uint32_t& hi) {
+    const uint32_t shifted = w ^ 0x80808080u;
+    const uint32_t p0 = __byte_perm(shifted, 0x6464u, 0x5140u);
+    const uint32_t p1 = __byte_perm(shifted, 0x6464u, 0x5342u);
+    const __half2 bias = __halves2half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
+    const __half2 h0 = __hsub2(*reinterpret_cast<const __half2*>(&p0), bias);
+    const __half2 h1 = __hsub2(*reinterpret_cast<const __half2*>(&p1), bias);
+    lo = *reinterpret_cast<const uint32_t*>(&h0);
+    hi = *reinterpret_cast<const uint32_t*>(&h1);
 }
 
 /// Two int8 (the low 16 bits, the lower byte the lower half) as a bf16 pair, exactly (|v| <= 128 has 8 bits).

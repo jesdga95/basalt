@@ -1,0 +1,37 @@
+{
+  "submitter": "FalconDD",
+  "date": "2026-12-17",
+  "commit": "e9411f12b2",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.8
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 62.4,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 15628.9,
+  "prefill_64k_tps": 18979.2,
+  "decode_tps": 554.3,
+  "decode_conv_tps": 337.0,
+  "decode_struct_tps": 752.7,
+  "decode_prose_tps": 273.2,
+  "accept_conv_pct": 61.5,
+  "accept_struct_pct": 92.6,
+  "accept_prose_pct": 52.7,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Pack: Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0-v1.4.basalt (custom abliterated NVFP4 pack); Basalt v0.8.0."
+}

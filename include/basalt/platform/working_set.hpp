@@ -44,6 +44,13 @@ public:
     uint64_t held() const { return held_; }
     uint64_t base() const { return base_; }
 
+    /// Setting even a soft maximum below the current working set can trim unrelated pages.
+    /// Leave room for growth without charging resident pages to the locked minimum.
+    uint64_t soft_maximum(uint64_t original, uint64_t resident) const {
+        const uint64_t floor = (std::max)(applied_, resident);
+        return (std::max)(original, floor + (std::min)(kSlack, UINT64_MAX - floor));
+    }
+
 private:
     uint64_t base_, applied_, held_ = 0;
 };

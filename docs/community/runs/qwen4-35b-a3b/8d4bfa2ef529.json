@@ -1,8 +1,8 @@
 {
   "submitter": "malifestro",
-  "date": "2026-12-16",
-  "commit": "bb70ebecd4",
-  "engine_version": "0.8.0",
+  "date": "2026-12-18",
+  "commit": "e013a79b3a",
+  "engine_version": "0.9.0",
   "preset": "community-1",
   "model": "Qwen4-35B-A3B",
   "gpus": [
@@ -10,33 +10,39 @@
       "name": "RTX 5070 Ti",
       "vram_gib": 16,
       "power_w": 250,
-      "pcie": "3.0 x16"
+      "pcie": "3.0 x16",
+      "h2d_gbps": 13.8,
+      "sm_mhz": 2782,
+      "mem_mhz": 13801
     },
     {
       "name": "RTX 5070 Ti",
       "vram_gib": 16,
       "power_w": 250,
-      "pcie": "3.0 x16"
+      "pcie": "3.0 x16",
+      "h2d_gbps": 13.8,
+      "sm_mhz": 2790,
+      "mem_mhz": 13801
     }
   ],
   "ram_gib": 377,
   "cpu": "Intel Xeon Gold 6126, 24 cores",
-  "ram_gbps": 164.0,
+  "ram_gbps": 162.4,
   "os": "Linux",
   "quant": "NVFP4",
   "kv": "int8",
-  "prefill_16k_tps": 10429.0,
-  "prefill_64k_tps": 11203.7,
-  "decode_tps": 553.6,
-  "decode_conv_tps": 349.7,
-  "decode_struct_tps": 734.5,
-  "decode_prose_tps": 283.6,
-  "accept_conv_pct": 60.7,
-  "accept_struct_pct": 92.7,
-  "accept_prose_pct": 52.0,
-  "draft_len_conv": 3.0,
+  "prefill_16k_tps": 12435.5,
+  "prefill_64k_tps": 16801.3,
+  "decode_tps": 588.2,
+  "decode_conv_tps": 360.3,
+  "decode_struct_tps": 767.2,
+  "decode_prose_tps": 288.5,
+  "accept_conv_pct": 57.5,
+  "accept_struct_pct": 93.0,
+  "accept_prose_pct": 49.0,
+  "draft_len_conv": 2.9,
   "draft_len_struct": 6.9,
-  "draft_len_prose": 2.3,
+  "draft_len_prose": 2.1,
   "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
-  "notes": "2x RTX 5070 Ti 16 GB on PCIe 3.0 x16 (Xeon Gold 6126 board), peer mode. 0.7.2 comparison + gpu-plan evidence: issue #2914."
+  "notes": "2x RTX 5070 Ti 16 GB on PCIe 3.0 x16 (Xeon Gold 6126 board), peer mode. 0.8.0's prefill-64K regression restored (+50%); decode 588.2. Evidence: #2914, #2915."
 }

@@ -9,7 +9,7 @@ from serve.engine.errors import ClientGone
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.frontend import anthropic_to_messages, forced_call, media_of, openai_to_messages
 from serve.api.openai import checked_n, finish_reason
 from serve.prompt import CTX_SLACK, PromptText
 from serve.util.text import stop_strings
@@ -142,7 +142,7 @@ class RawRoutes:
         def pieces():
             text = []
             for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                            live=self.live):
+                                            live=self.live, pin_session=self._pin_session()):
                 if kind == "piece":
                     text.append(x)
                     yield x, None
@@ -240,7 +240,7 @@ class RawRoutes:
         def collect():
             text, done = [], None
             for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                            session=self._session_id(req), live=self.live):
+                                            session=self._session_id(req), live=self.live, pin_session=self._pin_session()):
                 if kind == "piece":
                     text.append(x)
                 elif kind == "done":
@@ -253,7 +253,7 @@ class RawRoutes:
         self._sse()
         try:
             for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                            session=self._session_id(req), live=self.live):
+                                            session=self._session_id(req), live=self.live, pin_session=self._pin_session()):
                 if kind == "piece":
                     pieces.append(x)
                     self.wfile.write(b"data: " + json.dumps({"token": x}).encode() + b"\n\n")
@@ -297,8 +297,13 @@ class RawRoutes:
         self._json(200, {"prompt": prompt})
 
     def _count_tokens(self, req):
-        """Anthropic's token count: the rendered, tokenized prompt, without running the model."""
+        """Anthropic's token count: include visual rows without generating a reply."""
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
-        tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
+        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
         stop_strings(req)                                 # same 400 as the request itself
-        self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
+        if media := media_of(messages):
+            self._take_turn()
+            count = self.svc.count_media_tokens(messages, tools, kw, force, self._image_access(), media)
+        else:
+            count = len(self.svc.encode_prompt(messages, tools, kw, force=force))
+        self._json(200, {"input_tokens": count})

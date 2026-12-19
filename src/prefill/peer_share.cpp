@@ -16,6 +16,7 @@
 // reached it).
 #include "basalt/prefill/peer_share.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -350,6 +351,10 @@ uint64_t PeerShare::peer_bytes(const Dims& d) {
     uint64_t sum = 0;
     layout(d, [&](size_t b) { sum += (b + 255) / 256 * 256; }, [](size_t) {});
     return sum;
+}
+
+uint64_t PeerShare::main_bytes(const Dims& d) {
+    return core::cuda_malloc_bytes(mmq::q8_bytes(kQuantRows, d.n_embd));
 }
 
 uint64_t PeerShare::host_bytes(const Dims& d) {

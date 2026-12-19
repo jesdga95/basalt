@@ -404,7 +404,7 @@ class ModelFile:
             f.seek(off)
             return f.read(size)
 
-    def verify(self, name: str) -> bool:
+    def verify(self, name: str, chunk_bytes: int = COPY_CHUNK) -> bool:
         digest = self.sections[name][2]
         path, off, size = self.at(name)
         h = hashlib.sha256()
@@ -412,7 +412,7 @@ class ModelFile:
             f.seek(off)
             left = size
             while left > 0:
-                b = f.read(min(COPY_CHUNK, left))
+                b = f.read(min(chunk_bytes, left))
                 if not b:
                     return False
                 h.update(b)
