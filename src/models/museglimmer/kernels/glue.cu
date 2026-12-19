@@ -112,11 +112,11 @@ __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ 
     float ss = 0.f;
 #pragma unroll
     for (int j = 0; j < kHeld; ++j)
-        if (j < n) ss += yv[j] * yv[j];
+        if (j < n) ss = __fmaf_rn(yv[j], yv[j], ss);   // the ops spelled out: add_norm_pack repeats them bit for bit
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
 #pragma unroll
     for (int j = 0; j < kHeld; ++j)
-        if (j < n) xr[tid + j * kThreads] = xv[j] + yv[j] * inv * wv[j];
+        if (j < n) xr[tid + j * kThreads] = __fmaf_rn(__fmul_rn(yv[j], inv), wv[j], xv[j]);
 }
 
 // add_norm, then the next product's input rms(x) * w_next as bf16 rows, in norm_pack's order (window_gemm.cu: 512 threads,
@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
     float ss = 0.f;
 #pragma unroll
     for (int j = 0; j < kHeld; ++j)
-        if (j < n1) ss += y1[j] * y1[j];
+        if (j < n1) ss = __fmaf_rn(y1[j], y1[j], ss);   // add_norm's ops, not left to contraction
 #pragma unroll
     for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
     if (lane == 0 && warp < kThreads / 32) part[warp] = ss;
@@ -173,7 +173,7 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
 #pragma unroll
     for (int j = 0; j < kPackHeld; ++j)
         if (j < n) {
-            xv[j] = xv[j] + yv[j] * inv * wv[j];
+            xv[j] = __fmaf_rn(__fmul_rn(yv[j], inv), wv[j], xv[j]);
             xr[tid + j * kPackThreads] = xv[j];
             s2 = fmaf(xv[j], xv[j], s2);
         }
