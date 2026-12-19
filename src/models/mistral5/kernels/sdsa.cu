@@ -385,7 +385,27 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_kernel(const float* __re
                          [&](int rank, int64_t i, uint32_t) { sel[(size_t) r * top_k + rank] = (int32_t) i; });
 }
 
-template <bool REG8K>
+// The same select with two sweeps over the row (see top_select_f32_two_sweep); a row whose threshold bin is too big for shared
+// memory finishes in the four sweep stage, which goes on from the bin the first sweep found.
+__global__ void __launch_bounds__(kTopThreads) idx_topk_two_sweep_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                         const int32_t* __restrict__ pos, int top_k,
+                                                                         int32_t* __restrict__ sel) {
+    extern __shared__ __align__(16) uint8_t dyn_smem[];
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const int64_t n = (int64_t) pos[r] + 1;
+    if (n <= top_k) return;
+    const float* s = scores + (size_t) r * ld;
+    __shared__ TopRadixShared sm;
+    auto emit = [&](int rank, int64_t i, uint32_t) { sel[(size_t) r * top_k + rank] = (int32_t) i; };
+    bool resume = false;
+    if (!top_select_f32_two_sweep(sm, dyn_smem, s, n, (uint32_t) top_k, emit, resume))
+        top_select_f32_stage(sm, s, n, (uint32_t) top_k, emit, resume);
+}
+
+// TWO: the chunk is selected with two sweeps over it instead of four (top_select_f32_two_sweep, in dynamic shared memory), a chunk
+// whose threshold bin is too big for it going on in the four sweep stage. The candidates are the same either way.
+template <bool REG8K, bool TWO = false>
 __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float* __restrict__ scores, int64_t ld,
                                                                      const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                      int chunks, uint64_t* __restrict__ cand,
@@ -411,8 +431,18 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float
         const uint32_t off = (uint32_t) ((int64_t) blockIdx.x * chunk);
         cand[base + rank] = ((uint64_t) k << 32) | (off + (uint32_t) i);
     };
-    if constexpr (REG8K) top_select_f32_reg8k_stage(sm, s, (int) m, take, emit);
-    else top_select_f32_stage(sm, s, m, take, emit);
+    if constexpr (REG8K) {
+        top_select_f32_reg8k_stage(sm, s, (int) m, take, emit);
+    } else if constexpr (TWO) {
+        extern __shared__ __align__(16) uint8_t dyn_smem[];
+        bool resume = false;
+        // the two sweep select does not keep the keys of the indices it puts out; the candidates carry them, so read them again
+        auto emit_read = [&](int rank, int64_t i, uint32_t) { emit(rank, i, order_key(s[i])); };
+        if (!top_select_f32_two_sweep(sm, dyn_smem, s, m, take, emit_read, resume))
+            top_select_f32_stage(sm, s, m, take, emit, resume);
+    } else {
+        top_select_f32_stage(sm, s, m, take, emit);
+    }
 }
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
@@ -651,6 +681,31 @@ size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     return (size_t) (blocks + group_lists) * (top_k * sizeof(uint64_t) + sizeof(int)) + 512;
 }
 
+// Whether the current device lets the two sweep select have its shared memory, in its kernel and in the chunk kernel that uses
+// it (set once a device).
+static bool two_sweep_select_fits() {
+    static std::atomic<int> state[64];   // 0 not asked yet, 1 yes, 2 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int s = state[dev].load(std::memory_order_relaxed);
+    if (s == 0) {
+        int optin = 0;
+        cudaFuncAttributes fa{};
+        const bool ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                        cudaFuncGetAttributes(&fa, idx_topk_two_sweep_kernel) == cudaSuccess &&
+                        fa.sharedSizeBytes + kTwoSweepSmem <= (size_t) optin &&
+                        cudaFuncSetAttribute(idx_topk_two_sweep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int) kTwoSweepSmem) == cudaSuccess &&
+                        cudaFuncGetAttributes(&fa, idx_topk_chunk_kernel<false, true>) == cudaSuccess &&
+                        fa.sharedSizeBytes + kTwoSweepSmem <= (size_t) optin &&
+                        cudaFuncSetAttribute(idx_topk_chunk_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int) kTwoSweepSmem) == cudaSuccess;
+        s = ok ? 1 : 2;
+        state[dev].store(s, std::memory_order_relaxed);
+    }
+    return s == 1;
+}
+
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
@@ -661,7 +716,11 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
         if (max_keys <= 8192) {
             bk::launch_pdl(idx_topk_reg8k_kernel, dim3(rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k, sel);
         } else {
-            bk::launch_pdl(idx_topk_kernel, dim3(rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k, sel);
+            if (two_sweep_select_fits()) {
+                bk::launch_pdl(idx_topk_two_sweep_kernel, dim3(rows), dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos, top_k, sel);
+            } else {
+                bk::launch_pdl(idx_topk_kernel, dim3(rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k, sel);
+            }
         }
     } else {
         auto* cand = static_cast<uint64_t*>(scratch);
@@ -670,6 +729,9 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
         if (chunk <= 8192) {
             bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunk,
                            chunks, cand, count);
+        } else if (two_sweep_select_fits()) {
+            bk::launch_pdl(idx_topk_chunk_kernel<false, true>, cgrid, dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos, top_k,
+                           chunk, chunks, cand, count);
         } else {
             bk::launch_pdl(idx_topk_chunk_kernel<false>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunk,
                            chunks, cand, count);
