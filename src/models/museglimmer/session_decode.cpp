@@ -138,11 +138,6 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
     key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
-    if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
-        int32_t* h = ds_->cpos_h;
-        for (int r = 0; r < v.w.rows; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];
-        cudaMemcpyAsync(sh_->draft.cpos, h, (size_t) v.w.rows * 3 * 4, cudaMemcpyHostToDevice, stream_);
-    }
     return true;
 }
 

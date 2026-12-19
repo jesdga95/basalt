@@ -48,6 +48,9 @@ namespace basalt::models::museglimmer {
 namespace bk = basalt::kernels;
 namespace wg = basalt::kernels::wgemm;
 
+// A stage carries one token and position per row, plus the drafter's three-axis positions when present.
+constexpr int stage_width(bool draft) { return draft ? 5 : 2; }
+
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 
 // The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
@@ -65,7 +68,7 @@ struct Shared {
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // the head's rows [R][vocab rows]
     float* blog = nullptr;                                               // a batch's logits [R][V]
-    int32_t* io = nullptr;                                               // tokens [R], positions [R]
+    int32_t* io = nullptr;                                               // tokens [R], positions [R], optional draft positions [R][3]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
@@ -187,7 +190,7 @@ private:
     // session_forward.cpp
     void* alloc(size_t bytes, bool& ok);
     static int64_t full_keys_of(int64_t last);
-    int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
+    int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, bool tree = false);
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
                  bool tree = false);

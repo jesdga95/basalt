@@ -26,9 +26,11 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
-    s.io = (int32_t*) a(2 * R * 4);
+    const bool draft = head && g.draft.layers > 0;
+    s.io = (int32_t*) a(stage_width(draft) * R * 4);
+    if (draft && s.io) s.draft.cpos = s.io + 2 * R;
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
-    if (head && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
+    if (draft) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
@@ -187,10 +189,10 @@ bool Session::init(std::string& err) {
         std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
         if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }
-    if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
+    if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' pinned staging
         pool_draft_rings(g_, fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
-                            {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
+                            {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12},
                             {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(*p);
@@ -204,7 +206,7 @@ bool Session::init(std::string& err) {
     });
     if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);
-    if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
+    if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * stage_width(ds_ != nullptr) * kBatchRows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);
     if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
     else if (ok && ds_) pinned_.push_back(tree_h_);

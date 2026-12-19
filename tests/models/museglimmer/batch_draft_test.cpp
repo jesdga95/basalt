@@ -126,6 +126,26 @@ int main(int argc, char** argv) {
         check(marked && tids[0] == ids[i][0],
               "slot " + std::to_string(i) + " alone offers a tree of " + std::to_string(kDrafts) + " marked nodes led by its path's first draft");
     }
+    // One call queues four windows without a pick between commits. The twin synchronizes after each window.
+    int32_t text[64];
+    for (int i = 0; i < 64; ++i) text[i] = i * 181 + 51;
+    for (int i : {0, kSlots}) {
+        const int step = i == 0 ? 64 : 16;
+        for (int t = 0; t < 64; t += step) {
+            model::DecodeRequest r;
+            r.tokens = text + t, r.n_tokens = step, r.pos = pos[i];
+            need(s[(size_t) i]->decode_window(r), "no-head windows");
+            pos[i] += step;
+        }
+    }
+    model::ModelSession* twins[] = {s[0], s[kSlots]};
+    const int32_t anchors[] = {next[0], next[kSlots]};
+    const int64_t after[] = {pos[0], pos[kSlots]};
+    need(twins[0]->draft_batch(twins, anchors, after, n_want, 2), "draft after four windows");
+    for (int i = 0; i < 2; ++i) need(twins[i]->draft_end(ids[i], conf[i], kDrafts, n[i], {}), "draft_end after four windows");
+    check(n[0] == kDrafts && n[1] == kDrafts && std::memcmp(ids[0], ids[1], kDrafts * sizeof(int32_t)) == 0 &&
+              std::memcmp(conf[0], conf[1], kDrafts * sizeof(float)) == 0,
+          "consecutive no-head windows give the same drafts as separate calls");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

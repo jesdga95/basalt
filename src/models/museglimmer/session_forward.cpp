@@ -18,18 +18,25 @@ int64_t Session::full_keys_of(int64_t last) {
 
 // A call's tokens and positions to the card (pos0.., or every row's own in `positions`); returns the global layers'
 // launch bound.
-int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
+int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, bool tree) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
-    int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
+    int32_t* io = io_h_ + (size_t) slot * stage_width(ds_ != nullptr) * kBatchRows;
     int64_t last = 0;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens[i];
         io[R + i] = positions ? positions[i] : (int32_t) (pos0 + i);
         last = std::max<int64_t>(last, io[R + i]);
+        if (ds_) {
+            // A tree commits its compacted path, not the verification rows' depths.
+            int32_t* p = io + 2 * R + 3 * i;
+            p[0] = p[1] = p[2] = tree ? (int32_t) (pos0 + i) : io[R + i];
+        }
     }
-    cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
+    // One copy under the slot's event. A no-head window can enqueue the next commit before this copy runs.
+    const int count = 2 * R + (ds_ ? 3 * rows : 0);
+    cudaMemcpyAsync(x_->io, io, (size_t) count * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
     staged_h_ = io;
     return full_keys_of(last);
@@ -37,7 +44,7 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
                       bool tree) {
-    const int64_t keys = stage(tokens, rows, pos0, positions);
+    const int64_t keys = stage(tokens, rows, pos0, positions, tree);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;

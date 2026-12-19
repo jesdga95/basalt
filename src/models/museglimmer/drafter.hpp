@@ -60,7 +60,7 @@ struct DraftScratch {
     float* dtmp = nullptr;       ///< [R][E] a tap's product before it is added
     void* dact = nullptr;        ///< bf16 rows [R][E] of a tap, then of the context's normed rows
     float *dk = nullptr, *dv = nullptr;   ///< [R][n_kv hd] the context's keys and values before their prep
-    int32_t* cpos = nullptr;     ///< [R][3] the context rows' positions
+    int32_t* cpos = nullptr;     ///< [R][3] the context rows' positions, in Shared::io
     // a block (kRows rows)
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bh = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *bao = nullptr, *tmp = nullptr, *h = nullptr;
@@ -92,7 +92,6 @@ struct DraftState {
     float* conf_h = nullptr;
     int32_t* tok_h = nullptr;        ///< pinned staging: a block's tokens [kRows], positions [kRows][3], a commit's positions
     int32_t* pos_h = nullptr;
-    int32_t* cpos_h = nullptr;       ///< [kBatchRows][3]
     int pending = 0;                 ///< drafts the last draft_begin started
     /// The block's drafts as a best-first tree (kernels::candidate_tree over the same candidates, the anchor its root): a
     /// solo window's drafts are its first nodes (draft_end), verified as a tree (tree_window). Device, then its pinned copy.
@@ -226,7 +225,6 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
     s.dacc = f(R * E), s.dtmp = f(R * E);
     s.dact = a((size_t) R * E * 2);
     s.dk = f(R * kd), s.dv = f(R * kd);
-    s.cpos = i(R * 3);
     s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group), s.bh = f(B * E);
     s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.bao = f(B * qd), s.tmp = f(B * E), s.h = f(B * d.n_ff);
     s.att_cells = draft_ring_cells(d);
