@@ -148,29 +148,16 @@ class Settings(unittest.TestCase):
         self.assertRegex(lines[0], rf"^basalt doctor: error: port {port} on 127\.0\.0\.1 is not free .*--port N$")
 
     def test_port_held_by_this_server_is_ok(self):
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        import threading
-
-        class Health(BaseHTTPRequestHandler):
-            def do_GET(self):
-                body = json.dumps({"status": "ok", "service": "basalt"}).encode()
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *_):
-                pass
-
-        with HTTPServer(("127.0.0.1", 0), Health) as srv:
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
-            port = srv.server_address[1]
-            code, lines = run(self.args("--model", str(self.model), "--port", str(port)))
-            srv.shutdown()
-        self.assertEqual(code, 0, lines)
-        self.assertIn(f"basalt doctor: port {port} on 127.0.0.1: this server", lines)
+        self.check_basalt_port()
 
     def test_port_held_by_this_server_ignores_http_proxy(self):
+        # urlopen caches its first opener. Exercise the proxy even after other HTTP tests and with NO_PROXY set.
+        proxy = "http://127.0.0.1:1"
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": proxy, "http_proxy": proxy, "NO_PROXY": "", "no_proxy": ""}), \
+                mock.patch("urllib.request._opener", None):
+            self.check_basalt_port()
+
+    def check_basalt_port(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         import threading
 
@@ -188,11 +175,11 @@ class Settings(unittest.TestCase):
         with HTTPServer(("127.0.0.1", 0), Health) as srv:
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             port = srv.server_address[1]
-            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1",
-                                              "http_proxy": "http://127.0.0.1:1"}):
+            try:
                 self.assertTrue(doctor.serves_basalt("127.0.0.1", port))
                 code, lines = run(self.args("--model", str(self.model), "--port", str(port)))
-            srv.shutdown()
+            finally:
+                srv.shutdown()
         self.assertEqual(code, 0, lines)
         self.assertIn(f"basalt doctor: port {port} on 127.0.0.1: this server", lines)
 
