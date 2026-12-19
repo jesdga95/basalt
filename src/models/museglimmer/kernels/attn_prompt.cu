@@ -110,6 +110,10 @@ struct PromptArgs {
     float* out;
     MapArg kmap, vmap;     // [cells][n_kv][HD] of the keys, of the values (fp16: halves, box 64 x 1 x kKeys; else bytes, 128)
     MapArg ksmap, vsmap;   // int8: [cells][16] bytes from the cell's scales on (box 16 x kKeys)
+    // the blocks (blockIdx.x, kv heads alternating): the first `big` take 16 * kConsumers / G positions each from the
+    // chunk's end down, the rest `small` positions each from row `split` down (shape(), so the last wave is not a few
+    // full blocks on a card otherwise idle)
+    int big, small, split;
 };
 
 constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3)
@@ -141,15 +145,17 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     const LayerShape sh = a.sh;
     const int G = sh.n_head / sh.n_kv, W = sh.window;
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
-    const int P = 16 * kConsumers / G;   // positions a block
-    const int h = blockIdx.y;
-    const int first = (int) (gridDim.x - 1 - blockIdx.x) * P;   // the longest key runs start first
-    const int last = min(first + P, rows) - 1;
+    // the block's positions [first, last], the longest key runs first
+    const int b = blockIdx.x, n_kv = sh.n_kv, big = b < a.big, j = big ? b / n_kv : (b - a.big) / n_kv;
+    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * kConsumers / G : a.small;
+    const int last = top - 1 - j * per, first = max(0, top - (j + 1) * per);
+    const int P = last - first + 1;                   // positions a block
+    const int active = (P * G + 15) / 16;             // its consumers holding rows
     const int kmax = (int) a.pos0 + last, kmin = W > 0 ? max(0, (int) a.pos0 + first - W + 1) : 0;
     const SegKv cache = a.kv;
     const int t0 = kmin / kKeys, t1 = kmax / kKeys;
     if (tid == 0) {
-        for (int s = 0; s < kStages; ++s) bar_init(full + s, C::kDirect ? 1 : 32), bar_init(empty + s, kConsumers);
+        for (int s = 0; s < kStages; ++s) bar_init(full + s, C::kDirect ? 1 : 32), bar_init(empty + s, active);
         for (int s = 0; s < kRawStages; ++s) bar_init(rfull + s, 1);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     }
@@ -239,15 +245,15 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         }
         return;
     }
+    if (wp >= active) return;   // no rows: off the tensor pipe
     int rlo[2], rhi[2], rrow[2], rhead[2];
     bool rok[2];
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
         const int rr = wp * 16 + g + 8 * e;
-        const int row = first + rr % P;
-        rok[e] = row <= last;
-        rrow[e] = rok[e] ? row : last;
-        rhead[e] = h * G + rr / P;
+        rok[e] = rr < P * G;
+        rrow[e] = rok[e] ? first + rr % P : last;
+        rhead[e] = h * G + (rok[e] ? rr / P : 0);
         const int p = (int) a.pos0 + rrow[e];
         rhi[e] = p;
         rlo[e] = W > 0 ? p - W + 1 : 0;
@@ -392,6 +398,22 @@ MapArg encode(CUtensorMapDataType type, int rank, const void* base, const cuuint
     return d;
 }
 
+// The blocks of a chunk: full ones while they fill whole waves of the card's SMs (one block an SM), then the remaining
+// positions in at most one wave of smaller blocks, so the last wave's positions spread over every SM (a consumer alone on
+// its scheduler runs faster than two sharing one).  Every row's arithmetic is the same in any block.
+int shape(PromptArgs& a, int rows, int G) {
+    int dev = 0, sms = 1;   // the card it runs on (a split's cards differ)
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const int n_kv = a.sh.n_kv, per = 16 * kConsumers / G, full = n_kv * ((rows + per - 1) / per);
+    const int big = full / sms * sms / n_kv * n_kv;   // whole waves, whole kv heads
+    const int covered = std::min(rows, big / n_kv * per);
+    a.big = big, a.split = rows - covered;
+    if (a.split == 0) return big;
+    a.small = std::min(per, (a.split * n_kv + sms - 1) / sms);
+    return big + n_kv * ((a.split + a.small - 1) / a.small);
+}
+
 template <int KF, int kKeys, int kStages, int kRawStages = 0>
 void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
@@ -425,8 +447,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
             a.vsmap = encode(u8, 2, static_cast<const uint8_t*>(kv.v) + at, sdim, vss, sbox, CU_TENSOR_MAP_SWIZZLE_NONE);
         }
     }
-    const int P = 16 * kConsumers / G;
-    const dim3 grid((unsigned) ((rows + P - 1) / P), (unsigned) a.sh.n_kv);
+    const dim3 grid((unsigned) shape(a, rows, G));
     const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
@@ -442,7 +463,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     if (p.sh.hd != HD || G < 1 || p.sh.n_head % p.sh.n_kv || G > kMaxGroup || (16 * kConsumers) % G ||
         p.sh.n_kv * (HD / kKvGroup) * 2 > 16)
         throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
-    PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}};
+    PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}, 0, 0, 0};
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8;
     // tiles of 48 keys (32 from an int8 cache, its conversion the slower), as many stages as fit one block an SM
