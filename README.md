@@ -17,6 +17,8 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
   <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
 </p>
 
+Installing a release for the first time? Follow the [step-by-step installation guide](docs/install.md).
+
 ## Requirements
 
 - Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
@@ -36,6 +38,13 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 Either unpack a prebuilt archive (Linux and Windows, x64 and Arm64) from a
 [release](https://github.com/jesdga95/basalt/releases) and make the server's Python environment in its folder with
 [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
+Use a **v0.8.0 or newer** prebuilt archive for the commands below. Replace `X.Y.Z` and the platform with the
+folder name you unpacked. Run `uv sync` in the folder containing `pyproject.toml`, `uv.lock` and `serve/`.
+If uv cannot find `pyproject.toml`, check whether you are inside `bin/` or one level above the extracted folder.
+
+The v0.7.3 archive ships `requirements.txt`. Follow the [v0.7.3 instructions](https://github.com/jesdga95/basalt/blob/v0.7.3/README.md#quick-start)
+for that release or extract the newer archive into a fresh folder. Copying individual files from main mixes versions.
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64

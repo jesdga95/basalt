@@ -280,7 +280,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .rq .fixed h3:not(:first-child) { margin-top: 14px; }
 .rq td { padding: 8px 8px 8px 0; }
 .rq th { padding-right: 8px; }
-.rq tr > :last-child { padding-right: 0; }
+.rq tr > :last-child { padding-right: 8px; }
 /* below the full page width the request table keeps the whole width and the three lists sit under it, the pane scrolling */
 @media (min-width: 1181px) and (max-width: 1599px) {
   .pane#p-req { overflow: auto; }
@@ -963,7 +963,7 @@ html[dir="rtl"] .scard .xl small { margin-left: 0; margin-right: 8px; }
 html[dir="rtl"] .scard.half .xl small { margin-left: 0; margin-right: 5px; }
 html[dir="rtl"] #tabs button:first-child { margin-left: 0; margin-right: -14px; }
 html[dir="rtl"] .rq th { padding-right: 0; padding-left: 8px; }
-html[dir="rtl"] .rq tr > :last-child { padding-left: 0; }
+html[dir="rtl"] .rq tr > :last-child { padding-left: 8px; }
 html[dir="rtl"] th { padding: 6px 0 8px 12px; text-align: right; }
 html[dir="rtl"] th.r, html[dir="rtl"] td.r { text-align: left; padding-left: 0; padding-right: 12px; }
 html[dir="rtl"] table.mini td.r, html[dir="rtl"] table.mini th.r { padding-left: 0; }

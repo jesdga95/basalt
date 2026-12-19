@@ -22,6 +22,7 @@ test = [
     "safetensors==0.8.0",   # tools/quality_suite tests
     "pytest==9.1.1",
     "pytest-xdist==3.9.0",
+    "pytest-timeout==2.4.0",   # a hung test fails by name with its stacks, not the job after 20 minutes
 ]
 
 [tool.uv]
