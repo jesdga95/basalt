@@ -214,7 +214,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
-    const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
+    const uint64_t key = ((uint64_t) keys << 9) | ((uint64_t) m_.experts()->off_card() << 8) | (uint64_t) n;
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);
