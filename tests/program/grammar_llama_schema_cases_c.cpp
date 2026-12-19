@@ -16,7 +16,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             "additionalProperties": {"type": "number"}
         })""",
         R"""(
-            additional-k ::= ["] ( [a] ([l] ([s] ([o] char+ | ([^"\\\x7F\x00-\x1Fo] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*)? | ([^"\\\x7F\x00-\x1Fs] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*)? | [n] ([d] char+ | ([^"\\\x7F\x00-\x1Fd] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*)? | ([^"\\\x7F\x00-\x1Fln] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*)? | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* )? ["]
+            additional-k ::= ["] ( [a] ([l] ([s] ([o] char{1,48} | ([^"\\\x7F\x00-\x1Fo] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48})? | ([^"\\\x7F\x00-\x1Fs] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48})? | [n] ([d] char{1,48} | ([^"\\\x7F\x00-\x1Fd] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48})? | ([^"\\\x7F\x00-\x1Fln] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48})? | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48} )? ["]
             additional-kv ::= additional-k ":" space number
             also-kv ::= "\"also\"" space ":" space number
             also-rest ::= ( "," space additional-kv )*
@@ -45,7 +45,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             -rest ::= ( "," space a-kv )? a-rest
             a-kv ::= "\"a\"" space ":" space integer
             a-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] char+ | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* ) ["]
+            additional-k ::= ["] ( [a] char{1,48} | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48} ) ["]
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
@@ -71,7 +71,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             a-rest ::= ( "," space aa-kv )? aa-rest
             aa-kv ::= "\"aa\"" space ":" space integer
             aa-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] ([a] char+ | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*) | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* )? ["]
+            additional-k ::= ["] ( [a] ([a] char{1,48} | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48}) | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48} )? ["]
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
@@ -96,7 +96,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             ab-rest ::= ( "," space ac-kv )? ac-rest
             ac-kv ::= "\"ac\"" space ":" space integer
             ac-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] ([b] char+ | [c] char+ | ([^"\\\x7F\x00-\x1Fbc] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*)? | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* )? ["]
+            additional-k ::= ["] ( [a] ([b] char{1,48} | [c] char{1,48} | ([^"\\\x7F\x00-\x1Fbc] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48})? | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48} )? ["]
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
