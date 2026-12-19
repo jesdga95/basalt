@@ -70,9 +70,10 @@ layer on a 32 GB card), placed by the shared expert tier.
   CPU pool through mapped memory while the card computes its own. Experts a conversation keeps routing to are copied to
   the card in place of the ones it stopped using.
 - **Prompt:** a chunk reads every expert on the card: each layer's other experts are copied to a staging on the card two
-  layers ahead of the products, from the RAM tier or, for those only the pack holds, read with `core::FileReads` (around
-  the OS file cache where the file system allows it) into two pinned buffers. The chunk's buffers and the staging borrow part of the copies while a prompt is read and
-  give them back before the conversation decodes.
+  layers ahead of the products. Those in the RAM tier, or on a peer card, are copied from host memory; those only the pack
+  holds are read from the pack in batches into pinned buffers (`core::FileStaging`), on Linux around the OS file cache
+  where the file system allows it. The chunk's buffers and the staging borrow part of the copies while a prompt is read
+  and give them back before the conversation decodes.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer keeps one FP8 row of 528
   bytes and one indexer row of 132 bytes a position, about 5.3 KB a position in all. 262,144 positions take about 1.4 GB.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8.
