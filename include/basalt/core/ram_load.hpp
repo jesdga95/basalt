@@ -43,6 +43,10 @@ class RamAllocation {
 public:
     RamAllocation() = default;
     ~RamAllocation();
+    /// Probe with the actual tier spans before the loader publishes any pointers.
+    /// layer_peers is empty for a private tier, otherwise one peer device per layer (-1 for none).
+    static bool allocate_experts(std::vector<RamAllocation>& out, const std::vector<uint64_t>& spans,
+                                 bool huge, const std::vector<int>& layer_peers, std::string& err);
     RamAllocation(RamAllocation&& other) noexcept;
     RamAllocation& operator=(RamAllocation&& other) noexcept;
     RamAllocation(const RamAllocation&) = delete;
@@ -56,6 +60,8 @@ public:
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }
     bool allocation_pinned() const { return allocation_pinned_; }
+    /// Both the incoming expert and the outgoing swap spare must be safe for asynchronous copies.
+    bool can_copy_on(int device, const RamPin& pin) const;
     bool vmm_capped() const { return vmm_capped_; }
 private:
     uint8_t* data_ = nullptr;
@@ -64,6 +70,7 @@ private:
     bool vmm_capped_ = false;
     bool vmm_shared_ = false;
     int vmm_device_ = -1;
+    std::vector<int> vmm_readers_;
 };
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,

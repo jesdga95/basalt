@@ -1,5 +1,7 @@
 // src/core/ram_load.cpp - the RAM tier's memory: allocation, pinning and registration.
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/pin_calibration.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
@@ -393,6 +395,224 @@ uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uin
 
 RamAllocation::~RamAllocation() { reset(); }
 
+// Check every device that can access this span, restoring the caller's device on all exits.
+// A successful mapping alone does not ensure the next device allocation will succeed.
+static cudaError_t check_expert_mapping(int main, const std::vector<int>& cards, uint8_t* span, std::string& why) {
+    for (int d : cards) {
+        const char* op = "cudaSetDevice";
+        cudaError_t e = d == main ? cudaSuccess : cudaSetDevice(d);
+        size_t free = 0, total = 0;
+        void* probe = nullptr;
+        if (e == cudaSuccess) {
+            op = "cudaMemGetInfo";
+            e = cudaMemGetInfo(&free, &total);
+        }
+        if (e == cudaSuccess) {
+            op = "cudaMalloc(1 MiB)";
+            e = cudaMalloc(&probe, 1ull << 20);
+        }
+        if (e == cudaSuccess && span) {
+            op = "host VMM read";
+            e = cudaMemcpy(probe, span, 1, cudaMemcpyDefault);
+        }
+        if (probe) {
+            const auto released = cudaFree(probe);
+            if (e == cudaSuccess && released != cudaSuccess) { op = "cudaFree"; e = released; }
+        }
+        if (e != cudaSuccess) (void) cudaGetLastError();
+        if (d != main && cudaSetDevice(main) != cudaSuccess) {
+            why = "cannot restore CUDA" + std::to_string(main);
+            return cudaErrorInvalidDevice;
+        }
+        if (e != cudaSuccess) {
+            why = "CUDA" + std::to_string(d) + " " + op + ": " + cudaGetErrorString(e);
+            return e;
+        }
+    }
+    return cudaSuccess;
+}
+
+// Only the probe exits here. Do not initialize any more CUDA objects or run driver destructors after OOM.
+[[noreturn]] static void finish_pin_probe(uint64_t peak) {
+    std::printf("PIN_PEAK_BYTES %llu\n", static_cast<unsigned long long>(peak));
+    std::fflush(stdout);
+    platform::hard_exit(0);
+}
+
+// Batch the first quarter of physical RAM only across layers with the same GPU permissions.
+// In a fresh refinement process, rebuild the measured prefix in one allocation per contiguous peer group.
+struct PinStep {
+    uint64_t bytes;
+    size_t layer;
+    unsigned percent;
+    bool bulk;
+};
+
+static std::vector<PinStep> pin_steps(const std::vector<uint64_t>& spans, const std::vector<int>& peers,
+                                      uint64_t granularity) {
+    std::vector<PinStep> steps;
+    const auto& pin = pin_calibration;
+    const uint64_t ram = platform::total_physical_memory();
+    const uint64_t start = pin.bulk_start && ram >= (28ull << 30) ? ram / 4 : pin.refine_start_bytes;
+    uint64_t bulk = start / granularity;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        if (!spans[i]) continue;
+        const uint64_t units = 1 + (spans[i] - 1) / granularity;
+        uint64_t done = std::min(bulk, units);
+        if (done) {
+            bulk -= done;
+            uint64_t bytes = done * granularity;
+            if (!steps.empty() && (peers.empty() || peers[steps.back().layer] == peers[i])) {
+                bytes += steps.back().bytes;
+                steps.pop_back();
+            }
+            steps.push_back({bytes, i, static_cast<unsigned>(100.0 * double(done) / double(units)), true});
+        }
+        // The quarter-RAM start can end inside a layer. Count tenths from that exact offset.
+        if (done == units) continue;
+        const uint64_t offset = done;
+        constexpr unsigned parts = 10;
+        const unsigned stride = i >= pin.refine_layer ? 1 : parts;
+        for (unsigned f = stride; f <= parts && done < units; f += stride) {
+            const uint64_t delta = units / parts * f + (units % parts * f) / parts;
+            const uint64_t end = offset + std::min(delta, units - offset);
+            const unsigned percent = offset ? static_cast<unsigned>(100.0 * double(end) / double(units)) : f * 100 / parts;
+            if (end > done) steps.push_back({(end - done) * granularity, i, percent, false});
+            done = end;
+        }
+    }
+    return steps;
+}
+
+bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std::vector<uint64_t>& spans,
+                                     bool huge, const std::vector<int>& layer_peers, std::string& err) {
+    if (!layer_peers.empty() && layer_peers.size() != spans.size()) {
+        err = "expert layer and peer counts differ";
+        return false;
+    }
+    const auto peer_at = [&](size_t layer) { return layer_peers.empty() ? -1 : layer_peers[layer]; };
+    out.clear();
+    out.resize(spans.size());
+    const uint64_t granularity = platform::kPreferHostVmm ? vmm::host_granularity() : 0;
+    auto pin = pin_calibration;
+    if (pin.measuring && !granularity) finish_pin_probe(0);
+    const bool managed = granularity && (pin.measuring || pin.calibrated);
+    size_t kept = 0;
+    if (managed) {
+        int main = 0, count = 0;
+        if (cudaGetDevice(&main) != cudaSuccess || main < 0 || main >= kMaxTrackedDevices ||
+            cudaGetDeviceCount(&count) != cudaSuccess) {
+            err = "cannot enumerate expert tier devices";
+            return false;
+        }
+        std::vector<int> cards{main};
+        for (int d : layer_peers) {
+            if (d < -1 || d >= count) {
+                err = "invalid expert peer device";
+                return false;
+            }
+            if (d >= 0 && std::find(cards.begin(), cards.end(), d) == cards.end() && vmm::host_mappable(d))
+                cards.push_back(d);
+        }
+        std::string why;
+        if (check_expert_mapping(main, cards, nullptr, why) != cudaSuccess) {
+            err = "before expert pinning: " + why;
+            return false;
+        }
+        const auto action = pin.check_headroom(spans, granularity);
+        if (action == PinCalibration::HeadroomAction::RaiseReserve) {
+            basalt::log::warn("basalt memory", "Rejected \"pin-ram-reserve-mib\": %llu. Whole-layer allocation "
+                              "would leave %.2f MiB of headroom (below 912 MiB). Using %llu MiB instead. "
+                              "Resulting headroom: %.2f MiB.",
+                              static_cast<unsigned long long>(pin_calibration.reserve >> 20),
+                              pin_calibration.headroom(spans, granularity) / 1048576.,
+                              static_cast<unsigned long long>(pin.reserve >> 20),
+                              pin.headroom(spans, granularity) / 1048576.);
+        } else if (action == PinCalibration::HeadroomAction::Warn) {
+            basalt::log::warn("basalt memory", "Whole-layer allocation leaves %.2f MiB of pinned RAM headroom "
+                              "(below 1280 MiB). Keeping \"pin-ram-reserve-mib\": %llu. "
+                              "Later pinned allocations may fail.",
+                              pin.headroom(spans, granularity) / 1048576.,
+                              static_cast<unsigned long long>(pin.reserve >> 20));
+        }
+        const uint64_t limit = pin.ceiling();
+        uint64_t peak = 0;
+        std::vector<PinStep> steps;
+        if (pin.measuring) {
+            steps = pin_steps(spans, layer_peers, granularity);
+            out.resize(steps.size());
+        }
+        for (; kept < out.size(); ++kept) {
+            const size_t layer = pin.measuring ? steps[kept].layer : kept;
+            const uint64_t bytes = pin.measuring ? steps[kept].bytes : spans[layer];
+            if (!bytes) continue;
+            const auto probe_oom = [&] {
+                // A failed mapping can leave CUDA unusable. Only the server starts the next pass.
+                if (steps[kept].bulk) std::puts("PIN_RETRY_SMALL");
+                else if (pin.refine_layer == UINT64_MAX) std::printf("PIN_REFINE %zu\n", layer);
+                finish_pin_probe(peak);
+            };
+            if (pin.calibrated) {
+                const uint64_t remaining = limit - peak;
+                if (!PinCalibration::fits(bytes, remaining, granularity)) {
+                    basalt::log::info("basalt memory", "Expert pin limit: %.2f GiB (= peak - %.2f GiB). "
+                                      "Use config: \"pin-ram-reserve-mib\": %llu to change this.",
+                                      limit / 1073741824., pin.reserve / 1073741824.,
+                                      static_cast<unsigned long long>(pin.reserve >> 20));
+                    basalt::log::info("basalt memory", "Pinned expert layers: %zu out of %zu (%.2f GiB). "
+                                      "The remaining layers will use pageable RAM.", kept, spans.size(), peak / 1073741824.);
+                    break;
+                }
+            }
+            RamAllocation& a = out[kept];
+            int code = 0;
+            a.data_ = vmm::alloc_host(bytes, a.capacity_, false, &code, peer_at(layer), &a.vmm_readers_);
+            if (!a.data_) {
+                if (code != CUDA_ERROR_OUT_OF_MEMORY) {
+                    err = "expert host VMM allocation failed at layer " + std::to_string(layer) +
+                          " (driver code " + std::to_string(code) + ")";
+                    return false;
+                }
+                if (pin.measuring) probe_oom();
+                err = "expert pinning out of memory at layer " + std::to_string(layer);
+                return false;
+            }
+            a.bytes_ = bytes;
+            a.allocation_pinned_ = true;
+            a.vmm_shared_ = a.vmm_readers_.size() > 1;
+            a.vmm_device_ = a.vmm_shared_ ? -1 : main;
+            {
+                std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+                auto& track = a.vmm_shared_ ? g_host_vmm_shared : g_host_vmm_dev[main];
+                track.pinned += a.capacity_;
+            }
+            *a.data_ = 0;  // the loader has not filled this span yet
+            const auto status = check_expert_mapping(main, a.vmm_readers_, a.data_, why);
+            if (status != cudaSuccess) {
+                if (pin.measuring && status == cudaErrorMemoryAllocation) probe_oom();
+                err = "expert pinning failed: " + why;
+                return false;
+            }
+            peak += a.capacity_;
+            if (pin.measuring) {
+                std::printf("PIN_PROGRESS %zu.%02u %zu %llu\n", layer + steps[kept].percent / 100,
+                            steps[kept].percent % 100, spans.size(),
+                            static_cast<unsigned long long>(peak));
+                std::fflush(stdout);
+            }
+        }
+        if (pin.measuring) finish_pin_probe(peak);
+    }
+    for (size_t i = kept; i < spans.size(); ++i) {
+        if (!out[i].allocate(spans[i], !managed, huge, !layer_peers.empty())) {
+            err = "cannot allocate RAM expert layer " + std::to_string(i);
+            return false;
+        }
+        if (managed) out[i].vmm_capped_ = true;  // never register the pageable tail a second time
+    }
+    return true;
+}
+
 RamAllocation::RamAllocation(RamAllocation&& other) noexcept { *this = std::move(other); }
 
 RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
@@ -405,7 +625,14 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     vmm_capped_ = std::exchange(other.vmm_capped_, false);
     vmm_shared_ = std::exchange(other.vmm_shared_, false);
     vmm_device_ = std::exchange(other.vmm_device_, -1);
+    vmm_readers_ = std::move(other.vmm_readers_);
     return *this;
+}
+
+bool RamAllocation::can_copy_on(int device, const RamPin& pin) const {
+    if (device < 0 || !data_ || !bytes_ || pin.registered_bytes < bytes_) return false;
+    // The ordinary registration path uses cudaHostRegisterPortable. VMM grants access per device.
+    return !allocation_pinned_ || std::find(vmm_readers_.begin(), vmm_readers_.end(), device) != vmm_readers_.end();
 }
 
 bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices) {
@@ -513,7 +740,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             // Track cumulative host-VMM allocations per adapter (or across adapters for shared peer mappings)
             // so multi-layer loops stay below WDDM host commit and hidden local VidMm ceilings.
             if ((!track.budget_known && !known) || bytes <= remaining) {
-                data_ = vmm::alloc_host(bytes, capacity_, all_devices);
+                data_ = vmm::alloc_host(bytes, capacity_, all_devices, nullptr, -1, &vmm_readers_);
                 if (data_ != nullptr) {
                     bool post_ok = true;
                     if constexpr (platform::kBoundHostRegistration) {
@@ -523,6 +750,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     }
                     if (!post_ok) {
                         vmm::free_host(data_, capacity_);
+                        vmm_readers_.clear();
                         data_ = nullptr;
                         capacity_ = 0;
                         vmm_capped_ = true;
@@ -631,6 +859,7 @@ void RamAllocation::reset() {
     vmm_capped_ = false;
     vmm_shared_ = false;
     vmm_device_ = -1;
+    vmm_readers_.clear();
 }
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,

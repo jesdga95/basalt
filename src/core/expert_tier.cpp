@@ -10,6 +10,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/pin_calibration.hpp"
 #include "basalt/core/route_report.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
@@ -279,16 +280,47 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const uint64_t places = room / one_each_ram;
         return places > 0 ? places - 1 : 0;
     };
-    const bool ram_given = s_.resident_budget > 0 || s_.diag_tier_ram >= 0;
+    uint64_t resident_budget = s_.resident_budget;
+    const bool auto_budget = pin_calibration.auto_budget && pin_calibration.calibrated;
+    uint64_t auto_slots = 0;
+    if (auto_budget) {
+        // The probe had the full tier available. Size the real tier before deciding which experts stay on disk.
+        const auto& pin = pin_calibration;
+        const uint64_t pin_reserve = std::max(pin.reserve, PinCalibration::minimum_headroom);
+        const uint64_t usable = pin.peak > pin_reserve ? pin.peak - pin_reserve : 0;
+        const uint64_t sixth = platform::total_physical_memory() / 6;
+        const uint64_t unit = std::max<uint64_t>(1, vmm::host_granularity());
+        // Each noncompact layer also holds a swap spare. Round each span separately as the driver does.
+        auto span_bytes = [&](uint64_t slots) {
+            uint64_t bytes = 0;
+            for (const auto& layer : s_.layers) {
+                const uint64_t span = layer.blob_bytes * (slots + 1);
+                bytes += (span + unit - 1) / unit * unit;
+            }
+            return bytes;
+        };
+        // Round down at the pin limit, but round up when the minimum requires pageable experts.
+        auto_slots = std::min<uint64_t>(n_expert_, usable / one_each_ram);
+        while (auto_slots && span_bytes(auto_slots) > usable) --auto_slots;
+        while (auto_slots < (uint64_t) n_expert_ && (!auto_slots || span_bytes(auto_slots) < sixth)) ++auto_slots;
+        const uint64_t budget = std::max(usable, sixth);
+        // Compact tiers have no spare. Allow for each layer's rounding before accepting a complete compact fit.
+        const uint64_t padding = (unit - 1) * (uint64_t) n_layers_;
+        resident_budget = budget > padding ? budget - padding : 1;
+        basalt::log::info("basalt memory", "Automatic expert RAM budget: %.2f GiB (usable pinned %.2f GiB, "
+                          "one sixth of physical RAM %.2f GiB)", budget / 1073741824., usable / 1073741824.,
+                          sixth / 1073741824.);
+    }
+    const bool ram_given = resident_budget > 0 || s_.diag_tier_ram >= 0;
     auto ram_in = [&] {
         const int dev_homes = std::min(n_expert_, main_homes + peer_slots);
         const uint64_t cold_ram_total = (any_per_expert && dev_homes > 0) ? cold_ram_bytes(dev_homes) : 0;
         const uint64_t ram_avail = ram_avail_for(avail, main_homes);
         int slots = (int) std::min<uint64_t>(places_in(ram_avail, dev_homes, cold_ram_total), (uint64_t) n_expert_);
-        if (s_.resident_budget > 0) {
-            uint64_t b_slots = s_.resident_budget / one_each_ram;
-            if (any_per_expert && s_.resident_budget >= compact_ram_total) b_slots = (uint64_t) n_expert_;
-            else if (any_per_expert && dev_homes > 0 && s_.resident_budget >= cold_ram_total)
+        if (resident_budget > 0) {
+            uint64_t b_slots = auto_budget ? auto_slots : resident_budget / one_each_ram;
+            if (any_per_expert && resident_budget >= compact_ram_total) b_slots = (uint64_t) n_expert_;
+            else if (any_per_expert && dev_homes > 0 && resident_budget >= cold_ram_total)
                 b_slots = std::max(b_slots, (uint64_t) (n_expert_ - dev_homes));
             slots = std::min(slots, (int) std::min<uint64_t>(b_slots, (uint64_t) n_expert_));
         }
@@ -350,8 +382,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 want_ram = std::min(left, s_.diag_tier_ram);
             } else {
                 want_ram = core::policy::unified_file_cache_slots(n_expert_, main_homes, peer_slots, s_.top_k);
-                if (s_.resident_budget > 0)
-                    want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / one_each_ram);
+                if (resident_budget > 0)
+                    want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, resident_budget / one_each_ram);
             }
             const int carve = any_per_expert || reserve.per_off > 0
                 ? core::policy::unified_carve_homes_by_bytes(avail, main_homes, homes_commit, one_each_ram,
@@ -433,7 +465,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             (s_.diag_tier_ram >= 0
                  ? cur_ram <= s_.diag_tier_ram
                  : core::ram_tier_room(avail, tier_reserve, true) >= new_cold &&
-                       (s_.resident_budget == 0 || s_.resident_budget >= new_cold));
+                       (resident_budget == 0 || resident_budget >= new_cold));
         if (ram_fits && cur_peer > 0) {
             peer_compact_ = true;
             homes_.peer = cur_peer;

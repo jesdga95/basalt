@@ -4,6 +4,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/pin_calibration.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -131,26 +132,31 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
     // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
-    ram_allocations_.resize((size_t) n_layers_);
+    std::vector<uint64_t> spans((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l]
-                                  ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
-        ram_total += core::ram_padded(span);
+        spans[l] = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l]
+                                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+        ram_total += core::ram_padded(spans[l]);
     }
-    const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
-    const bool all_devices = !peers_.empty();
-    for (int l = 0; l < n_layers_; ++l) {
-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
-        if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
-            err = s_.name + ": cannot allocate the RAM expert tier";
+    const bool huge = !core::pin_reaches_cma(ram_total);
+    if (cover_ > 0) {
+        std::vector<int> layer_peers;
+        if (!peers_.empty()) {
+            layer_peers.reserve(n_layers_);
+            for (int l = 0; l < n_layers_; ++l) {
+                auto* peer = peer_for(l);
+                layer_peers.push_back(peer ? peer->device() : -1);
+            }
+        }
+        if (!core::RamAllocation::allocate_experts(ram_allocations_, spans, huge, layer_peers, err)) {
+            err = s_.name + ": " + err;
             return false;
         }
-        ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+        for (int l = 0; l < n_layers_; ++l) ram_[(size_t) l] = ram_allocations_[l].data();
+    } else {
+        ram_allocations_.resize((size_t) n_layers_);
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
@@ -345,15 +351,26 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
 bool ExpertTier::land_ram(std::string& err) {
     if (!ram_queued_) return true;
     if (cover_ > 0) {
-        uint64_t host_pinned = 0;
-        for (const auto& a : ram_allocations_)
-            if (a.allocation_pinned()) host_pinned += a.capacity();
         ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
-        if (host_pinned)
-            basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
-        int unpinned = 0;
-        for (const core::RamPin& p : ram_pins_) unpinned += p.registered_bytes == 0;
-        if (unpinned > 0)
+        uint64_t pinned = 0, total = 0;
+        int unpinned = 0, planned_pageable = 0;
+        for (size_t i = 0; i < ram_pins_.size(); ++i) {
+            total += ram_allocations_[i].capacity();
+            pinned += ram_pins_[i].registered_bytes;
+            if (!ram_pins_[i].registered_bytes) {
+                ++unpinned;
+                if (pin_calibration.calibrated && ram_allocations_[i].vmm_capped()) ++planned_pageable;
+            }
+        }
+        int device = -1;
+        (void) cudaGetDevice(&device);
+        basalt::log::info(s_.area.c_str(), "Expert RAM: CUDA%d pinned %.2f of %.2f GiB (%d/%d layers), unpinned %.2f GiB",
+                          device, pinned / 1073741824., total / 1073741824., n_layers_ - unpinned, n_layers_,
+                          (total - std::min(pinned, total)) / 1073741824.);
+        if (unpinned > 0 && unpinned == planned_pageable)
+            basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers kept pageable by the pin limit.",
+                              unpinned, n_layers_);
+        else if (unpinned > 0)
             basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
                               ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
         // Pinned past what the driver backs, the runtime stops answering on every card, and returning the pages does not

@@ -330,6 +330,10 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 lines.append(f"[server] {note}")
             if plan.get("warning"):
                 lines.append(f"[server] warning: {plan['warning']}")
+            from serve.engine.pin_calibration import supported
+            cfg["calibrate_pins"] = "pool_plans" not in cfg and supported(plan, known)
+            if flag_value(file_engine + cli_engine, "--resident-budget-gib") == "auto" and not cfg["calibrate_pins"]:
+                raise ModelError("--resident-budget-gib auto requires Windows expert pin calibration in single or peer mode")
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
             cfg["kv"] = plan.get("kv")                          # the model's --kv formats, if it takes the flag
@@ -495,6 +499,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
+        engine.calibrate_pins = cfg.get("calibrate_pins", False)
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)
