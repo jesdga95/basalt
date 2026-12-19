@@ -172,8 +172,9 @@ template <int N, class F> __device__ __forceinline__ void with_live(int live, F&
 
 // SWIGLU: a block's 128 rows are 64 gate rows and the same 64 up rows (two descriptor sets, each warp holds the gate and
 // the up product of the same outputs), and the output is silu(s_gate g) (s_up u).  ADD: dst += the product.
-// BF: the plain product's dst is BF16, rounded once (Add widens it, adds in fp32 and rounds once).
-template <bool SWIGLU, bool ADD, bool BF = false>
+// BF: the plain product's dst is BF16, rounded once (Add widens it, adds in fp32 and rounds once).  F32: SwiGLU's output
+// is FP32 (dst), stored from the accumulators as the plain product's is.
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
 __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
     constexpr int branches = SWIGLU ? 2 : 1;
     constexpr int loaded_rows = kBR / branches;
@@ -186,7 +187,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     const CUtensorMap* b_scales_map[2] = {reinterpret_cast<const CUtensorMap*>(&p.b_scales[0]),
                                           reinterpret_cast<const CUtensorMap*>(&p.b_scales[1])};
     // BF16 outputs go through the block's tile: `rows_out` rows of 256 tokens, in slabs
-    constexpr bool staged = SWIGLU || BF;
+    constexpr bool staged = (SWIGLU && !F32) || BF;
     constexpr int rows_out = SWIGLU ? kBR / 2 : kBR;
     constexpr int slabs = rows_out / kSlabRows;
     const CUtensorMap* out_map = reinterpret_cast<const CUtensorMap*>(&p.out);
@@ -452,6 +453,22 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 const float g = p.gs[t];
                 float* out = p.dst + (int64_t) t * p.ld;
                 const float alpha = __fmul_rn(g, s0);
+                if constexpr (SWIGLU) {   // gate fragments f, up fragments f + 4: output rows warp_n 32 + 8 f
+                    const float au = __fmul_rn(g, s1);
+                    const int o0 = row_begin + warp_n * 32 + 2 * (lane & 3);
+#pragma unroll
+                    for (int f = 0; f < 4; ++f) {
+                        float v[2];
+#pragma unroll
+                        for (int e = 0; e < 2; ++e) {
+                            const float gg = __fmul_rn(acc[mm][f][2 * h + e], alpha);
+                            const float uu = __fmul_rn(acc[mm][f + 4][2 * h + e], au);
+                            v[e] = __fmul_rn(kernels::silu_quotient(gg), uu);
+                        }
+                        *reinterpret_cast<float2*>(out + o0 + 8 * f) = make_float2(v[0], v[1]);
+                    }
+                    continue;
+                }
                 const int r0 = row_begin + warp_n * kWarpRows + 2 * (lane & 3);
                 float2 res[kMmaRows];   // ADD: every residual pair loaded before any is written back
                 if constexpr (ADD) {
@@ -475,12 +492,11 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
 // AMAX: each row's largest |value| is given (rowmax), so the row is read once.  In: float or __nv_bfloat16 rows.
 // fixed_g: one calibrated scale for every token (a checkpoint's static input_scale) in place of amax / (6 * 448); a
 // value past 6 * 448 * g saturates.
-// up: the row is the SwiGLU silu(x) * up of two FP32 rows (`ld` apart both), each value made once, as it is rounded.
 template <bool NORM, bool AMAX = false, class In = float, class Xn = float>
 __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
                                 float* __restrict__ gs, int cols, int64_t ld, int64_t rows, const float* __restrict__ nw = nullptr,
                                 float eps = 0.0f, Xn* __restrict__ xn = nullptr, const float* __restrict__ rowmax = nullptr,
-                                const float* __restrict__ fixed_g = nullptr, const float* __restrict__ up = nullptr) {
+                                const float* __restrict__ fixed_g = nullptr) {
     const int lane = threadIdx.x & 31;
     const int64_t r = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int nb = cols / 16, ktiles = cols / 256;
@@ -527,13 +543,6 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         if (NORM) {
             const float4 w = *(const float4*) (nw + c);
             v = make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y, v.z * inv_rms * w.z, v.w * inv_rms * w.w);
-        }
-        if constexpr (std::is_same_v<In, float>) {
-            if (up) {
-                const float4 u = *(const float4*) (up + r * ld + c);
-                auto silu = [](float a) { return a / (1.0f + expf(-a)); };
-                v = make_float4(silu(v.x) * u.x, silu(v.y) * u.y, silu(v.z) * u.z, silu(v.w) * u.w);
-            }
         }
         return v;
     };
@@ -635,7 +644,7 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 
-template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
     static std::atomic<bool> configured[64];   // the shared-memory opt-in is per device and per kernel
@@ -643,7 +652,7 @@ template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const vo
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
     if (!configured[dev].load(std::memory_order_acquire)) {
-        ck(cudaFuncSetAttribute(kernel<SWIGLU, ADD, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
+        ck(cudaFuncSetAttribute(kernel<SWIGLU, ADD, BF, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
         configured[dev].store(true, std::memory_order_release);
     }
     const uint8_t* a = (const uint8_t*) act;
@@ -658,7 +667,7 @@ template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const vo
         p.b_scales[b] = map_2d(wb + rows * K / 2, 16, (uint64_t) rows * K / 256, 16, 16, 64, CU_TENSOR_MAP_SWIZZLE_NONE,
                                CU_TENSOR_MAP_L2_PROMOTION_NONE, "weight scales");
     }
-    if constexpr (SWIGLU || BF) {   // the BF16 rows a block's tile is stored to (and, for the add, loaded from)
+    if constexpr ((SWIGLU && !F32) || BF) {   // the BF16 rows a block's tile is stored to (and, for the add, loaded from)
         const void* out = SWIGLU ? (const void*) p.hdst : (const void*) p.dst;
         p.out = map_2d(out, (uint64_t) rows, (uint64_t) tokens, (uint64_t) p.ld * 2, kSlabRows, kBT, CU_TENSOR_MAP_SWIZZLE_128B,
                        CU_TENSOR_MAP_L2_PROMOTION_NONE, "output rows", CU_TENSOR_MAP_DATA_TYPE_UINT16);
@@ -667,7 +676,7 @@ template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const vo
     p.tokens = (int) tokens;
     p.tok_tiles = (int) ((tokens + kBT - 1) / kBT);
     const int64_t row_tiles = rows / loaded_rows;
-    kernel<SWIGLU, ADD, BF><<<(unsigned) (row_tiles * p.tok_tiles), kThreads, kSmem, s>>>(p);
+    kernel<SWIGLU, ADD, BF, F32><<<(unsigned) (row_tiles * p.tok_tiles), kThreads, kSmem, s>>>(p);
     ck(cudaGetLastError(), "product");
 }
 
@@ -702,20 +711,19 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     ck(cudaGetLastError(), "quantize");
 }
 
-void swiglu_quantize_static(const float* gate, const float* up, int64_t rows, int64_t cols, int64_t ld, const float* input_scale,
-                            void* act, float* gs, void* stream) {
+void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, const float* input_scale, void* act, float* gs,
+                     void* stream) {
     if (rows <= 0) return;
-    if (cols % 256 || (ld & 3) || ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up)) & 15) ||
-        (reinterpret_cast<uintptr_t>(act) & 15)) {
-        basalt::log::error("basalt", "fp4 dense: swiglu_quantize_static %lld columns, ld %lld", (long long) cols, (long long) ld);
+    if (cols % 256 || (ld & 3) || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
+        basalt::log::error("basalt", "fp4 dense: quantize_static %lld columns, ld %lld", (long long) cols, (long long) ld);
         std::exit(1);
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
     const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(gate, codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
-                                                                    (float*) nullptr, nullptr, input_scale, up);
-    ck(cudaGetLastError(), "swiglu_quantize_static");
+    quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
+                                                                    (float*) nullptr, nullptr, input_scale);
+    ck(cudaGetLastError(), "quantize_static");
 }
 
 void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t rows, int64_t cols, const float* input_scale,
@@ -826,6 +834,18 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     p.hdst = reinterpret_cast<__nv_bfloat16*>(dst);
     p.ld = ld;
     launch<true, false>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+}
+
+void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
+                const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream) {
+    check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu_f32");
+    Params p{};
+    p.gs = gs;
+    p.ws[0] = s_gate;
+    p.ws[1] = s_up;
+    p.dst = dst;
+    p.ld = ld;
+    launch<true, false, false, true>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
 }
 
 }  // namespace basalt::prefill::fp4_dense

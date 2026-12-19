@@ -259,10 +259,28 @@ int main(int argc, char** argv) {
                     gs3_h == gs4_h;
         std::printf("fp4 dense swiglu amax + quantize_amax: %s\n", amax_same ? "bitwise quantize's" : "DIFFER");
     }
+    // swiglu_f32: swiglu's values unrounded, so rounded to BF16 they are swiglu's rows bitwise
+    bool f32_same = false;
+    {
+        float* yf;
+        ck(cudaMalloc(&yf, (size_t) T * R * 4), "malloc yf");
+        fd::swiglu(dwg, dwu, dsc, dsc + 1, R, K, act, gs, T, yh, R, nullptr);
+        fd::swiglu_f32(dwg, dwu, dsc, dsc + 1, R, K, act, gs, T, yf, R, nullptr);
+        ck(cudaDeviceSynchronize(), "sync swiglu_f32");
+        const auto hf = host_copy(yf, (size_t) T * R);
+        const auto hh = host_copy(yh, (size_t) T * R);
+        f32_same = true;
+        for (size_t i = 0; i < hf.size() && f32_same; ++i) {
+            uint32_t b;
+            std::memcpy(&b, &hf[i], 4);
+            f32_same = (uint16_t) ((b + 0x7fffu + ((b >> 16) & 1u)) >> 16) == hh[i];
+        }
+        std::printf("fp4 dense swiglu_f32: %s\n", f32_same ? "swiglu's values, bitwise once rounded" : "DIFFER");
+    }
     const bool same = std::memcmp(hy.data(), hy2.data(), (size_t) T2 * R * 4) == 0;
     const bool same1 = std::memcmp(hy.data(), hy1.data(), (size_t) R * 4) == 0;
     const bool cuda_ok = cudaGetLastError() == cudaSuccess;
-    const bool ok = !launch_err && cuda_ok && all_finite && worst_plain < 1e-5 && worst_add < 1e-5 && worst_sw < 1.0 && worst_q < 1.0 && same && same1 && norm_same && amax_same;
+    const bool ok = !launch_err && cuda_ok && all_finite && worst_plain < 1e-5 && worst_add < 1e-5 && worst_sw < 1.0 && worst_q < 1.0 && same && same1 && norm_same && amax_same && f32_same;
     std::printf("fp4 dense tma [%lld x %lld] x %lld tokens: plain max err %.3g, add %.3g, swiglu %.3g (x sum|wx|), quantizer %.3g; "
                 "rows bitwise at 1, 1000, 1100 tokens: %s%s\n",
                 (long long) R, (long long) K, (long long) T, worst_plain, worst_add, worst_sw, worst_q,

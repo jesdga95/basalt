@@ -28,13 +28,12 @@ size_t act_bytes(int64_t rows, int64_t cols);
 /// Rounds `rows` rows of x (`ld` floats apart) into the activation planes `act` (act_bytes) and the token scales
 /// gs[rows].
 void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream);
-/// As quantize, of the RMSNorm'd rows x * rsqrt(mean(x^2) + eps) * w (rows `cols` apart); xn (optional) gets the normed rows.
 /// As quantize with one calibrated scale for every token, gs[t] = *input_scale (a device FP32: a checkpoint's static
 /// input_scale, as ModelOpt runtimes apply it) in place of amax / (6 * 448), a value past 6 * 448 * input_scale
-/// saturating, of the SwiGLU silu(gate) * up of two FP32 matrices (`ld` floats apart both), each value rounded once.
-void swiglu_quantize_static(const float* gate, const float* up, int64_t rows, int64_t cols, int64_t ld, const float* input_scale,
-                            void* act, float* gs, void* stream);
-/// rms_norm_quantize with the static scale of swiglu_quantize_static (no normed rows out).
+/// saturating.
+void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, const float* input_scale, void* act, float* gs,
+                     void* stream);
+/// rms_norm_quantize with the static scale of quantize_static (no normed rows out).
 void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t rows, int64_t cols, const float* input_scale,
                               void* act, float* gs, void* stream);
 /// As quantize, of BF16 rows (swiglu's output), with each row's largest |value| given (rowmax[rows], swiglu's amax), so the
@@ -66,5 +65,8 @@ void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t
 void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
             const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream,
             float* amax = nullptr);
+/// swiglu's values in FP32 (dst floats, not rounded): silu(s_gate * g) * (s_up * u), for a static-scale quantize after it.
+void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
+                const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream);
 
 }  // namespace basalt::prefill::fp4_dense
