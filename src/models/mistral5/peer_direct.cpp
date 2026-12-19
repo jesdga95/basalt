@@ -156,9 +156,10 @@ struct PeerDirect::Impl {
             for (int l : s.layers) {
                 const PeerChain c = chain_of(s, l, live);
                 peer_take(c, s.stream);
-                // the quantizer the host path's peer uses (its division is the IEEE one; native_quantize_q8_1's is fast-math, which
-                // rounds a few values of the row the other way): the rows are then bit for bit the host path's
-                bk::quantize_q8_1_rows(s.lat + (size_t) l * kPeerRows * LT, n, LT, s.exq, s.stream);
+                // the main card's quantizer (native_quantize_q8_1 is built with fast math, whose division rounds a few values of
+                // the row the other way from the plain kernel's): the rows are then bit for bit the main card's, and the host
+                // path's peer quantizes the same way (ExpertTierSpec::lead_quantizer)
+                bk::quantize_q8_1_rows(s.lat + (size_t) l * kPeerRows * LT, n, LT, s.exq, s.stream, /*lead_fm=*/true);
                 bk::moe_plan(s.ids + (size_t) l * kPeerPairs, n, k, E, s.tab + (size_t) l * E, s.ptr, s.start, s.ng, s.dst, s.tok,
                              s.stream);
                 bk::native_expert_grouped(L, s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, s.exq, s.scr, s.out,
