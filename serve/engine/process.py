@@ -82,7 +82,8 @@ from serve.engine.progress import narrate_start, start_errors, start_failure_hin
 from serve.engine.process_lines import (engine_line, frame_pipes,
                                         info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
                                         stamped_writer)
-from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, conversation_facts, request_err  # noqa: F401
+from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_config, conversation_facts,
+                                        request_err)  # noqa: F401
 from serve.engine.process_control import slot_progress  # noqa: F401
 from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
@@ -303,6 +304,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         with self._slot_drafts_lock:
             self.slot_drafts = {}
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
+        self.conv_cfg = conversation_config(args)   # the tiers' configured sizes: 0 = that tier off; the panel reads them under the engine's figures
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
         try:                            # a release's BUILD.json gives its version
