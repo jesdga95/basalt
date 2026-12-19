@@ -215,7 +215,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         # exactly what was kept: the next pass extends its live state instead of reading the overshoot
                         # again through the prompt path (which rounds differently from decoding). A text prompt the
                         # engine may clip learns its cap, and so its budget, from the engine's count (below).
-                        if thinking and not budget_ready and not (isinstance(ids, PromptText) and ids.clip):
+                        # If the explicit reserve already leaves only one token, clipping cannot lower that
+                        # budget further. Cap the first window before the engine can draft past the boundary.
+                        fixed = max_new > 1 and self.answer_room != "auto" and self.answer_room >= max_new - 1
+                        if thinking and not budget_ready and (fixed or not (isinstance(ids, PromptText) and ids.clip)):
                             budget = self.answer_budget(budget_req, max_new, budget)
                             budget_ready = True
                         cap = max_new - n
