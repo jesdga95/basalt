@@ -1,5 +1,6 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/mxfp8_round.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -136,17 +137,8 @@ __device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols,
 #pragma unroll
     for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
 
-    uint8_t sb = 0u;
-    float inv = 0.0f;
-    if (amax > 0.0f) {
-        const float ratio = amax * (1.0f / 448.0f);
-        const uint32_t bits = __float_as_uint(ratio);
-        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-        if (e < -127) e = -127;
-        if (e > 127) e = 127;
-        sb = (uint8_t) (e + 127);
-        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-    }
+    float inv;
+    const uint8_t sb = block_scale(amax, inv);
 
     const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
     const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
@@ -523,15 +515,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
                 if (!row_live) continue;
-                uint8_t sb = 0u;
-                float inv = 0.0f;
-                if (amax > 0.0f) {
-                    const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
-                    int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-                    e = max(-127, min(127, e));
-                    sb = (uint8_t) (e + 127);
-                    inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-                }
+                float inv;
+                const uint8_t sb = block_scale(amax, inv);
                 const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
                 uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
 #pragma unroll

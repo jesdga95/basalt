@@ -20,6 +20,18 @@
 namespace mx = basalt::prefill::mxfp8;
 
 namespace {
+// FNV-1a 64 of device bytes
+uint64_t fnv_dev(const void* d, size_t n) {
+    std::vector<uint8_t> h(n);
+    cudaMemcpy(h.data(), d, n, cudaMemcpyDeviceToHost);
+    uint64_t x = 1469598103934665603ull;
+    for (uint8_t v : h) x = (x ^ v) * 1099511628211ull;
+    return x;
+}
+// frozen FNV-1a 64 of the planes written by quantize_f16, quantize_tokens and the squared-ReLU epilogue below
+constexpr uint64_t kPlanesTok = 0x63c1b7f7349a3949ull;
+constexpr uint64_t kPlanesF16 = 0x117f7c09250c2aabull;
+constexpr uint64_t kPlanesRelu2 = 0xcab39bb81fc746c6ull;
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "moe_mxfp8_test: CUDA error (%s): %s\n", what, cudaGetErrorString(e));
@@ -110,6 +122,17 @@ int mxfp4_section() {
     ck(cudaMalloc(&dblk, (n + 1) * 4), "malloc");
     mx::plan_blocks_w4(db, n, dblk, nullptr);
     mx::quantize_tokens(dx, tokens, C, C, da, nullptr);
+    const uint64_t h_tok = fnv_dev(da, mx::act_bytes(tokens, C));
+    std::vector<__half> hx16(hx.size());
+    for (size_t i = 0; i < hx.size(); ++i) hx16[i] = __float2half_rn(hx[i]);
+    void *dx16, *da16;
+    ck(cudaMalloc(&dx16, hx16.size() * 2), "malloc");
+    ck(cudaMemcpy(dx16, hx16.data(), hx16.size() * 2, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMalloc(&da16, mx::act_bytes(tokens, C)), "malloc");
+    mx::quantize_f16(static_cast<const uint16_t*>(dx16), tokens, C, C, da16, nullptr);
+    const uint64_t h_f16 = fnv_dev(da16, mx::act_bytes(tokens, C));
+    cudaFree(dx16);
+    cudaFree(da16);
     mx::Product p{};
     p.base = dw; p.stride = stride; p.w_rows = R; p.w_cols = C; p.n = n; p.act = da; p.act_rows = tokens;
     p.bounds = db; p.blk_off = dblk; p.blocks = mx::max_blocks_w4(pairs, n); p.ids = dids; p.dst_ids = ddst; p.dst = dout;
@@ -210,7 +233,12 @@ int mxfp4_section() {
     const int64_t n_codes = (int64_t) pairs * R;
     std::printf("moe_mxfp8 MXFP4 weights, squared-ReLU planes: %lld of %lld codes a step off, %lld further, %lld scales differ\n",
                 (long long) code_off, (long long) n_codes, (long long) code_far, (long long) scale_off_n);
-    const bool relu2_ok = code_far == 0 && code_off * 10000 <= n_codes && scale_off_n * 1000 <= (int64_t) pairs * (R / 32);
+    const uint64_t h_relu2 = fnv_dev(dh, mx::act_bytes(pairs, R));
+    const bool frozen = h_tok == kPlanesTok && h_f16 == kPlanesF16 && h_relu2 == kPlanesRelu2;
+    std::printf("moe_mxfp8 planes hashes: quantize_tokens %016llx, quantize_f16 %016llx, squared-ReLU %016llx: %s\n",
+                (unsigned long long) h_tok, (unsigned long long) h_f16, (unsigned long long) h_relu2,
+                frozen ? "frozen OK" : "FROZEN DIFFER");
+    const bool relu2_ok = frozen && code_far == 0 && code_off * 10000 <= n_codes && scale_off_n * 1000 <= (int64_t) pairs * (R / 32);
     // The non-GATHER instantiation (ids = null, the down product's): the same pair rows quantized into pair-indexed
     // activation planes, scattered to the same outputs, checked against double precision.
     void* da_n;
