@@ -106,6 +106,7 @@ struct PeerChain {
     unsigned long long* last = nullptr;         ///< the go value the last window took
     unsigned long long* done = nullptr;         ///< the main card's flag
     volatile int32_t* lost = nullptr;
+    unsigned* arrive = nullptr;                 ///< this card's block counter of the return (zero between windows)
     int layer = 0;
     int live = 0;                               ///< 0: no waits and no stores (a warm-up launch loads the kernels)
 };
@@ -116,9 +117,12 @@ void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int row
 void peer_wait(const PeerLink& link, void* stream, const void* warm = nullptr, size_t warm_bytes = 0);
 /// Peer card: waits for the layer's next go and takes it.
 void peer_take(const PeerChain& c, void* stream);
-/// Peer card: `bytes` of `out` (the grouped kernels' rows by pair) to `rows` on the main card (device `to`) through the copy
-/// engines (a kernel storing across the link is several times slower), then the main card's flag. `from`: this card.
-void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes, int to, int from, void* stream);
+/// Peer card: the rows of the pairs this card computed, from `out` (the grouped kernels' rows by pair, `width` floats each)
+/// to the same pairs' rows of `rows` on the main card, then the main card's flag. The pairs are the entries of moe_plan's
+/// plan on this card (start[*n_groups] of them, entry i the pair dst[i]; `pairs` is the plan's rows * k): a warp an
+/// entry stores its row, the other rows of `rows` stay as they were, and the last block to finish raises the flag.
+void peer_return(const PeerChain& c, const float* out, float* rows, const int32_t* dst, const int32_t* start,
+                 const int32_t* n_groups, int pairs, int width, void* stream);
 
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
