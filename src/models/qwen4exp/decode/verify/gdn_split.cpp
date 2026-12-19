@@ -75,6 +75,12 @@ bool Verifier::gs_decide(const WeightTable& wt, const ModelGeometry& g, int dev0
     }
     const int nk0 = gs_plan_bw(g, dev0, dev1);
     if (nk0 == 0) return false;
+    // the peer's mixer kernel holds kDmMixMaxT rows of a window: a wider solo window (a kept wide --spec) runs
+    // the mixer on CUDA0, as gs_init's own bound decides, so the split never arms and nothing of it is priced
+    if (max_t > (int) basalt::kernels::kDmMixMaxT) {
+        g_gs_off = true;
+        return false;
+    }
     constexpr double kMissMsPerGB = 0.263;   // decode CPU-tier misses per window per GB of displaced experts
     const int64_t HK = g.ssm_k_heads, N = g.n_embd, nk1 = HK - nk0;
     const int64_t C1 = g.ssm_conv_channels / HK * nk1, Z1 = g.ssm_value_dim / HK * nk1;

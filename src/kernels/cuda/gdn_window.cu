@@ -857,10 +857,8 @@ void opt_in_smem(K kernel, size_t smem, bool* seen) {
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         return;
     }
-    if (bool& set = seen[dev]; !set) {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        set = true;
-    }
+    if (bool& set = seen[dev]; !set && cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) == cudaSuccess)
+        set = true;   // only a success is remembered: a refused opt-in is retried at the next launch
 }
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };

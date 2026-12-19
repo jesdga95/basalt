@@ -14,6 +14,7 @@
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
 #include <chrono>
+#include <functional>
 #include <thread>
 
 namespace basalt::models::qwen4exp::generate {
@@ -76,6 +77,10 @@ int cache_size(Context& context) {
     // the GDN mixer split is priced once, before either card sizes its experts: its peer reserve displaces experts
     // only when the cards cannot hold them all
     int64_t peer_room_bytes = 0;   // what the peer's expert tier may hold
+    // CUDA0's share of the split, and the re-pricing the auto-sized cache triggers when it keeps fewer rows than
+    // --spec: gs_init arms the split for the rows the verifier runs, so its price follows the same rows
+    int64_t gs_b = 0;
+    std::function<void(int)> gs_reprice;
     if (o.peer_device >= 1) {
         int d0 = 0, count = 0;
         size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
@@ -100,6 +105,13 @@ int cache_size(Context& context) {
         const int64_t outside = std::max<int64_t>(0, (int64_t) expert_total_bytes - cache0 - std::max<int64_t>(peer_room, 0));
         peer_room_bytes = std::max<int64_t>(peer_room, 0);
         const int64_t split = basalt::core::Verifier::gs_peer_bytes(wt, g, d0, o.peer_device);
+        // the auto-sized cache can still narrow the window (batch <= 1): retake the decision on its rows, the
+        // only ones gs_init will ever run, and CUDA0's share follows the decision made there
+        gs_reprice = [=, &gs_b](int rows) {
+            const int64_t outside = std::max<int64_t>(0, (int64_t) expert_total_bytes - cache0 - std::max<int64_t>(peer_room, 0));
+            basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, rows, std::min(split, outside));
+            gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
+        };
         basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, max_t, std::min(split, outside));
     }
     basalt::core::ExpertCache xcache;
@@ -170,7 +182,6 @@ int cache_size(Context& context) {
         la.draft_bind = (uint64_t) draft_bind;
         la.peer_prompt = peer_prompt.main;
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
-        int64_t gs_b = 0;
         if (o.peer_device >= 1) {
             int d0 = 0;
             cudaGetDevice(&d0);
@@ -191,6 +202,8 @@ int cache_size(Context& context) {
             o.spec = rows;
             // the drafter loaded at the wider --spec: its draft row buffers follow the window, not the flag
             if (context.mtp != nullptr) context.mtp->narrow_rows(rows);
+            // the peer split's price follows the narrowed window, so CUDA0 and the peer keep only what these rows use
+            if (gs_reprice) gs_reprice(rows);
         }
         context.window_arena_planned =
             o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;

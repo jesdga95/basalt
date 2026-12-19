@@ -111,6 +111,66 @@ int main() {
         }
     }
 
+    // A start that turns its batch slots off after the sessions' streamed KV was sized brings --spec back into
+    // the window those page tables resolve: sized for 16 rows at batch 4, the solo run comes back to 16 - and a
+    // batched start that already fits is untouched, as is a whole-cache run whose every block is on the card.
+    {
+        basalt::core::qsa_set_kv_window_rows(16);
+        Options o = base_valid();
+        o.kv_resident = 16 * 514 * 4;
+        o.max_context = 131072;
+        o.spec = 32;
+        o.batch = 0;   // slots off: a solo window of 32 rows over tables sized for 16
+        cli::narrow_kv_window_to_sessions(o);
+        if (o.spec != 16) {
+            std::fprintf(stderr, "FAIL slots off: spec %d, want 16\n", o.spec);
+            ++fail;
+        }
+        o.spec = 32;
+        o.batch = 4;   // the batched start stays: its segments already fit the sized window
+        cli::narrow_kv_window_to_sessions(o);
+        if (o.spec != 32) {
+            std::fprintf(stderr, "FAIL slots on: spec %d, want 32\n", o.spec);
+            ++fail;
+        }
+        o.spec = 32;
+        o.batch = 0;
+        o.kv_resident = 0;   // no streaming: every block resolves, no width to keep
+        cli::narrow_kv_window_to_sessions(o);
+        if (o.spec != 32) {
+            std::fprintf(stderr, "FAIL whole cache: spec %d, want 32\n", o.spec);
+            ++fail;
+        }
+        basalt::core::qsa_set_kv_window_rows(0);
+    }
+
+    // --spec past the verify window's rows is refused for the CLI and for --gpu-plan alike: the auto-sized cache
+    // narrows o.spec before validate_generation_options would read it, so the check comes before normalize.
+    {
+        Options o = base_valid();   // suffix_draft's default 3: lookup's bonus rides along at spec >= 2
+        bool bad = false;
+        for (int s : {33, 100}) {
+            o.spec = s;
+            const char* err = cli::spec_window_error(o);
+            if (err == nullptr || std::strstr(err, "at most 32") == nullptr) {
+                std::fprintf(stderr, "FAIL --spec %d: got '%s'\n", s, err != nullptr ? err : "accepted");
+                bad = true;
+            }
+        }
+        o.spec = 32;
+        if (cli::spec_window_error(o) != nullptr) {
+            std::fprintf(stderr, "FAIL --spec 32 rejected\n");
+            bad = true;
+        }
+        o.spec = 33;
+        o.suffix_draft = 0;   // no lookup: the cap stands on its own
+        if (cli::spec_window_error(o) == nullptr) {
+            std::fprintf(stderr, "FAIL --spec 33 without lookup accepted\n");
+            bad = true;
+        }
+        if (bad) ++fail;
+    }
+
     // Concurrent slots rejected.
     {
         Options o = base_valid();

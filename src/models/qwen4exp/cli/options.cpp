@@ -192,6 +192,24 @@ int kv_stream_window_rows(const CommonOptions& o) {
     return basalt::kernels::solo_window_rows(o.batch, width ? *width : o.spec);
 }
 
+const char* spec_window_error(const CommonOptions& o) {
+    if (o.spec <= (int) basalt::kernels::kVerifySegMaxT) return nullptr;
+    static const std::string msg = "--spec: the verify window holds at most " +
+                                   std::to_string((int) basalt::kernels::kVerifySegMaxT) + " rows";
+    return msg.c_str();
+}
+
+void narrow_kv_window_to_sessions(Options& o) {
+    // a whole-cache run resolves every block of the context: its windows need no width kept
+    if (o.kv_resident <= 0 || (int64_t) o.kv_resident >= (int64_t) o.max_context) return;
+    const int want = basalt::kernels::solo_window_rows(o.batch, o.spec);
+    const int sized = basalt::core::qsa_kv_window_rows();
+    if (want <= sized) return;
+    basalt::log::warn("basalt generate", "the verify windows keep %d rows: the streamed KV's page tables were sized "
+                                         "for that width, not --spec %d", sized, o.spec);
+    o.spec = sized > 1 ? sized : 2;
+}
+
 bool normalize_speculation_options(Options& o) {
     // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
     // is a one-token window through the verify path.

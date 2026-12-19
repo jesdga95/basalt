@@ -11,7 +11,6 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
@@ -287,14 +286,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     // --spec past the window's rows is refused here, before prompt lookup's bonus and the auto-sized cache rewrite
     // o.spec: validate_generation_options alone would read the already-narrowed value and pass --spec 100.
-    if (o.spec > (int) basalt::kernels::kVerifySegMaxT) {
-        basalt::log::error("basalt generate", "--spec: the verify window holds at most %d rows",
-                           basalt::kernels::kVerifySegMaxT);
+    if (const char* reason = cli::spec_window_error(o)) {
+        basalt::log::error("basalt generate", "%s", reason);
         return 2;
     }
     // streamed KV (resident minimum, --kv-disk staging) sizes on the windows the verifier will run, so set the
-    // width before the flags that quote its minimum are validated
+    // width before the flags that quote its minimum are validated.  The width is this engine pass's configuration:
+    // the guard hands it back to the default for whatever starts next in the process, as memory_plan's does.
     basalt::core::qsa_set_kv_window_rows(cli::kv_stream_window_rows(o));
+    struct KvWindowGuard {
+        ~KvWindowGuard() { basalt::core::qsa_set_kv_window_rows(0); }
+    } kv_window_guard;
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
     if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;

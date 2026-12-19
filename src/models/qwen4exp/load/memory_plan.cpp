@@ -191,7 +191,9 @@ uint64_t peer_split_bound(const Options& o, const core::ModelGeometry& g, const 
                            ? core::Verifier::hs_peer_bytes(head.row_bytes(), head.type, n_vocab, g.n_embd, max_t,
                                                            dev0, dev1)
                            : 0;
-    return (uint64_t) (hs + (int64_t) gs);
+    // as gs_init: the peer's mixer kernel holds kDmMixMaxT rows of a window - a wider window runs the mixer on
+    // CUDA0 and moves only the head's split, so only the head's reserve is priced on the peer
+    return (uint64_t) (hs + (max_t > (int) basalt::kernels::kDmMixMaxT ? 0 : (int64_t) gs));
 }
 
 // gpu-mode peer (TierPeers): the experts the main card's `slots` leave out, then copies of its coldest unless
@@ -441,6 +443,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = std::string("qwen4exp: ") + reason;
         return;
     }
+    if (const char* reason = cli::spec_window_error(raw_o)) {
+        p.reason = std::string("qwen4exp: ") + reason;
+        return;
+    }
     {
         Options ask_o = raw_o;
         ask_o.kv = ask.kv;
@@ -450,7 +456,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
     }
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
-    // drafter's
+    // drafter's.  The window width follows the asked batch: if the run's slots fall back to solo, the start narrows
+    // --spec back to this window (sessions.cpp) and never widens past it, so no run outgrows the sized page tables
     const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o));
     const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, raw_o, split, t); });
     if (!k.reason.empty()) {
