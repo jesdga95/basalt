@@ -138,6 +138,9 @@ void native_grouped_set_gu2(int mode);
 /// This thread's grouped calls launch SwiGLU/down plain (no programmatic dependents) while off; the bits are the
 /// same. The peer stream turns it off: there, a dependent launch never completes while the main graph runs.
 bool native_grouped_set_dependents(bool on);   // returns the previous value, for save/restore
+/// This thread's grouped calls run the staged MXFP4 gate/up kernel that overlaps a warp's second row pair with the first pair's arithmetic
+/// and sums its lanes in fewer shuffles while on (the default); the bits are the same. For tests that compare the two.
+bool native_grouped_set_gu_overlap(bool on);   // returns the previous value, for save/restore
 
 /// The bench only: the kernel layout (EXP_MODE values; -1 = the environment's) and the phase
 /// (0 all, 1 gate/up + SwiGLU + quantize, 2 down).
