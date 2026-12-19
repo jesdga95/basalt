@@ -405,6 +405,12 @@ class Manage:
         self.catalog = Catalog(lambda: manage_config.configured_paths(config_path), models_dir)
         self.puller = Puller(self.catalog, models_dir)
 
+    def delete_plan(self, name: str) -> dict:
+        return delete_plan(self.models_dir, self.config_path, name)
+
+    def delete_pack(self, name: str) -> dict:
+        return delete_pack(self.models_dir, self.config_path, name, self.engine_bin)
+
 
 def restart(argv: list[str], router, delay_s: float = 0.5) -> None:
     """Re-exec this server in place once `delay_s` has passed, on a thread of its own so the restart answer goes out
