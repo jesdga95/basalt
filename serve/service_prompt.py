@@ -6,7 +6,7 @@ from pathlib import Path
 
 from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
-from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
+from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
@@ -71,7 +71,12 @@ class ServicePrompt:
                 levels.setdefault(rendered, tier)
         kwargs, rendered = request(None)
         default = "none" if kwargs.get("enable_thinking") is False else levels.get(rendered)
-        result = ([*levels.values(), "none"], default)
+        # a template whose `none` still thinks (`none_effort`) and renders what a listed tier renders, as Mistral 5's does (it has no
+        # switch: `none` asks for `low`), has no thinking-off level to list
+        none_same = self.dialect.none_effort and request("none")[1] in levels
+        if none_same and default == "none":
+            default = levels[request("none")[1]]
+        result = ([*levels.values(), *([] if none_same else ["none"])], default)
         self._effort_probe = (key, result)
         return result
 
@@ -251,6 +256,8 @@ class ServicePrompt:
             max_new = ctx - CTX_SLACK
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
         prompt.max_new = max_new
+        if self.fit_max_tokens and not unset:
+            prompt.asked_max_new = max_new
         return prompt, self.thinking_on(kwargs), max_new
 
     def _check_images(self, messages, images) -> None:
@@ -334,6 +341,7 @@ class ServicePrompt:
         elif max_new > room:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)
+            log_shortening(max_new, room, len(ids), ctx)
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
         return ids, self.thinking_on(kwargs), max_new
 

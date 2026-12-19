@@ -186,6 +186,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                                   (unsigned long long) (lock.skipped >> 20));
             for (auto& sc : conversations->take_spilled())
                 if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
+            release_park_heap();
         } else {
             if (!e.empty()) basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
             to_ram = false;

@@ -14,8 +14,8 @@
 // one checkpoint's state.  Both are keyed by the token prefix they belong to and by their bytes, so a conversation
 // written again a few turns on, or another one that starts the same way with the same bytes, refers to the files that
 // are there and writes only the new ones.  Block and state files nobody refers to are removed between writes.
-// A conversation stores the state of its root checkpoint (the end of the system prompt) and of its last kTurnStates
-// turn ends; the checkpoints a stride inside a long prompt and older turn ends are not written.
+// A conversation stores every checkpoint in its image. Earlier images stay available until the disk budget evicts
+// them, including checkpoints that a later image no longer holds.
 #include "basalt/core/conversation_store.hpp"
 #include "conversation_store_format.hpp"
 
@@ -237,6 +237,25 @@ bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector
     return false;
 }
 
+bool ConversationStore::holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const {
+    if (!open_) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& c : checks) {
+        const int64_t len = (int64_t) c.ids.size();
+        if (len <= 0) return false;
+        const auto covers = [&](const auto& e) {
+            if (!e->mine || e->cvec != cvec || e->ids.size() < c.ids.size()) return false;
+            if (e->ids.size() != c.ids.size() && std::find(e->checks.begin(), e->checks.end(), len) == e->checks.end())
+                return false;
+            return std::equal(c.ids.begin(), c.ids.end(), e->ids.begin()) &&
+                   count_imgs_below(e->imgs, len) == c.imgs.size() &&
+                   std::equal(c.imgs.begin(), c.imgs.end(), e->imgs.begin());
+        };
+        if (std::none_of(entries_.begin(), entries_.end(), covers)) return false;
+    }
+    return true;
+}
+
 
 // ------------------------------------------------------------------------------------------------ loading
 
@@ -308,9 +327,12 @@ void ConversationStore::drop_locked(size_t index, bool keep_file) {
         }
         // a write in progress finishes into a file nobody indexes: the writer removes it (see writer)
     } else {
-        if (!keep_file) {
-            if (reading_.count(e.name)) unlinked_.push_back(e.name);
-            else basalt::platform::remove_file(dir_ + "/" + e.name);
+        if (reading_.count(e.name)) unlinked_[e.name] += e.bytes;
+        else if (!keep_file) {
+            const auto path = dir_ + "/" + e.name;
+            uint64_t bytes = 0;
+            if (!basalt::platform::remove_file(path) && basalt::platform::file_size(path, bytes))
+                unlinked_[e.name] += bytes;
         }
         release_locked(e.refs);
     }
@@ -318,14 +340,18 @@ void ConversationStore::drop_locked(size_t index, bool keep_file) {
 }
 
 void ConversationStore::unlink_unread_locked() {
-    for (size_t i = 0; i < unlinked_.size();) {
-        const std::string& name = unlinked_[i];
+    for (auto it = unlinked_.begin(); it != unlinked_.end();) {
+        const std::string& name = it->first;
         const auto again =
             std::find_if(entries_.begin(), entries_.end(), [&](const auto& e) { return e->name == name; });
         // open for a read still, or queued again under the name: the next pass
-        if (reading_.count(name) || (again != entries_.end() && (*again)->job)) { ++i; continue; }
-        if (again == entries_.end()) basalt::platform::remove_file(dir_ + "/" + name);   // else written again: its file
-        unlinked_.erase(unlinked_.begin() + (std::ptrdiff_t) i);
+        if (reading_.count(name) || (again != entries_.end() && (*again)->job)) { ++it; continue; }
+        if (again == entries_.end()) {
+            const auto path = dir_ + "/" + name;
+            uint64_t bytes = 0;
+            if (!basalt::platform::remove_file(path) && basalt::platform::file_size(path, bytes)) { ++it; continue; }
+        }
+        it = unlinked_.erase(it);
     }
 }
 
@@ -343,22 +369,22 @@ void ConversationStore::gc_locked(int64_t min_age) {
     }
 }
 
-void ConversationStore::evict_locked() {
-    auto total = [&]() { return counted_bytes_locked(); };
-    uint64_t have = total();
-    if (have > budget_) {   // what nobody uses goes first
+void ConversationStore::evict_locked(uint64_t need) {
+    if (need > budget_) return;
+    const auto over = [&]() { return counted_bytes_locked() > budget_ - need; };
+    if (over()) {   // what nobody uses goes first
+        unlink_unread_locked();
         gc_locked(0);
-        have = total();
     }
-    while (have > budget_) {
+    while (over()) {
         size_t victim = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i]->job && (victim == SIZE_MAX || entries_[i]->used < entries_[victim]->used)) victim = i;
+            if (!entries_[i]->job && !reading_.count(entries_[i]->name) &&
+                (victim == SIZE_MAX || entries_[i]->used < entries_[victim]->used)) victim = i;
         if (victim == SIZE_MAX) break;
         drop_locked(victim);
         gc_locked(0);
         ++stats_.evicted;
-        have = total();
     }
 }
 
@@ -407,11 +433,40 @@ ConversationStore::Stats ConversationStore::stats() const {
 
 uint64_t ConversationStore::counted_bytes_locked() const {
     uint64_t t = 0;
+    // The active reservation survives superseding its queued entry. Parts already held by the writer
+    // are paid out of its reservation as their on-disk sizes become known, so they count only once.
     for (const auto& e : entries_)
-        if (!e->job) t += e->bytes;
-    // (a file nothing refers to that a read still holds open goes when the read closes it, not by an eviction)
-    for (const auto& [n, p] : parts_) if (p.refs > 0 || !reading_.count(n)) t += p.bytes;
+        if (!e->job || e->job.get() != active_write_) t += e->bytes;
+    if (active_write_) {
+        uint64_t remaining = active_write_->bytes;
+        for (const auto& name : active_write_->held) {
+            auto it = parts_.find(name);
+            if (it != parts_.end()) remaining -= std::min(remaining, it->second.bytes);
+        }
+        t += remaining;
+    }
+    for (const auto& [n, p] : parts_) t += p.bytes;
+    for (const auto& [n, bytes] : unlinked_) t += bytes;
     return t;
+}
+
+uint64_t ConversationStore::evictable_bytes_locked() const {
+    uint64_t t = 0;
+    std::map<std::string, int> removable_refs;
+    for (const auto& e : entries_) {
+        if (e->job || reading_.count(e->name)) continue;
+        t += e->bytes;
+        for (const auto& name : e->refs) ++removable_refs[name];
+    }
+    for (const auto& [name, part] : parts_)
+        if (!reading_.count(name) && part.refs <= removable_refs[name]) t += part.bytes;
+    return t;
+}
+
+bool ConversationStore::projected_budget_locked(uint64_t need, uint64_t counted) const {
+    if (need > budget_) return false;
+    const uint64_t room = budget_ - need;
+    return counted <= room || counted - std::min(counted, evictable_bytes_locked()) <= room;
 }
 
 uint64_t ConversationStore::queued_bytes() const {
@@ -449,6 +504,25 @@ bool ConversationStore::within_queue(uint64_t bytes, uint64_t queue_cap) const {
 
 bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
     if (!open_ || !within_budget(bytes) || !within_queue(bytes, queue_cap)) return false;
+    // the projection: what the folder holds plus what would join it.  fits() is a question and never evicts, so it
+    // refuses only when not even evicting everything evictable could make room (put() makes room first).  The
+    // figures are captured under mu_; queued_bytes() takes mu_ itself and is called after the lock is released.
+    uint64_t counted = 0;
+    bool projected = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        counted = counted_bytes_locked();
+        projected = projected_budget_locked(bytes, counted);
+    }
+    if (!projected) {
+        ++refused_budget_;
+        if (!over_said_.exchange(true))
+            basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to disk: "
+                              "the folder holds %llu MiB of %llu MiB and no eviction can make room "
+                              "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
+                            (unsigned long long) (counted >> 20), (unsigned long long) (budget_ >> 20));
+        return false;
+    }
     const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
     const bool room = free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
                       bytes <= free_bytes - kSpaceFloor - queued;
