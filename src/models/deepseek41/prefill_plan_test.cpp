@@ -14,7 +14,56 @@ static int g_fail = 0;
         }                                                                 \
     } while (0)
 
+static void early_experts() {
+    using Plan = EarlyExperts;
+    constexpr int n = Plan::kSlots;
+    CHECK(Plan::limit(-32) == 0 && Plan::limit(0) == 0 && Plan::limit(31) == 0 && Plan::limit(32) == 1);
+    CHECK(Plan::limit(32 * n - 1) == n - 1 && Plan::limit(32 * n) == n && Plan::limit(kHomeChunk) == n);
+    // A repeated prediction can claim only one destination, even with a partially filled buffer.
+    uint8_t src[2 * n] = {}, dst[n] = {};
+    Plan partial;
+    for (int i = 0; i < n; ++i) partial.slots[i].dst = dst + i;
+    partial.slots[0] = {7, src + 7, dst};
+    partial.slots[1] = {7, src + 7, dst + 1};
+    partial.slots[2] = {4, src + 4, dst + 2};
+    partial.match({1, 7, 9});
+    CHECK(partial.slots[1].ready(0, 7, src + 7));
+    CHECK(partial.slots[1].dst == dst);
+    for (int i = 0; i < n; ++i) {
+        if (i != 1) CHECK(!partial.slots[i].src);
+        for (int j = 0; j < i; ++j) CHECK(partial.slots[i].dst != partial.slots[j].dst);
+    }
+    // Even IDs are predicted in reverse order. Odd IDs need their own free slots.
+    for (int count : {0, 1, kStageExperts - 1, kStageExperts, kStageExperts + 1, n - 1, n, n + 1}) {
+        std::vector<int> used;
+        for (int e = 0; e < count; ++e) used.push_back(e);
+        Plan plan;
+        for (int i = 0; i < n; ++i) {
+            const int e = 2 * (n - i - 1);
+            plan.slots[i] = {e, src + e, dst + i};
+        }
+        plan.match(used);
+        bool taken[n] = {};
+        for (int i = 0; i < n; ++i) {
+            const auto& slot = plan.slots[i];
+            CHECK(slot.dst != nullptr);
+            if (!slot.dst) continue;
+            const auto at = slot.dst - dst;
+            CHECK(at >= 0 && at < n && !taken[at]);
+            if (at >= 0 && at < n) taken[at] = true;
+            const int group = i / kStageExperts;
+            const bool hit = i < count && i % 2 == 0;
+            CHECK(slot.ready(group, i, src + i) == hit);
+            if (hit) CHECK(at == n - 1 - i / 2);
+            CHECK(!slot.ready(group, i, src + i + 1));  // changed RAM backing
+            CHECK(!slot.ready(group, i + 1, src + i));  // short first launch
+            CHECK(!slot.ready(group + 2, i, src + i));  // reused stage
+        }
+    }
+}
+
 int main() {
+    early_experts();
     constexpr uint64_t GiB = 1ull << 30;
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {

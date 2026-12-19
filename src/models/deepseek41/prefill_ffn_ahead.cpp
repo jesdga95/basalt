@@ -39,9 +39,7 @@ prefill::PeerShare::Layer PrefillFfnImpl::share_layer(int il) const {
     sl.gu_stride = sl.stride;
     sl.down_off = L.down_off;
     sl.d_stride = sl.stride;
-    sl.zero_copy = (el.gu_type != GGML_TYPE_NVFP4 && el.d_type != GGML_TYPE_NVFP4 &&
-                    basalt::prefill::mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
-                    basalt::prefill::mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0);
+    sl.zero_copy = el.gu_type != GGML_TYPE_NVFP4 && el.d_type != GGML_TYPE_NVFP4 && direct_weights(el, g_);
     const int n_ff = g_.n_ff_exp;
     const float limit = g_.clamp_exp[(size_t) il];
     sl.act = [n_ff, limit, el](const float* gu, float* h, const prefill::PeerShare::Launch& l, void* stream) {
@@ -423,14 +421,12 @@ bool PrefillFfnImpl::ahead_buffers() {
 // Starts the copies of the next group of experts (in layer order) into its slot; they depend on no routing. VRAM
 // experts execute in place via w_gu/w_dn pointer tables with no D2D copy; the second card's experts stay where they are.
 bool PrefillFfnImpl::issue_next(std::string& err) {
-    namespace mmq = basalt::prefill::mmq;
     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
     const int l = (int) (issued_ / G), g = (int) (issued_ % G);   // the card's layer, in its order
     Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
-    const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
-                           mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
+    const bool zero_copy = direct_weights(el, g_);
     int64_t last = -1;   // the group's last ring piece
     if (pf_on_)
         for (int q = 0; q < kStageExperts && g * kStageExperts + q < g_.n_expert; ++q)
@@ -492,8 +488,8 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
 // The routed experts of one layer for a long chunk: every group of experts is staged ahead of its products, across
 // layer boundaries, so the bus copies overlap the attention and the products of the layers before. The second card
 // computes its share beside them.
-bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
-                  std::string& err) {
+bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
+                                 std::string& err) {
     namespace mmq = basalt::prefill::mmq;
     const int K = g_.n_used, NE = g_.n_expert;
     const int G = (NE + kStageExperts - 1) / kStageExperts;
@@ -503,15 +499,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
         return false;
     }
-    if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
-        cudaEventSynchronize(ids_ev_out_);
-        ids_staged_layer_ = -1;
-    } else {
-        cudaStreamSynchronize(st);
-        basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
-    }
     const int buf = il & 1;
-    cudaEventSynchronize(h_done_[buf]);
     int32_t* const map_h = h_map_[buf];
     int32_t* const tok_h = h_tok_[buf];
     std::vector<std::vector<int32_t>> by((size_t) NE);   // pair = t * K + slot
@@ -580,8 +568,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
     if (bnd_total > 0) cudaMemcpyAsync(bnd_all_, h_bnd_[buf], bnd_total * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(h_done_[buf], st);
 
-    const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
-                           mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
+    const bool zero_copy = direct_weights(el, g_);
     if (tok_n > 0) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
 
     for (int g = 0; g < G; ++g) {
