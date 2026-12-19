@@ -159,6 +159,11 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     return {};
 }
 
+bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+    core::ExpertTier* const t = m_.tier();
+    return core::tier_map({&t, 1}, total, homes, routed);
+}
+
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the
 // ones it held.
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
