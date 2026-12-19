@@ -517,8 +517,8 @@ int sessions(Context& context) {
                     basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi) == 0) {
                     cudaGetLastError();
                     basalt::core::qsa_set_kv_lazy(false);
-                    if (lazy != nullptr) delete lazy;
-                    else if (buf != nullptr) cudaFree(buf);
+                    if (lazy == nullptr && buf != nullptr) cudaFree(buf);
+                    delete lazy;
                     size_t fb = 0, tb = 0;
                     const bool measured = basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess;
                     basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "

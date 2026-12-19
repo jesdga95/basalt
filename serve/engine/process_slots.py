@@ -429,14 +429,14 @@ class EngineSlots:
         from there, so the server log says which rule moved it."""
         if not meet:
             return None
-        best = max(range(len(meet)), key=lambda b: meet[b])
+        eligible = [b for b in range(len(meet)) if self.slot_owner.get(b) in (None, session)]
+        if not eligible:
+            return None
+        best = max(eligible, key=lambda b: meet[b])
         m = meet[best]
         if best == slot or m < SHARED_HEAD_MIN or m <= meet[slot]:
             return None
         held = self.slot_held[best]
-        owner = self.slot_owner.get(best)
-        if owner is not None and owner != session:
-            return None   # another session's conversation: kept, by design
         if self.slot_busy[best]:
             why = "it is busy"
         elif m < held and best not in turns:

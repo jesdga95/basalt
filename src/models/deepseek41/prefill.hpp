@@ -38,7 +38,10 @@ public:
     virtual void cancel_ahead() {}
     /// Opens temporary split-mode PeerShare helpers borrowing the idle partner GPU when free VRAM permits. Safe to
     /// skip or fail softly: the run proceeds on a single card per half when VRAM is tight.
-    virtual void open_split_shares(int total_tokens) { (void) total_tokens; }
+    virtual void open_split_shares(int total_tokens, bool allow_skip = true) {
+        (void) total_tokens;
+        (void) allow_skip;
+    }
     /// Closes any temporary split-mode PeerShare helpers so decode keeps 100% of VRAM.
     virtual void close_split_shares() {}
 };
