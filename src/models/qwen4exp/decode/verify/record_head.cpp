@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -77,9 +78,7 @@ bool Verifier::WindowRecorder::head() {
         for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
             if (v_.df_layers_[k] + 1 == g.n_layers) {
                 taps_last = true;
-                cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.head_mixed_,
-                                  (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) T,
-                                  cudaMemcpyDeviceToDevice, cs);
+                copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
             }
         if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);

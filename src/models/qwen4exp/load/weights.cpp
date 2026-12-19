@@ -44,16 +44,18 @@ int weights(Context& context) {
     // CUDA0's int8 projections: those of its layers (a layer split: those before the first stage's) and any outside a layer
     const DenseI8& dense_i8 = *context.dense_i8;
     const int64_t i8_hi = multi_gpu ? (*context.split_at)[0] : g.n_layers;
-    uint64_t dense_bytes = 0, mtp_bytes = 0, head_bytes = 0;
+    uint64_t dense_bytes = 0, mtp_bytes = 0;
+    basalt::core::NativeHead::Form head_form;
     std::set<std::string> index_names;
     for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
     const bool planned =
         basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
-        basalt::core::NativeHead::plan_bytes(o.native_shards, *context.model_file, head_bytes, err) &&
+        basalt::core::NativeHead::plan_form(o.native_shards, *context.model_file, head_form, err) &&
         (o.mtp.empty() || o.spec < 2 ||
          basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
                                               basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
                                               mtp_bytes, err));
+    const uint64_t head_bytes = head_form.bytes();
     uint64_t df_bytes = 0;
     if (planned && !o.dflash2.empty() && o.spec >= 2) {
         basalt::core::Dflash2Config dc;
@@ -80,6 +82,8 @@ int weights(Context& context) {
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
+        context.cuda0_post_sessions_bytes =
+            mtp_bytes + (multi_gpu ? (draft_head ? head_bytes : 0) : head_bytes) + df_bytes + dm_bytes;
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
                             dm_bytes +
                             dense_i8.bytes(0, i8_hi, true) +

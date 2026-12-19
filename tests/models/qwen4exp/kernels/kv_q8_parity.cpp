@@ -5,10 +5,16 @@
 //   1. INT8 codes and FP16 scales are BITWISE equal to the host reference (same f16_from_f32 rounding);
 //   2. the INT8 gather is BITWISE equal to the host dequantization of those codes;
 //   3. against the FP16 path, the INT8 values differ by at most half a quantization step of their group plus the
-//      fp16 rounding of both sides (0.624 steps).
+//      fp16 rounding of both sides (0.624 steps);
+//   4. extreme groups (past fp16's range, a lone NaN, an all-NaN group) store finite scales and gather finite
+//      values;
+//   5. the prefill append matches the decode append bit-for-bit on the same values, matches a host mirror of the
+//      shared quantization on its own extreme groups, and the fp16-pool branch holds past-range values finite.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -27,6 +33,22 @@ void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
 template <typename T> T* dalloc(size_t n) { T* p = nullptr; ck(cudaMalloc(&p, n * sizeof(T) + 64), "malloc"); ck(cudaMemset(p, 0, n * sizeof(T) + 64), "memset"); return p; }
+// the finite-scale quantization every writer runs (q8_group_quant), as a host mirror
+struct group_ref {
+    uint16_t sbits;
+    float sf;
+    int qcap;
+};
+group_ref group_quant_ref(float amax) {
+    group_ref r{0, 0.0f, 0};
+    if (amax > 0.0f) {
+        r.sbits = k::f16_from_f32(std::min(amax / 127.0f, 65504.0f));
+        r.sf = k::f32_from_f16(r.sbits);
+        r.qcap = r.sf > 0.0f ? (int) std::min(127.0f, std::floor(65504.0f / r.sf)) : 0;
+    }
+    return r;
+}
+float finite_ref(float x) { return std::fabs(x) > 65504.0f ? std::copysign(65504.0f, x) : x; }
 }  // namespace
 
 int main() {
@@ -136,6 +158,177 @@ int main() {
     // |x - q*sf| <= sf/2 (the stored scale keeps |x|/sf <= 127.06, so no clamping), plus the fp16 rounding of each
     // side: at most 2^-11 relative of a value up to 127*sf, i.e. 127/2048 = 0.062 steps each -> 0.5 + 0.124
     if (!(worst <= 0.5 + 2.0 * 127.0 / 2048.0 + 1e-3)) { std::fprintf(stderr, "FAIL: INT8 vs FP16 error %.3f steps\n", worst); ++g_fail; }
+    // 4. a group past the range of an fp16 scale (8.32M): amax / 127 overflows to an inf scale with every code 0, and
+    //    every gathered value of the group is 0 * inf = NaN. One NaN in the K/V makes every later attention row NaN and
+    //    ties the logits at 0. A NaN in the input must not poison the group either, and an all-NaN group (amax NaN)
+    //    must store scale 0. Every gathered value must be finite.
+    {
+        int32_t* t1 = dalloc<int32_t>(1);
+        ck(cudaMemset(t1, 0, 4), "t1");
+        int8_t *kq1 = dalloc<int8_t>((size_t) P * H * D), *vq1 = dalloc<int8_t>((size_t) P * H * D);
+        uint16_t *ks1 = dalloc<uint16_t>((size_t) P * H * G), *vs1 = dalloc<uint16_t>((size_t) P * H * G);
+        uint16_t *kg1 = dalloc<uint16_t>((size_t) H * D), *vg1 = dalloc<uint16_t>((size_t) H * D);
+        int32_t* d_id0 = dalloc<int32_t>(1);
+        ck(cudaMemset(d_id0, 0, 4), "id0");
+        for (int variant = 0; variant < 3; ++variant) {
+            std::vector<float> kv(H * D, 1.0f), vv(H * D, 1.0f);
+            for (int h = 0; h < H; ++h) {
+                if (variant == 0) kv[h * D] = 1e8f;                                  // one value past fp16's range
+                else if (variant == 1) kv[h * D] = NAN;                              // one NaN among finite values
+                else for (int i = 0; i < D / G; ++i) kv[h * D + i] = NAN;            // an all-NaN group: amax is NaN
+            }
+            int32_t hstep[k::kStepCount] = {0, 1, 0, 1};
+            ck(cudaMemcpy(step, hstep, sizeof hstep, cudaMemcpyHostToDevice), "step");
+            ck(cudaMemcpy(kcur, kv.data(), kv.size() * 4, cudaMemcpyHostToDevice), "k");
+            ck(cudaMemcpy(vcur, vv.data(), vv.size() * 4, cudaMemcpyHostToDevice), "v");
+            k::kv_append_q8_step(kq1, vq1, ks1, vs1, t1, step, kcur, vcur, s, nullptr);
+            k::kv_gather_q8_step(kq1, vq1, ks1, vs1, t1, d_id0, step, 1, s, kg1, vg1, nullptr);
+            ck(cudaDeviceSynchronize(), "extreme gather");
+            std::vector<uint16_t> g((size_t) H * D);
+            ck(cudaMemcpy(g.data(), kg1, g.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+            long bad = 0;
+            for (uint16_t h : g) bad += std::isfinite(k::f32_from_f16(h)) ? 0 : 1;
+            if (bad) {
+                std::fprintf(stderr, "FAIL: %ld of %d gathered K values are not finite after a group with %s\n", bad,
+                             H * D, variant == 0 ? "amax 1e8" : (variant == 1 ? "a NaN" : "an all-NaN group"));
+                ++g_fail;
+            }
+        }
+        // a page written before the write clamp (or by another writer): an inf scale with every code 0. The read
+        // must not form 0 * inf: a lost group reads as 0, not as a NaN.
+        ck(cudaMemset(kq1, 0, (size_t) P * H * D), "poison codes");
+        std::vector<uint16_t> inf_scale((size_t) P * H * G, 0x7C00);
+        ck(cudaMemcpy(ks1, inf_scale.data(), inf_scale.size() * 2, cudaMemcpyHostToDevice), "poison scale");
+        int32_t hstep[k::kStepCount] = {0, 1, 0, 1};
+        ck(cudaMemcpy(step, hstep, sizeof hstep, cudaMemcpyHostToDevice), "step");
+        k::kv_gather_q8_step(kq1, vq1, ks1, vs1, t1, d_id0, step, 1, s, kg1, vg1, nullptr);
+        ck(cudaDeviceSynchronize(), "poisoned gather");
+        std::vector<uint16_t> gp((size_t) H * D);
+        ck(cudaMemcpy(gp.data(), kg1, gp.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+        long badp = 0;
+        for (uint16_t h : gp) badp += std::isfinite(k::f32_from_f16(h)) ? 0 : 1;
+        if (badp) {
+            std::fprintf(stderr, "FAIL: %ld of %d gathered K values are not finite from a stored inf scale\n", badp, H * D);
+            ++g_fail;
+        }
+        ck(cudaFree(t1), "free"); ck(cudaFree(kq1), "free"); ck(cudaFree(vq1), "free");
+        ck(cudaFree(ks1), "free"); ck(cudaFree(vs1), "free"); ck(cudaFree(kg1), "free"); ck(cudaFree(vg1), "free");
+        ck(cudaFree(d_id0), "free");
+    }
+    // 5. the prefill append (the prompt path's twin of kv_append_q8_step, through the prefill entry that
+    //    dispatches by shape): the same values must store the same codes and scales bit-for-bit, and its own
+    //    extreme groups must store finite scales whose codes dequantize inside fp16's range. The fp16-pool
+    //    branch must hold past-range values to the finite half range instead of storing inf.
+    {
+        // the model's shape; the append's geometry (2 KV heads, 256 wide, 64-value groups) is the same for all
+        basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
+        const int T = 6, pos0 = 100;
+        std::vector<float> kin((size_t) T * 2 * D), vin(kin.size());
+        for (int t = 0; t < T; ++t) {
+            float* k = kin.data() + (size_t) t * 2 * D;
+            float* v = vin.data() + (size_t) t * 2 * D;
+            const float scale = (t == 5) ? 40.f : 1.f;   // small and large groups
+            for (int i = 0; i < 2 * D; ++i) { k[i] = nd(rng) * scale; v[i] = nd(rng) * scale; }
+            if (t == 1) { k[0] = 1e8f; v[D + 2 * 64 + 5] = 7e4f; }        // one past 127x fp16's range, one past it
+            else if (t == 2) v[D + 64 + 3] = NAN;                          // one NaN among finite values
+            else if (t == 3) std::fill(v + D + 3 * 64, v + D + 3 * 64 + 64, NAN);                  // an all-NaN group
+            else if (t == 4) std::fill(k + 2 * 64, k + 2 * 64 + 64, 0.f);                         // an all-zero group
+        }
+        int8_t *kq5 = dalloc<int8_t>((size_t) cells * H * D), *vq5 = dalloc<int8_t>((size_t) cells * H * D);
+        uint16_t *ks5 = dalloc<uint16_t>((size_t) cells * H * G), *vs5 = dalloc<uint16_t>((size_t) cells * H * G);
+        int8_t *kq6 = dalloc<int8_t>((size_t) cells * H * D), *vq6 = dalloc<int8_t>((size_t) cells * H * D);
+        uint16_t *ks6 = dalloc<uint16_t>((size_t) cells * H * G), *vs6 = dalloc<uint16_t>((size_t) cells * H * G);
+        float *kcur5 = dalloc<float>(H * D), *vcur5 = dalloc<float>(H * D);
+        float *K5 = dalloc<float>(kin.size()), *V5 = dalloc<float>(vin.size());
+        ck(cudaMemcpy(K5, kin.data(), kin.size() * 4, cudaMemcpyHostToDevice), "K");
+        ck(cudaMemcpy(V5, vin.data(), vin.size() * 4, cudaMemcpyHostToDevice), "V");
+        basalt::prefill::kv_append(K5, V5, T, pos0, d_table, P, nullptr, nullptr, kq5, vq5, ks5, vs5, nullptr);
+        for (int t = 0; t < T; ++t) {   // the decode twin on the same values
+            int32_t hstep[k::kStepCount] = {pos0 + t, pos0 + t + 1, 0, 0};
+            ck(cudaMemcpy(step, hstep, sizeof hstep, cudaMemcpyHostToDevice), "step");
+            ck(cudaMemcpy(kcur5, kin.data() + (size_t) t * 2 * D, H * D * 4, cudaMemcpyHostToDevice), "k");
+            ck(cudaMemcpy(vcur5, vin.data() + (size_t) t * 2 * D, H * D * 4, cudaMemcpyHostToDevice), "v");
+            k::kv_append_q8_step(kq6, vq6, ks6, vs6, d_table, step, kcur5, vcur5, s, nullptr);
+        }
+        ck(cudaDeviceSynchronize(), "prefill append");
+        std::vector<int8_t> aq((size_t) cells * H * D), bq(aq.size()), av(aq.size()), bv(aq.size());
+        std::vector<uint16_t> as((size_t) cells * H * G), bs(as.size()), avs(as.size()), bvs(as.size());
+        ck(cudaMemcpy(aq.data(), kq5, aq.size(), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(bq.data(), kq6, bq.size(), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(av.data(), vq5, av.size(), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(bv.data(), vq6, bv.size(), cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(as.data(), ks5, as.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(bs.data(), ks6, bs.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(avs.data(), vs5, avs.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(bvs.data(), vs6, bvs.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+        long bad_twin = 0;
+        for (size_t i = 0; i < aq.size(); ++i) { bad_twin += aq[i] == bq[i] ? 0 : 1; bad_twin += av[i] == bv[i] ? 0 : 1; }
+        for (size_t i = 0; i < as.size(); ++i) { bad_twin += as[i] == bs[i] ? 0 : 1; bad_twin += avs[i] == bvs[i] ? 0 : 1; }
+        if (bad_twin) { std::fprintf(stderr, "FAIL: %ld prefill code/scale words differ from the decode append\n", bad_twin); ++g_fail; }
+        // the host mirror of the shared quantization must reproduce every stored word of every touched group,
+        // and every stored scale must be finite with every dequantized value inside fp16's range
+        long bad_ref = 0, bad_finite = 0;
+        for (int t = 0; t < T; ++t) {
+            const int pos = pos0 + t;
+            const long long page5 = table[pos / P];
+            for (int kvsel = 0; kvsel < 2; ++kvsel)
+                for (int h = 0; h < H; ++h)
+                    for (int g = 0; g < G; ++g) {
+                        const float* x = (kvsel ? vin.data() : kin.data()) + (size_t) t * 2 * D + h * D + g * 64;
+                        const long long row = (page5 * H + h) * P + pos % P;
+                        const int8_t* codes = (kvsel ? av.data() : aq.data()) + row * D + g * 64;
+                        const uint16_t* scales = (kvsel ? avs.data() : as.data()) + row * G + g;
+                        float amax = 0.f;
+                        for (int i = 0; i < 64; ++i) amax = std::fmax(amax, std::fabs(finite_ref(x[i])));
+                        const group_ref r = group_quant_ref(amax);
+                        if (*scales != r.sbits) ++bad_ref;
+                        if (!std::isfinite(r.sf)) ++bad_finite;
+                        for (int i = 0; i < 64; ++i) {
+                            // a NaN value's quotient is not finite: the kernels' conversion stores it as 0
+                            int q = 0;
+                            if (r.sf > 0.f) {
+                                const float d = finite_ref(x[i]) / r.sf;
+                                if (std::isfinite(d)) q = (int) std::nearbyint(d);
+                            }
+                            q = std::clamp(q, -r.qcap, r.qcap);
+                            if (codes[i] != (int8_t) q) ++bad_ref;
+                            if (r.sf > 0.f && std::fabs((float) q * r.sf) > 65504.0f) ++bad_finite;
+                        }
+                    }
+        }
+        if (bad_ref) { std::fprintf(stderr, "FAIL: %ld prefill codes/scales differ from the host reference\n", bad_ref); ++g_fail; }
+        if (bad_finite) { std::fprintf(stderr, "FAIL: %ld prefill stored values dequantize outside fp16's range\n", bad_finite); ++g_fail; }
+        // the fp16-pool branch: a past-range value is held to the finite half range, not stored as inf
+        {
+            const int pos = 200;
+            std::vector<float> kf(2 * D, 1.f), vf(2 * D, 1.f);
+            kf[0] = 1e8f; vf[D + 64] = 7e4f;
+            float *Kf = dalloc<float>(2 * D), *Vf = dalloc<float>(2 * D);
+            uint16_t *kp5 = dalloc<uint16_t>((size_t) cells * H * D), *vp5 = dalloc<uint16_t>((size_t) cells * H * D);
+            ck(cudaMemcpy(Kf, kf.data(), kf.size() * 4, cudaMemcpyHostToDevice), "Kf");
+            ck(cudaMemcpy(Vf, vf.data(), vf.size() * 4, cudaMemcpyHostToDevice), "Vf");
+            basalt::prefill::kv_append(Kf, Vf, 1, pos, d_table, P, kp5, vp5, nullptr, nullptr, nullptr, nullptr, nullptr);
+            ck(cudaDeviceSynchronize(), "prefill fp16 append");
+            long bad_fp = 0;
+            for (int h = 0; h < H; ++h) {
+                const long long rh = ((long long) table[pos / P] * H + h) * P + pos % P;
+                std::vector<uint16_t> pk((size_t) D), pv((size_t) D);
+                ck(cudaMemcpy(pk.data(), kp5 + rh * D, pk.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+                ck(cudaMemcpy(pv.data(), vp5 + rh * D, pv.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+                for (int i = 0; i < D; ++i) {
+                    if (pk[i] != k::f16_from_f32(finite_ref(kf[h * D + i]))) ++bad_fp;
+                    if (pv[i] != k::f16_from_f32(finite_ref(vf[h * D + i]))) ++bad_fp;
+                    bad_fp += std::isfinite(k::f32_from_f16(pk[i])) ? 0 : 1;
+                    bad_fp += std::isfinite(k::f32_from_f16(pv[i])) ? 0 : 1;
+                }
+            }
+            if (bad_fp) { std::fprintf(stderr, "FAIL: %ld fp16-pool words are not the clamped value or are not finite\n", bad_fp); ++g_fail; }
+            ck(cudaFree(Kf), "free"); ck(cudaFree(Vf), "free"); ck(cudaFree(kp5), "free"); ck(cudaFree(vp5), "free");
+        }
+        ck(cudaFree(kq5), "free"); ck(cudaFree(vq5), "free"); ck(cudaFree(ks5), "free"); ck(cudaFree(vs5), "free");
+        ck(cudaFree(kq6), "free"); ck(cudaFree(vq6), "free"); ck(cudaFree(ks6), "free"); ck(cudaFree(vs6), "free");
+        ck(cudaFree(kcur5), "free"); ck(cudaFree(vcur5), "free"); ck(cudaFree(K5), "free"); ck(cudaFree(V5), "free");
+    }
     std::printf("kv_q8_parity: %s (worst INT8-vs-FP16 error %.3f quantization steps)\n", g_fail ? "FAILED" : "OK", worst);
     return g_fail ? 1 : 0;
 }

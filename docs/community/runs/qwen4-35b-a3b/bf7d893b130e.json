@@ -1,0 +1,35 @@
+{
+  "submitter": "k_5060ti",
+  "date": "2026-12-12",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 94,
+  "cpu": "AMD Ryzen 7 9700X, 8 cores",
+  "ram_gbps": 48.1,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8130.7,
+  "prefill_64k_tps": 9129.4,
+  "decode_tps": 293.2,
+  "decode_conv_tps": 172.3,
+  "decode_struct_tps": 406.9,
+  "decode_prose_tps": 146.2,
+  "accept_conv_pct": 66.3,
+  "accept_struct_pct": 90.6,
+  "accept_prose_pct": 62.4,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

@@ -93,7 +93,31 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     std::vector<std::string> perrs(all_peers.size());
     for (size_t i = 0; i < all_peers.size(); ++i)
         peer_ok[i] = (uint8_t) (down ? all_peers[i]->sleep(perrs[i]) : all_peers[i]->wake(perrs[i], ready));
-    vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
+    bool any_slept = false;
+    if (down)
+        for (size_t i = 0; i < all_peers.size(); ++i) any_slept = any_slept || peer_ok[i] != 0;
+    bool wakes_joined = false;
+    std::function<bool(std::string&)> finish_wake;
+    if (!down) finish_wake = [&](std::string& err) {
+        if (!wakes_joined) {
+            for (size_t i = 0; i < all_peers.size(); ++i)
+                if (peer_ok[i] && !all_peers[i]->wake_wait(perrs[i])) peer_ok[i] = 0;
+            wakes_joined = true;
+        }
+        for (size_t i = 0; i < all_peers.size(); ++i)
+            if (!peer_ok[i]) {
+                if (err.empty()) err = "WAKE: the peer card's tier could not come back (" + perrs[i] + ")";
+                return false;
+            }
+        return true;
+    };
+    vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply, finish_wake);
+    // Even if the main refill failed or had no homes to reclaim, join before changing the repin state.
+    if (finish_wake) (void) finish_wake(verr);
+    // after vram_command: its shrink step clears the error string on a path it does not fail on, so a
+    // refusal said before it would be wiped before the gates below see it
+    if (down && o.diag_sleep_refuse && verr.empty())
+        verr = "diag: the sleep is refused after the peer tiers slept";
     if (repin) {
         if (!src.repin_finish(uerr) && verr.empty()) verr = "WAKE: " + uerr;
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
@@ -109,18 +133,32 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     }
     bool any_peer_fail = false;
     for (size_t i = 0; i < all_peers.size(); ++i) {
-        if (!down && peer_ok[i] && !all_peers[i]->wake_wait(perrs[i])) peer_ok[i] = 0;
         if (!peer_ok[i]) {
             any_peer_fail = true;
-            if (!down) {
-                if (verr.empty()) verr = "WAKE: the peer card's tier could not come back (" + perrs[i] + ")";
-            } else {
+            if (down)
                 basalt::log::warn("basalt serve", "SLEEP: the peer tier on CUDA%d stays as it is (%s)",
                                   all_peers[i]->device(), perrs[i].c_str());
-            }
         }
     }
-    if (!all_peers.empty() && !any_peer_fail) {
+    if (down && !verr.empty() && any_slept) {
+        // the sleep was refused after the peer tiers slept: the server does not suspend the process, so no WAKE
+        // command follows, and the tiers would stay asleep with their VRAM given back for the rest of the run
+        bool undo_ok = true;
+        for (size_t i = 0; i < all_peers.size(); ++i) {
+            if (!peer_ok[i]) continue;
+            std::string uerr;
+            if (all_peers[i]->wake(uerr, nullptr)) (void) all_peers[i]->wake_wait(uerr);
+            if (!uerr.empty()) {
+                undo_ok = false;
+                basalt::log::error("basalt serve", "SLEEP: the peer tier on CUDA%d could not come back after the"
+                                                   " refusal (%s)", all_peers[i]->device(), uerr.c_str());
+            }
+        }
+        if (undo_ok)
+            basalt::log::warn("basalt serve", "SLEEP: %s; the peer tier is back", verr.c_str());
+    } else if (down && !verr.empty())
+        basalt::log::warn("basalt serve", "SLEEP: %s", verr.c_str());
+    if (!all_peers.empty() && !any_peer_fail && !(down && !verr.empty())) {
         basalt::log::info("basalt serve", "%s: the peer tier%s %s; %.0f ms with the main cache",
                           (down ? "SLEEP" : "WAKE"), all_peers.size() > 1 ? "s" : "",
                           down ? "gave VRAM back" : "is back",
@@ -168,6 +206,11 @@ Engine::~Engine() {
         if (hh != nullptr) cudaFreeHost(hh);
     hand_hosts.clear();
     if (hb_host != nullptr) { cudaFreeHost(hb_host); hb_host = nullptr; }
+    for (float* dh : df_tap_hosts)
+        if (dh != nullptr) cudaFreeHost(dh);
+    df_tap_hosts.clear();
+    df_pf_tap_dev.clear();
+    df_tap_dev[0] = df_tap_dev[1] = nullptr;
     if (d_hist != nullptr) {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
         cudaFree(d_hist);

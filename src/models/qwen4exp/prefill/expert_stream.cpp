@@ -95,7 +95,6 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
 }
 
 bool Prefill::Run::Chunk::Experts::Group::walk() {
-    if (cpu_maybe) cudaEventRecord(m.cpu_gev[0], m.cs);
     for (int i = 0; i < DQ; ++i) m.dq_of[i] = -1;   // the ring's contents are this layer's
     if (!stream_all) {
         size_t staged = 0;
@@ -110,7 +109,9 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
             if (stage_of[j] < 0) {
                 ++owner.stats_.experts_resident;
                 const int32_t rs = m.host_res ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
-                const uint8_t* bd = rs >= 0 && m.cache ? m.cache->device_slot(rs) : m.ring_peer->slot_ptr(l, e);
+                // no slot and no peer: null, which compute() refuses (not a call through a null ring_peer)
+                const uint8_t* bd = rs >= 0 && m.cache ? m.cache->device_slot(rs)
+                                    : m.ring_peer      ? m.ring_peer->slot_ptr(l, e) : nullptr;
                 if (!compute(j, bd, -1)) return false;
             } else {
                 cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);

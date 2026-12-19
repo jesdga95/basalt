@@ -14,7 +14,6 @@
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
-#include "basalt/core/logit_bias.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/core/device.hpp"
@@ -249,7 +248,7 @@ private:
     // whole part.
     static constexpr int64_t kBesideChunkFloor = 4096;
     bool any_loan{};
-    static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
+    static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512, 256};
     int64_t split_chunk_max{};
     bool split_ready{};
     std::vector<uint32_t> split_hist{};   // the routed entries the stages counted in the last split read
@@ -277,6 +276,9 @@ private:
     basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
     std::vector<float*> hand_hosts{};
     float* hb_host{};
+    std::vector<float*> df_tap_hosts{};
+    float* df_tap_dev[2]{};
+    std::vector<float*> df_pf_tap_dev{};
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
     basalt::core::PoolMultiFn win_pool_fn{};
@@ -389,6 +391,7 @@ private:
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
+    std::vector<basalt::model::ModelSession::ImageKvHold> vis_kv_holds;
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_evicted{};
@@ -555,7 +558,9 @@ private:
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
-    bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
+    bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr,
+                      const std::function<bool(std::string&)>& before_reclaim = {});
+    int64_t min_loan_chunk() const;   // the smallest chunk a prompt loan is planned for
     int64_t cache_floor_slots();
     int64_t lend_floor_slots(const PfPart& p, int64_t chunk, const basalt::core::ExpertCache& cache);
     int64_t split_floor_slots();
@@ -632,21 +637,40 @@ private:
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
+    /// `keep_free`: device bytes that stay free beside `bytes` above the reserve (a KV grow's headroom for window graphs).
+    /// `cut`: where the cache is cut when this reading of the free memory lacks `bytes`, as the caller planned it from its
+    /// own reading (the KV floor's cut, pool_floor_cut); -1: at the bytes this reading lacks.
     bool graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, const char* what = "batch window graphs",
-                         const basalt::core::SessionState* self = nullptr);
+                         const basalt::core::SessionState* self = nullptr, int64_t keep_free = 0, int64_t cut = -1);
     basalt::program::KvCeiling kv_ceiling_side(const KvSide& sd, int64_t cap = -1);
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     int64_t slot_cells(const basalt::core::SessionState& u, int64_t positions) const;
+    /// The cells slot state `u` needs for `positions`: the positions and the next window.
+    static int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions);
+    // ---- the KV floor (--kv-pool full|N; kv_pool_floor.cpp): each side's sessions take their pages from that card's pool
+    // (kv_pools[side]), which holds the floor from the end of the start
+    /// Holds the floor on every side once the start has placed everything else: the pages it lacks beyond the cells backed
+    /// by then come out of the side's free memory and, past that, its expert cache's tail, as a conversation's would.
+    /// False with `e` when a side cannot hold it: the refusal, with the largest count of tokens every side holds.
+    bool hold_pool_floor(std::string& e);
+    /// The device bytes of the side's floor no session backs now: a grow takes them before any new device memory.
+    int64_t pool_floor_free(int side) const;
+    /// The new device memory that backing `cells` cells of `s` takes on the side: its grow less the floor's free pages.
+    int64_t kv_fresh_bytes(const KvSide& sd, const basalt::core::SessionState& s, int64_t cells) const;
+    /// Whether an idle conversation that leaves VRAM gives the side's card memory back. With a floor held and no page
+    /// out above it, its cells go back to the floor: the card gets nothing.
+    bool park_frees_vram(int side) const;
     uint64_t row_hash(int c, int t);
     void enc_command(const std::string& cmd);
     // ---- the solo path: a start without slots runs the verifier's solo windows (solo.cpp)
-    int64_t pool_headroom() const { return bslot_ss.empty() || turns ? 0 : (int64_t) kGraphHeadroom; }   ///< device memory a pool keeps free for window graphs
+    int64_t pool_headroom() const { return (int64_t) pool_graph_headroom(!bslot_ss.empty(), !turns); }   ///< device memory a pool keeps free for window graphs
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
+    int mtp_store_for_slot(int b) const;
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
-    basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
+    basalt::model::Result solo_window(const Session& slot, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
     bool solo_enter(int b, int64_t pos);
@@ -661,11 +685,6 @@ private:
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
-    basalt::model::Result solo_bias(const float* bias);
-    basalt::model::Result slot_bias(int b, const float* bias);
-    std::vector<std::vector<float>> slot_bias_;   ///< (turns) each slot's logit bias, empty: none
-    int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
-    bool bias_any_ = false;                       ///< some slot has had a bias
     int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
@@ -678,7 +697,13 @@ private:
     basalt::kernels::SamplerParams solo_sp_{};
     int64_t solo_drawn_pos_ = -1;
     int32_t solo_drawn_anchor_ = -1;
-    int solo_drawn_n_ = 0;
+    int solo_drawn_n_ = 0, solo_drawn_slot_ = -1;
+    uint64_t df_settle_failed_gen_ = 0;
+    void clear_solo_proposal() {
+        solo_n_ = solo_drawn_n_ = 0;
+        solo_drawn_slot_ = solo_drawn_anchor_ = -1;
+        solo_drawn_pos_ = -1;
+    }
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;
@@ -696,11 +721,15 @@ private:
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
+    void trims_due_apply();
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
+    std::optional<uint64_t> own_chunk_shortfall(int64_t chunk);   ///< no result if the prompt cannot use owned buffers
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
-    int64_t slot_kv_bytes(int b);
+    std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
+    /// each card's KV floor pages no session maps (its reservoir's free pages)
+    std::vector<basalt::model::ModelSession::CardKv> kv_unmapped_by_card();
     std::string kv_line(int b);
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
@@ -734,6 +763,13 @@ private:
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
+    // Retry a single card's incomplete cache regrow periodically while evicted experts wait for slots.
+    static constexpr int kRegrowRetryRounds = 256;
+    bool regrow_short_ = false;        ///< one card: the last regrow left evicted experts without their slots
+    int regrow_wait_ = 0;              ///< rounds left until room_take tries that regrow again
+    /// per slot: the positions a trim refused while a prompt's loan was out keeps (-1: none); applied once the loan is
+    /// back, dropped when the slot backs cells again
+    std::vector<int64_t> trim_due_;
     bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};

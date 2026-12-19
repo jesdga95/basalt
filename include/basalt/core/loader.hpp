@@ -103,6 +103,10 @@ public:
     /// nothing; the bytes sum to counted().
     std::vector<std::pair<std::string, uint64_t>> counted_by_target(int main_card) const;
 
+    /// The RAM the expert tiers of this start have planned into pinned memory: each tier adds its estimate when it
+    /// plans, the split's tiers one after another, so the sum is what the load will commit against one machine's RAM.
+    uint64_t planned_ram_bytes = 0;
+
 private:
     std::vector<File> files_;
     std::vector<LoadItem> items_;
@@ -119,6 +123,8 @@ public:
     /// it sizes anything from the free memory, so what the streams take on a card is not the caches'.  -1: the calling
     /// thread's current device.
     bool prepare(const std::vector<int>& devices, std::string& err);
+    /// Pre-allocates the default pinned file-read staging buffers before model planning consumes pinned-memory headroom.
+    bool preallocate_staging(std::string& err);
     Loader(const Loader&) = delete;
     Loader& operator=(const Loader&) = delete;
 

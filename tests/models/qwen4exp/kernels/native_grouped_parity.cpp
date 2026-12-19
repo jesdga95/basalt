@@ -17,6 +17,8 @@
 //
 // Random bytes are valid codes for every format here (every grid index is in range); only the fp16 block scales are
 // set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
+// Every grouped call in check() also reruns with native_grouped_set_dependents(false); the plain launch must match
+// the dependent launch bit for bit over the same plan and rows.
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -290,7 +292,8 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
             for (const uint32_t v : ref) w += v != 0xFFFFFFFFu;
             written += w;
             for (const int64_t gy : {(int64_t) 0, (int64_t) 1, (int64_t) 2, (int64_t) 3, (int64_t) 4, (int64_t) S.cap + 3}) {
-                const auto got = S.result(false, gy, (calls & 1) ? 0x7F : 0x00, s);
+                const int junk = (calls & 1) ? 0x7F : 0x00;
+                const auto got = S.result(false, gy, junk, s);
                 ++calls;
                 size_t diff = 0;
                 for (size_t i = 0; i < ref.size(); ++i) diff += ref[i] != got[i];
@@ -298,6 +301,17 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                     std::printf("  %-8s/%-7s base %d, %d groups, grid_groups %lld: %zu of %zu floats differ (max rel "
                                 "%.3g)  FAIL\n", name_of(gu), name_of(dt), base, ng, (long long) gy, diff, ref.size(),
                                 max_rel(ref, got));
+                    ++bad;
+                }
+                // the plain grouped launch (no programmatic dependents) must match the dependent one bit for bit
+                const bool dep_prev = k::native_grouped_set_dependents(false);
+                const auto plain = S.result(false, gy, junk, s);
+                k::native_grouped_set_dependents(dep_prev);
+                size_t pdiff = 0;
+                for (size_t i = 0; i < ref.size(); ++i) pdiff += got[i] != plain[i];
+                if (pdiff) {
+                    std::printf("  %-8s/%-7s base %d, %d groups, grid_groups %lld: dependents off differs in %zu floats  FAIL\n",
+                                name_of(gu), name_of(dt), base, ng, (long long) gy, pdiff);
                     ++bad;
                 }
             }

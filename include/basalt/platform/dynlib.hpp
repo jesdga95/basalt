@@ -36,6 +36,10 @@ public:
     /// `NAME-MAJOR.dll` on Windows (FFmpeg's names on both).
     static std::string versioned_name(const char* name, int major);
 
+    /// Why the last `open_app` on this thread found no library, as the platform's loader says it ("libcublas.so.13:
+    /// cannot open shared object file: No such file or directory"); on Windows, the places that were searched.
+    static std::string open_error();
+
     /// The file the library was loaded from; empty when the platform does not say.
     std::string path() const;
 

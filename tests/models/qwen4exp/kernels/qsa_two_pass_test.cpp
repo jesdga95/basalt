@@ -279,7 +279,7 @@ std::vector<int32_t> topk(const std::vector<float>& sc, int64_t n_kv, int64_t n_
 
 struct Band { int mode = 0; std::vector<int64_t> again; int64_t cand = 0; };
 
-// the band kernel on the host (tp_band_kernel, qsa_select.cu): the same steps and constants
+// the band kernel on the host (tp_band_kernel, qsa_select_two_pass.cuh): the same steps and constants
 Band band(const std::vector<float>& s1, const std::vector<float>& eps, int64_t n_kv, int64_t n_bid, int64_t width) {
     Band r;
     if (n_kv <= width) return r;

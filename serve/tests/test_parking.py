@@ -15,7 +15,8 @@ from serve.engine.errors import EngineStuck
 from serve.frontend import ChatTemplate
 from serve.parking import ModelCache
 from serve.router import Router
-from serve.service import RamShort, Service
+from serve.service_core import RamShort
+from serve.service import Service
 from serve.tests.test_router import Base, SwapEngine, TEMPLATE
 from serve.util.text import ByteTokenizer
 
@@ -293,9 +294,17 @@ class Parking(Base):
         self.assertEqual(self.chat("B")[0], 200)
 
     def test_unloading_the_active_model_clears_current(self):
+        def wait_for_turn_to_end(model):
+            # The HTTP body can arrive before the handler releases its router turn.
+            svc = self.svcs[model]
+            with self.router.cv:
+                self.assertTrue(self.router.cv.wait_for(lambda: self.router.busy[svc] == 0, timeout=5.0),
+                                f"{model} still has a request turn")
+
         self.assertEqual(self.chat("A")[0], 200)
         self.assertEqual(self.chat("B")[0], 200)
         self.assertIs(self.router.current, self.svcs["B"])
+        wait_for_turn_to_end("B")
         status, body = self.post("/v1/unload", {"model": "B"})
         self.assertEqual(status, 200, body)
         self.assertEqual(json.loads(body)["status"], "unloaded")
@@ -308,6 +317,7 @@ class Parking(Base):
         self.assertEqual(self.chat("C")[0], 200)
         self.assertIs(self.router.current, self.svcs["C"])
         self.assertEqual(self.events.count(("end", "B")), 1)
+        wait_for_turn_to_end("C")
         status, body = self.post("/unload", {})
         self.assertEqual(status, 200, body)
         self.assertEqual(json.loads(body)["status"], "unloaded")
@@ -352,7 +362,7 @@ class FloorRefusal(unittest.TestCase):
         svc = Service.__new__(Service)
         with mock.patch.object(Service, "_sleep_fits", return_value=None), \
                 mock.patch.object(Service, "_gpu_state_mib", return_value=3000), \
-                mock.patch("serve.service.available_ram_mib", return_value=100):
+                mock.patch("serve.service_sleep.available_ram_mib", return_value=100):
             why = svc.park_refusal(3072)
         self.assertIsInstance(why, RamShort)
         self.assertEqual(why.fields, {"ram_free_mib": 100, "state_mib": 3000, "keep_mib": 3072})
@@ -371,7 +381,7 @@ class Off(Base):
 
 class Setting(unittest.TestCase):
     def services(self, n=2, reserve=None):
-        return [SimpleNamespace(engine=SimpleNamespace(spawn=(None, ["--ram-reserve-mib", str(reserve)] if reserve else [])))
+        return [SimpleNamespace(engine=SimpleNamespace(spawn=(None, ["--ram-reserve-mib", str(reserve)] if reserve is not None else [])))
                 for _ in range(n)]
 
     def plan(self, mib, services, mock_engine=False, linux=True, total=65536):
@@ -396,6 +406,7 @@ class Setting(unittest.TestCase):
         self.assertIn("up to 20000 MiB", line)
         self.assertIn("under 3072 MiB", line)
         self.assertEqual(self.plan(20000, self.services(reserve=8192))[0], (20000, 9216))
+        self.assertEqual(self.plan(20000, self.services(reserve=0))[0], (20000, 1024))
 
     def test_a_setting_that_cannot_work_stops_the_start(self):
         self.assertIn("0 (off) or more", self.refused(-1, self.services()))

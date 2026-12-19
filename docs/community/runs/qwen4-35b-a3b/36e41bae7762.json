@@ -1,0 +1,35 @@
+{
+  "submitter": "Donian-kor",
+  "date": "2026-12-13",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060",
+      "vram_gib": 8,
+      "power_w": 145,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 5 9600, 6 cores",
+  "ram_gbps": 45.3,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7259.9,
+  "prefill_64k_tps": 6805.3,
+  "decode_tps": 167.9,
+  "decode_conv_tps": 89.6,
+  "decode_struct_tps": 231.9,
+  "decode_prose_tps": 82.0,
+  "accept_conv_pct": 66.4,
+  "accept_struct_pct": 93.8,
+  "accept_prose_pct": 61.7,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

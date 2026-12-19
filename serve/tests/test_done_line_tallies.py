@@ -1,7 +1,7 @@
 """The request's closing log line shows the expert hit, PCIe and SSD tallies when the engine sent each one; absent ones are left out."""
 import unittest
 
-from serve.service import done_line
+from serve.service_core import done_line
 
 
 class DoneLineTallies(unittest.TestCase):

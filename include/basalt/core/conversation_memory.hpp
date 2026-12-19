@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <istream>
 #include <mutex>
@@ -28,6 +29,14 @@ struct Admission {
     uint64_t floor = 0;        // what stays free after it
     uint64_t guard_floor = 0;  // the RAM guard's floor
     explicit operator bool() const { return check == AdmitCheck::Admitted; }
+
+    /// Optimistic bound for a shedding retry: even if it frees every byte, both floors still apply.
+    bool may_admit_after_reclaim(uint64_t bytes) const {
+        if (check == AdmitCheck::NoTelemetry) return false;
+        const uint64_t after = available + std::min(bytes, UINT64_MAX - available);
+        return (check != AdmitCheck::BelowGuard || after >= guard_floor) &&
+               conversation_memory_admit(after, need, floor);
+    }
 };
 
 /// The verdict on a capture: no telemetry, the RAM guard below its floor (`guard_ok` false), or less free than need + floor.
@@ -37,6 +46,22 @@ Admission conversation_admission(bool guard_ok, uint64_t guard_floor, std::optio
 /// The refused verdict in words, with the number that decided: "host free 1228 MiB < required 8192 MiB (need
 /// 4096 MiB + floor 4096 MiB)".
 std::string conversation_refusal(const Admission& a);
+
+/// The park path's decisions under their own names: refused= stays the total of RAM-admission refusals and
+/// these say which gate decided each one, plus the two paths that never asked admission at all.
+struct ParkFigures {
+    uint64_t refused_no_telemetry = 0, refused_guard = 0, refused_short = 0;
+    uint64_t not_stored = 0, yield_short = 0;
+    /// Count one admission verdict against the check that decided it; an admitted verdict counts nothing.
+    void note(const Admission& a) {
+        switch (a.check) {
+        case AdmitCheck::NoTelemetry: ++refused_no_telemetry; break;
+        case AdmitCheck::BelowGuard: ++refused_guard; break;
+        case AdmitCheck::Short: ++refused_short; break;
+        case AdmitCheck::Admitted: break;
+        }
+    }
+};
 
 /// Counts the refusals of RAM admission and groups them into episodes: one that opens when admission closes and
 /// ends when a capture is admitted again, so a log says each change once.

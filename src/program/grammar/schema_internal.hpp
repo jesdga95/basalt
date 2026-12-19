@@ -16,6 +16,20 @@
 
 namespace basalt::program::grammar {
 
+/// Splits str at every occurrence of delimiter (an empty str gives one empty part).
+inline std::vector<std::string> split(const std::string& str, const std::string& delimiter) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    size_t end = str.find(delimiter);
+    while (end != std::string::npos) {
+        parts.push_back(str.substr(start, end - start));
+        start = end + delimiter.length();
+        end = str.find(delimiter, start);
+    }
+    parts.push_back(str.substr(start));
+    return parts;
+}
+
 /// Unescapes one RFC 6901 JSON Pointer reference token (~1 -> /, ~0 -> ~) in a single left-to-right pass.
 inline bool json_pointer_unescape(std::string_view token, std::string& out) {
     out.clear();
@@ -131,5 +145,10 @@ private:
 
 /// The grammar for a whole document (rule `root`), as llama.cpp's json_schema_to_grammar. Throws std::invalid_argument.
 std::string schema_document_to_gbnf(const SchemaDocument& doc);
+
+/// Free-text rule for raw parameters. Strict mode requires later parameters; reserve_object gives leading '{' to JSON.
+std::string free_text_rule(SchemaConverter& c, const std::string& text_end, const std::string& param_close,
+                           const std::string& param_open, const std::string& fn_close, bool strict = false,
+                           bool reserve_object = false);
 
 }  // namespace basalt::program::grammar

@@ -266,11 +266,12 @@ def _r2(v):
 
 
 class Telemetry:
-    def __init__(self, extra=None, gpu_indices=None, gpu_factory=gpu_reader):
+    def __init__(self, extra=None, gpu_indices=None, gpu_factory=gpu_reader, tick=None):
         """`extra()` returns the server's own speeds, recorded each second. `gpu_indices`: the engine's cards
         (NVML numbering); `gpu_factory(index)` returns a reader with ok(), read(), name() and optionally
-        driver_version(), cuda_version()."""
-        self.extra = extra
+        driver_version(), cuda_version(). `tick()` runs after each sample (the server's high-water marks)."""
+        self.extra, self.tick = extra, tick
+        self.mem_peak: dict[int, int] = {}              # each card's most memory used since the sampler started
         self.lock = threading.Lock()
         self.now: dict = {"gpus": [], "cpu": None, "cpu_cores": None, "ram_used": None, "ram_total": None, "ram_cached": None,
                           "disk_read_mb": None}       # a sample's keys, before the first sample
@@ -354,6 +355,11 @@ class Telemetry:
     def record(self, s: dict) -> None:
         """Make sample `s` the current reading and add it to the history."""
         with self.lock:
+            for g in s["gpus"]:                         # each reading carries its card's high-water mark
+                if isinstance(g.get("mem_used"), int):
+                    self.mem_peak[g["index"]] = max(self.mem_peak.get(g["index"], 0), g["mem_used"])
+                if g["index"] in self.mem_peak:
+                    g["mem_used_peak"] = self.mem_peak[g["index"]]
             self.now = s
             for k in SERIES:
                 self.hist[k].append(_r2(s.get(k)))
@@ -368,6 +374,11 @@ class Telemetry:
     def _loop(self):
         while not self._stopped.is_set():
             self.record(self.sample())
+            if self.tick:
+                try:
+                    self.tick()
+                except Exception:  # noqa: BLE001 - telemetry must never take the server down
+                    pass
             self._stopped.wait(1.0)
 
     def snapshot(self):
