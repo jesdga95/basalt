@@ -125,15 +125,17 @@ bool PromptPath::init(std::string& err) {
         for (const auto& p : tier->peers()) peer_devs.push_back(p->device());
     peer_ = std::make_unique<PromptPeer>();
     if (!peer_->init(m_.geo(), m_.device(), peer_devs, kMaxChunk, err)) return false;
-    const Geometry& g = m_.geo();
-    lat_norm_.assign((size_t) g.n_moe, nullptr);
-    for (const BlockWeights& b : m_.blocks())
-        if (b.moe.layer >= 0 && b.moe.layer < g.n_moe) lat_norm_[(size_t) b.moe.layer] = b.moe.lat_norm;
-    for (int l = 0; l < g.n_moe; ++l)
-        if (!lat_norm_[(size_t) l]) {
-            err = "the prompt path has no latent norm for MoE layer " + std::to_string(l);
-            return false;
-        }
+    if (peer_devs.size() >= 2) {   // the peer prompt path runs only with two or more peer cards
+        const Geometry& g = m_.geo();
+        lat_norm_.assign((size_t) g.n_moe, nullptr);
+        for (const BlockWeights& b : m_.blocks())
+            if (b.moe.layer >= 0 && b.moe.layer < g.n_moe) lat_norm_[(size_t) b.moe.layer] = b.moe.lat_norm;
+        for (int l = 0; l < g.n_moe; ++l)
+            if (!lat_norm_[(size_t) l]) {
+                err = "the prompt path has no latent norm for MoE layer " + std::to_string(l);
+                return false;
+            }
+    }
     return true;
 }
 
@@ -180,8 +182,8 @@ cudaError_t PromptPath::alloc_all() {
     return cudaSuccess;
 }
 
-void PromptPath::free_all() {
-    if (peer_) peer_->free_all();
+void PromptPath::free_all(bool peer) {
+    if (peer && peer_) peer_->free_all();
     for (void* p : bufs_) cudaFree(p);
     bufs_.clear();
     if (staging_) cudaFree(staging_);
@@ -218,7 +220,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const auto fail_read = [&](std::string why) {
         free_all();
         std::string rerr;
-        restore_tier(st, rerr);
+        if (!restore_tier(st, rerr)) why += "; restoring the tier failed: " + rerr;
         err = std::move(why);
         return false;
     };
@@ -358,15 +360,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
-    if (!began_) {
-        if (peer_) peer_->free_all();
-        return true;
-    }
+    if (!began_) return !peer_ || !peer_->failed(err);
     began_ = false;
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
     if (peer_) peer_->end(st);
-    free_all();
+    free_all(/*peer=*/false);   // peer_->end drained and freed the cards' scratch
     bool ok = restore_tier(st, err);
     if (peer_) {
         std::string perr;
@@ -602,10 +601,14 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st);
-    if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
-        cudaEventRecord(done_[l & 1], st);
-        if (l + 2 < g.n_moe) issue(l + 2);
-    }
+    advance_staging(l, st);
+}
+
+// Frees layer `l`'s staging slot for layer l + 2, once layer `l`'s reads of it have finished on `st`.
+void PromptPath::advance_staging(int l, cudaStream_t st) {
+    if (!staging_ || hold_) return;   // only the last chunk of a pass releases the layer's staging
+    cudaEventRecord(done_[l & 1], st);
+    if (const int next = staging_next_layer(l, m_.geo().n_moe, hold_); next >= 0) issue(next);
 }
 
 int PromptPath::peer_card(int l) const { return peer_ ? peer_->layer_card(l) : -1; }
@@ -619,12 +622,15 @@ void PromptPath::experts_peer(int l, const float* lat, const int32_t* ids, const
     if (l < 0 || (size_t) l >= lat_norm_.size() || !lat_norm_[(size_t) l])
         throw std::runtime_error("mistral5 prompt: layer " + std::to_string(l) + " has no latent norm");
     peer_->launch(l, lat, ids, rw, lat_norm_[(size_t) l], rows, st);
+    // A peer layer advances the two-layer staging pipeline as a staged one does: its predecessor parity slot must be
+    // released and the layer two after it copied, or a staged layer behind a peer layer reads a stale slot.
+    advance_staging(l, st);
 }
 
 void PromptPath::peer_join(int l, int rows, float* latn, cudaStream_t st) {
     if (!peer_ || peer_card(l) < 0)
         throw std::runtime_error("mistral5 prompt: layer " + std::to_string(l) + " has no peer work to join");
-    peer_->join(rows, latn, st);
+    peer_->join(l, rows, latn, st);
 }
 
 }  // namespace basalt::models::mistral5

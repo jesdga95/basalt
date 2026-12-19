@@ -438,10 +438,15 @@ bool PromptPeer::open_with_budget(const std::vector<uint64_t>& budgets, int chun
         int all_peer = 0;
         for (int n : card_layer_count_) all_peer += n;
         std::string line = std::to_string(all_peer) + " of " + std::to_string(n_layers_) + " MoE layers all-peer";
-        for (size_t c = 0; c < cards_.size(); ++c)
+        for (size_t c = 0; c < cards_.size(); ++c) {
+            const int n = card_layer_count_[c];
+            const std::string state = n <= 0 ? "no all-peer layers"
+                                             : cards_[c]->block_rows > 0
+                                                   ? "block " + std::to_string(cards_[c]->block_rows) + " rows"
+                                                   : "disabled";
             line += "; card " + std::to_string(c) + " (device " + std::to_string(cards_[c]->device) + "): " +
-                    std::to_string(card_layer_count_[c]) + " layers, " +
-                    (cards_[c]->block_rows > 0 ? "block " + std::to_string(cards_[c]->block_rows) + " rows" : "disabled");
+                    std::to_string(n) + " layers, " + state;
+        }
         line += "; " + std::to_string(n_layers_ - all_peer) + " layers staged";
         basalt::log::info("basalt mistral5", "prompt peer: %s", line.c_str());
     }
@@ -459,18 +464,27 @@ void PromptPeer::free_scratch(Card& c) {
 
 void PromptPeer::free_all() {
     cudaError_t first = cudaSuccess;
-    for (auto& up : cards_) {
+    std::vector<bool> drain_failed(cards_.size(), false);
+    for (size_t c = 0; c < cards_.size(); ++c) {
+        auto& up = cards_[c];
         if (!up || !up->stream) continue;
         const core::OnDevice od(up->device);
         const cudaError_t e = cudaStreamSynchronize(up->stream);
-        if (first == cudaSuccess && e != cudaSuccess) first = e;
+        if (e != cudaSuccess) {
+            drain_failed[c] = true;
+            if (first == cudaSuccess) first = e;
+        }
     }
     if (first != cudaSuccess) {
         (void) cudaGetLastError();
         fail(std::string("stream drain: ") + cudaGetErrorString(first));
     }
-    for (auto& up : cards_) {
+    for (size_t c = 0; c < cards_.size(); ++c) {
+        auto& up = cards_[c];
         if (!up) continue;
+        // A card whose drain errored may still have work reading its scratch: leave the block mapped (the sticky error
+        // above fails the read loudly) rather than freeing memory the GPU may still touch.
+        if (drain_failed[c]) continue;
         const core::OnDevice od(up->device);
         free_scratch(*up);
     }
@@ -590,10 +604,13 @@ void PromptPeer::launch(int layer, const float* lat, const int32_t* ids, const f
     inflight_rows_ = rows;
 }
 
-void PromptPeer::join(int rows, float* latn, cudaStream_t main) {
+void PromptPeer::join(int layer, int rows, float* latn, cudaStream_t main) {
     std::string err;
     if (failed(err)) throw std::runtime_error(err);
     if (inflight_card_ < 0) throw_error("no peer layer is in flight");
+    if (layer != inflight_layer_)
+        throw_error("the joined layer " + std::to_string(layer) + " is not the one launched (" +
+                    std::to_string(inflight_layer_) + ")");
     if (rows != inflight_rows_) throw_error("the joined layer's rows do not match");
     Card& cd = *cards_[(size_t) inflight_card_];
     const size_t bytes = (size_t) rows * (size_t) lt_ * 4;

@@ -81,8 +81,9 @@ public:
     /// combined rows back to the bounce and `out_ev` recorded.
     void launch(int layer, const float* lat, const int32_t* ids, const float* rw, const float* lat_norm, int rows,
                 cudaStream_t main);
-    /// Waits for the launched layer's `out_ev` on `main`, copies its combined rows into `latn` and records `out_read_ev`.
-    void join(int rows, float* latn, cudaStream_t main);
+    /// Waits for the launched `layer`'s `out_ev` on `main`, copies its combined rows into `latn` and records `out_read_ev`.
+    /// A layer other than the one in flight is an error.
+    void join(int layer, int rows, float* latn, cudaStream_t main);
     /// Drains every peer stream, captures the first error and frees the cards' scratch; idempotent.
     void end(cudaStream_t main);
     /// Drains and frees the cards' scratch, keeping the streams, events and bounce for the next read.

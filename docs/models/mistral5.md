@@ -60,8 +60,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. When a full chunk cannot fit, smaller chunks can share a pass. Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions.
+  of up to 16,384 rows. When a full chunk cannot fit, smaller chunks can share a pass. Each layer whose experts are not
+  all on one peer card stages them once for the pass while each chunk keeps its own residual streams and positions;
+  with two or more peer cards, a layer whose every expert has a home on one peer card computes its prompt experts and
+  their combine on that card instead.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
@@ -82,10 +84,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
-  two layers ahead of the products. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
-  sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
-  cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
-  returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
+  two layers ahead of the products. With two or more peer cards, a layer whose every expert is resident on one peer
+  card computes its prompt experts on that card instead of staging them; the rest keep the staging path. The expert
+  hidden rows reuse the mixer's projection buffer, and DeltaProduct and sparse attention share scratch because only
+  one runs in each block. The buffers and staging can borrow VRAM from cached copies until decode starts. Expert homes
+  stay in place. If even a 512-row chunk cannot fit, the engine returns the borrowed memory and reads the remaining
+  rows in smaller decode windows. This is slower and logs a warning.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
@@ -140,6 +144,11 @@ use one peer. A layer split (`--gpu-mode split`) is not available, and a start t
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
+
+With two or more peer cards, a prompt layer whose experts all have a home on one card computes its prompt experts there
+instead of staging them on the main card; the rest keep the staging path. On six RTX 5060 Ti at 176 W
+(`--gpu 0,1,2,3,4,5 --gpu-mode peer`, every expert a layer peer-resident), the 16K prompt read rose from 3,566 to 5,570
+tok/s, while decode was unchanged (conversation / structured / prose 121 / 178 / 118 tok/s).
 
 ## Flags
 
