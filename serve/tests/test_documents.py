@@ -134,6 +134,38 @@ class PdfText(unittest.TestCase):
         self.assertEqual(anthropic[0]["content"], chat[0]["content"])
         self.assertEqual(anthropic[0]["content"], responses[0]["content"])
 
+    def test_line_wrapped_base64_is_read(self):
+        """base64 in lines, as MIME encoders and `base64 FILE` write it, is the same document as on one line."""
+        one_line, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [anthropic_doc(PAPER)]}]})
+        lf = base64.encodebytes(PAPER).decode()                         # 76 columns, a newline after each line
+        self.assertGreater(lf.count("\n"), 3)
+        crlf = " " + lf.replace("\n", "\r\n") + "\t"
+        for data in (lf, crlf):
+            with self.subTest(data=data[:8] + ("CRLF" if "\r" in data else "LF")):
+                block = {"type": "document", "title": "paper.pdf",
+                         "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+                anthropic, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [block]}]})
+                self.assertEqual(anthropic, one_line)
+                for file_data in ("data:application/pdf;base64," + data, data):   # a data: URL, and bare base64
+                    chat, _, _ = openai_to_messages({"messages": [{"role": "user", "content": [
+                        {"type": "file", "file": {"filename": "paper.pdf", "file_data": file_data}}]}]})
+                    responses = input_messages({"input": [{"role": "user", "content": [
+                        {"type": "input_file", "filename": "paper.pdf", "file_data": file_data}]}]})
+                    self.assertEqual(chat[0]["content"], one_line[0]["content"])
+                    self.assertEqual(responses[0]["content"], one_line[0]["content"])
+
+    def test_the_size_limit_counts_base64_not_its_line_breaks(self):
+        data = b"notes " * 40                                           # 240 bytes: 320 base64 characters, 5 lines
+        with mock.patch.object(documents, "MAX_DOCUMENT_BYTES", len(data)):
+            block = {"type": "document", "title": "n.txt", "source": {"type": "base64", "media_type": "text/plain",
+                                                                    "data": base64.encodebytes(data).decode()}}
+            messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [block]}]})
+            self.assertIn("notes notes", messages[0]["content"])
+            block["source"]["data"] = base64.encodebytes(data + b"more notes").decode()
+            with self.assertRaises(ValueError) as e:
+                anthropic_to_messages({"messages": [{"role": "user", "content": [block]}]})
+            self.assertIn("limited to", str(e.exception))
+
     def test_context_and_untitled(self):
         messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
             {**anthropic_doc(PAPER, title=None), "context": "from the design review"}]}]})
