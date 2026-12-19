@@ -382,6 +382,42 @@ class RequestGrammar(RawApi):
         self.assertEqual(status, 400)
         self.assertIn("both tools and a grammar", text)
 
+    def test_tools_with_response_format_and_a_grammar_are_refused(self):
+        tools = [{"type": "function", "function": {"name": "look", "description": "d",
+                                                     "parameters": {"type": "object", "properties": {}}}}]
+        for field in ({"grammar": self.GBNF}, {"grammar_schema": self.SCHEMA}):
+            with self.subTest(field=list(field)[0]):
+                status, text = self.post("/v1/chat/completions", {
+                    **self.CHAT, "tools": tools, "response_format": {"type": "json_object"}, **field})
+                self.assertEqual(status, 400, text)
+                self.assertIn("both tools and a grammar", text)
+
+    def test_tools_and_a_grammar_are_refused_with_no_grammar(self):
+        openai_tools = [{"type": "function", "function": {"name": "look", "description": "d",
+                                                          "parameters": {"type": "object", "properties": {}}}}]
+        responses_tools = [{"type": "function", "name": "look", "description": "d",
+                            "parameters": {"type": "object", "properties": {}}}]
+        anthropic_tools = [{"name": "look", "description": "d",
+                            "input_schema": {"type": "object", "properties": {}}}]
+        cases = (
+            ("/v1/chat/completions", {**self.CHAT, "tools": openai_tools}),
+            ("/v1/responses", {"input": "Hi", "max_output_tokens": 8, "tools": responses_tools}),
+            ("/v1/messages", {**self.CHAT, "tools": anthropic_tools}),
+        )
+        self.svc.grammar = False
+        for path, body in cases:
+            with self.subTest(endpoint=path):
+                status, text = self.post(path, {**body, "grammar": self.GBNF})
+                self.assertEqual(status, 400, text)
+                self.assertIn("both tools and a grammar", text)
+
+    def test_tool_choice_none_allows_an_explicit_grammar(self):
+        tools = [{"type": "function", "function": {"name": "look", "description": "d",
+                                                     "parameters": {"type": "object", "properties": {}}}}]
+        status, grammar, text = self.engine_grammar("/v1/chat/completions", {
+            **self.CHAT, "tools": tools, "tool_choice": "none", "grammar": self.GBNF})
+        self.assertEqual((status, grammar["kind"]), (200, "gbnf"), text)
+
     def test_without_tools_the_grammar_of_a_chat_request_needs_no_response_format(self):
         status, grammar, _ = self.engine_grammar("/v1/chat/completions", {**self.CHAT})
         self.assertEqual((status, grammar), (200, None))
