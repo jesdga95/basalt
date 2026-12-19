@@ -121,7 +121,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cudaEventRecord(ds.tree_go, s);
                 cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1,
-                                   std::min(B, kTreeNodes), ds.tree, ds.tree_stream);
+                                   std::min(B, kTreeNodes), ds.tree, ds.tree_stream, ds.tree_scale, ds.tree_scale + kTreeNodes);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, ds.tree_stream);
                 cudaEventRecord(ds.tree_done, ds.tree_stream);
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1, ds.ids,
