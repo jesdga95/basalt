@@ -1,6 +1,6 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
-  src/models/museglimmer/kernels/glue.cu)
+  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu)
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
@@ -36,6 +36,11 @@ if(BUILD_TESTING)
   target_include_directories(museglimmer_batch_draft_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_batch_draft_test PRIVATE model_museglimmer ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_batch_draft COMMAND museglimmer_batch_draft_test)
+  # a checkpoint of wrapped window rings saved and restored, and the drafter near the context end (pack and device)
+  add_executable(museglimmer_kv_state_test tests/models/museglimmer/kv_state_test.cpp)
+  target_include_directories(museglimmer_kv_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_kv_state_test PRIVATE model_museglimmer ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_kv_state COMMAND museglimmer_kv_state_test)
   # the prompt path's attention products W4A4 on a pack's weights (needs a pack and a device, else skipped)
   add_executable(museglimmer_attn_w4a4_test tests/models/museglimmer/attn_w4a4_test.cpp)
   target_include_directories(museglimmer_attn_w4a4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

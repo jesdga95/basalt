@@ -281,6 +281,8 @@ void window_order(int gh, int gw, int window, std::vector<int32_t>& order, std::
         }
 }
 
+double sample_rate(double asked, const Geometry& g) { return asked > 0 ? asked : g.video_fps; }
+
 std::vector<int64_t> sample_frames(int64_t total, double src_fps, double fps, int max_frames, int temporal) {
     if (src_fps <= 0) src_fps = 24;
     int64_t n = std::min<int64_t>({(int64_t) (total * fps / src_fps), (int64_t) max_frames, total});

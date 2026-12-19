@@ -114,7 +114,8 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     const vision::Geometry& vg = enc.geometry();
     basalt::vision::VideoOptions vo;
     const int most = std::min(max_frames, vg.video_max_frames);
-    vo.sample = [&](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, fps, most); };
+    const double rate = vision::sample_rate(fps, vg);
+    vo.sample = [&](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
     vo.source_size = true;
     vo.max_held_pixels = 1ll << 30;   // the frames at their own size, 3 GiB of RGB at most
     basalt::vision::Video v;

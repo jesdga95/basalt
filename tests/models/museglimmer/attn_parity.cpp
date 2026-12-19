@@ -1,6 +1,6 @@
 // tests/models/museglimmer/attn_parity.cpp - the prompt attention against a CPU reference in double over the same fp16
 // queries, keys and values: 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring
-// of 4096 cells) and a global one, rows that start past the window, the output times sigmoid of the gate. Exits 77
+// of 4128 cells) and a global one, rows that start past the window, the output times sigmoid of the gate. Exits 77
 // without a GPU. Cases follow PierpaoloPernici's community port.
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -118,7 +118,7 @@ int main() {
         std::printf("skip: no GPU\n");
         return 77;
     }
-    run("sliding window 2048, ring of 4096, rows 3000..3299", 2048, 4096, 3000, 300, 0.25);
+    run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");

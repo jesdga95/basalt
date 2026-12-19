@@ -24,7 +24,15 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <type_traits>
+
 namespace basalt::kernels::wgemm::detail {
+
+// a tensor map's bytes as a kernel argument (the descriptor type's own alignment is not representable on every host
+// compiler: the argument carries the bytes at the boundary the hardware needs)
+struct alignas(64) WMap {
+    unsigned long long w[16];
+};
 
 struct Args {
     const uint8_t* w[kMaxMatrices];
@@ -46,6 +54,16 @@ struct Args {
     float* partial;
     int32_t* tickets;
 };
+
+// a TM kernel's arguments: the call's, and its matrices' codes as [rows][K / 2] bytes, boxes of 128 bytes x RS rows
+struct TmArgs {
+    Args a;
+    WMap wmap[kMaxMatrices];
+};
+__device__ __forceinline__ const Args& arg_of(const Args& a) { return a; }
+__device__ __forceinline__ const Args& arg_of(const TmArgs& p) { return p.a; }
+__device__ __forceinline__ const WMap* maps_of(const Args&) { return nullptr; }
+__device__ __forceinline__ const WMap* maps_of(const TmArgs& p) { return p.wmap; }
 
 template <int F, int RS, int NM, int CH, int ST>
 struct Cfg {
@@ -76,6 +94,22 @@ template <int N> __device__ __forceinline__ void cp_async(void* smem, const void
     else asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void mbar_wait(unsigned long long* b, unsigned parity) {
+    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
+                 ::"r"(smem_u32(b)), "r"(parity) : "memory");
+}
+__device__ __forceinline__ void mbar_expect(unsigned long long* b, unsigned bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void tma_2d(void* dst, const WMap* map, int c0, int c1, unsigned long long* b) {
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                 ::"r"(smem_u32(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_u32(b)) : "memory");
+}
+__device__ __forceinline__ void bulk_copy(void* dst, const void* src, unsigned bytes, unsigned long long* b) {
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                 ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)) : "memory");
+}
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
 __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
@@ -106,14 +140,27 @@ __device__ __forceinline__ uint4 ld_nc16(const void* p) {
 
 // CS: warps a row tile's columns are split over (each warp NT tiles of the call's CS NT): more warps an item for wide
 // windows, every column's sums still made by one warp in the same order
-template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1>
-__global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1) wgemm_kernel(const Args a) {
+// TM (NVFP4): one thread stages a chunk's codes with one tensor copy (TmArgs::wmap, 128-byte swizzle) and its scale lines
+// with one bulk copy, completing on the stage's mbarrier: at these widths the card's power sets the speed, and a few
+// large copies cost far less of it than every thread's 16-byte copies (each its own L2 access)
+// (TM: the maps must stay in the parameter space, as the tensor copies read them: a grid constant)
+template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false>
+__global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
+    wgemm_kernel(const __grid_constant__ std::conditional_t<TM, TmArgs, Args> p) {
+    const Args& a = arg_of(p);
+    const WMap* const wmap = maps_of(p);
     using C = Cfg<F, RS, NM, CH, ST>;
     constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
+    static_assert(!TM || (F == (int) Format::Nvfp4 && RS % 32 == 0 && RS <= 128), "window gemm: tensor-copied stages");
+    constexpr int MBP = RS * C::CB + (TM ? KB * 512 : C::SB);   // a matrix's bytes in a stage (TM: whole 128-row scale lines)
+    constexpr int kStage = NM * MBP;
+    __shared__ unsigned long long full[TM ? ST : 1];   // TM: a stage's copies have landed
     constexpr int kWarpsPerM = RS / (16 * MW);        // warps per matrix
     constexpr int kThreads = 32 * NM * kWarpsPerM * CS;
-    extern __shared__ __align__(16) uint8_t smem[];
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    // TM: the tensor copies' 128-byte swizzle needs stages on 1024-byte boundaries (the allowance has room for the shift)
+    uint8_t* const smem = TM ? (uint8_t*) (((uintptr_t) smem_raw + 1023) & ~(uintptr_t) 1023) : smem_raw;
     __shared__ int last;
     __shared__ float xchg[NM == 2 ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
@@ -136,33 +183,49 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         const int tile = item / ks, mi = matrix_of(tile);
         const int64_t row0 = (int64_t) (tile - a.tile0[mi]) * RS;
         const int64_t kc = (int64_t) ((item % ks) * a.cps + i);   // chunk index along K
-        uint8_t* st = smem + stage * C::kStage;
+        uint8_t* st = smem + stage * kStage;
+        if constexpr (TM) {
+            if (threadIdx.x == 0) {
+                mbar_expect(&full[stage], NM * MBP);
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // the stage's earlier reads before the copies
 #pragma unroll
-        for (int m = 0; m < NM; ++m) {
-            const int mat = NM == 1 ? mi : m;
-            const uint8_t* W = a.w[mat];
-            const int64_t rows = a.rows[mat];
-            uint8_t* sm = st + m * C::MB;
-            for (int p = threadIdx.x; p < RS * C::P; p += kThreads) {
-                const int r = p / C::P, q = p - r * C::P;
-                const int64_t row = min(row0 + r, rows - 1);   // rows past the last read the last (not written)
-                cp_async<16>(sm + r * C::CB + ((q ^ swz<F, C::P>(r)) << 4), W + row * row_bytes + kc * C::CB + q * 16);
-            }
-            if constexpr (kQ8) {   // each row's CH / 32 fp16 scales of the chunk
-                const uint8_t* S = a.sp[mat];
-                for (int r = threadIdx.x; r < RS; r += kThreads) {
-                    const int64_t row = min(row0 + r, rows - 1);
-                    cp_async<CH / 16>(sm + RS * C::CB + r * (CH / 16), S + row * (a.K / 16) + kc * (CH / 16));
+                for (int m = 0; m < NM; ++m) {
+                    const int mat = NM == 1 ? mi : m;
+                    uint8_t* sm = st + m * MBP;
+                    // (constant indices: the maps stay in the parameter space, as the copy needs)
+                    const WMap* map = mat == 0 ? wmap : mat == 1 ? wmap + 1 : wmap + 2;
+                    tma_2d(sm, map, (int) (kc * C::CB), (int) row0, &full[stage]);
+                    bulk_copy(sm + RS * C::CB, a.sp[mat] + ((row0 >> 7) * (a.K / 64) + kc * KB) * 512, KB * 512, &full[stage]);
                 }
             }
-            if constexpr (F == (int) Format::Nvfp4) {
-                const uint8_t* S = a.sp[mat];
-                const int64_t tbase = (row0 >> 7) * (a.K / 64);
-                const int quart = (int) ((row0 & 127) >> 5) * 4;
-                for (int p = threadIdx.x; p < KB * 32; p += kThreads) {
-                    const int kb = p >> 5, l = p & 31;
-                    cp_async<C::kScalePiece>(sm + RS * C::CB + kb * RS * 4 + l * C::kScalePiece,
-                                             S + (tbase + kc * KB + kb) * 512 + l * 16 + quart);
+        } else {
+#pragma unroll
+            for (int m = 0; m < NM; ++m) {
+                const int mat = NM == 1 ? mi : m;
+                const uint8_t* W = a.w[mat];
+                const int64_t rows = a.rows[mat];
+                uint8_t* sm = st + m * C::MB;
+                for (int p = threadIdx.x; p < RS * C::P; p += kThreads) {
+                    const int r = p / C::P, q = p - r * C::P;
+                    const int64_t row = min(row0 + r, rows - 1);   // rows past the last read the last (not written)
+                    cp_async<16>(sm + r * C::CB + ((q ^ swz<F, C::P>(r)) << 4), W + row * row_bytes + kc * C::CB + q * 16);
+                }
+                if constexpr (kQ8) {   // each row's CH / 32 fp16 scales of the chunk
+                    const uint8_t* S = a.sp[mat];
+                    for (int r = threadIdx.x; r < RS; r += kThreads) {
+                        const int64_t row = min(row0 + r, rows - 1);
+                        cp_async<CH / 16>(sm + RS * C::CB + r * (CH / 16), S + row * (a.K / 16) + kc * (CH / 16));
+                    }
+                }
+                if constexpr (F == (int) Format::Nvfp4) {
+                    const uint8_t* S = a.sp[mat];
+                    const int64_t tbase = (row0 >> 7) * (a.K / 64);
+                    const int quart = (int) ((row0 & 127) >> 5) * 4;
+                    for (int p = threadIdx.x; p < KB * 32; p += kThreads) {
+                        const int kb = p >> 5, l = p & 31;
+                        cp_async<C::kScalePiece>(sm + RS * C::CB + kb * RS * 4 + l * C::kScalePiece,
+                                                 S + (tbase + kc * KB + kb) * 512 + l * 16 + quart);
+                    }
                 }
             }
         }
@@ -179,8 +242,16 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                 if (iss_item < items) iss_n = chunks_of(iss_item);
             }
         }
-        cp_commit();
+        if constexpr (!TM) cp_commit();
     };
+    if constexpr (TM) {
+        if (threadIdx.x == 0) {
+#pragma unroll
+            for (int j = 0; j < ST; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_u32(&full[j])) : "memory");
+            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        }
+        __syncthreads();
+    }
 
 #pragma unroll
     for (int i = 0; i < ST - 1; ++i) issue_next();
@@ -242,9 +313,12 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     }
             }
             if (kAhead && i + 1 < n) load_x(i + 1);
-            cp_wait<ST - 1>();
-            __syncthreads();
-            const uint8_t* sm = smem + (q % ST) * C::kStage + wm * C::MB;
+            if constexpr (TM) mbar_wait(&full[q % ST], (unsigned) (q / ST) & 1u);
+            else {
+                cp_wait<ST - 1>();
+                __syncthreads();
+            }
+            const uint8_t* sm = smem + (q % ST) * kStage + wm * MBP;
 #pragma unroll
             for (int mt = 0; mt < MW; ++mt) {
                 const int r0l = (rw * MW + mt) * 16 + g, r1l = r0l + 8;
@@ -287,11 +361,20 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         }
                     } else {
                         const int pc = 2 * b + (c >> 1), half = (c & 1) * 8;
-                        const uint2 w0 = *(const uint2*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4) + half);
-                        const uint2 w1 = *(const uint2*) (q1 + ((pc ^ swz<F, C::P>(r1l)) << 4) + half);
-                        const uint8_t* ss = sm + RS * C::CB + b * RS * 4;
-                        const unsigned s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
-                        const unsigned s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
+                        // TM: the tensor map's 128-byte swizzle (piece j of row r at j ^ (r & 7))
+                        const uint2 w0 = *(const uint2*) (q0 + ((pc ^ (TM ? r0l & 7 : swz<F, C::P>(r0l))) << 4) + half);
+                        const uint2 w1 = *(const uint2*) (q1 + ((pc ^ (TM ? r1l & 7 : swz<F, C::P>(r1l))) << 4) + half);
+                        unsigned s0, s1;
+                        if constexpr (TM) {   // the 128-row line: row r's group c at (r & 31) * 16 + (r >> 5) * 4 + c
+                            const uint8_t* ss = sm + RS * C::CB + b * 512;
+                            const int g0 = (int) (row0 & 127) + r0l, g1 = g0 + 8;
+                            s0 = ss[(g0 & 31) * 16 + (g0 >> 5) * 4 + c];
+                            s1 = ss[(g1 & 31) * 16 + (g1 >> 5) * 4 + c];
+                        } else {
+                            const uint8_t* ss = sm + RS * C::CB + b * RS * 4;
+                            s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
+                            s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
+                        }
                         const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
                         unsigned h0[8], h1[8];
                         e2m1x8_bf16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
@@ -448,7 +531,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 /// A kernel instantiation as the host dispatch sees it.
 struct Kernel {
     void (*fn)(Args) = nullptr;
+    void (*fn_tm)(TmArgs) = nullptr;   // or its weights come through tensor maps (TmArgs::wmap)
     int threads = 0, smem = 0, rs = 0, ch = 0, nm = 1;
+    const void* entry() const { return fn_tm ? (const void*) fn_tm : (const void*) fn; }
 };
 
 }  // namespace basalt::kernels::wgemm::detail

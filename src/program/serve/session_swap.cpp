@@ -229,6 +229,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         vo.group_tokens = geo.max_tokens;
         basalt::vision::Video v;
         const auto te = Clock::now();
+        if (!session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
         if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
         else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
         } else if (!session().reads_patches()) {   // the model's own processor

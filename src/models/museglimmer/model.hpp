@@ -163,9 +163,12 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions);
+/// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
+/// a tile's cells never wrap.
+inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
 /// A session's per-position caches as it lays them side by side (core::PooledKv::add_cells), each one's bytes a position:
-/// the global layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap` positions, the
-/// window and a chunk). Layers [l0, l1) (l1 -1: to the last), the cells a card of a split holds.
+/// the global layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap` positions,
+/// ring_cells). Layers [l0, l1) (l1 -1: to the last), the cells a card of a split holds.
 void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap,
                 int l0 = 0, int l1 = -1);
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the

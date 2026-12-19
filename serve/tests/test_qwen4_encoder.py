@@ -12,7 +12,7 @@ from serve.engine.mock import MockEngine
 from serve.frontend import TemplateRequestError, openai_to_messages
 from serve.models import CHAT_PROTOCOL_KEY, dialect_for
 from serve.models.qwen import Qwen
-from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, Qwen4Template
+from serve.models.qwen4 import MARK, QWEN4_PROTOCOL, Qwen4, Qwen4Parser, Qwen4Template
 from serve.prompt import PromptText
 from serve.service import Service
 from serve.tests.test_qwen4_dialect import controls
@@ -124,6 +124,35 @@ class ReplyIdsTest(unittest.TestCase):
         for stream_tools in (True, False):
             with self.subTest(stream_tools=stream_tools):
                 self.assertEqual(self.read([("hm\n", False)] + self.CALL, stream_tools), ("hm\n", "", [("f", {"a": "x"})]))
+
+    def test_a_call_the_thinking_goes_on_after_is_thinking(self):
+        call = "".join(text for text, _ in self.CALL)
+        for stream_tools in (True, False):
+            for more in ("\nNo, that is wrong.", " wait", "\n\n- or the other one\n"):
+                with self.subTest(stream_tools=stream_tools, more=more):
+                    self.assertEqual(self.read([("hm\n", False)] + self.CALL + [(more, False), ("</think>", True), ("done", False)],
+                                               stream_tools), ("hm\n" + call + more, "done", []))
+
+    def test_the_call_after_one_the_thinking_dropped_is_the_call(self):
+        call = "".join(text for text, _ in self.CALL)
+        self.assertEqual(self.read([("hm\n", False)] + self.CALL + [("\nno, again:\n", False)] + self.CALL + [("</think>", True)]),
+                         ("hm\n" + call + "\nno, again:\n", "", [("f", {"a": "x"})]))
+
+    def test_calls_in_a_row_that_end_the_thinking_are_all_calls(self):
+        for end in ([("</think>", True), ("done", False)], []):
+            with self.subTest(end=end):
+                self.assertEqual(self.read([("hm\n", False)] + self.CALL + [("\n", False)] + self.CALL + [("\n", False)] + end),
+                                 ("hm\n", "done" if end else "", [("f", {"a": "x"})] * 2))
+
+    def test_a_call_the_token_cap_cuts_off_after_is_thinking(self):
+        # what the thinking would have gone on with is not known
+        call = "".join(MARK.get(text, text) for text, _ in self.CALL)
+        for capped, calls in ((True, 0), (False, 1)):
+            with self.subTest(capped=capped):
+                p = Qwen4Parser(thinking=True, tools=self.TOOLS, stream_tools=False)
+                evs = [e for ch in "hm\n" + call for e in p.feed(ch)] + p.finish(capped)
+                self.assertEqual(sum(e.kind == "tool_call" for e in evs), calls)
+                self.assertEqual({e.kind for e in evs}, {"reasoning", "tool_call"} if calls else {"reasoning"})
 
     def test_a_call_written_as_text_while_thinking_stays_thinking(self):
         call = "<tool_call>\n<function=f>\n<parameter=a>\nx\n</parameter>\n</function>\n</tool_call>"
@@ -275,9 +304,9 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((c, len(calls)), ("And that is it.", 1))
 
     def test_a_call_inside_reasoning_is_a_call(self):
-        # GH #1391: the thinking goes on after the call up to its </think>, and the answer follows that tag
-        case = self.reply("hmm\n" + self.CALL.format("1") + "\nmore</think>done", a={})
-        want = ("hmm\nmore", "done", [{"name": "f", "arguments": {"a": 1}}])
+        # GH #1391: the thinking ends on the call, and the answer follows its </think>
+        case = self.reply("hmm\n" + self.CALL.format("1") + "\n</think>done", a={})
+        want = ("hmm\n", "done", [{"name": "f", "arguments": {"a": 1}}])
         self.assertEqual(self.parse(case), want)
         self.assertEqual(self.parse(case, range(1, len(controls(case["text"])))), want)
 
@@ -288,8 +317,8 @@ class ParseTest(unittest.TestCase):
 
     def test_a_call_inside_reasoning_reads_back_from_history(self):
         # the turn as parsed goes back in history and the encoder writes it as the template does (the call after the
-        # answer): that turn reads as the same reasoning, answer and call
-        case = self.reply("hmm\n" + self.CALL.format("1") + "\nmore</think>done", a={})
+        # answer, the reasoning without its last line break): that turn reads as the same reasoning, answer and call
+        case = self.reply("hmm\n" + self.CALL.format("1") + "\n</think>done", a={})
         r, c, calls = self.parse(case)
         turn = {"role": "assistant", "content": c, "reasoning_content": r,
                 "tool_calls": [{"id": "c1", "type": "function",
@@ -298,8 +327,8 @@ class ParseTest(unittest.TestCase):
         prompt = Qwen4Template().render([{"role": "user", "content": "x"}, turn], tools, add_generation_prompt=False)
         written = prompt[prompt.rindex("<|im_start|>assistant\n<think>") + len("<|im_start|>assistant\n<think>"):
                          prompt.rindex("<|im_end|>")]
-        self.assertEqual(written, "hmm\nmore</think>done" + self.CALL.format("1"))
-        self.assertEqual(self.parse(dict(case, text=written)), (r, c, calls))
+        self.assertEqual(written, "hmm</think>done" + self.CALL.format("1"))
+        self.assertEqual(self.parse(dict(case, text=written)), (r.rstrip("\n"), c, calls))
 
     def test_a_reply_that_never_closes_is_kept_as_text(self):
         # the reference raises on a reply missing its </think> or its </tool_call>; the server answers with what came

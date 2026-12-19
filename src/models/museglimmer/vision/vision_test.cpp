@@ -311,5 +311,13 @@ int main() {
         fail += !ok;
     }
     std::printf("%s composite\n", fail ? "FAIL" : "ok");
+
+    // a request without fps samples at the pack's video_fps, one with fps at its own
+    Geometry rg;
+    rg.video_fps = 1.5;
+    const bool rate_ok = sample_rate(0, rg) == 1.5 && sample_rate(4.0, rg) == 4.0 &&
+                         sample_frames(300, 30.0, sample_rate(0, rg), 600).size() == 14;
+    std::printf("%s sample rate: the pack's video_fps unless the request names one\n", rate_ok ? "ok" : "FAIL");
+    fail += !rate_ok;
     return fail ? 1 : 0;
 }
