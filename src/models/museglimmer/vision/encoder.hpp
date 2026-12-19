@@ -41,11 +41,13 @@ public:
     /// A picture file's rows [cells][text width] (cells in raster order); opens the region when none is open.
     bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err);
     /// The rows of one frame pair (a video group; `b` the second frame) or one picture (`b` null), both already at a plan's
-    /// size (whole 28-pixel cells, at most the largest picture's).
-    bool run(const Rgb& a, const Rgb* b, std::vector<float>& rows, std::string& err);
+    /// size (whole cells of 28 x `pool` pixels, at most the largest frame's). After ln_post each `pool` x `pool` square of
+    /// patches is averaged (fp32, vLLM's _pool_video_features) before the 2 x 2 shuffle: a cell is one row. `shuffled`
+    /// (diagnostic, may be null): the adapter's input rows [cells][4 x width] (bf16 values) as well.
+    bool run(const Rgb& a, const Rgb* b, int pool, std::vector<float>& rows, std::string& err, std::vector<float>* shuffled = nullptr);
     /// A video's sampled frames (`n` frames of w x h, RGB, in time order) a two-frame group at a time, each pair resized
-    /// to the video plan (at most max_frame_tokens cells; an odd last frame paired with itself): `group(rows, n)` takes
-    /// each group's rows (false: stop). `per_group` the rows of a group.
+    /// with Pillow's LANCZOS to the video plan (plan_video; an odd last frame paired with itself) and pooled by the
+    /// geometry's video_pool: `group(rows, n)` takes each group's rows (false: stop). `per_group` the rows of a group.
     bool encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h,
                        const std::function<bool(const std::vector<float>&, int)>& group, int& per_group, std::string& err);
     /// The region goes back to the driver and its room to the lender.

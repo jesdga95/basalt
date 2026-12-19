@@ -124,7 +124,7 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     int per = 0;
     if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, group, per, err)) return {model::Status::Error, "museglimmer: " + err};
     groups = (n + 1) / 2;
-    const vision::ImagePlan p = vision::plan_image(v.canvas.w, v.canvas.h, vg.max_frame_tokens);
+    const vision::ImagePlan p = vision::plan_video(v.canvas.w, v.canvas.h, vg);
     grid = {p.cols, p.rows};
     times.clear();
     for (int g = 0; g < groups; ++g) times.push_back((double) v.indices[(size_t) (2 * g)] / (v.fps > 0 ? v.fps : 24.0));

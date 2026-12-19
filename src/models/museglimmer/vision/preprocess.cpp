@@ -62,16 +62,17 @@ double sinc(double x) {
 
 double lanczos(double x) { return (-3.0 <= x && x < 3.0) ? sinc(x) * sinc(x / 3.0) : 0.0; }
 
-// One axis of the antialiased resize (aten's _compute_index_ranges_weights with the Lanczos filter, its weights then
-// rounded to int16 at the largest precision whose doubled largest weight stays below 2^15).
+// One axis of the antialiased resize (aten's _compute_index_ranges_weights and Pillow's precompute_coeffs: the same Lanczos
+// weights), the weights then rounded to int16 at the largest precision whose doubled largest weight stays below 2^15
+// (torchvision) or to 22 bits (Pillow's normalize_coeffs_8bpc).
 struct Axis {
     std::vector<int> start, size;
-    std::vector<int16_t> w;      // [out][taps]
+    std::vector<int32_t> w;      // [out][taps]: int16 values (torchvision) or Pillow's 22-bit ones
     int taps = 0;
     unsigned precision = 0;
 };
 
-Axis axis(int in, int out) {
+Axis axis(int in, int out, Lanczos kind) {
     Axis a;
     const double scale = (double) in / (double) out;
     const double support = scale >= 1.0 ? 3.0 * scale : 3.0;
@@ -99,11 +100,13 @@ Axis axis(int in, int out) {
         a.start[i] = xmin;
         a.size[i] = n;
     }
-    for (a.precision = 0; a.precision < 22; ++a.precision)
-        if ((int) (0.5 + wmax * (double) (1 << (a.precision + 1))) >= (1 << 15)) break;
+    if (kind == Lanczos::Pillow) a.precision = 22;   // Pillow's PRECISION_BITS (32 - 8 - 2), int32 weights
+    else
+        for (a.precision = 0; a.precision < 22; ++a.precision)
+            if ((int) (0.5 + wmax * (double) (1 << (a.precision + 1))) >= (1 << 15)) break;
     a.w.resize(wd.size());
     const double one = (double) (1u << a.precision);
-    for (size_t i = 0; i < wd.size(); ++i) a.w[i] = (int16_t) (wd[i] < 0 ? -0.5 + wd[i] * one : 0.5 + wd[i] * one);
+    for (size_t i = 0; i < wd.size(); ++i) a.w[i] = (int32_t) (wd[i] < 0 ? -0.5 + wd[i] * one : 0.5 + wd[i] * one);
     return a;
 }
 
@@ -137,6 +140,8 @@ bool read_geometry(const core::Json& kv, int text_width, float text_eps, Geometr
     g.max_frame_tokens = (int) num("max_video_frame_tokens");
     g.video_fps = num("video_fps");
     g.video_max_frames = (int) num("video_max_frames");
+    const int ratio = (int) num("video_compression_ratio");
+    for (g.video_pool = 1; (g.video_pool + 1) * (g.video_pool + 1) <= ratio; ++g.video_pool) {}
     const core::Json* f = kv.get(A + "full_attention_pattern");
     g.full = model::pack_json::bools(f);
     if ((!f || !f->is_array()) && missing.empty()) missing = A + "full_attention_pattern";
@@ -148,15 +153,16 @@ bool read_geometry(const core::Json& kv, int text_width, float text_eps, Geometr
     }
     if (g.layers < 1 || (int) g.full.size() != g.layers || g.heads < 1 || g.width != g.heads * 96 || g.width % 128 || g.ff % 128 ||
         g.patch != 14 || g.merge != 2 || g.temporal != 2 || g.grid < 1 || g.proj_hidden % 128 || g.proj_hidden < 128 ||
-        g.max_image_tokens < 1 || g.max_frame_tokens < 1 || text_width % 128) {
-        err = "a Muse Glimmer vision tower this engine does not run (heads of 96, 14-pixel patches, a 2 x 2 merge, 2-frame patches)";
+        g.max_image_tokens < 1 || g.max_frame_tokens < 1 || ratio < 1 || g.video_pool * g.video_pool != ratio || text_width % 128) {
+        err = "a Muse Glimmer vision tower this engine does not run (heads of 96, 14-pixel patches, a 2 x 2 merge, 2-frame patches, "
+              "a video compression ratio that is a square)";
         return false;
     }
     return true;
 }
 
-ImagePlan plan_image(int w, int h, int max_cells) {
-    const double cell = 28.0;
+ImagePlan plan_image(int w, int h, int max_cells, int cell_px) {
+    const double cell = cell_px;
     double ih = h / cell, iw = w / cell;
     const double ratio = ih > 0 ? iw / ih : 1.0;
     if (ih * iw > max_cells) {
@@ -184,6 +190,8 @@ ImagePlan plan_image(int w, int h, int max_cells) {
     return p;
 }
 
+ImagePlan plan_video(int w, int h, const Geometry& g) { return plan_image(w, h, g.max_frame_tokens, g.video_cell()); }
+
 void composite_white(Rgb& img, const std::vector<uint8_t>& alpha) {
     if (alpha.empty()) return;
     // Pillow's ImagingAlphaComposite over an opaque white destination: coef1 = a * 128, coef2 = (255 - a) * 128
@@ -200,11 +208,11 @@ void composite_white(Rgb& img, const std::vector<uint8_t>& alpha) {
     }
 }
 
-Rgb resize_lanczos(const Rgb& src, int ow, int oh) {
+Rgb resize_lanczos(const Rgb& src, int ow, int oh, Lanczos kind) {
     if (ow == src.w && oh == src.h) return src;
     Rgb cur = src;
     if (ow != src.w) {   // the width first, every source row
-        const Axis ax = axis(src.w, ow);
+        const Axis ax = axis(src.w, ow, kind);
         Rgb t;
         t.w = ow;
         t.h = src.h;
@@ -213,20 +221,20 @@ Rgb resize_lanczos(const Rgb& src, int ow, int oh) {
             for (int x = 0; x < ow; ++x)
                 for (int c = 0; c < 3; ++c) {
                     int64_t s = (int64_t) 1 << (ax.precision - 1);
-                    const int16_t* w = &ax.w[(size_t) x * ax.taps];
+                    const int32_t* w = &ax.w[(size_t) x * ax.taps];
                     for (int k = 0; k < ax.size[x]; ++k) s += (int64_t) src.px[((size_t) y * src.w + ax.start[x] + k) * 3 + c] * w[k];
                     t.px[((size_t) y * ow + x) * 3 + c] = clip8(s, ax.precision);
                 }
         cur = std::move(t);
     }
     if (oh != cur.h) {
-        const Axis ax = axis(cur.h, oh);
+        const Axis ax = axis(cur.h, oh, kind);
         Rgb t;
         t.w = cur.w;
         t.h = oh;
         t.px.resize((size_t) cur.w * oh * 3);
         for (int y = 0; y < oh; ++y) {
-            const int16_t* w = &ax.w[(size_t) y * ax.taps];
+            const int32_t* w = &ax.w[(size_t) y * ax.taps];
             for (int x = 0; x < cur.w; ++x)
                 for (int c = 0; c < 3; ++c) {
                     int64_t s = (int64_t) 1 << (ax.precision - 1);
@@ -280,12 +288,12 @@ std::vector<int64_t> sample_frames(int64_t total, double src_fps, double fps, in
     n = std::min(n, total);
     std::vector<int64_t> idx;
     if (n <= 0) return idx;
-    // torch.linspace(0, total - 1, n) in float32, then truncated: start + i * step, the second half from the end
-    const float start = 0.f, end = (float) (total - 1);
-    const float step = n > 1 ? (end - start) / (float) (n - 1) : 0.f;
+    // torch.linspace(0, total - 1, n, dtype=float64), then truncated: start + i * step, the second half from the end
+    const double start = 0.0, end = (double) (total - 1);
+    const double step = n > 1 ? (end - start) / (double) (n - 1) : 0.0;
     const int64_t half = n / 2;
     for (int64_t i = 0; i < n; ++i) {
-        const float v = i < half ? start + step * (float) i : end - step * (float) (n - 1 - i);
+        const double v = i < half ? start + step * (double) i : end - step * (double) (n - 1 - i);
         idx.push_back((int64_t) v);
     }
     return idx;
