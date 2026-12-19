@@ -78,7 +78,40 @@ int Engine::init_slots() {
 // A card that keeps experts out of VRAM plans them on the host, so its windows hold at most a slot's draft rows: the
 // row counts one decoding slot's rounds take are captured at the start too, not by the first rounds after a prompt.
 void Engine::warm_host_planned_graphs() {
-    if (solo() || turns || ver.zero_doorbell() || !batch_spec || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
+    if (solo() || turns || ver.zero_doorbell() || !batch_spec || ver.max_t() < 2) return;
+    // Device-planned doorbell (dm) batch windows (e.g. dual-GPU peer mode): pre-warm the bucketed row counts
+    // {8, 16, 24, 32, 40, 48, 56, 64} while free VRAM stays comfortably above reserve + headroom so c=8..16 runs
+    // pay zero mid-request cudaDeviceSynchronize graph-capture stalls and evict zero hot experts.
+    if (ver.dm_rows() > 0) {
+        const auto t0 = Clock::now();
+        const int limit = std::min(ver.dm_rows(), ver.max_t());
+        const int64_t keep = ((int64_t) o.vram_reserve_mib << 20) + (16ll << 20);
+        size_t f0 = 0, fr = 0, total_b = 0;
+        cudaDeviceSynchronize();
+        basalt::core::gpu_mem_info(&f0, &total_b);
+        int n = 0, prev = 0;
+        std::string err;
+        for (int R = 8; R <= limit; ++R) {
+            const int b = basalt::core::Verifier::batch_graph_dm_bucket(R, limit);
+            if (b == prev || b != R) continue;
+            prev = b;
+            basalt::core::gpu_mem_info(&fr, &total_b);
+            if ((int64_t) fr < keep) break;
+            if (!ver.capture_batch_rows(b, err)) {
+                basalt::log::warn("basalt serve", "dm batch window graphs: %d-row capture skipped (%s)", b, err.c_str());
+                break;
+            }
+            ++n;
+        }
+        size_t f1 = 0;
+        basalt::core::gpu_mem_info(&f1, &total_b);
+        if (n > 0)
+            basalt::log::info("basalt serve", "dm batch window graphs: %d bucketed counts up to %d warmed in %.1f s, %.0f MiB",
+                              n, prev, std::chrono::duration<double>(Clock::now() - t0).count(),
+                              f0 > f1 ? (double) (f0 - f1) / 1048576.0 : 0.0);
+        return;
+    }
+    if (o.window_graph_bytes <= 0) return;
     const auto t0 = Clock::now();
     std::string err;
     if (!graph_room(kHostPlannedWarmBytes, err)) {

@@ -64,7 +64,8 @@ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<dou
     if (n == 0) return {};
     if ((int) n > cap) return std::vector<int>(n, cap);
     const size_t busy = active_slots > 0 ? std::max<size_t>(n, (size_t) active_slots) : n;
-    const double theta = std::max(0.05, kConfident * (double) busy / (double) std::max<size_t>(busy, (size_t) slots));
+    const size_t ref_slots = std::min<size_t>((size_t) slots, 8);
+    const double theta = std::max(0.05, kConfident * (double) busy / (double) std::max<size_t>(busy, ref_slots));
     std::vector<int> rows(n, 1);
     int total = 0;
     for (size_t i = 0; i < n; ++i) {

@@ -131,6 +131,23 @@ public:
         const int rounded = ((R + step - 1) / step) * step;
         return rounded < max_t ? rounded : max_t;
     }
+    /// Bucketed graph row count for a device-planned doorbell (dm) batch window (R <= dm_rows):
+    /// {1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64}. Caps resident batch graphs at <= 11 instead of 64 while keeping CPU
+    /// expert dispatch strictly on exact rows [0, R).
+    static constexpr int batch_graph_dm_bucket(int R, int limit) {
+        int b = R;
+        if (R <= 2) b = R;
+        else if (R <= 4) b = 4;
+        else if (R <= 8) b = 8;
+        else if (R <= 16) b = 16;
+        else if (R <= 24) b = 24;
+        else if (R <= 32) b = 32;
+        else if (R <= 40) b = 40;
+        else if (R <= 48) b = 48;
+        else if (R <= 56) b = 56;
+        else if (R <= 64) b = 64;
+        return b < limit ? b : limit;
+    }
     /// Number of distinct bucketed batch graph row counts in [1, max_t].
     static constexpr int batch_graph_count(int max_t) {
         if (max_t <= 0) return 0;
@@ -141,10 +158,13 @@ public:
         }
         return n;
     }
-    /// Graph row count for an R-row batch window: zero-doorbell windows round up to a bucketed count (padded with masked
-    /// rows) so un-trimmed counts reuse the warmed graphs; doorbell windows stay exact so CPU experts never run on padding.
+    /// Graph row count for an R-row batch window: zero-doorbell uses batch_graph_bucket; device-planned doorbell (dm)
+    /// windows bucket R <= dm_rows_ into {1..64} (padded rows are masked and never passed to the CPU pool); host-planned
+    /// doorbell windows stay exact.
     int batch_graph_rows(int R) const {
-        return ar_on() ? batch_graph_bucket(R, max_t_) : R;
+        if (ar_on()) return batch_graph_bucket(R, max_t_);
+        if (tail_on() && batch_dm_ && R <= dm_rows_) return batch_graph_dm_bucket(R, dm_rows_);
+        return R;
     }
     uint64_t batch_graph_charge() const;
     /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
