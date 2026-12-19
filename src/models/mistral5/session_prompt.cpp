@@ -96,6 +96,19 @@ int Session::chunk_from() const {
     return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
 }
 
+// The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
+// conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
+// beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
+uint64_t Session::prompt_room_wanted(int64_t tokens) {
+    if (tokens < chunk_from() || prompt_->began()) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return m_.tier()->closed_wanted(free_b);
+}
+
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
 // windows of kRows rows (each window's rows kept before the next one).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
