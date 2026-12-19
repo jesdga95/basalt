@@ -105,6 +105,11 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
         return;
     }
     if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    if (rows > kRows && w.xp) {   // a batch window of more than one tile of columns: one pass over the activations, then the product reads them packed
+        bk::native_mxfp8_pack_act(w.xq, w.xp, (int) m.K, rows, stream_);
+        bk::native_mxfp8_mmvq_packed(m.w, w.xp, y, (int) m.K, (int) m.rows, rows, stream_);
+        return;
+    }
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
