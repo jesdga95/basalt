@@ -162,10 +162,20 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         cudaFree(p);
     }
     if (embd_host_) cudaFreeHost(embd_host_);
+    if (draft_va_) {
+        const core::OnDevice on(device_);
+        core::vmm::unmap(draft_va_, draft_map_, draft_handle_);
+        core::vmm::release_range(draft_va_, draft_map_);
+    }
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
 void* MuseGlimmerModel::device_buf(uint64_t bytes) {
+    if (draft_at_ < draft_bytes_) {   // the drafter's range: 256-byte aligned pieces in load order
+        void* p = draft_at_ + bytes <= draft_bytes_ ? draft_va_ + draft_at_ : nullptr;
+        draft_at_ = std::min(draft_bytes_, (draft_at_ + bytes + 255) & ~(uint64_t) 255);
+        return p;
+    }
     const core::OnDevice on(load_dev_);
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;

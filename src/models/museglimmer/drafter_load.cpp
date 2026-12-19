@@ -5,6 +5,8 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -68,6 +70,15 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     const DraftGeometry& d = g.draft;
     auto w = std::make_unique<DraftWeights>();
     w->g = d;
+    const core::OnDevice on(device_);
+    if (const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0) {   // one mapped range (model.hpp)
+        for (const auto& [name, t] : pack_.tensors)   // the pieces device_buf takes: fp32 copies of the BF16 vectors
+            if (name.starts_with("dflash.")) draft_bytes_ += ((t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes) + 255) & ~(uint64_t) 255;
+        draft_map_ = (draft_bytes_ + gran - 1) / gran * gran;
+        if ((draft_va_ = core::vmm::reserve(draft_map_)) && !(draft_handle_ = core::vmm::map(draft_va_, draft_map_)))
+            core::vmm::release_range(draft_va_, draft_map_), draft_va_ = nullptr;
+        if (!draft_va_) draft_bytes_ = draft_map_ = 0;   // device_buf's own allocations, as without the driver's support
+    }
     const uint64_t before = weight_bytes_;
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
     for (int j = 0; j < kTaps; ++j)
@@ -93,6 +104,7 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
             !(L.base_a = f32_of_bf16(b + "attn_conv.base", 4 * E, err)) || !(L.base_f = f32_of_bf16(b + "ffn_conv.base", 4 * E, err)))
             return false;
     }
+    draft_at_ = draft_bytes_;   // the range is full: device_buf allocates on its own again
     w->bytes = weight_bytes_ - before;
     basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card as the release stores it",
                       d.layers, d.block, (double) w->bytes / (double) (1ull << 30));

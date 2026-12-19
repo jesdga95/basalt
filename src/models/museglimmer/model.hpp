@@ -113,7 +113,7 @@ private:
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
-    void* device_buf(uint64_t bytes);
+    void* device_buf(uint64_t bytes);   ///< from the drafter's range while it loads (draft_at_ < draft_bytes_)
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -133,6 +133,11 @@ private:
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     void* embd_host_ = nullptr;              ///< the token embedding's page-locked RAM (null: in VRAM)
+    /// The drafter's weights in one mapped address range (core::vmm), so their backing can go and come back at the same
+    /// addresses; null without the driver's virtual memory management (then device_buf's own allocations)
+    uint8_t* draft_va_ = nullptr;
+    uint64_t draft_bytes_ = 0, draft_at_ = 0, draft_map_ = 0;   ///< its pieces' bytes, the next piece, the mapped bytes
+    unsigned long long draft_handle_ = 0;
     uint64_t host_embd_bytes_ = 0;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
