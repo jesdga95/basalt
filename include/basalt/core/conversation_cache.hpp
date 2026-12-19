@@ -908,8 +908,7 @@ private:
             const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
             bool refused = false;
             each_kv_range(e, [&](const void* p, size_t n) {
-                if (refused) return;
-                if (locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
+                if (refused || locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
                 const size_t ask = std::min(n, cap - locked_);
                 const size_t bytes = range_lock_->lock(p, ask);
                 skipped_ += n - bytes;

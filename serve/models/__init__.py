@@ -54,6 +54,11 @@ class Dialect:
         out["preserve_thinking"] = out.pop("preserve_reasoning")
         return out
 
+    def format_kwargs(self, response_format) -> dict:
+        """Template kwargs for a request's JSON response format (the chat path's shape; None for text): none, unless
+        the model's prompt states the schema."""
+        return {}
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):
@@ -78,6 +83,10 @@ class Dialect:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""
         raise NotImplementedError
+
+    def image_ids(self, tok, pad: int, rows: int) -> list[int]:
+        """The prompt ids for one picture in place of its pad: by default its run of `rows` pads."""
+        return [pad] * rows
 
     def video_text(self, times: list[float], rows: int) -> str:
         """The prompt text for a video in place of video_marker: per two-frame group its time (seconds) and its run of
@@ -111,6 +120,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "mistral5":
         from serve.models.mistral5 import Mistral5
         return Mistral5()
+    if arch == "museglimmer":
+        from serve.models.museglimmer import MuseGlimmer
+        return MuseGlimmer()
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()

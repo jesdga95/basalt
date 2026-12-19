@@ -107,13 +107,16 @@ class Qwen4Parser(frontend.OutputParser):
     next `</tool_call>` token. The same characters written as ordinary text are text (a bare `<function=` too). Fed the
     Detokenizer's marks for those tokens (Qwen4.marked_controls).
 
-    A call token the model writes inside its thinking, at the start of a line and outside code, is a call too (the
-    reference parser keeps it as thinking text, and the client got no call): the thinking it goes on with up to its
-    `</think>` token is reasoning, and the answer after that token is the answer. In history the encoder writes the call
-    after the answer, where the model's template puts it."""
+    A call token the model writes inside its thinking, at the start of a line and outside code, is a call too when the
+    thinking ends on it: its `</think>` token or the end of the turn follows, with only whitespace or more calls
+    between (the reference parser keeps it as thinking text, and the client got no call). It is held until that is
+    known. A call the thinking goes on after is one the model was considering: thinking text, as the reference reads
+    it. In history the encoder writes the call after the answer, where the model's template puts it."""
     trim_newlines = False
     by_id = True
     think_close, call_open, call_close = MARK["</think>"], MARK["<tool_call>"], MARK["</tool_call>"]
+    holding = False         # self.buf starts with a call of the thinking whose close has not arrived
+    capped = False          # the token cap ended the output: what would have followed a held call is unknown
 
     # An orphan closing sequence after prose, only when the final tag is an actual control token.
     _orphan = "\n</parameter>\n</function>\n" + call_close
@@ -126,15 +129,56 @@ class Qwen4Parser(frontend.OutputParser):
         return super()._hold(text, tags)
 
     def feed(self, delta: str, *, final: bool = False) -> list[frontend.Event]:
-        return [_event_text(e) for e in super().feed(delta, final=final)]
+        if not self.schemas and self.call_open in delta:
+            # No tools are offered: keep native call openers as plain text in the active channel.
+            delta = delta.replace(self.call_open, TAG_OF[self.call_open])
+        if self.holding and not final and self.call_close not in delta:
+            self._call_parts.append(delta)
+            return []
+        self.holding = False
+        out = self._feed_thinking(delta, final) if self.state == "reasoning" else super().feed(delta, final=final)
+        return [_event_text(e) for e in out]
 
     def finish(self, capped: bool = False) -> list[frontend.Event]:
+        self.capped = capped
         if self.schemas and not self._in_code() and not self.think_open:
             if self.state == "content" and self.buf.rstrip("\r\n") == self._orphan:
                 self.buf = ""
             elif self.state == "call" and not self.buf.strip() and self.scall is None:
                 self.state, self.buf = "content", ""
         return [_event_text(e) for e in super().finish(capped)]
+
+    def _feed_thinking(self, delta: str, final: bool) -> list[frontend.Event]:
+        """The base parser's thinking, given a call only once what follows it says the thinking ends there."""
+        text, self.buf = self.buf + delta, ""
+        out: list[frontend.Event] = []
+        while True:
+            at, end = text.find(self.call_open), text.find(self.think_close)
+            if at < 0 or 0 <= end < at:
+                return out + super().feed(text, final=final)
+            out += super().feed(text[:at])
+            text = text[at:]
+            if self.line.strip() or self._in_code():        # a mention: the base parser reads the tag as text
+                out += super().feed(self.call_open)
+                text = text[len(self.call_open):]
+                continue
+            stop, rest = 0, text
+            while rest.startswith(self.call_open):
+                close = text.find(self.call_close, stop)
+                if close < 0:
+                    if final:                               # cut inside a call: the base parser settles it
+                        return out + super().feed(text, final=True)
+                    self.buf, self.holding = text, True
+                    return out
+                stop = close + len(self.call_close)
+                rest = text[stop:].lstrip()
+            if not rest and not final:
+                self.buf = text
+                return out
+            if rest.startswith(self.think_close) or not rest and not self.capped:
+                return out + super().feed(text, final=final)
+            out.append(self._reasoning(text[:stop]))
+            text = text[stop:]
 
 
 class Qwen4(Qwen):

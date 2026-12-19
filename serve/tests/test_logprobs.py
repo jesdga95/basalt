@@ -265,6 +265,26 @@ class Responses(unittest.TestCase):
         adelta = [e for e in events if e["type"] == "response.function_call_arguments.delta"][0]
         self.assertEqual([x["token"] for x in adelta["logprobs"]], ["<call", "args"])
 
+    def test_tool_search_call_keeps_logprobs_aligned_with_following_call(self):
+        asm = Assembler({logprobs.REQUEST_KEY: 0}, "m", 3,
+                        {"tool_search": (None, "tool_search", "tool_search")}, False)
+        events = asm.start()
+        ts = ToolCall("tool_search", {"query": "weather"})
+        asm.logprob("tool", lp("TS_TOK"), 0)
+        events += asm.feed(Event("tool_call", call=ts))
+        asm.logprob("tool", lp("TS_END"), 0)
+        gw = ToolCall("get_weather", {"city": "Paris"})
+        asm.logprob("tool", lp("GW_TOK"), 1)
+        events += asm.feed(Event("tool_start", call=gw))
+        events += asm.feed(Event("tool_args", '{"city":"Paris"}', call=gw))
+        events += asm.feed(Event("tool_call", call=gw))
+        events += asm.finish({"finish": "stop", "completion_tokens": 3})
+        out = events[-1]["response"]["output"]
+        self.assertEqual(out[0]["type"], "tool_search_call")
+        self.assertEqual([x["token"] for x in out[0]["logprobs"]], ["TS_TOK", "TS_END"])
+        self.assertEqual(out[1]["type"], "function_call")
+        self.assertEqual([x["token"] for x in out[1]["logprobs"]], ["GW_TOK"])
+
     def test_responses_flushes_residual_content_and_reasoning_logprobs(self):
         # Residual tokens held back at close() (reasoning -> message transition and end-of-stream)
         asm = Assembler({logprobs.REQUEST_KEY: 0}, "m", 3, {}, False)
