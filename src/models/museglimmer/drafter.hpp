@@ -14,6 +14,7 @@
 // each row's best candidates picks the drafts, each with its chance. The model checks every draft: drafts change only the speed.
 #pragma once
 
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -70,6 +71,8 @@ struct DraftScratch {
 };
 
 /// A session's drafter: its rings, what they hold, and its last block's drafts.
+constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::DraftTree)
+
 struct DraftState {
     std::vector<uint16_t*> dk, dv;   ///< [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
     int64_t cells = 0;
@@ -84,6 +87,12 @@ struct DraftState {
     int32_t* pos_h = nullptr;
     int32_t* cpos_h = nullptr;       ///< [kBatchRows][3]
     int pending = 0;                 ///< drafts the last draft_begin started
+    /// The block's drafts as a best-first tree (kernels::candidate_tree over the same candidates, the anchor its root): a
+    /// solo window verifies its first nodes in place of the path's drafts. Device, then its pinned copy.
+    kernels::DraftTree* tree = nullptr;
+    kernels::DraftTree* tree_h = nullptr;
+    bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
+    int tree_drafts = 0;             ///< the drafts that draft_begin offered (ids_h)
 };
 
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).

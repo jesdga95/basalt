@@ -69,7 +69,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     if (item >= sh.n_head + 2 * sh.n_kv || r >= rows) return;
     const int pos = p.pos[r];
     const SegKv& c = seg_kv(p.kv, r);
-    const int64_t cell = (int64_t) pos % c.cap;
+    const int64_t cell = tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, pos) % c.cap;
     float x[D];
     const float* src;
     int kind;   // 0 q, 1 k, 2 v
@@ -184,6 +184,21 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
 }
 
+// grid (layer, k / v): a block copies its cache's cells of the path in order
+__global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
+    const SegKv& c = t.c[blockIdx.x];
+    uint8_t* base = static_cast<uint8_t*>(blockIdx.y ? c.v : c.k);
+    const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : t.cell_bytes;
+    const int n4 = (int) (t.cell_bytes / 4);
+    for (int k = 1; k < t.len; ++k) {
+        if (t.path[k] == k) continue;
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((t.w0 + t.path[k]) % c.cap) * stride);
+        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((t.w0 + k) % c.cap) * stride);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
+        __syncthreads();
+    }
+}
+
 void check_shape(const LayerShape& sh) {
     if (sh.hd != kHeadDim || sh.n_kv < 1 || sh.n_head % sh.n_kv || sh.n_head > kMaxHeads || sh.n_head / sh.n_kv > kMaxGroup ||
         sh.rot < 0 || sh.rot > sh.hd / 2)
@@ -213,6 +228,13 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
             hi[((size_t) a * h + i) * 2 + 1] = (float) std::sin((double) (a * 256) * f);
         }
     }
+}
+
+void tree_compact(const TreeCompact& t, void* stream) {
+    if (t.len <= 1 || t.n <= 0) return;
+    if (t.n > kTreeLayers || t.cell_bytes % 4) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+    tree_compact_kernel<<<dim3((unsigned) t.n, 2), 256, 0, (cudaStream_t) stream>>>(t);
+    check("tree_compact");
 }
 
 size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * kMaxChunks * (hd + 2); }

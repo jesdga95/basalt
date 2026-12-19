@@ -9,6 +9,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    if (model::Result t; tree_window(r, t)) return t;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
@@ -31,6 +32,93 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the window failed"};
     return {};
+}
+
+// A solo window over the drafter's tree (its first T nodes, best-first, so a prefix is a tree) in place of the path's
+// drafts the request holds: row t is node t at position pos + depth(t), its k and v in the cell of pos + t, its keys the
+// cells of its ancestors (attention.hpp's key table), so each row gets the bits of a path window of its own path. Row t
+// draws at its depth, as that window's row would; the kept path runs from the root through the nodes whose token is
+// their parent's pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window
+// A split's windows run on several cards, which hold no tree: they verify the path.
+// of the kept drafts leaves it, and the output is the plain decode's.
+bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
+    if (!ds_ || !ds_->tree_ready) return false;
+    ds_->tree_ready = false;
+    const bk::DraftTree& tr = *ds_->tree_h;
+    const int T = r.n_tokens;
+    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || T < 2 || T > tr.n_nodes || T > kTreeNodes ||
+        T > ds_->tree_drafts + 1 || r.tokens[0] != tr.tokens[0])
+        return false;
+    bool same = true;   // the tree's first T nodes are the request's path: a plain window
+    for (int t = 1; t < T; ++t) {
+        if (r.tokens[t] != ds_->ids_h[t - 1]) return false;   // not this drafter's drafts
+        same = same && tr.parent[t] == t - 1 && tr.tokens[t] == r.tokens[t];
+    }
+    if (same) return false;
+    const int E = g_.n_embd;
+    const int64_t V = g_.n_vocab;
+    int32_t pos[kTreeNodes];
+    int32_t* tab = tree_h_;
+    int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
+    for (int t = 0; t < T; ++t) {
+        depth[t] = tr.depth[t];
+        pos[t] = (int32_t) (r.pos + tr.depth[t]);
+        int32_t* row = tab + (size_t) t * kTreeSlots;
+        row[0] = (int32_t) r.pos;
+        for (int u = t; u >= 0; u = tr.parent[u]) row[1 + tr.depth[u]] = (int32_t) (r.pos + u);
+    }
+    std::string err;
+    if (!forward(tr.tokens, T, r.pos, T, err, pos, true)) {
+        res = {model::Status::Error, "museglimmer: " + err};
+        return true;
+    }
+    head_rows_ = T;
+    const int32_t* p = draw(r, 0, T, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
+    if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
+        res = {model::Status::Error, "museglimmer: the pick failed"};
+        return true;
+    }
+    // the kept path: path[k] the node at depth k, out[k] the pick after it
+    TreeCompact tc;
+    int32_t out[kTreeNodes];
+    int L = 0;
+    for (int cur = 0;;) {
+        tc.path[L] = cur;
+        out[L++] = p[cur];
+        int next = -1;
+        for (int c = cur + 1; c < T && next < 0; ++c)
+            if (tr.parent[c] == cur && tr.tokens[c] == p[cur]) next = c;
+        if (next < 0) break;
+        cur = next;
+    }
+    tc.len = L;
+    hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    for (int k = 0; k < L; ++k) hist_.push_back(tr.tokens[tc.path[k]]);
+    if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
+        tc.n = g_.n_layers;
+        for (int l = 0; l < g_.n_layers; ++l) tc.c[l] = caches_[(size_t) l];
+        tc.cell_bytes = kv_cell_bytes(m_.kv_type(), g_.n_kv, g_.hd);
+        tc.w0 = r.pos;
+        tree_compact(tc, stream_);
+        float* dacc = x_->draft.dacc;
+        for (int k = 1; k < L; ++k)
+            if (tc.path[k] != k) {
+                cudaMemcpyAsync(dacc + (size_t) k * E, dacc + (size_t) tc.path[k] * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                cudaMemcpyAsync(logits_ + (size_t) k * V, logits_ + (size_t) tc.path[k] * V, (size_t) V * 4, cudaMemcpyDeviceToDevice,
+                                stream_);
+            }
+    }
+    draft_commit(x_->draft.dacc, L, r.pos, stream_);
+    std::copy(out, out + L, r.row_tokens);
+    *r.tree_accepted = L - 1;
+    if (r.next_token) *r.next_token = out[L - 1];
+    if (r.logits && core::device_copy(r.logits, logits_ + (size_t) (L - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        res = {model::Status::Error, "museglimmer: copying the logits failed"};
+        return true;
+    }
+    if (core::window_sync::host_sync(stream_) != cudaSuccess) res = {model::Status::Error, "museglimmer: the window failed"};
+    else res = {};
+    return true;
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
