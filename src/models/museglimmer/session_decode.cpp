@@ -39,41 +39,56 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 // cells of its ancestors (attention.hpp's key table), so each row gets the bits of a path window of its own path. Row t
 // draws at its depth, as that window's row would; the kept path runs from the root through the nodes whose token is
 // their parent's pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window
-// A split's windows run on several cards, which hold no tree: they verify the path.
-// of the kept drafts leaves it, and the output is the plain decode's.
+// of the kept drafts leaves it, and the output is the plain decode's. A split's windows run on several cards, which hold
+// no tree: they verify the path.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
     const int T = r.n_tokens;
-    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || T < 2 || T > tr.n_nodes || T > kTreeNodes ||
-        T > ds_->tree_drafts + 1 || r.tokens[0] != tr.tokens[0])
+    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || T < 2 || tr.n_nodes > kTreeNodes ||
+        T > ds_->tree_drafts + 1 || r.tokens[0] != tr.tokens[0] || m_.context() - r.pos < kTreeWide)
         return false;
-    bool same = true;   // the tree's first T nodes are the request's path: a plain window
-    for (int t = 1; t < T; ++t) {
+    for (int t = 1; t < T; ++t)
         if (r.tokens[t] != ds_->ids_h[t - 1]) return false;   // not this drafter's drafts
-        same = same && tr.parent[t] == t - 1 && tr.tokens[t] == r.tokens[t];
+    // the window's nodes: the tree's first ones of depth below T (a kept path fits the request's rows), at least T and up
+    // to kTreeWide of them when the tree has them (rows up to about 8 cost a window about the same)
+    const int N_max = std::min(std::max(T, kTreeWide), kTreeNodes);
+    int32_t tok[kTreeNodes], par[kTreeNodes], dep[kTreeNodes], map[kTreeNodes];
+    int N = 0;
+    for (int i = 0; i < tr.n_nodes && N < N_max; ++i) {
+        map[i] = -1;
+        if (tr.depth[i] > T - 1) continue;
+        map[i] = N;
+        tok[N] = tr.tokens[i];
+        par[N] = i == 0 ? -1 : map[tr.parent[i]];
+        dep[N] = tr.depth[i];
+        ++N;
     }
-    if (same) return false;
+    bool same = N == T;   // the window's nodes are the request's path: a plain window
+    for (int t = 1; t < N && same; ++t) same = par[t] == t - 1 && tok[t] == r.tokens[t];
+    if (same || N < 2) return false;
+    if (N > T)
+        if (model::Result b = kv_back(r.pos + N); !b.ok()) return false;
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     int32_t pos[kTreeNodes];
     int32_t* tab = tree_h_;
     int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
-    for (int t = 0; t < T; ++t) {
-        depth[t] = tr.depth[t];
-        pos[t] = (int32_t) (r.pos + tr.depth[t]);
+    for (int t = 0; t < N; ++t) {
+        depth[t] = dep[t];
+        pos[t] = (int32_t) (r.pos + dep[t]);
         int32_t* row = tab + (size_t) t * kTreeSlots;
         row[0] = (int32_t) r.pos;
-        for (int u = t; u >= 0; u = tr.parent[u]) row[1 + tr.depth[u]] = (int32_t) (r.pos + u);
+        for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
     }
     std::string err;
-    if (!forward(tr.tokens, T, r.pos, T, err, pos, true)) {
+    if (!forward(tok, N, r.pos, N, err, pos, true)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
     }
-    head_rows_ = T;
-    const int32_t* p = draw(r, 0, T, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
+    head_rows_ = N;
+    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
@@ -86,14 +101,14 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         tc.path[L] = cur;
         out[L++] = p[cur];
         int next = -1;
-        for (int c = cur + 1; c < T && next < 0; ++c)
-            if (tr.parent[c] == cur && tr.tokens[c] == p[cur]) next = c;
+        for (int c = cur + 1; c < N && next < 0; ++c)
+            if (par[c] == cur && tok[c] == p[cur]) next = c;
         if (next < 0) break;
         cur = next;
     }
     tc.len = L;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    for (int k = 0; k < L; ++k) hist_.push_back(tr.tokens[tc.path[k]]);
+    for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
         tc.n = g_.n_layers;
         for (int l = 0; l < g_.n_layers; ++l) tc.c[l] = caches_[(size_t) l];
