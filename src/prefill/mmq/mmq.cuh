@@ -562,8 +562,26 @@ static __global__ void mul_mat_q(
     constexpr int blocks_per_iter = ITER_K / qk;
 
     // kbc == k block continuous, current index in continuous ijk space.
-    int kbc      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
-    int kbc_stop = int64_t(blockIdx.x + 1)*(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
+    int kbc, kbc_stop;
+    if (has_x_ptrs && gridDim.y > 1) {
+        // The compact grid owns whole tiles. Expert e starts at slot e + floor(bounds[e]/J).
+        const int slot = blockIdx.y;
+        const int lane = threadIdx.x;
+        const int n = nchannels_y.z;
+        const int end = lane < n ? expert_bounds[lane + 1] : 0;
+        const int expert = __popc(__ballot_sync(0xffffffff, lane < n && slot > lane + end / J));
+        if (expert == n) return;
+        const int first = expert_bounds[expert];
+        const int col = slot - expert - first / J;
+        if (col < 0 || col * J >= expert_bounds[expert + 1] - first) return;
+        // Map back to the ordinary tile number before the stream-k loop.
+        const int tile = (blockIdx.x * n + expert) * ntx.z + col;
+        kbc = tile * blocks_per_ne00.z;
+        kbc_stop = kbc + blocks_per_ne00.z;
+    } else {
+        kbc      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
+        kbc_stop = int64_t(blockIdx.x + 1)*(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
+    }
 
     kbc      -= fastmodulo(kbc,      blocks_per_ne00) % blocks_per_iter;
     kbc_stop -= fastmodulo(kbc_stop, blocks_per_ne00) % blocks_per_iter;
@@ -883,11 +901,21 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-    const dim3 block_nums_stream_k(tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
+    const bool whole = tiles_efficiency_percent >= 90;
+    dim3 block_nums_stream_k(whole ? ntiles_dst : nsm, 1, 1);
+    if constexpr (has_x_ptrs) {
+        if (whole && args.ids_dst && args.nsamples_y == 1 && args.nchannels_y <= warp_size) {
+            // Reserve an extra tile per expert to cover unaligned boundaries. A single grid row means stream-k.
+            const int64_t slots = args.ncols_y / J + args.nchannels_y;
+            if (slots > 1 && slots <= 65535 && slots < (int64_t) ntx * ntzw) {
+                block_nums_stream_k = dim3(nty, (unsigned) slots, 1);
+            }
+        }
+    }
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
-    const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
+    const bool fixup_needed = !whole && ntiles_dst % nsm != 0;
 
     ggml_cuda_pool & pool = ctx.pool(id);
     ggml_cuda_pool_alloc<float> tmp_fixup(pool);

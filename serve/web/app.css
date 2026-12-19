@@ -769,7 +769,6 @@ a.tot { color: inherit; text-decoration: none; }
 .sidle b { font: 500 16px/1.2 var(--font-sans); color: var(--fg-2); }
 .sidle span { font: 400 12px/1.4 var(--font-mono); color: var(--fg-3); }
 
-
 /* ---------- the Share dialog (share.js): the card over a dimmed, blurred page; its controls are DOM over the canvas ---------- */
 .scrim { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 20px; background: rgba(8, 10, 12, .82); backdrop-filter: blur(6px); }
 .shr { width: min(860px, calc(62 * var(--vw))); outline: none; }

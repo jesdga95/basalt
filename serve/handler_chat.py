@@ -17,7 +17,7 @@ from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
-from serve.prompt import primed
+from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
@@ -304,6 +304,7 @@ class ChatRoutes:
             self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
             self.wfile.flush()
         except ValueError as e:                          # engine ERR after the stream started
-            err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+            message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
+            err = {"type": "error", "error": {"type": "api_error", "message": message}}
             self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
             self.wfile.flush()

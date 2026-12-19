@@ -259,7 +259,7 @@ inline const Shape kShapes[] = {
     {4096, {}, (17u << 20) + 5},                  // one whole block, no tail; a live state over two write buffers
     {8191, {4096, 8191}, 0},                      // a checkpoint at the live end
     {300, {7}, 0},                                // no whole block
-    {13001, {1000, 2048, 4096, 6000, 9500}, 0},   // only the last three turn ends' states written
+    {13001, {1000, 2048, 4096, 6000, 9500}, 0},   // five checkpoint boundaries
 };
 
 inline SavedConversation shaped(const Shape& c, std::vector<int32_t>& ids) {

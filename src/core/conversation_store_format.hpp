@@ -26,7 +26,6 @@ constexpr int kReaders = 8;                // reads in flight
 constexpr uint64_t kSpaceFloor = 4ull << 30;   // a write leaves this much of the volume free
 constexpr int64_t kBlockCells = 4096;      // K/V cells per block file
 constexpr int64_t kOrphanAge = 60;         // seconds: a younger unreferenced file may be another process's write
-constexpr int kTurnStates = 3;             // turn-end states a stored conversation keeps beside its root
 constexpr int64_t kLiveSlack = 4096;       // a live end at most this far past the last checkpoint is stored as of it
 constexpr uint32_t kLive = 0xFFFFFFFFu;
 const char* const kExt = ".bcs";

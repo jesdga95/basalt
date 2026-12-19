@@ -168,6 +168,10 @@ int main() {
         b = {-1, 4096};
         CHECK(is(kv_ceiling(b, m, 0, linear(b)), 32768 + 4096, 0));
         // the ceiling as the session's INFO facts say it at READY: the device, the bytes still to back, the cells
+        CHECK(basalt::core::elastic_kv_short(99999, 1, 100000));
+        CHECK(basalt::core::elastic_kv_short(99999, 4, 400000));
+        CHECK(!basalt::core::elastic_kv_short(100000, 4, 400000));
+        CHECK(!basalt::core::elastic_kv_short(-1, 1, 100000));
         CHECK(basalt::core::kv_room_word("cuda0", 99840ULL * 1000, 32768 + 99840) == "kv_room=cuda0:99840000:132608");
     }
     if (g_fail == 0) std::printf("image_loan_test: all passed\n");

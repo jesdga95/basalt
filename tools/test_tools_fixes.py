@@ -329,6 +329,16 @@ class TestGreedyIdentity(unittest.TestCase):
             self.assertNotIn("--adapt-swaps", other)
             self.assertEqual(other[other.index("--max-context") + 1], "4096")
 
+    def test_slots_flags_follow_the_flag_table(self):
+        """--short-read is Flash-Next's; a model the table does not list it for is never started with it."""
+        slots = gi.PINNED + gi.BASE_SLOTS
+        self.assertIn("--short-read", gi.for_arch(slots, "qwen4exp"))
+        for arch in ("mistral5", "deepseek41", None):
+            got = gi.for_arch(slots, arch)
+            self.assertNotIn("--short-read", got, arch)
+            self.assertNotIn("--adapt-swaps", got, arch)
+            self.assertEqual(got[got.index("--max-running") + 1], str(gi.SLOTS), arch)
+
 
 class TestPplGate(unittest.TestCase):
     @staticmethod

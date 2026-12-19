@@ -114,6 +114,7 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
             return false;
         }
         if (failed != nullptr && writes_beside(src)) return write_beside(src, e, *failed);
+        // no window runs in this write, so nothing trims the checkpoints `src` points at: checks_read is write_beside's
         return disk.write(src, e, [] { basalt::core::progress_beat(); });
     } catch (const std::bad_alloc&) {
         e = "allocation failed";
@@ -170,10 +171,14 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
     for (auto& b : src.live) stop(b);
     for (auto& k : src.kv)
         for (auto& b : k.parts) stop(b);
+    checks_read = true;   // `src` points at the checkpoints: a turn end a window saves waits with its trim
+    const uint64_t bytes = src.bytes();
     const bool ok = disk.write(src, e, tick);
+    checks_read = false;
+    trim_check_pool();   // `src` is not read past this
     if (windows > 0)
         basalt::log::info("basalt batch", "%lld windows (%.0f ms) beside a disk-tier write of %.2f GB", (long long) windows,
-                          window_ms, (double) src.bytes() / 1e9);
+                          window_ms, (double) bytes / 1e9);
     if (failed) e = kBesideFailed;
     return ok && !failed;
 }

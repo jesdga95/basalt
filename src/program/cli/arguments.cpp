@@ -262,6 +262,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
             return 2;
         }
         o.peer_reserve_mib = vals[0];
+        o.peer_reserve_given = true;
         o.peer_reserves_mib.clear();
         if (vals.size() > 1) o.peer_reserves_mib = std::move(vals);
         break;

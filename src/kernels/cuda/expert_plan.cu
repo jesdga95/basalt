@@ -16,11 +16,12 @@ void check(const char* what) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-// One block of kPlanThreads, a thread an expert: the (row, slot) pairs counted by expert (the experts on the card); every
+// One block of NT threads (256, or 512 for more experts), a thread an expert: the (row, slot) pairs counted by expert (the
+// experts on the card); every
 // warp scans its experts' counts at once and adds the warps' before it, giving each used expert its group and first entry;
 // each pair then takes its place in its group after the pairs before it that chose the same expert (plan_entries). The
 // blob table (constant) is staged in shared memory before pdl_wait, the pairs' choices after it.
-constexpr int kPlanThreads = 256;
+template <int kPlanThreads>
 __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* __restrict__ ids, int n, int n_expert,
                                                                  const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
                                                                  int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
@@ -179,10 +180,21 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
     const int n = rows * k;
     if (n <= 0) return;
     if (n > kPlanMaxPairs) throw std::runtime_error("moe_plan: more pairs than kPlanMaxPairs");
-    if (n_expert > kPlanThreads) throw std::runtime_error("moe_plan: more experts than a block's threads");
-    launch_pdl(moe_plan_kernel, dim3(1), dim3(kPlanThreads),
-               (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + kPlanThreads / 32) * sizeof(int32_t)) + (size_t) n * sizeof(int32_t),
-               (cudaStream_t) stream, ids, n, n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+    if (n_expert > 512) throw std::runtime_error("moe_plan: more than 512 experts");
+    const auto smem = [&](int nt) {
+        return (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + nt / 32) * sizeof(int32_t)) + (size_t) n * sizeof(int32_t);
+    };
+    if (n_expert <= 256)
+        launch_pdl(moe_plan_kernel<256>, dim3(1), dim3(256), smem(256), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
+                   start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+    else {
+        static const bool wide = cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                      (int) smem(512) - (int) ((size_t) n * sizeof(int32_t)) +
+                                                          kPlanMaxPairs * (int) sizeof(int32_t)) == cudaSuccess;
+        if (!wide) throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
+        launch_pdl(moe_plan_kernel<512>, dim3(1), dim3(512), smem(512), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
+                   start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+    }
     check("moe_plan");
 }
 

@@ -13,8 +13,9 @@
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests.
 # speculation components that need no GPU.
-add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
+add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp src/spec/draft_vocab.cpp)
 target_include_directories(spec PUBLIC include)
+target_link_libraries(spec PUBLIC platform)
 if(BUILD_TESTING)
   add_executable(spec_tests
     tests/spec/spec_suite_main.cpp
@@ -23,6 +24,12 @@ if(BUILD_TESTING)
     tests/spec/draft_policy_test.cpp)
   target_link_libraries(spec_tests PRIVATE spec)
   basalt_cpu_test(NAME spec_tests COMMAND spec_tests)
+  add_executable(spec_draft_vocab_test tests/spec/draft_vocab_test.cpp)
+  target_link_libraries(spec_draft_vocab_test PRIVATE spec)
+  basalt_cpu_test(NAME spec_draft_vocab_test COMMAND spec_draft_vocab_test)
+  add_executable(spec_draft_ctx_test tests/spec/draft_ctx_test.cpp)
+  target_link_libraries(spec_draft_ctx_test PRIVATE spec)
+  basalt_cpu_test(NAME spec_draft_ctx_test COMMAND spec_draft_ctx_test)
 endif()
 if(BUILD_TESTING)
   # header-only serve/program policy tests (CPU)
@@ -41,7 +48,8 @@ if(BUILD_TESTING)
   add_executable(kernels_header_tests
     tests/kernels/kernels_header_suite_main.cpp
     tests/kernels/bf16_bits_test.cpp
-    tests/kernels/route_lossy_test.cpp)
+    tests/kernels/route_lossy_test.cpp
+    tests/kernels/sampler_rows_batchable_test.cpp)
   target_include_directories(kernels_header_tests PRIVATE include)
   basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
 endif()
