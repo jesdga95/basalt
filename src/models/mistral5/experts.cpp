@@ -33,6 +33,7 @@ struct TierExperts::Impl {
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
+    bool all_on_card = false;            // every expert in the current tables has a main-card address
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
@@ -210,6 +211,8 @@ struct TierExperts::Impl {
     // The tier's placement into the tables; false when an expert has no place at all.
     bool place(cudaStream_t stream, std::string& err) {
         bool changed = !tables;
+        bool all_on = true;
+        all_on_card = false;
         tables = false;   // a failed rebuild or upload must force a full write on retry
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
@@ -226,6 +229,7 @@ struct TierExperts::Impl {
                 if (pd) pd->set(l, e, s.dev ? nullptr : s.peer);
                 h_tab[base + e] = t;
                 on_card[base + e] = t != 0;
+                if (!t) all_on = false;
                 on_peer[base + e] = !s.dev && s.peer;
                 const unsigned long long r = on_peer[base + e] ? 0 : 1;
                 changed = changed || h_tab[tab_n() + base + e] != r;
@@ -243,6 +247,7 @@ struct TierExperts::Impl {
             }
         }
         remember();
+        all_on_card = all_on;
         tables = true;
         return true;
     }
@@ -391,6 +396,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
 }
 
 bool TierExperts::off_card() const { return impl_->off; }
+bool TierExperts::all_on_card() const { return impl_->all_on_card; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
