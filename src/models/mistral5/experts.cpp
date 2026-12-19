@@ -42,7 +42,7 @@ struct TierExperts::Impl {
     // addresses, which change only where slots are lent or taken back, and the code that does that rebuilds (prompt_begin)
     std::vector<int32_t> seen_res, seen_ram;
     std::vector<std::vector<int32_t>> seen_peer;
-    bool seen = false, seen_failed = false;
+    bool seen_failed = false;
     // the windows' choices: device [layer][pairs] and pinned host; the rows of the window whose log is pending
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
@@ -204,6 +204,7 @@ struct TierExperts::Impl {
     // The tier's placement into the tables; false when an expert has no place at all.
     bool place(cudaStream_t stream, std::string& err) {
         bool changed = !tables;
+        tables = false;   // a failed rebuild or upload must force a full write on retry
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
             for (int e = 0; e < n_expert; ++e) {
@@ -225,15 +226,16 @@ struct TierExperts::Impl {
                 blob[base + e] = hb;
             }
         }
-        tables = true;
-        remember();
-        if (!changed) return true;
-        if (const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, 2 * tab_n() * sizeof(unsigned long long),
-                                                   cudaMemcpyHostToDevice, stream);
-            ce != cudaSuccess) {
-            err = std::string("mistral5: expert tables: ") + cudaGetErrorString(ce);
-            return false;
+        if (changed) {
+            const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, 2 * tab_n() * sizeof(unsigned long long),
+                                                    cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                err = std::string("mistral5: expert tables: ") + cudaGetErrorString(ce);
+                return false;
+            }
         }
+        remember();
+        tables = true;
         return true;
     }
 
@@ -251,14 +253,13 @@ struct TierExperts::Impl {
         const auto& ps = tier->peers();
         seen_peer.resize(ps.size());
         for (size_t i = 0; i < ps.size(); ++i) seen_peer[i] = ps[i]->residency();
-        seen = true;
     }
 
     // Whether the tier's tables are what the last rebuild read. A card slot's address is not among them: it changes only
     // where slots are lent or taken back (the prompt path, the image encoder, cache growth, sleep), and every such call
     // is followed by prompt_begin, which rebuilds. A new lend, shrink or take back needs a prompt_begin after it.
     bool unchanged() const {
-        if (!seen || tier->tier_failed() != seen_failed || tier->residency_table() != seen_res || tier->ram_table() != seen_ram)
+        if (tier->tier_failed() != seen_failed || tier->residency_table() != seen_res || tier->ram_table() != seen_ram)
             return false;
         const auto& ps = tier->peers();
         if (ps.size() != seen_peer.size()) return false;
