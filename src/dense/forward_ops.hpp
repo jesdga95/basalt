@@ -781,11 +781,14 @@ static inline void mtp_input(Model& m, const float* emb, const float* hid, float
 // projection into `dacc` (j == 0 writes it, later ones add).
 static inline void win_tap(Model& m, size_t j, const uint16_t* rows16, float* dacc, int T, cudaStream_t s) {
     const Linear& fc = m.bd_dec.fc[j];
-    const void* xq = rows16;
-    if (!on_wg(fc.type)) {
-        kernels::to_f32(rows16, m.ws.tmp, (int64_t) T * fc.cols, s);
-        xq = wact(m, m.ws.tmp, fc.type, fc.cols, T, s);
+    if (on_wg(fc.type)) {
+        wg::Call c = wcall(fc, j == 0 ? wg::Epilogue::Store : wg::Epilogue::Add);
+        c.m[0] = wmat(fc, dacc);
+        wg::gemm(c, rows16, T, m.ws.w8, s);
+        return;
     }
+    kernels::to_f32(rows16, m.ws.tmp, (int64_t) T * fc.cols, s);
+    const void* xq = wact(m, m.ws.tmp, fc.type, fc.cols, T, s);
     prod(m, fc, xq, j == 0 ? dacc : m.ws.tmp, T, s);
     if (j > 0) kernels::add_scaled(dacc, m.ws.tmp, nullptr, (int64_t) T * m.g.n_embd, s);
 }

@@ -71,6 +71,7 @@ public:
     int batch_rows() const override { return m_.rows; }
     Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     int round_rows(int slots) const override;
+    bool full_draft_windows() const override { return block_; }
 
 protected:
     // ---- several sessions' windows as one batch, on model/batch_driver.hpp: each session is settled (its commit on its side
