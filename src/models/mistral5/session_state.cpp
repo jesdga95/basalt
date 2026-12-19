@@ -156,6 +156,19 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    return save_park_cells(kv, positions, nullptr);
+}
+
+std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
+    // The prompt may not have backed these positions yet. Its cells form one contiguous range.
+    std::vector<size_t> sizes;
+    if (positions > 0 && positions <= m_.context())
+        core::ConversationBuffer::append_prefault_sizes(sizes, cells_bytes(positions));
+    return sizes;
+}
+
+model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                       core::ConversationSegmentPool* pool) {
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
@@ -164,7 +177,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     k.page_size = 1;
     k.cells = positions;
     k.head_dim = cs_;
-    k.k.resize_for_overwrite((size_t) positions * (size_t) cs_);
+    k.k.resize_for_overwrite(cells_bytes(positions), pool);
     if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
             return core::device_copy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
         }))

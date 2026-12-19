@@ -21,6 +21,12 @@ class ConversationSegmentPool;
 class ConversationBuffer {
 public:
     static constexpr size_t segment_bytes = 16 * 1024 * 1024;
+    // A fresh capture splits each buffer independently, including its exact tail.
+    static void append_prefault_sizes(std::vector<size_t>& sizes, size_t bytes) {
+        sizes.insert(sizes.end(), bytes / segment_bytes, segment_bytes);
+        if (bytes % segment_bytes) sizes.push_back(bytes % segment_bytes);
+    }
+
     ConversationBuffer() = default;
     ConversationBuffer(std::initializer_list<uint8_t> values) {
         resize(values.size());
