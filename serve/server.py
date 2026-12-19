@@ -332,7 +332,11 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 lines.append(f"[server] warning: {plan['warning']}")
             from serve.engine.pin_calibration import supported
             cfg["calibrate_pins"] = "pool_plans" not in cfg and supported(plan, known)
-            if flag_value(file_engine + cli_engine, "--resident-budget-gib") == "auto" and not cfg["calibrate_pins"]:
+            budget = flag_value(file_engine + cli_engine, "--resident-budget-gib")
+            if budget is None and cfg["calibrate_pins"]:
+                cli_engine = [*cli_engine, "--resident-budget-gib", "auto"]
+                cfg["args"] += ["--resident-budget-gib", "auto"]
+            if budget == "auto" and not cfg["calibrate_pins"]:
                 raise ModelError("--resident-budget-gib auto requires Windows expert pin calibration in single or peer mode")
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
