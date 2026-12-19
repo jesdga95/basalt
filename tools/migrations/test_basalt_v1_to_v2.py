@@ -39,7 +39,7 @@ class Migrate(unittest.TestCase):
                          ("mtp/dense", self.mw.tobytes()), ("mtp/dense.index", mtp_index), ("profile", b"P" * 20),
                          ("hc8", b"old"), ("vision/mmproj", b"M" * 100)]
         self.v1 = self.t / "old.basalt"
-        saved, model_file.VERSION = model_file.VERSION, 1
+        saved, model_file.LEGACY_VERSION = model_file.LEGACY_VERSION, 1   # a one-file pack writes the legacy version
         try:
             w = ModelWriter(str(self.v1))
             for n, b in self.sections:
@@ -47,7 +47,7 @@ class Migrate(unittest.TestCase):
             w.add_bytes("meta", json.dumps(self.meta).encode())
             w.close()
         finally:
-            model_file.VERSION = saved
+            model_file.LEGACY_VERSION = saved
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -56,7 +56,7 @@ class Migrate(unittest.TestCase):
         out = self.t / "new.basalt"
         M.migrate(self.v1, out)
         m = ModelFile(str(out))
-        self.assertEqual(m.version, 3)
+        self.assertEqual(m.version, 2)
         self.assertEqual(m.names(), [n for n, _ in self.sections if n not in ("profile", "hc8")] + ["hc8", "meta"])
         for n, b in self.sections:
             if n not in ("profile", "hc8"):
@@ -82,7 +82,7 @@ class Migrate(unittest.TestCase):
         M.migrate(self.v1, out)
         with self.assertRaises(SystemExit) as c:
             M.migrate(out, self.t / "again.basalt")
-        self.assertIn("version 3", str(c.exception))
+        self.assertIn("version 2", str(c.exception))
         with self.assertRaises(ValueError) as c:
             ModelFile(str(self.v1))
         self.assertIn("tools/migrations/basalt_v1_to_v2.py", str(c.exception))
@@ -91,7 +91,7 @@ class Migrate(unittest.TestCase):
         self.assertFalse((self.t / "again.basalt.partial").exists())
 
     def _write_v1(self, path: Path, sections: list[tuple[str, bytes]]) -> None:
-        saved, model_file.VERSION = model_file.VERSION, 1
+        saved, model_file.LEGACY_VERSION = model_file.LEGACY_VERSION, 1   # a one-file pack writes the legacy version
         try:
             w = ModelWriter(str(path))
             for n, b in sections:
@@ -99,7 +99,7 @@ class Migrate(unittest.TestCase):
             w.add_bytes("meta", json.dumps(self.meta).encode())
             w.close()
         finally:
-            model_file.VERSION = saved
+            model_file.LEGACY_VERSION = saved
 
     def test_migrate_without_dense_index(self):
         src = self.t / "no_dense.basalt"
@@ -107,7 +107,7 @@ class Migrate(unittest.TestCase):
         self._write_v1(src, [("tokenizer/vocab.json", b'{"a":0}'), ("gguf", b"G" * 64), ("profile", b"P" * 8)])
         M.migrate(src, out)
         m = ModelFile(str(out))
-        self.assertEqual(m.version, 3)
+        self.assertEqual(m.version, 2)
         self.assertNotIn("hc8", m.names())
         self.assertEqual(m.names(), ["tokenizer/vocab.json", "gguf", "meta"])
 
@@ -119,7 +119,7 @@ class Migrate(unittest.TestCase):
         self._write_v1(src, [("dense", b"\1" * 64), ("dense.index", index)])
         M.migrate(src, out)
         m = ModelFile(str(out))
-        self.assertEqual(m.version, 3)
+        self.assertEqual(m.version, 2)
         self.assertNotIn("hc8", m.names())
 
     def test_migrate_mtp_only_hc8(self):

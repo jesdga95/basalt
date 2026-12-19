@@ -1,6 +1,8 @@
 // src/models/qwen4exp/decode/session.cpp - the session's state layout, KV mapping, zeroing and copying.
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "session_internal.hpp"
+#include "layer_internal.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -98,6 +100,25 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
+    // Disk-backed INT8 KV streaming (when --kv-disk is set and slots < total pages): one shared backing store for all
+    // QSA layers of the single active conversation.
+    if (!qsa_kv_disk_dir().empty() && g.n_qsa_layers() > 0 && qsa_kv_resident() > 0) {
+        const QsaShapes shapes = qsa_shapes(g);
+        const int64_t pages = (max_cells + shapes.page_size - 1) / shapes.page_size;
+        const int64_t slots = (std::max(qsa_kv_resident(), qsa_kv_resident_min()) + shapes.page_size - 1) / shapes.page_size;
+        if (slots < pages) {
+            s.kv_disk = new basalt::kernels::KvDiskBacking();
+            std::string kerr;
+            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr)) {
+                basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
+                delete s.kv_disk;
+                s.kv_disk = nullptr;
+                delete[] s.qsa_states;
+                s.qsa_states = nullptr;
+                return 0;
+            }
+        }
+    }
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
@@ -105,7 +126,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     qsa_set_kv_group(&group);
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0) {
+                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0,
+                           s.kv_disk, (int) j) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -144,6 +166,15 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
     if (g.n_qsa_layers() > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false, 0, elastic_kv), SESSION_STATE_ALIGN);
     n += align_up(ple_hist_bytes(), SESSION_STATE_ALIGN);
     return n + 4096;
+}
+
+uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+    if (g.n_qsa_layers() == 0) return 0;
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n = std::max<int64_t>(layer_hi / I - layer_lo / I, 1);
+    return (uint64_t) q_n * qsa_state_host_bytes(g, max_cells, 0);
 }
 
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
@@ -217,6 +248,8 @@ void session_release(SessionState& s) {
         }
         qsa_state_release(q);
     }
+    delete s.kv_disk;
+    s.kv_disk = nullptr;
     s.kv_extra.erase(std::remove(s.kv_extra.begin(), s.kv_extra.end(), s.kv_group), s.kv_extra.end());
     delete s.kv_group;
     s.kv_group = nullptr;
@@ -308,6 +341,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     // every owned GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     // and every owned QSA layer's cache and indexer
+    if (s.kv_disk != nullptr) s.kv_disk->reset_state();
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,

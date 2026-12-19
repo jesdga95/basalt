@@ -9,6 +9,7 @@ using namespace mtp_detail;
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (relay_src_ != nullptr && T >= 1 && T <= max_t_) {
         const OnDevice on_device(device_);
         if (cudaMemcpyAsync(own_R_, relay_src_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
@@ -22,6 +23,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
 bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                             float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     const OnDevice on_device(device_);
     if (T < 1 || T > std::min(max_t_, basalt::kernels::kVerifySegMaxT) || a < 0 || a >= T) {
         err = "mtp: draft arguments out of range";
@@ -76,6 +78,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     const float cum_th = cum_th_ >= 0.0f ? cum_th_ : draft_cum_base();
     std::memcpy(&h_row_[3], &cum_th, sizeof(float));   // the window's threshold, read by the conditional graph
     std::memcpy(&h_row_[4], &rule_, sizeof(DraftRule));   // and the rule that replaces it when on
+    h_row_[4 + kDraftRuleWords] = draft_cap_ > 0 ? draft_cap_ : 0;   // then the chain's draft cap (0: none)
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
@@ -132,9 +135,20 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
             const auto keep = [&](const float* q, int j) {
                 return rule_.on > 0.5f ? draft_rule_keep(q, j, rule_) : draft_keep(DraftCumTable::Mtp, q, j, host_th);
             };
-            chain_steps_ = max_steps;
-            for (int j = 1; j < max_steps && keep(pr, j - 1); ++j) {
+            const int lim = draft_cap_ > 0 ? std::min(max_steps, draft_cap_) : max_steps;   // the device stops there too
+            chain_steps_ = lim;
+            for (int j = 1; j < lim && keep(pr, j - 1); ++j) {
                 if (!cond) {   // the conditional graph runs step j on the device by the same comparison
+#ifdef BASALT_MTP_SLOT_CHECKS
+                    // The preceding graph prepared the first step's hidden input. Capture it before the next graph
+                    // can overwrite it so the planted cross-slot residual fault has an independent reference.
+                    if (j == 1 && cur_ == probe_id_) {
+                        probe_ok_ = cudaStreamSynchronize(cs_) == cudaSuccess &&
+                                    cudaMemcpy(probe_ref_.data(), h2_, probe_ref_.size() * sizeof(float),
+                                               cudaMemcpyDeviceToHost) == cudaSuccess;
+                        if (!probe_ok_) { err = "mtp: reading the reference step input failed"; return false; }
+                    }
+#endif
                     if (cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess) {
                         cs_busy_ = true;
                         err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
@@ -196,6 +210,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
 // does other work.  Those that have arrived are taken; the host never waits here, because a window on this card may be
 // holding its SMs until the host serves its rings, and the chain's kernels would wait behind it.
 cudaEvent_t MtpDrafter::done_event() {
+    if (dead_) return nullptr;
     const OnDevice on_device(device_);
     if (ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) return nullptr;
     cudaEventRecord(ev_done_, cs_);
@@ -203,6 +218,7 @@ cudaEvent_t MtpDrafter::done_event() {
 }
 
 int MtpDrafter::draft_more(int have, int32_t* drafts, float* probs) {
+    if (dead_) return have;
     int n = have;
     for (; n < chain_steps_ && n < kMtpChainMax; ++n) {
         if (((volatile int32_t*) h_out_)[n] < 0) break;
@@ -214,6 +230,7 @@ int MtpDrafter::draft_more(int have, int32_t* drafts, float* probs) {
 }
 
 bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     *staged = R_rows;
     if (relay_ == nullptr) return true;
     if (n < 1 || n > kRelayRows) { err = "mtp: staging rows out of range"; return false; }
@@ -230,6 +247,7 @@ bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, st
 
 bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                             std::string& err, float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (R_rows != window_R_) {
         const OnDevice on_device(device_);
         if (cudaMemcpyAsync((void*) window_R_, R_rows, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),

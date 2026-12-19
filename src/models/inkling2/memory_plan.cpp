@@ -91,12 +91,21 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "inkling2: --diag-gpu-same has no dry run";
         return;
     }
-    Pack pack;
-    std::string err;
-    if (req.paths.empty() || !open_pack(req.paths.front(), pack, err)) {
-        p.reason = "inkling2: " + (req.paths.empty() ? std::string("no model path") : err);
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) {
+        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        if (req.paths.empty()) r.err = "no model path";
+    });
+    if (!read.ok) {
+        p.reason = "inkling2: " + read.err;
         return;
     }
+    const Pack& pack = read.pack;
+    std::string err;
     if (!core::vmm::supported()) {
         p.reason = "inkling2: the KV pool needs virtual memory management, which this card does not offer";
         return;
@@ -293,6 +302,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     p.host.experts = p.experts_total - on_card;
     for (const auto& [l, e] : spill.ram) p.host.expert_bytes += stride[(size_t) l];
+    if (p.why.empty() && ask.host_available && p.host.expert_bytes > ask.host_available)
+        p.why = "inkling2: spilled experts need " + std::to_string(p.host.expert_bytes >> 20) +
+                " MiB of page-locked RAM but only " + std::to_string(ask.host_available >> 20) +
+                " MiB of physical memory are available";
 }
 
 }  // namespace basalt::models::inkling2

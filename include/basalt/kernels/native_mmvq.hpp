@@ -76,19 +76,23 @@ void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, i
 // scale: bitwise the same at every column count, and segments the same as their own calls. n_in a multiple of 256.
 constexpr int kNativeI8Row = 1001;
 void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// native_i8row_mmvq on the 32-row tile blocks at every width (native_i8row_mmvq takes them above 3 columns): the same bits.
+void native_i8row_mmvq_tiles(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 /// native_swiglu_quantize_q8_1 of gate/up and then native_i8row_mmvq of it in one launch (each block quantizes the
 /// input into its shared memory): the same bits as the two.  1 to 3 columns, n_in a multiple of 512 up to 8192.
 bool native_i8row_swiglu_down_supported(int n_in, int ncols, const void* weights);
 void native_i8row_swiglu_down(const float* gate, const float* up, const void* weights, float* y, int n_in, int n_out,
                               int ncols, void* stream);
-/// Up to 3 int8-row matrices of one input (each its own allocation, 16-byte aligned) in one launch where the columns are
-/// at most 3 and n_in a multiple of 512, else a native_i8row_mmvq each: the same bits as native_i8row_mmvq either way.
+/// Up to 3 int8-row matrices of one input (each its own allocation, 16-byte aligned) in one launch, except at 1 to 3
+/// columns with n_in not a multiple of 512 (a native_i8row_mmvq each): the same bits as native_i8row_mmvq either way.
 struct I8RowMat {
     const void* w;
     float* y;
     int n_out;
 };
 void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
+/// native_i8row_mmvq_multi on the tile blocks at every width, one launch: the same bits.
+void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
 void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                 void* stream);
 
@@ -170,6 +174,16 @@ void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
 /// own native_mxfp8_mmvq call.
 void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,
                             int n_in, int n_out, int ncols, void* stream);
+/// Block-diagonal MXFP8 (type 46): n_groups contiguous [n_out x n_in] matrices in `weights`, each multiplied by its
+/// own slice of each column of `x_q8_1` (column c, group g at (c * n_groups + g) * (n_in / 32) blocks) and written to
+/// y[c * n_groups * n_out + g * n_out .. + n_out). Bitwise equal to one native_mxfp8_mmvq call per (column, group).
+void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_groups,
+                               int ncols, void* stream);
+/// The logits of listed MXFP8 rows, each the bits native_mxfp8_mmvq gives it: for column c (q8_1 columns of n_in values),
+/// y[c * cap + i] = row list[c * cap + i] for i < count[c] (device). Rows past count[c] up to the next multiple of 16 must
+/// be valid row indices (their logits are written too); cap a multiple of 16.
+void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, const int* list, const int* count, int cap,
+                            int ncols, float* y, void* stream);
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
 bool native_mmvq_supported(int ggml_type) noexcept;

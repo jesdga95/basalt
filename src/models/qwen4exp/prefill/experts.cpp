@@ -34,8 +34,8 @@ bool Prefill::Run::Chunk::Experts::execute() {
 bool Prefill::Run::Chunk::Experts::Group::execute() {
     if (!group()) return false;
     if (!cpu_start()) return false;
-    prepare_products();
-    if (!peer_experts()) return false;
+    if (!prepare_products()) return false;
+    if (!peer_experts()) return false;   // enqueue the peer's share before the primary's own experts
     if (!start_staging()) return false;
     return walk();
 }
