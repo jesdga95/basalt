@@ -65,7 +65,7 @@ struct DraftScratch {
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bh = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *bao = nullptr, *tmp = nullptr, *h = nullptr;
     void *act = nullptr, *act_h = nullptr;   ///< bf16 rows of the products' inputs [kRows][max(E, qd, ff)]
-    float *hraw = nullptr, *hl = nullptr;    ///< the head's rows [kRows][vocab rows] and their logits [kRows][vocab]
+    float* hraw = nullptr;                   ///< the head's rows [kRows][vocab rows]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     int32_t *tok = nullptr, *bpos = nullptr;
     int64_t att_cells = 0;
@@ -231,7 +231,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
     s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
     s.act = a((size_t) B * std::max<int64_t>({E, qd, d.n_ff}) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
-    s.hraw = f(B * g.vocab_rows()), s.hl = f(B * g.n_vocab);
+    s.hraw = f(B * g.vocab_rows());
     s.sel = f(B * d.rank);
     s.lp = f(kRows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
