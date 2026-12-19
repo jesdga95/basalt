@@ -86,6 +86,13 @@ if(NOT TARGET cublas_library)
   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/cublas.cmake)
 endif()
 target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart_static cublas_library)
+# Peer-tier: compile the vision kernels additionally for sm_89 (Ada) when PEER_ADA is on
+if(PEER_ADA)
+  set_source_files_properties(
+    ${VISION_ROOT}/src/vision/encoder_cuda.cu
+    ${VISION_ROOT}/src/vision/vision_kernels.cu
+    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
+endif()
 
 add_executable(basalt-vision vision.cpp)
 target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)
