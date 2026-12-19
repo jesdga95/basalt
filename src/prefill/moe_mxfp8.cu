@@ -327,6 +327,13 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     const int a_col = ((lane >> 4) & 1) * 16;
     const int sfa_row = ((lane & 1) << 3) | group;
 
+
+    bool mt_live[MT];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        mt_live[mt] = true;
+        if constexpr (W4) mt_live[mt] = first + warp_m * Tile + mt * 16 < cnt;
+    }
     unsigned b_base_mod16[4];
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
@@ -358,59 +365,68 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             const uint8_t* bs = smem + NS * AStage + st * BStage;
             const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + ACodeBytes);
 
-            unsigned sfa[MT];
+            auto compute = [&]<int LiveMT>() {
+                unsigned sfa[LiveMT];
 #pragma unroll
-            for (int mt = 0; mt < MT; ++mt) sfa[mt] = asc[warp_m * Tile + mt * 16 + sfa_row];
+                for (int mt = 0; mt < LiveMT; ++mt) sfa[mt] = asc[warp_m * Tile + mt * 16 + sfa_row];
 
-            unsigned sfb[4];
-            const uint8_t* bp[4];
-            const unsigned kt_pad = W4 ? 0u : (unsigned) (kt * kBlockBytes);
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
-                unsigned v;
-                if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
-                    const uint8_t* p = bs + sr * kB4Row;
-                    bp[r] = p;
-                    v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
-                        (unsigned) p[3 * kB4Block] << 24;
-                } else {
-                    const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
-                    const uint8_t* p = bs + sr * kBRowStride + pad;
-                    bp[r] = p + 4;
-                    v = *reinterpret_cast<const uint32_t*>(p);
-                }
-                sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
-            }
-
-            auto step = [&]<int KS>() {
-                unsigned af[MT][4];
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt)
-                    ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
-                          smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
+                unsigned sfb[4];
+                const uint8_t* bp[4];
+                const unsigned kt_pad = W4 ? 0u : (unsigned) (kt * kBlockBytes);
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    unsigned b0, b1;
-                    if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
-                        constexpr int kOff = (KS * kB4Block + 1) & 3;
-                        const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + KS * kB4Block + 1 - kOff + 4 * tig);
-                        const uint32_t x = kOff ? __funnelshift_r(w[0], w[1], 8 * kOff) : w[0];
-                        b0 = (x & 0x0F0F0F0Fu) << 2;   // E2M1 codes where the MMA reads them: bits 5..2
-                        b1 = (x >> 2) & 0x3C3C3C3Cu;
+                    const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
+                    unsigned v;
+                    if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
+                        const uint8_t* p = bs + sr * kB4Row;
+                        bp[r] = p;
+                        v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
+                            (unsigned) p[3 * kB4Block] << 24;
                     } else {
-                        const uint8_t* q = bp[r] + KS * 32;
-                        b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
-                        b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+                        const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
+                        const uint8_t* p = bs + sr * kBRowStride + pad;
+                        bp[r] = p + 4;
+                        v = *reinterpret_cast<const uint32_t*>(p);
                     }
-#pragma unroll
-                    for (int mt = 0; mt < MT; ++mt) mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
+                    sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
                 }
+
+                auto step = [&]<int KS>() {
+                    unsigned af[LiveMT][4];
+#pragma unroll
+                    for (int mt = 0; mt < LiveMT; ++mt)
+                        ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                              smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        unsigned b0, b1;
+                        if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
+                            constexpr int kOff = (KS * kB4Block + 1) & 3;
+                            const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + KS * kB4Block + 1 - kOff + 4 * tig);
+                            const uint32_t x = kOff ? __funnelshift_r(w[0], w[1], 8 * kOff) : w[0];
+                            b0 = (x & 0x0F0F0F0Fu) << 2;   // E2M1 codes where the MMA reads them: bits 5..2
+                            b1 = (x >> 2) & 0x3C3C3C3Cu;
+                        } else {
+                            const uint8_t* q = bp[r] + KS * 32;
+                            b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
+                            b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+                        }
+#pragma unroll
+                        for (int mt = 0; mt < LiveMT; ++mt)
+                            mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
+                    }
+                };
+                step.template operator()<0>();
+                step.template operator()<1>();
+                step.template operator()<2>();
+                step.template operator()<3>();
             };
-            step.template operator()<0>();
-            step.template operator()<1>();
-            step.template operator()<2>();
-            step.template operator()<3>();
+            if constexpr (W4) {
+                if (mt_live[1]) compute.template operator()<MT>();
+                else compute.template operator()<1>();
+            } else {
+                compute.template operator()<MT>();
+            }
         }
         __syncthreads();
     }
@@ -425,6 +441,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         const float inv_cg = scg ? 1.0f / cg : 0.0f, inv_cu = scu ? 1.0f / cu : 0.0f;
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
+
+            if constexpr (W4) {
+                if (!mt_live[mt]) continue;
+            }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int lr = base_m + mt * 16 + h * 8;
@@ -463,6 +483,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         const int blk = rb * (kBR / 32) + warp_n;
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
+
+            if constexpr (W4) {
+                if (!mt_live[mt]) continue;
+            }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int lr = base_m + mt * 16 + h * 8;
@@ -501,6 +525,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     } else {
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
+
+            if constexpr (W4) {
+                if (!mt_live[mt]) continue;
+            }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int lr = base_m + mt * 16 + h * 8;
