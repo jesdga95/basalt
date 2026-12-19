@@ -234,6 +234,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
+    bool shrunk = false;
     for (int round = 0;; ++round) {
         const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
@@ -243,12 +244,30 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
         if (avail >= need) break;
+        // without partial_lend (homes on the card, or non-VMM copies), drop grown ext slots before narrowing the chunk
+        if (!shrunk && !tier->partial_lend()) {
+            shrunk = true;
+            tier->shrink();
+            tier->settle();
+            most = most_off();
+            round = -1;
+            continue;
+        }
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need);
-        if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
-            rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
+        if (!lent && rows_ > kMinChunk) {   // pick the widest multiple of kMinChunk that fits beside the staging
+            const uint64_t stage_b = 2 * (uint64_t) most * slot;
+            int best = kMinChunk;
+            for (int r = ((rows_ - 1) / kMinChunk) * kMinChunk; r >= kMinChunk; r -= kMinChunk) {
+                if (work_bytes(r) + kMargin + stage_b <= avail) {
+                    best = r;
+                    break;
+                }
+            }
+            if (best >= rows_) best = std::max(kMinChunk, rows_ - kMinChunk);
+            rows_ = fit_ = best;
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
             own = work_bytes(rows_) + kMargin;
