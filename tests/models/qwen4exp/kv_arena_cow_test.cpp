@@ -1,5 +1,6 @@
 // tests/models/qwen4exp/kv_arena_cow_test.cpp - KvArena copy-on-write prefix sharing and non-page-aligned rewinds
 // (pos % page_cells != 0). Needs a CUDA device with VMM; skips (77) without one.
+#include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 
@@ -91,6 +92,59 @@ int main() {
             check(read_bytes(dst.array(i) + off, bytes) == expected, "only the destination tail changed");
         }
         check(p * page_bytes[0] < gran || dst.has_read_only(), "granules below rewind point remain shared");
+    }
+
+    // Sharing a shorter (or sub-granule) prefix into a destination that already holds a longer stale read-only prefix
+    // must trim the stale tail without allocating new physical pages.
+    {
+        int dev = 0;
+        check(cudaGetDevice(&dev) == cudaSuccess, "get current device");
+        uint64_t created = 0;
+        const basalt::core::PageSource pages{
+            [&](uint64_t bytes, bool* oom) {
+                const auto handle = basalt::core::vmm::create(bytes, oom);
+                if (handle) ++created;
+                return handle;
+            },
+            [](unsigned long long handle) { basalt::core::vmm::release(handle); },
+        };
+        basalt::core::KvReservoir res;
+        check(res.hold(gran, gran, pages, err), "hold reservoir floor for stale-tail test");
+        KvArena::set_card_reservoir(dev, &res);
+        KvArena long_src, short_src, reused_dst;
+        check(long_src.open(page_bytes, kPages, kPageCells, err, tail_bytes) &&
+                  short_src.open(page_bytes, kPages, kPageCells, err, tail_bytes) &&
+                  reused_dst.open(page_bytes, kPages, kPageCells, err, tail_bytes),
+              "open arenas for stale-tail trim test");
+        KvArena::set_card_reservoir(dev, nullptr);
+        check(long_src.map(16000, err) && short_src.map(4000, err), "map long_src and short_src");
+
+        const uint64_t created_before_share = created;
+        const uint64_t long_shared = reused_dst.share_prefix_from(long_src, 16000, err);
+        check(long_shared == expected_shared && err.empty() && created == created_before_share,
+              "initial 16000-cell share allocates no physical pages");
+
+        // Case 1: share a shorter 4000-cell prefix (codes share >= 1 granule; scales/pooled share fewer or 0).
+        uint64_t expected_short = 0;
+        for (size_t i = 0; i < page_bytes.size(); ++i) expected_short += (1000ull * page_bytes[i]) / gran * gran;
+        const uint64_t short_shared = reused_dst.share_prefix_from(short_src, 4000, err);
+        check(short_shared == expected_short && err.empty(), "shorter share succeeds over longer stale read-only prefix");
+        check(created == created_before_share, "trimming stale read-only tail allocates zero physical pages");
+        check(reused_dst.mapped_bytes() == expected_short, "stale read-only tail past shorter share is unmapped");
+        check(!reused_dst.needs_privatize(4000), "no read-only pages remain at or past shorter prefix");
+        check(reused_dst.map(4000, err), "re-backing trimmed tail succeeds");
+
+        // Case 2: share a sub-page prefix (2 cells -> 0 shared granules) into a destination holding 16000 shared cells.
+        check(reused_dst.share_prefix_from(long_src, 16000, err) == expected_shared && err.empty(),
+              "re-establish 16000-cell shared prefix");
+        const uint64_t created_before_zero = created;
+        const uint64_t zero_shared = reused_dst.share_prefix_from(short_src, 2, err);
+        check(zero_shared == 0 && err.empty(), "sub-page share over stale read-only prefix succeeds");
+        check(created == created_before_zero, "sub-page stale-tail trim allocates zero physical pages");
+        check(!reused_dst.has_read_only() && reused_dst.mapped_bytes() == 0,
+              "all stale read-only pages are unmapped when new prefix shares 0 granules");
+        check(long_src.mapped_bytes() > 0 && long_src.shared_bytes() == 0,
+              "long_src stays backed with zero shared bytes after reused_dst unmaps");
     }
 
     check(cudaGetLastError() == cudaSuccess, "no sticky CUDA error");

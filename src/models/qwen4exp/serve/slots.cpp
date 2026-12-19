@@ -85,8 +85,8 @@ bool Engine::privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail) 
     return true;
 }
 
-// Releases any read-only shared prefix mappings held by slot `b` before overwriting from position 0 (unmapping to 0 on
-// elastic KV avoids allocating duplicate private pages for discarded prefix history).
+// Releases any read-only shared prefix mappings held by slot `b` before overwriting from position 0 (unmapping to 0
+// avoids allocating duplicate private pages for discarded prefix history).
 bool Engine::drop_shared_slot(int b, std::string& e) {
     bool any = false;
     for (size_t k = 0; k <= stages.size(); ++k)
@@ -99,12 +99,8 @@ bool Engine::drop_shared_slot(int b, std::string& e) {
         basalt::core::SessionState& u = stage_state(k, b);
         if (!basalt::core::session_kv_has_read_only(u)) continue;
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        if (kv_floor > 0) {
-            if (!basalt::core::session_kv_unmap(u, 0, e)) return false;
-            regrow_due_ = true;
-        } else if (!basalt::core::session_kv_privatize_from(u, 0, e)) {
-            return false;
-        }
+        if (!basalt::core::session_kv_unmap(u, 0, e)) return false;
+        if (kv_floor > 0) regrow_due_ = true;
     }
     return true;
 }
@@ -597,8 +593,10 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
         if (s.qsa_alloc != t.qsa_alloc) { e = "cells of another layout"; return false; }
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         const bool was_empty = !t.kv_extra.empty() && basalt::core::session_kv_cells(t) == 0;
+        const uint64_t was_bytes = basalt::core::session_kv_mapped_bytes(t);
         const uint64_t shared = basalt::core::session_kv_share_prefix(t, s, positions, e);
         if (!e.empty()) return false;
+        if (basalt::core::session_kv_mapped_bytes(t) < was_bytes && kv_floor > 0) regrow_due_ = true;
         if (was_empty && shared > 0 && basalt::core::session_kv_cells(t) > 0) basalt::core::slot_state_remap(t);
     }
     if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them

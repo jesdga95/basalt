@@ -252,7 +252,6 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
         page_cells_ <= 0 || page_cells_ != src.page_cells_ || gran_ == 0 || gran_ != src.gran_ || prefix_cells <= 0)
         return 0;
     const int64_t immutable_pages = std::min<int64_t>(pages_, prefix_cells / page_cells_);
-    if (immutable_pages <= 0) return 0;
     uint64_t total_shared = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
         Array& a = arrays_[i];
@@ -262,19 +261,27 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
             continue;
         const uint64_t immutable_bytes = (uint64_t) immutable_pages * a.page_bytes;
         std::string why;
-        const uint64_t shared = a.range->share_prefix_from(*sa.range, immutable_bytes, why);
+        const uint64_t shared = immutable_bytes > 0 ? a.range->share_prefix_from(*sa.range, immutable_bytes, why) : 0;
         if (!why.empty()) {
             err = "sharing KV prefix pages failed: " + why;
             recount();
             return 0;
         }
-        // Any pre-existing read-only extents past `shared` in `this` must become writable before tail copy/writes.
-        if (!a.range->privatize_from(shared, 0, why, nullptr, reservoir_)) {
-            err = "privatizing KV tail past shared prefix failed: " + why;
-            recount();
-            return 0;
+        // Any pre-existing read-only extents past `shared` in `this` belong to a replaced conversation: unmap them
+        // instead of privatizing stale bytes so tail backing goes through normal room accounting.
+        bool trimmed = false;
+        if (a.range->read_only_end() > shared) {
+            a.range->trim(shared, reservoir_);
+            if (const uint64_t left = a.range->backed(); left > shared) {
+                while (!a.extents.empty() && a.extents.back().off >= left) a.extents.pop_back();
+                if (!a.extents.empty()) a.extents.back().bytes = left - a.extents.back().off;
+                err = "trimming stale read-only KV tail past shared prefix failed";
+                recount();
+                return 0;
+            }
+            trimmed = true;
         }
-        if (shared > 0) {
+        if (shared > 0 || trimmed) {
             const uint64_t backed = a.range->backed();
             a.extents.clear();
             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
