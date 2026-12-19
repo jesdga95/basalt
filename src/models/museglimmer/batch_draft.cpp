@@ -146,4 +146,33 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     return {};
 }
 
+// The drafter's context of a batch window: every row's tap sum normed and through each drafter layer's k and v products
+// once, then each segment's keys and values prepared into its own session's rings at its positions. A product's row does
+// not depend on the rows beside it, so each ring holds what its session's own commit of the segment writes.
+void Session::batch_commit(const model::BatchView& v) {
+    const DraftWeights& w = m_.drafter();
+    const DraftGeometry& dg = w.g;
+    DraftScratch& d = sh_->draft;
+    const cudaStream_t s = v.stream;
+    const int R = v.w.rows, E = g_.n_embd;
+    const int64_t kd = (int64_t) dg.n_kv * dg.hd;
+    int32_t* h = ds_->cpos_h;
+    for (int r = 0; r < R; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];
+    cudaMemcpyAsync(d.cpos, h, (size_t) R * 3 * 4, cudaMemcpyHostToDevice, s);
+    wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
+    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
+    const spec::dflash2::Shape sh = draft_shape(g_);
+    for (int l = 0; l < dg.layers; ++l) {
+        ops.kv(l, d.dact, d.dk, d.dv, R);
+        for (int i = 0; i < v.n; ++i) {
+            const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+            DraftState& ds = *static_cast<Session*>(v.ss[i])->ds_;
+            kernels::attn_qk_prepare(nullptr, d.dk + (size_t) sg.row0 * kd, d.dv + (size_t) sg.row0 * kd, nullptr, ops.layer(l).k_norm, sh.eps,
+                                     sh.rope, d.cpos + (size_t) sg.row0 * 3, sg.rows, 0, sh.n_kv, nullptr, ds.dk[(size_t) l],
+                                     ds.dv[(size_t) l], v.reqs[i].pos, s, sh.head_dim, false, ds.cells, nullptr);
+        }
+    }
+    for (int i = 0; i < v.n; ++i) note_commit(*static_cast<Session*>(v.ss[i])->ds_, v.reqs[i].pos, v.w.segs[(size_t) i].rows);
+}
+
 }  // namespace basalt::models::museglimmer

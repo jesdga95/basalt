@@ -202,6 +202,13 @@ inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStr
     cudaMemcpyAsync(d, h, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
 }
 
+// What the rings hold once rows pos .. pos + n - 1 are committed: a jump past the last row, a rewind below the first or
+// a new conversation leave only these.
+inline void note_commit(DraftState& ds, int64_t pos, int n) {
+    if (pos == 0 || pos > ds.end || pos < ds.from) ds.from = pos;
+    ds.end = pos + n;
+}
+
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
 template <class A>
 void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {

@@ -210,6 +210,8 @@ private:
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
+    // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
+    void batch_commit(const model::BatchView& v);
 
     MuseGlimmerModel& m_;
     const Geometry& g_;
