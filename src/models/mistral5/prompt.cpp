@@ -79,6 +79,28 @@ bool PromptPath::open_bounce(std::string& err) {
              cudaEventCreateWithFlags(&bounce_.out[c * 2 + 1], cudaEventDisableTiming) == cudaSuccess;
     }
     cudaSetDevice(prev);
+    // a second card whose memory the main card reaches, and the other way: its experts are copied card to card in one hop in
+    // place of two through the bounce. Peer access is enabled here for each pair that allows it.
+    direct_.assign(peers.size(), 0);
+    const auto reach = [&](int from, int to) {
+        int can = 0;
+        if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || !can) {
+            cudaGetLastError();
+            return false;
+        }
+        int cur = 0;
+        cudaGetDevice(&cur);
+        cudaSetDevice(from);
+        const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
+        cudaGetLastError();
+        cudaSetDevice(cur);
+        return e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
+    };
+    for (size_t c = 0; c < peers.size(); ++c)
+        direct_[c] = reach(m_.device(), peers[c]->device()) && reach(peers[c]->device(), m_.device()) &&
+                     core::peer_copy_verified(peers[c]->device(), copy_);
+    basalt::log::info("basalt mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
+                      (int) std::count(direct_.begin(), direct_.end(), 1), peers.size());
     const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
     if (!ok || cudaHostAlloc((void**) &bounce_.host, bytes, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -360,20 +382,24 @@ void PromptPath::issue(int l) {
     const int b = l & 1;
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
-    // a second card's homes out to the bounce first, on its own link, once the copies in of this half before have landed
+    // a layer's second-card homes are all on one card; where it reaches the main card they go card to card (below)
     int card = -1;
-    for (const Staged& x : ram_[(size_t) l]) {
-        if (x.host) continue;
-        if (card < 0) {
+    for (const Staged& x : ram_[(size_t) l])
+        if (!x.host) {
             card = x.card;
-            cudaSetDevice(m_.tier()->peers()[(size_t) card]->device());
-            cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0);
+            break;
         }
-        batch_dst_.push_back(bounce_slot(b, x.bk));
-        batch_src_.push_back(x.peer);
-        batch_len_.push_back(x.bytes);
-    }
-    if (card >= 0) {
+    const bool direct = card >= 0 && !direct_.empty() && direct_[(size_t) card];
+    // otherwise a second card's homes go out to the bounce first, on its own link, once the copies in of this half before have landed
+    if (card >= 0 && !direct) {
+        cudaSetDevice(m_.tier()->peers()[(size_t) card]->device());
+        cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0);
+        for (const Staged& x : ram_[(size_t) l]) {
+            if (x.host) continue;
+            batch_dst_.push_back(bounce_slot(b, x.bk));
+            batch_src_.push_back(x.peer);
+            batch_len_.push_back(x.bytes);
+        }
         flush_copies(cudaMemcpyDeviceToHost, bounce_.st[(size_t) card]);
         cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
         cudaSetDevice(m_.device());
@@ -391,7 +417,15 @@ void PromptPath::issue(int l) {
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
-    if (card >= 0) {
+    if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
+        for (const Staged& x : ram_[(size_t) l]) {
+            if (x.host) continue;
+            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+            batch_src_.push_back(x.peer);
+            batch_len_.push_back(x.bytes);
+        }
+        flush_copies(cudaMemcpyDeviceToDevice, copy_);
+    } else if (card >= 0) {
         cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0);
         for (const Staged& x : ram_[(size_t) l]) {
             if (x.host) continue;
@@ -409,7 +443,7 @@ void PromptPath::issue(int l) {
 // they go one by one, and so from then on in that direction. The bytes and where they land are the same either way.
 void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
     if (batch_dst_.empty()) return;
-    bool& ok = batch_ok_[kind == cudaMemcpyDeviceToHost ? 0 : 1];
+    bool& ok = batch_ok_[kind == cudaMemcpyDeviceToHost ? 0 : kind == cudaMemcpyHostToDevice ? 1 : 2];
     if (!(ok && core::memcpy_batch_async(batch_dst_, batch_src_, batch_len_, st))) {
         ok = false;
         for (size_t i = 0; i < batch_dst_.size(); ++i) cudaMemcpyAsync(batch_dst_[i], batch_src_[i], batch_len_[i], kind, st);

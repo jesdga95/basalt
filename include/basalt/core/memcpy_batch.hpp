@@ -29,4 +29,36 @@ inline bool memcpy_batch_async([[maybe_unused]] const std::vector<void*>& dsts, 
     return false;
 }
 
+/// Check the actual peer-to-main transfer before trusting the driver's peer access report.
+/// Some links accept the copy but return zeros. Check both the batch and its single-copy fallback.
+inline bool peer_copy_verified(int peer, cudaStream_t stream) {
+    int main = 0;
+    if (cudaGetDevice(&main) != cudaSuccess || cudaSetDevice(peer) != cudaSuccess) return false;
+    constexpr size_t bytes = 4096;
+    void *src = nullptr, *dst = nullptr;
+    bool ok = cudaMalloc(&src, bytes) == cudaSuccess && cudaMemset(src, 0xa5, bytes) == cudaSuccess &&
+              cudaStreamSynchronize(nullptr) == cudaSuccess;
+    ok = cudaSetDevice(main) == cudaSuccess && ok && cudaMalloc(&dst, bytes) == cudaSuccess;
+    unsigned char data[bytes]{};
+    const auto check = [&](bool batch) {
+        if (cudaMemsetAsync(dst, 0, bytes, stream) != cudaSuccess) return false;
+        if (batch) {
+            if (!memcpy_batch_async({dst}, {src}, {bytes}, stream)) return false;
+        } else if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            return false;
+        }
+        if (cudaMemcpyAsync(data, dst, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        for (unsigned char b : data)
+            if (b != 0xa5) return false;
+        return true;
+    };
+    ok = ok && check(false) && check(true);
+    if (dst) cudaFree(dst);
+    if (src && cudaSetDevice(peer) == cudaSuccess) cudaFree(src);
+    if (cudaSetDevice(main) != cudaSuccess) ok = false;
+    if (!ok) (void) cudaGetLastError();
+    return ok;
+}
+
 }  // namespace basalt::core

@@ -153,6 +153,9 @@ int main(int argc, char** argv) {
     // an empty list queues nothing and succeeds
     CHECK(core::memcpy_batch_async({}, {}, {}, st) == (CUDART_VERSION >= 13000));
     // the same card's memory
+#if CUDART_VERSION >= 13000
+    CHECK(core::peer_copy_verified(0, st));
+#endif
     uint8_t* dev0 = nullptr;
     CHECK(cudaMalloc(&dev0, bytes) == cudaSuccess && cudaMemcpy(dev0, image.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess);
     run("same card", dev0, st);
@@ -178,6 +181,9 @@ int main(int argc, char** argv) {
             CHECK(cudaSetDevice(0) == cudaSuccess);
             (void) cudaDeviceEnablePeerAccess(1, 0);
             (void) cudaGetLastError();
+#if CUDART_VERSION >= 13000
+            CHECK(core::peer_copy_verified(1, st));
+#endif
             run("second card", dev1, st, false);
         } else {
             std::printf("memcpy_batch_test: no second card that reaches the first: that source is not tried\n");
