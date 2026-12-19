@@ -326,6 +326,13 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // an idle engine.
     beside_ = false;   // a read owns the card: the slots wait for it (the shared engine reads one prompt at a time)
     if (rt_.pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+    // Idle conversations parked for this read still back their cells, because a loan was out. A part longer than the loan's
+    // chunk gives the loan back and takes that room before it plans its own.
+    if (rt_.stages.empty() && tokens > rt_.o.prefill_chunk && rt_.trims_due()) {
+        if (!refill(e)) return false;
+        rt_.trims_due_apply();
+        rt_.room_take();
+    }
     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
     // the full depth is restored on the way out for the sizing done elsewhere
     basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
