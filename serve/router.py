@@ -105,6 +105,7 @@ class Router(RouterStatus):
         self.primary = {r: s for s, replicas in self.pools.items() for r in replicas}
         self.in_flight = collections.Counter()
         self.pool_sessions = collections.defaultdict(collections.OrderedDict)
+        self.pool_session_cursors = collections.defaultdict(int)
         self.pool_prefixes = collections.defaultdict(lambda: collections.deque(maxlen=POOL_PREFIX_LIMIT))
         self.cache = ModelCache(cache_mib) if cache_mib else None
         self.ram_floor_mib = ram_floor_mib
@@ -477,6 +478,9 @@ class Router(RouterStatus):
             self.paused = True
             self._pause_generation += 1
             self.cv.notify_all()
+            # Already admitted turns can load a model after the active set is sampled, even when it is empty.
+            if unload and (self.queue or self.swap or self._unloading or self._sleep_control or any(self.busy.values())):
+                return "busy"
         if not unload:
             return "paused"
         results = []
@@ -680,6 +684,12 @@ class Router(RouterStatus):
     def _grant(self, turn: Turn) -> None:
         replicas = self.pools.get(turn.svc)
         if replicas and turn.generation:
+            pool = replicas
+            new_session = bool(turn.session and turn.session not in self.pool_sessions[turn.svc])
+            if new_session:
+                # Rotate a local sequence so unseen sessions alternate across equal replicas.
+                cursor = self.pool_session_cursors[turn.svc] % len(pool)
+                replicas = pool[cursor:] + pool[:cursor]
             # The least loaded replica by how full it is (requests over its slots), so a card with fewer slots
             # ("max-running": "16,8") gets its share and not half; ties go to the one with more slots. With equal
             # slots this orders exactly as the raw request count did.
@@ -703,6 +713,9 @@ class Router(RouterStatus):
             if preferred is not None and self._affinity_takes(preferred, least):
                 turn.replica = preferred
             if turn.session:
+                if new_session:
+                    # Advance past the selected replica in original order for unseen sessions only.
+                    self.pool_session_cursors[turn.svc] = (pool.index(turn.replica) + 1) % len(pool)
                 sessions[turn.session] = turn.replica
                 sessions.move_to_end(turn.session)
                 if len(sessions) > POOL_SESSION_LIMIT:

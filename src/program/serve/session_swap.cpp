@@ -247,7 +247,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 for (int gi = 0; fail.empty() && gi < groups; ++gi) {
                     const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
                     const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
-                    if (!er.ok()) fail = er.message;
+                    if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
                     else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
                 }
                 if (fo) std::fclose(fo);
@@ -289,7 +289,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             const auto te = Clock::now();
             const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
                                                            : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
-            if (!er.ok()) { fail = er.message; break; }
+            if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
+            if (basalt::core::diagnostics().decode_timing)
+                basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
+                                  i / 2 + 1, words.size() / 2, grid.nx, grid.ny, rows_n, ms_since(te));
             std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
             const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
             const bool ok = fo && write_record(fo, rows, rows_n, grid);

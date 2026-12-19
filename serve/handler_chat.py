@@ -17,7 +17,7 @@ from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
-from serve.prompt import primed
+from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
@@ -42,7 +42,7 @@ class ChatRoutes:
         checked_return_progress(req)                      # and a return_progress that is not a boolean
         max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-            tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")))
+            tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
@@ -210,7 +210,7 @@ class ChatRoutes:
             raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
         try:
             req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-                tools, choice, req.get("tools"), responses_api.text_format(req)))
+                tools, choice, req.get("tools"), responses_api.text_format(req)), tools)
         except ValueError as e:
             raise ResponsesError(str(e), "grammar") from None
         noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())   # once per tool (bounded)
@@ -267,7 +267,7 @@ class ChatRoutes:
         except ValueError as e:
             raise ValueError(str(e).replace("response_format json_schema and json_object", "output_config.format json_schema")) from None
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-            tools, req.get("tool_choice"), req.get("tools"), response_format))
+            tools, req.get("tool_choice"), req.get("tools"), response_format), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         checked_sampling(req)                             # likewise a sampling value out of range
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
@@ -304,6 +304,7 @@ class ChatRoutes:
             self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
             self.wfile.flush()
         except ValueError as e:                          # engine ERR after the stream started
-            err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+            message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
+            err = {"type": "error", "error": {"type": "api_error", "message": message}}
             self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
             self.wfile.flush()

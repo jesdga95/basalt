@@ -294,7 +294,7 @@ class Monitor:
                 kind = item.get("type")
                 if kind == "response.output_text.delta":
                     content = item.get("delta") or ""
-                elif kind == "response.reasoning_text.delta":
+                elif kind in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta"):
                     reasoning = item.get("delta") or ""
                 elif kind == "response.output_item.added" and (item.get("item") or {}).get("type") == "function_call":
                     it = item["item"]

@@ -3,6 +3,7 @@ import json
 import unittest
 import urllib.error
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 
 from serve.api import openapi
@@ -67,6 +68,23 @@ class Spec(unittest.TestCase):
             self.assertIn("openapi.json", html)
             self.assertIn(marker, html)
             self.assertNotIn("http://127.0.0.1", html)          # a proxy prefix keeps working
+
+    def test_the_pages_pin_cdn_assets_with_sri(self):
+        class Assets(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                values = dict(attrs)
+                if (tag == "link" and values.get("rel") == "stylesheet") or (tag == "script" and "src" in values):
+                    assets.append(values)
+
+        for kind, count in (("/docs", 2), ("/redoc", 1)):
+            assets = []
+            Assets().feed(openapi.docs_page(kind))
+            self.assertEqual(len(assets), count)
+            for tag in assets:
+                url = tag.get("href") or tag.get("src", "")
+                self.assertRegex(url, r"^https://unpkg\.com/[a-z0-9-]+@\d+\.\d+\.\d+/\S+$")
+                self.assertEqual(tag.get("crossorigin"), "anonymous")
+                self.assertRegex(tag.get("integrity", ""), r"^sha384-[A-Za-z0-9+/]{64}$")
 
     def test_the_schemas_hold_what_the_server_accepts(self):
         # #2613's review: a text part matches two of ContentPart's branches, a completion names its prompt, and a

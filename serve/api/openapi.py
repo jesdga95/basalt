@@ -157,13 +157,13 @@ def _schemas() -> dict:
             "model": {"type": "string"},
             "input": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("ResponsesInputItem")}]},
             "instructions": {"type": "string"},
-            "stream": {"type": "boolean", "description": "the reply as server-sent events of typed `response.*` events; a reasoning item's thinking rides `reasoning_text` and, unless `reasoning.summary` is `none`, the `reasoning_summary` channel"},
+            "stream": {"type": "boolean", "description": "the reply as server-sent events of typed `response.*` events; a reasoning item's thinking rides one channel: `reasoning_summary_text` when `reasoning.summary` asks for a summary, else `reasoning_text`"},
             "stream_options": {"type": "object"},
             "tools": {"type": "array", "items": _ref("Tool")},
             "tool_choice": {"description": "as on Chat Completions"},
             "reasoning": {"type": "object", "properties": {
                 "effort": {"description": "the model's effort tiers; `none` leaves thinking off"},
-                "summary": {"type": "string", "description": "`auto`, `concise`, `detailed` or `none`; the summary channel carries the raw thinking whatever the level"}}},
+                "summary": {"type": ["string", "null"], "enum": ["auto", "concise", "detailed", "none", None], "description": "`auto`, `concise` or `detailed` sends the thinking only on the summary channel (the item's `summary`, the `response.reasoning_summary_*` events), the raw thinking whatever the level; omitted, `null` or `none` sends it only as `reasoning_text` (the item's `content`, the `response.reasoning_text.*` events)"}}},
             "text": {"type": "object", "properties": {"format": {"type": "object"}}},
             "max_output_tokens": {"type": "integer"},
             "include": {"type": "array", "items": {"type": "string"},
@@ -391,13 +391,19 @@ def docs_page(kind: str) -> str:
     if kind == "/docs":
         return _DOCS.format(
             title="Swagger UI",
-            head='<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">',
+            head='<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css" '
+                 'integrity="sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc" '
+                 'crossorigin="anonymous">',
             dom="swagger",
-            tail='<script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>\n'
+            tail='<script src="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js" '
+                 'integrity="sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+" '
+                 'crossorigin="anonymous"></script>\n'
                  f'<script>SwaggerUIBundle({{url: {spec_url}, dom_id: "#swagger"}});</script>')
     return _DOCS.format(
         title="ReDoc",
         head="",
         dom="redoc",
-        tail='<script src="https://unpkg.com/redoc@2/bundles/redoc.standalone.js"></script>\n'
+        tail='<script src="https://unpkg.com/redoc@2.5.4/bundles/redoc.standalone.js" '
+             'integrity="sha384-w447zOpYfw/1Tv/5AK9NfHTlQIqE3RVR6KY62jCyy9zNDgO64cMwGGP1Fj0zJVf5" '
+             'crossorigin="anonymous"></script>\n'
              f'<script>Redoc.init({spec_url}, {{scrollingLimit: 600}}, document.getElementById("redoc"));</script>')
