@@ -626,6 +626,22 @@ class ThinkingBudget(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse(["--reasoning-wrap-up", "unknown"])
 
+    def test_effort_position_defaults_to_start_and_command_line_wins(self):
+        self.assertEqual(parse([])[0].effort_position, "start")
+        path = conf({"version": CONFIG_VERSION, "engine": {"effort-position": "end"}, "models": [
+            {"model": "a.basalt"}, {"model": "b.basalt", "effort-position": "start"},
+            {"model": "c.basalt", "effort_position": "end"},
+        ]})
+        cli = ["--config", path]
+        self.assertEqual([a.effort_position for a, *_ in model_settings(build_parser(), cli)], ["end", "start", "end"])
+        self.assertEqual([a.effort_position for a, *_ in model_settings(build_parser(), cli + ["--effort-position", "start"])],
+                         ["start", "start", "start"])
+        bad_server = conf({"version": CONFIG_VERSION, "server": {"effort-position": "end"}, "models": [{"model": "a.basalt"}]})
+        with self.assertRaisesRegex(ValueError, '"engine" or in a model entry'):
+            load_config_file(bad_server, build_parser())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse(["--effort-position", "middle"])
+
 
 class SlotContext(unittest.TestCase):
     """Every slot reaches the whole --max-context."""

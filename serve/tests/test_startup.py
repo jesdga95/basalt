@@ -418,5 +418,121 @@ class ListFlags(unittest.TestCase):
         self.assertNotIn("--python", known)
 
 
+class EffortPosition(unittest.TestCase):
+    def args(self, **kw):
+        base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
+                    config="c.json", vision="off", alias="X", skipped=[], grammar=False, debug=False, more_samplers="off",
+                    gbnf_grammar="off", fit_max_tokens=False, video_max_tokens=None, idle_unload=0, idle_sleep=0,
+                    min_free_vram_mib=0, reasoning_budget_tokens=0, reasoning_wrap_up="model", answer_room="auto",
+                    reasoning_effort=None, thinking_loop_tokens=0, thinking_max_codeblocks=0, force_call_on_reopen=False,
+                    sampling_launch={}, max_running=0, max_running_cards=None, script=["ok"], lazy=False,
+                    effort_position="start")
+        return mock.Mock(**{**base, **kw})
+
+    def files(self, system=8948):
+        return {**{n: b"{}" for n in server.TOKENIZER_NEEDED}, "vocab.json": json.dumps({"system": system}).encode("utf-8")}
+
+    def build(self, a, cfg, known):
+        with mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()), \
+                mock.patch.object(server, "child_env", return_value={}), \
+                mock.patch.object(server, "ProcessEngine") as proc, \
+                mock.patch("builtins.print") as out:
+            svc = server.build_model(a, cfg, None, False, known)
+        return svc, proc, "\n".join(str(c) for c in out.call_args_list)
+
+    def test_start_default_leaves_effort_at_top(self):
+        cfg = {"tokenizer": self.files(), "arch": "qwen4exp", "model_name": "FN", "items": [], "start_lines": [],
+               "engine_bin": "/e/basalt", "args": ["--model", "/m/x.basalt"]}
+        svc, proc, printed = self.build(self.args(effort_position="start"), cfg, {"--tail-role-token"})
+        self.assertFalse(svc.effort_end)
+        self.assertNotIn("--tail-role-token", proc.call_args.args[1])
+        self.assertNotIn("effort-position", printed)
+
+    def test_end_passes_tail_role_token_on_supported_dialect(self):
+        cfg = {"tokenizer": self.files(8948), "arch": "qwen4exp", "model_name": "FN", "items": [], "start_lines": [],
+               "engine_bin": "/e/basalt", "args": ["--model", "/m/x.basalt"]}
+        svc, proc, printed = self.build(self.args(effort_position="end"), cfg, {"--tail-role-token"})
+        self.assertTrue(svc.effort_end)
+        cmd = proc.call_args.args[1]
+        idx = cmd.index("--tail-role-token")
+        self.assertEqual(cmd[idx + 1], "8948")
+        self.assertNotIn("effort-position", printed)
+
+    def test_end_keeps_existing_tail_role_token_without_duplicate(self):
+        for existing in (["--tail-role-token", "42"], ["--tail-role-token=42"]):
+            with self.subTest(existing=existing):
+                cfg = {"tokenizer": self.files(8948), "arch": "qwen4exp", "model_name": "FN", "items": [],
+                       "start_lines": [], "engine_bin": "/e/basalt", "args": ["--model", "/m/x.basalt", *existing]}
+                svc, proc, printed = self.build(self.args(effort_position="end"), cfg, {"--tail-role-token"})
+                self.assertTrue(svc.effort_end)
+                cmd = proc.call_args.args[1]
+                self.assertEqual(sum(1 for w in cmd if w == "--tail-role-token" or w.startswith("--tail-role-token=")), 1)
+                self.assertNotIn("8948", cmd)
+                self.assertNotIn("effort-position", printed)
+
+    def test_end_warns_when_engine_lacks_tail_role_token(self):
+        for known in (set(), None):
+            with self.subTest(known=known):
+                cfg = {"tokenizer": self.files(8948), "arch": "qwen4exp", "model_name": "FN", "items": [],
+                       "start_lines": [], "engine_bin": "/e/basalt", "args": ["--model", "/m/x.basalt"]}
+                svc, proc, printed = self.build(self.args(effort_position="end"), cfg, known)
+                self.assertFalse(svc.effort_end)
+                self.assertNotIn("--tail-role-token", proc.call_args.args[1])
+                self.assertIn("needs an engine with --tail-role-token", printed)
+
+    def test_end_warns_when_vocab_lacks_valid_system_token(self):
+        for raw in (b"{}", b'{"system": true}', b'{"system": -1}'):
+            with self.subTest(raw=raw):
+                files = {**{n: b"{}" for n in server.TOKENIZER_NEEDED}, "vocab.json": raw}
+                cfg = {"tokenizer": files, "arch": "qwen4exp", "model_name": "FN", "items": [], "start_lines": [],
+                       "engine_bin": "/e/basalt", "args": ["--model", "/m/x.basalt"]}
+                svc, proc, printed = self.build(self.args(effort_position="end"), cfg, {"--tail-role-token"})
+                self.assertFalse(svc.effort_end)
+                self.assertNotIn("--tail-role-token", proc.call_args.args[1])
+                self.assertIn("single 'system' token", printed)
+
+    def test_end_warns_on_unsupported_dialects(self):
+        for arch, proto in (("qwen4exp", "qwen4"), ("deepseek41", None)):
+            with self.subTest(arch=arch, proto=proto):
+                cfg = {"tokenizer": self.files(8948), "arch": arch, "chat_protocol": proto, "model_name": "M",
+                       "items": [], "start_lines": [], "engine_bin": "/e/basalt", "args": ["--model", "/m/x.basalt"]}
+                svc, proc, printed = self.build(self.args(effort_position="end"), cfg, {"--tail-role-token"})
+                self.assertFalse(svc.effort_end)
+                self.assertNotIn("--tail-role-token", proc.call_args.args[1])
+                self.assertIn("not supported by the", printed)
+
+    def test_end_with_mock_engine_respects_dialect(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.args(mock_engine=True, effort_position="end", tokenizer=d)
+            svc, _, printed = self.build(a, {"arch": "qwen4exp", "model_name": "FN"}, set())
+            self.assertTrue(svc.effort_end)
+            self.assertNotIn("effort-position", printed)
+            svc4, _, printed4 = self.build(a, {"arch": "qwen4exp", "chat_protocol": "qwen4", "model_name": "Q4"}, set())
+            self.assertFalse(svc4.effort_end)
+            self.assertIn("not supported by the qwen4 dialect", printed4)
+
+    def test_effort_tiers_cache_key_includes_effort_end(self):
+        from serve.models.qwen import Qwen
+        svc = service("FN")
+        svc.dialect = Qwen()
+        calls = []
+        orig = svc.render_text
+
+        def spy(messages, tools, kwargs):
+            calls.append((svc.effort_end, kwargs))
+            return orig(messages, tools, kwargs)
+
+        with mock.patch.object(svc, "render_text", side_effect=spy):
+            svc.effort_end = False
+            svc.effort_tiers()
+            n_first = len(calls)
+            svc.effort_tiers()
+            self.assertEqual(len(calls), n_first)
+            svc.effort_end = True
+            svc.effort_tiers()
+            self.assertGreater(len(calls), n_first)
+            self.assertEqual(svc._effort_probe[0][-1], True)
+
+
 if __name__ == "__main__":
     unittest.main()
