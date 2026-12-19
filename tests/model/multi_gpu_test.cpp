@@ -143,6 +143,24 @@ int main() {
         CHECK_EQ(split_cut(c, spec).error, "--diag-gpu-cut 48: expected a layer from 1 to 47 with two cards");
     }
     {
+        // main_first: the main card takes what its room holds (2 GiB + 56 layers past 30 GiB: 56 > 48, so all but the one
+        // the second card keeps), a tighter one fills and the rest goes on; gpu-share still divides by its shares
+        SplitSpec s = spec;
+        s.main_first = true;
+        SplitCut cut = split_cut(two(GpuMode::Split), s);
+        CHECK(cut.error.empty() && cut.first[1] == 47);
+        s.room = {12 * GiB, 16 * GiB};
+        cut = split_cut(two(GpuMode::Split), s);
+        CHECK(cut.error.empty() && cut.first[1] == 20 && cut.need[0] == 12 * GiB);
+        s.room = {12 * GiB, 4 * GiB};
+        CHECK_EQ(split_cut(two(GpuMode::Split), s).error, "gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 20-47 with the cards before "
+                                                          "it full and needs 15.0 GiB, 4.0 GiB free; lower its gpu-share, max-context or parallel");
+        GpuCards c = two(GpuMode::Split);
+        c.given = {0.5, 0.5};
+        s.room = spec.room;
+        CHECK(split_cut(c, s).first[1] == 23);
+    }
+    {
         // a card whose share is less than a layer would hold nothing
         GpuCards c = two(GpuMode::Split);
         c.given = {0.99, 0.01};

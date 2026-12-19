@@ -48,6 +48,7 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
         const uint64_t free = cards.cards[i].free;
         s.room.push_back(free > keep ? free - keep : 0);
     }
+    s.main_first = true;   // the main card keeps every layer it holds: a later card is often the slower one
     return s;
 }
 
