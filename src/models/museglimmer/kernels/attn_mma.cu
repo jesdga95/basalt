@@ -115,7 +115,6 @@ __device__ __forceinline__ float quad_sum(float v) {
 template <int RG, bool DEC, int KF, int kKeys = DEC ? kDecKeys : kPromptKeys>
 __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<RG, kKeys>;
-    constexpr int NK = kKeys / 8;              // a tile's 8-key score tiles
     constexpr int KS = HD / 16, NT = HD / 8;   // 16-dim steps and 8-dim output tiles
     extern __shared__ __align__(16) uint8_t sm[];
     bk::pdl_wait();
@@ -202,10 +201,22 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
         }
     };
-    const auto stage_raw = [&](int tile, int buf) {   // E4M3, int8: the codes (and scales) as stored
+    const auto stage_half = [&](int tile, int buf, int isv) {   // fp16: a tile's key (isv 0) or value rows into stage buf
+        constexpr int per_row = HD / 8, n = kKeys * per_row;
+        __half* kt = reinterpret_cast<__half*>(sm + buf * C::kTile) + (isv ? kKeys * C::kLd : 0);
+        for (int i = tid; i < n; i += C::kThreads) {
+            const int j = i / per_row, c = i - j * per_row, key = tile * kKeys + j;
+            const bool ok = key >= kmin && key <= kmax;
+            const __half* src = static_cast<const __half*>(isv ? cache.v : cache.k) +
+                                kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, h, HD, 2) + 8 * c;
+            cp16(kt + j * C::kLd + 8 * c, src, ok);
+        }
+    };
+    // E4M3, int8: the codes (and scales) as stored, of the key rows (part 0), the value rows (1) or both (2)
+    const auto stage_raw = [&](int tile, int buf, int part) {
         constexpr int per_row = HD / 16, n = 2 * kKeys * per_row, ng = HD / kKvGroup;
         uint8_t* raw = sm + 2 * C::kTile + buf * C::kRaw;
-        for (int i = tid; i < n; i += C::kThreads) {
+        for (int i = tid + (part == 1 ? n / 2 : 0); i < (part == 0 ? n / 2 : n); i += C::kThreads) {
             const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
@@ -215,7 +226,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
         if constexpr (KF == (int) KvType::I8) {   // each row's ng scales of head h: 4 bytes a row (ng = 2)
             static_assert(HD / kKvGroup == 2, "a row's scales in one 4-byte copy");
-            for (int i = tid; i < 2 * kKeys; i += C::kThreads) {
+            for (int i = tid + (part == 1 ? kKeys : 0); i < (part == 0 ? kKeys : 2 * kKeys); i += C::kThreads) {
                 const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
                 const bool ok = key >= kmin && key <= kmax;
                 const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
@@ -225,11 +236,12 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             }
         }
     };
-    const auto convert = [&](int buf) {   // raw stage buf into tile stage buf (rows outside the keys are zero)
+    // raw stage `from` into tile stage `to` (rows outside the keys are zero): the key rows (part 0), the values (1) or both
+    const auto convert = [&](int from, int to, int part) {
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
-        const uint8_t* raw = sm + 2 * C::kTile + buf * C::kRaw;
-        __half* kt = reinterpret_cast<__half*>(sm + buf * C::kTile);
-        for (int i = tid; i < n; i += C::kThreads) {
+        const uint8_t* raw = sm + 2 * C::kTile + from * C::kRaw;
+        __half* kt = reinterpret_cast<__half*>(sm + to * C::kTile);
+        for (int i = tid + (part == 1 ? n / 2 : 0); i < (part == 0 ? n / 2 : n); i += C::kThreads) {
             const int r = i / per_row, c = i - r * per_row;   // r: key rows then value rows
             const uint2 w2 = *reinterpret_cast<const uint2*>(raw + r * HD + 8 * c);
             const unsigned w[2] = {w2.x, w2.y};
@@ -254,36 +266,12 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
 
-    if constexpr (kDirect) {
-        stage_tiles(t0, 0);
-    } else {   // tile t0 converted, t0 + 1 staged
-        stage_raw(t0, 0);
-        cp_commit();
-        cp_wait_all();
-        __syncthreads();
-        convert(0);
-        if (t0 < t1) stage_raw(t0 + 1, 1);
-    }
-    cp_commit();
-    for (int tile = t0; tile <= t1; ++tile) {
-        const int buf = (int) ((tile - t0) & 1);
-        cp_wait_all();
-        __syncthreads();   // the tile is in (fp16: its rows; else converted, and the next one's raw rows); every warp is
-                           // done with the last tile
-        if constexpr (kDirect) {
-            if (tile < t1) stage_tiles(tile + 1, buf ^ 1);
-        } else if (tile < t1) {
-            convert(buf ^ 1);
-            if (tile + 1 < t1) stage_raw(tile + 2, buf);
-        }
-        cp_commit();
-        const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
-        const __half* Vt = Kt + kKeys * C::kLd;
-        float s[NK][4] = {};
+    // the tile's scores (keys at Kt) into s, then (soft_pv) the online softmax and its values (at Vt) into o
+    const auto qk = [&](const __half* Kt, float (&s)[kKeys / 8][4]) {
 #pragma unroll
-        for (int kb = 0; kb < NK / 2; ++kb)
+        for (int kb = 0; kb < kKeys / 16; ++kb)
 #pragma unroll
-            for (int ks = 0; ks < KS; ++ks) {
+            for (int ks = 0; ks < HD / 16; ++ks) {
                 unsigned b0, b1, b2, b3;
                 ldsm_x4(b0, b1, b2, b3, Kt + (kb * 16 + (lane & 7) + ((lane >> 4) << 3)) * C::kLd + ks * 16 + ((lane >> 3) & 1) * 8);
                 mma16816(s[2 * kb], qf[ks], b0, b1);
@@ -293,12 +281,14 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                     mma16816(s[2 * kb + 1], ql[ks], b2, b3);
                 }
             }
-        float p[2][NK][2];   // [row e][n-tile][key]
+    };
+    const auto soft_pv = [&](int tile, const float (&s)[kKeys / 8][4], const __half* Vt) {
+        float p[2][kKeys / 8][2];   // [row e][n-tile][key]
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-            float v[NK][2], mx = -INFINITY;
+            float v[kKeys / 8][2], mx = -INFINITY;
 #pragma unroll
-            for (int nt = 0; nt < NK; ++nt)
+            for (int nt = 0; nt < kKeys / 8; ++nt)
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
                     const int key = tile * kKeys + nt * 8 + 2 * t + c;
@@ -311,7 +301,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const float corr = mn == -INFINITY ? 1.f : exp2_of<DEC>(m[e] - mn);
             float sum = 0.f;
 #pragma unroll
-            for (int nt = 0; nt < NK; ++nt)
+            for (int nt = 0; nt < kKeys / 8; ++nt)
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
                     p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : exp2_of<DEC>(v[nt][c] - mn);
@@ -320,22 +310,105 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             l[e] = l[e] * corr + sum;
             m[e] = mn;
 #pragma unroll
-            for (int dt = 0; dt < NT; ++dt) {
+            for (int dt = 0; dt < HD / 8; ++dt) {
                 o[dt][2 * e] *= corr;
                 o[dt][2 * e + 1] *= corr;
             }
         }
 #pragma unroll
-        for (int kb = 0; kb < NK / 2; ++kb) {   // 16 keys a step
+        for (int kb = 0; kb < kKeys / 16; ++kb) {   // 16 keys a step
             const unsigned pa[4] = {pack_h2(p[0][2 * kb][0], p[0][2 * kb][1]), pack_h2(p[1][2 * kb][0], p[1][2 * kb][1]),
                                     pack_h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), pack_h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
 #pragma unroll
-            for (int dt = 0; dt < NT; dt += 2) {
+            for (int dt = 0; dt < HD / 8; dt += 2) {
                 unsigned b0, b1, b2, b3;
                 ldsm_x4_t(b0, b1, b2, b3, Vt + (kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * C::kLd + dt * 8 + (lane >> 4) * 8);
                 mma16816(o[dt], pa, b0, b1);
                 mma16816(o[dt + 1], pa, b2, b3);
             }
+        }
+    };
+
+    if constexpr (!DEC) {
+        // a prompt: the keys a tile ahead of the values, so tile t + 1's scores are computed while tile t's softmax and
+        // values run: tile stage b = (t - t0) & 1 holds tile t's values, stage b ^ 1 tile t + 1's keys. An int8 or E4M3
+        // cache's raw rows come in a tile further ahead (keys t + 2 and values t + 1 in raw stages b and b ^ 1) and are
+        // converted during the tile before they are read.
+        const auto keys = [&](int b) { return reinterpret_cast<const __half*>(sm + b * C::kTile); };
+        if constexpr (kDirect) {
+            stage_half(t0, 0, 0);
+            stage_half(t0, 0, 1);
+            if (t0 < t1) stage_half(t0 + 1, 1, 0);
+            cp_commit();
+            cp_wait_all();
+            __syncthreads();
+        } else {
+            stage_raw(t0, 0, 2);
+            if (t0 < t1) stage_raw(t0 + 1, 1, 0);
+            cp_commit();
+            cp_wait_all();
+            __syncthreads();
+            convert(0, 0, 2);
+            if (t0 < t1) convert(1, 1, 0);
+            __syncthreads();   // the raw stages are free
+            if (t0 + 2 <= t1) stage_raw(t0 + 2, 0, 0);
+            if (t0 + 1 <= t1) stage_raw(t0 + 1, 1, 1);
+            cp_commit();
+            __syncthreads();   // the converted tiles are in
+        }
+        float sc[kKeys / 8][4] = {};
+        qk(keys(0), sc);
+        for (int tile = t0; tile <= t1; ++tile) {
+            const int b = (tile - t0) & 1;
+            cp_wait_all();
+            __syncthreads();   // tile + 1's keys and tile's values are in (raw: tile + 2's keys and tile + 1's values);
+                               // every warp is done with tile's keys and tile - 1's values
+            if constexpr (kDirect) {
+                if (tile + 2 <= t1) stage_half(tile + 2, b, 0);
+                if (tile + 1 <= t1) stage_half(tile + 1, b ^ 1, 1);
+            } else {
+                if (tile + 2 <= t1) convert(b, b, 0);
+                if (tile + 1 <= t1) convert(b ^ 1, b ^ 1, 1);
+                if (tile + 3 <= t1) stage_raw(tile + 3, b ^ 1, 0);
+                if (tile + 2 <= t1) stage_raw(tile + 2, b, 1);
+            }
+            cp_commit();
+            float sn[kKeys / 8][4] = {};
+            if (tile < t1) qk(keys(b ^ 1), sn);
+            soft_pv(tile, sc, keys(b) + kKeys * C::kLd);
+#pragma unroll
+            for (int i = 0; i < kKeys / 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sc[i][j] = sn[i][j];
+        }
+    } else {
+        if constexpr (kDirect) {
+            stage_tiles(t0, 0);
+        } else {   // tile t0 converted, t0 + 1 staged
+            stage_raw(t0, 0, 2);
+            cp_commit();
+            cp_wait_all();
+            __syncthreads();
+            convert(0, 0, 2);
+            if (t0 < t1) stage_raw(t0 + 1, 1, 2);
+        }
+        cp_commit();
+        for (int tile = t0; tile <= t1; ++tile) {
+            const int buf = (int) ((tile - t0) & 1);
+            cp_wait_all();
+            __syncthreads();   // the tile is in (fp16: its rows; else converted, and the next one's raw rows); every warp is
+                               // done with the last tile
+            if constexpr (kDirect) {
+                if (tile < t1) stage_tiles(tile + 1, buf ^ 1);
+            } else if (tile < t1) {
+                convert(buf ^ 1, buf ^ 1, 2);
+                if (tile + 1 < t1) stage_raw(tile + 2, buf, 2);
+            }
+            cp_commit();
+            const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
+            float s[kKeys / 8][4] = {};
+            qk(Kt, s);
+            soft_pv(tile, s, Kt + kKeys * C::kLd);
         }
     }
 #pragma unroll
