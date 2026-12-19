@@ -61,6 +61,9 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
 // entries over three (a wide window reads an expert's rows once) on the rows kernel's f16 rows. Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
 // kWideDown pairs, where most experts have more than 8 entries.
 using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true, 256, 4>;
+// Wider K stages amortize the producer's work when the window has more than one token.
+// Keep the original single-token schedule, where the wider stages regress decode.
+using GateUpSmallMulti = xt::TmaCfg<kHidden, 4, 8, 2, true, 512, 2>;
 using GateUpSmallBulk = xt::TmaCfg<kHidden, 2, 8, 1, false, kHidden, 1>;
 using GateUp = xt::TmaCfg<kHidden, 8, 16, 3>;
 constexpr int kWideGateUp = 256;
@@ -239,7 +242,8 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     }
     const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
     if (p.pairs < kWideGateUp && !small_bulk) {
-        gate_up_one<GateUpSmall>(e, p, x, h, s);
+        if (rows == 1) gate_up_one<GateUpSmall>(e, p, x, h, s);
+        else gate_up_one<GateUpSmallMulti>(e, p, x, h, s);
     } else {
         const int words = rows * kHidden / 2;
         launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
