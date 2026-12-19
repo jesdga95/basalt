@@ -91,6 +91,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
   of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
+  `--kv-pool on|N|full` sets the pool's floor: `on` (the default) holds nothing from start and the pool grows as
+  conversations do, up to every slot at the whole context; `N` holds N tokens from start (whole conversations of the
+  context and the rest in one); `full` holds every slot at the whole context. Pages above the floor map as conversations
+  grow, and a floor that does not fit is refused with the largest count that does.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -147,6 +151,8 @@ peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv-pool on|N|full`: the KV floor held from start (default `on`: none; the pool grows up to `max-running` slots at
+  `max-context`). `N` is a token count (whole conversations and the rest in one); `full` is every slot at the whole context.
 
 ## Speed
 
