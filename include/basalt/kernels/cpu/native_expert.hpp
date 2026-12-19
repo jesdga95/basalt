@@ -48,6 +48,7 @@ struct NativeFmt {
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
     bool gelu = false;                  ///< the GELU gate (swiglu.hpp); the caller sets it
     float relu2_cap = 0.f;              ///< > 0: no gate rows, h = relu(c tanh(u / c))^2 (native_fmt_gateless)
+    bool sparse_down = false;           ///< true: RAM W_down is in column-major MXFP4 layout for zero-skip ReLU2
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for

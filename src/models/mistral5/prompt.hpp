@@ -135,6 +135,7 @@ private:
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
+    uint8_t* unperm_scr_ = nullptr;
     int stage_n_ = 0;
     struct Staged {
         int k;
