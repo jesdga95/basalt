@@ -145,7 +145,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     Work w;
     uint64_t sum = 0;
-    work_layout(w, g, rows, m_.context(), nullptr, &sum);
+    work_layout(w, g, rows, m_.context(), nullptr, &sum, scores_);
     sum += mx::act_bytes(R, wide);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
@@ -158,7 +158,7 @@ cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
     const int64_t R = rows_, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
-    bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
+    bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr, scores_);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
     xq_ = a(mx::act_bytes(R, wide));
     bounds1_ = (int32_t*) a(8);
@@ -234,18 +234,27 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return most;
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
-    uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
     uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
-    for (int round = 0;; ++round) {
-        const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
+    const auto room = [&](uint64_t& avail) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for the prompt path";
             return false;
         }
-        const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        return true;
+    };
+    uint64_t avail = 0;
+    if (!room(avail)) return false;
+    // the wide scores only in memory that is free already: no expert copy makes way for them
+    scores_ = wide_prompt_scores(m_.context());
+    if (scores_ > kPromptScores && avail < work_bytes(rows_) + kMargin + extra + 2 * (uint64_t) most * slot) scores_ = kPromptScores;
+    uint64_t own = work_bytes(rows_) + kMargin;
+    for (int round = 0;; ++round) {
+        const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
+        if (!room(avail)) return false;
         if (avail >= need) break;
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then

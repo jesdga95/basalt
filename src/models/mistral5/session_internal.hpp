@@ -61,8 +61,16 @@ struct Work {
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };
 
+/// The floats of a prompt chunk's attention scores: 64 MiB on any card.
+inline constexpr int64_t kPromptScores = 1 << 24;
+/// The same with room on the card: 128 rows a pass at the whole context (512 MiB at 1M positions). 64 MiB hold 32 rows at
+/// 512K positions and 16 at 1M, half of the scoring kernel's 32.
+inline int64_t wide_prompt_scores(int64_t context) { return std::max(kPromptScores, 128 * context); }
+
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
+/// `scores`: the floats a prompt chunk's attention scores take.
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes,
+                 int64_t scores = kPromptScores);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
