@@ -6,8 +6,10 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/core/progress.hpp"
+#include "mx_mma.cuh"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -43,7 +45,18 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, in
 // One 32-element group `g` (row-major over the whole slice); `out` points at that group's 32 outputs.
 template <int TYPE, typename T>
 __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row, T* out) {
-    if constexpr (TYPE == 42) {                                   // Q2_0: 64 per block of 18 B
+    if constexpr (TYPE == 46) {                                   // MXFP8: 128 per block of 132 B (4 UE8M0, 128 E4M3)
+        // E4M3 x 2^(e - 127) in FP32 (exact: 4 significant bits, the scale a power of two), then rounded once to the
+        // output type: exact in BF16 for every scale byte from 3 up. A 0xFF scale (NaN; the converter refuses it, so it
+        // is never written) reads as 0 here; the tensor-core paths read it as 2^-127 (0x00).
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 4) * 132;
+        const int sub = gi_in_row % 4;
+        const float d = mxmma::ue8m0_f32(b[sub]);
+        const uint8_t* q = b + 4 + 32 * sub;
+#pragma unroll
+        for (int j = 0; j < 32; ++j)
+            put(out, j, __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) q[j], __NV_E4M3))) * d);
+    } else if constexpr (TYPE == 42) {                             // Q2_0: 64 per block of 18 B
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 18;
         const float d = h2f(b);
         const int e0 = (gi_in_row % 2) * 32;
@@ -202,6 +215,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 14: block_elems = 256; block_bytes = 210; return true;
     case 23: block_elems = 256; block_bytes = 136; return true;
     case 42: block_elems = 64; block_bytes = 18; return true;
+    case 46: block_elems = 128; block_bytes = 132; return true;
     default: return false;
     }
 }
@@ -235,6 +249,7 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     case 20: DEQUANT_CASE(20);
     case 23: DEQUANT_CASE(23);
     case 42: DEQUANT_CASE(42);
+    case 46: DEQUANT_CASE(46);
     }
 #undef DEQUANT_CASE
     const cudaError_t e = cudaGetLastError();

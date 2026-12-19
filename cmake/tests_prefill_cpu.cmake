@@ -301,10 +301,12 @@ if(BUILD_TESTING)
     basalt_cpu_test(NAME pool_affinity_test COMMAND pool_affinity_test)
   endif()
   # one expert applied to several tokens, bitwise vs the single-token kernel (synthetic, CPU only).
-  # the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
-  # the full model; run it by hand)
+  # the device dequantizers vs the artifact's CPU dequantizers on the real shards (needs the full model; run it by
+  # hand); --mxfp8 checks type 46 on synthetic blocks and is a ctest
   add_executable(dequant_bf16_test tests/kernels/dequant_bf16_test.cpp)
   target_link_libraries(dequant_bf16_test PRIVATE kernels artifact ${_gpu_runtime_target})
+  basalt_gpu_test(NAME dequant_bf16_mxfp8 COMMAND dequant_bf16_test --mxfp8)
+  set_tests_properties(dequant_bf16_mxfp8 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
   # the CPU expert kernels on each instruction set side by side (timing; the parity checks are native_expert_parity)
   if(BASALT_BUILD_BENCH)
