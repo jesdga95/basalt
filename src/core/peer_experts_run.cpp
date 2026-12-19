@@ -206,7 +206,7 @@ namespace {
 bool same_kernels(const basalt::kernels::NativeExpertLayout& a, const basalt::kernels::NativeExpertLayout& b) {
     return a.gu_type == b.gu_type && a.up_type == b.up_type && a.d_type == b.d_type && a.n_embd == b.n_embd &&
            a.n_ff == b.n_ff && (a.swiglu_limit > 0.0f) == (b.swiglu_limit > 0.0f) &&
-           (a.gate_softcap > 0.0f) == (b.gate_softcap > 0.0f) && a.gelu == b.gelu;
+           (a.gate_softcap > 0.0f) == (b.gate_softcap > 0.0f) && a.gelu == b.gelu && (a.relu2_cap > 0.0f) == (b.relu2_cap > 0.0f);
 }
 
 }  // namespace
@@ -227,6 +227,7 @@ bool PeerExperts::preload_kernels(std::string& err) {
         L.gate_softcap = f.gate_softcap;
         L.up_softcap = f.up_softcap;
         L.gelu = f.gelu;
+        if (f.relu2_cap > 0.f) basalt::kernels::native_expert_gateless(L, f.relu2_cap);
         if (is_exl3_family(f.gu_type)) continue;   // the v8 launcher loads its own images on its first launch; native_expert_grouped would warm the non-v8 ones
         bool seen = false;
         for (const auto& o : preloaded) seen = seen || same_kernels(o, L);
@@ -401,14 +402,25 @@ bool PeerExperts::scratch_fits(uint64_t bytes) const {
 const uint8_t* PeerExperts::fetch(int64_t expert, const uint8_t* src, uint64_t bytes) {
     if (!scratch_fits(bytes)) return nullptr;
     const uint64_t aligned = (bytes + 255ull) & ~uint64_t(255u);
+    uint8_t* dst = scratch_base_ + scratch_off_;
+    On on(device_);
+    cudaError_t status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
+    if (status == cudaSuccess) {
+        status = cudaEventRecord(fetch_ev_, fetch_);
+        // Without a completion event the host source could be reused while the copy still reads it.
+        if (status != cudaSuccess) (void) cudaStreamSynchronize(fetch_);
+    }
+    if (status != cudaSuccess) {
+        (void) cudaGetLastError();
+        static std::atomic_flag warned;
+        if (!warned.test_and_set(std::memory_order_relaxed))
+            basalt::log::warn("basalt", "peer expert fetch failed, keeping the expert on CPU: %s", cudaGetErrorString(status));
+        return nullptr;
+    }
     const int s = scratch_used_++;
     scratch_[(size_t) s] = expert;
-    uint8_t* dst = scratch_base_ + scratch_off_;
     scratch_off_ += aligned;
     scratch_ptr_[(size_t) s] = dst;
-    On on(device_);
-    cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
-    cudaEventRecord(fetch_ev_, fetch_);
     return dst;
 }
 

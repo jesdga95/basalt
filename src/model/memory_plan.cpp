@@ -124,6 +124,7 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
         for (uint64_t b : t.blob) s.unit.push_back((b + 255) / 256 * 256);
         s.block_most = t.n_expert;
         s.reserve = peers->reserve;
+        s.reserves = peers->reserves;
         s.main_holds_all = plan_tier(t).room >= t.n_expert;
         const PeerPlacement d = plan_peers(*peers->cards, peers->rooms, s, std::vector<uint64_t>(peers->rooms.size(), peers->keep), p);
         t.peer_slots = d.homes;
@@ -199,7 +200,7 @@ std::string plan_json(const MemoryPlan& p) {
     return "\"kv\":" + quote(p.kv) + ",\"context\":" + inum(p.context) + ",\"verdict\":" + quote(p.verdict) + ",\"why\":" + quote(p.why) +
            ",\"experts\":{\"total\":" + inum(p.experts_total) + ",\"bytes\":" + num(p.experts_total_bytes) + "},\"cards\":[" + cards +
            "],\"host\":{\"experts\":" + inum(h.experts) + ",\"expert_bytes\":" + num(h.expert_bytes) + ",\"ple_mode\":" +
-           quote(h.ple_mode) + ",\"ple\":" + num(h.ple) + ",\"pinned\":" + num(h.pinned) + ",\"total\":" + num(h.total()) +
+           quote(h.ple_mode) + ",\"ple\":" + num(h.ple) + ",\"pinned\":" + num(h.pinned) + ",\"pageable\":" + num(h.pageable) + ",\"total\":" + num(h.total()) +
            ",\"available\":" + num(h.available) + "}";
 }
 
@@ -254,7 +255,7 @@ PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, 
         m.role = "peer";
         m.free = rooms[i].free;
         m.total = rooms[i].total;
-        m.reserve = s.reserve;
+        m.reserve = s.reserve_for(i - 1);
         m.runtime = i < keep.size() ? keep[i] : 0;
         m.experts = i < d.held.size() ? d.held[i] : 0;
         m.expert_bytes = i < d.bytes.size() ? d.bytes[i] : 0;

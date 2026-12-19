@@ -9,7 +9,7 @@
 // chunk order with the sum in double, so a row's values do not depend on the batch width or its place in it.
 //
 // `logits` and `scratch` (row_logprobs_scratch_floats) are DEVICE pointers; `picks` and `out` device or mapped host
-// pointers. Two launches on `stream`; capturable.
+// pointers. Two launches on `stream`; capturable. `ld`: floats from one row of `logits` to the next (0: n_vocab).
 #pragma once
 
 #include <cstddef>
@@ -33,6 +33,6 @@ inline size_t row_logprobs_scratch_floats(int n_rows, int n_vocab) {
 }
 
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
-                  void* stream);
+                  void* stream, int64_t ld = 0);
 
 }  // namespace basalt::kernels

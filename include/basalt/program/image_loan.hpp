@@ -21,6 +21,18 @@ int64_t image_lend_floor(const std::vector<int32_t>& slot_of, const std::vector<
 int64_t image_lend_floor_rows(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live,
                               size_t row0, size_t row1);
 
+/// Cache slots an encode may borrow from `live` live slots: the tail down to the lower of `floor` (the RAM-backed
+/// floor) and `prompt_first` (the prompt path's loan start, or negative when it holds no loan), or all `live` slots
+/// when `file_refill` is true so refill may read non-RAM experts back from the mapped file.
+int64_t image_lend_room(int64_t live, int64_t floor, int64_t prompt_first, bool file_refill);
+
+/// Whether trimming spare elastic KV cells can help an encode needing `need_slots` from `live` live slots: true when
+/// `need_slots > live` (the cache must grow to fit at all), or when `need_slots > ram_room` and either `file_refill`
+/// is off or the card's rows `[row0, row1)` hold an unplaced expert in RAM that cache regrowth could pull in.
+bool image_kv_giveback_needed(int64_t need_slots, int64_t live, int64_t ram_room,
+                              const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram,
+                              size_t row0, size_t row1, bool file_refill);
+
 /// One session's elastic KV: the cells it backs now, the cells it must keep (what it holds, and a decoding slot's
 /// next window), and whether a request is decoding in it.
 struct KvHold {

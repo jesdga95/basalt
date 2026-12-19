@@ -7,6 +7,8 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
 
+#include <memory>
+
 namespace basalt::models::qwen35 {
 
 // gpu-mode split (plan_cards, split_spec): the layers cut by the shares over each layer's weights and cells, every card
@@ -60,7 +62,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     std::string err;
-    const GgufFile gg(req.paths.front());
+    struct Read {
+        std::unique_ptr<const GgufFile> gg;
+    };
+    const GgufFile& gg = *ask.reads->get<Read>([&](Read& r) { r.gg = std::make_unique<const GgufFile>(req.paths.front()); }).gg;
     dense::Geometry g = geometry(gg, err);
     if (!err.empty()) {
         p.reason = err;
@@ -152,10 +157,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
     if (loaded + reserve > c.free) {
         p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";
-    } else if (need_b + reserve + (512ull << 20) > after_weights) {
-        p.why = "qwen35: 1 session(s) of " + std::to_string((long long) o.max_context) + " cells need " +
-                std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " + std::to_string((unsigned long long) (after_weights >> 20)) +
-                " MiB are free; lower --max-context or --max-running";
+    } else if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, after_weights); !why.empty()) {
+        p.why = why;
     } else if (o.kv_pool) {
         // the pool's room once the workspaces are placed (dense::size_kv_pool): one conversation of the whole context beside
         // its graphs, then the floor the slots asked hold, the floor's pages alone, beside each one's graphs

@@ -397,6 +397,7 @@ model::Result ErnieSession::prepare() {
     EndCall end_call{*this};
     std::string err;
     bool opened_tier = false;
+    // Allocate small pinned staging (h_x, h_rows) for every card before any card's ExpertTier pins host RAM.
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         auto& st = m_.shared_tier(c);
@@ -413,6 +414,10 @@ model::Result ErnieSession::prepare() {
         if (!ck(cudaHostGetDevicePointer((void**) &d_x_, st.h_x, 0), "h_x on the card", err) ||
             !ck(cudaHostGetDevicePointer((void**) &d_rows_, st.h_rows, 0), "h_rows on the card", err))
             return {model::Status::Error, err};
+    }
+    for (int c = 0; c < nc_; ++c) {
+        set_card(c);
+        auto& st = m_.shared_tier(c);
         if (st.tier) continue;   // a second session runs on the card's tier that the first one opened
 
         auto tier = std::make_shared<core::ExpertTier>(m_.tier_spec(c));

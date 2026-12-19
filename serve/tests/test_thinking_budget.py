@@ -415,6 +415,20 @@ class ThinkingBudget(unittest.TestCase):
 
         self.engine.generate = pt
 
+    def test_answer_room_above_text_cap_bounds_the_first_window(self):
+        self._pt_engine()
+        self.svc.fit_max_tokens = True
+        self.svc.answer_room = 16384
+        self.engine.ANSWER = "**rowan-pine-yarrow**"
+        code, b = self.openai(max_tokens=1200)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(self.engine.caps[0], 1)
+        self.assertEqual(b["choices"][0]["message"]["content"], self.engine.ANSWER)
+        self.engine.caps.clear()
+        code, b = self.openai(max_tokens=1200, reasoning_budget_tokens=0)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(self.engine.caps[0], 1200)
+
     def test_thinking_budget_caps_the_thinking_not_the_reply_on_the_text_path(self):
         # the engine answers PT with the pass's cap (the budget); that must not become the total cap
         self.engine.max_context = 16384
