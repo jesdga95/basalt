@@ -193,6 +193,145 @@ void test_idx_scores_parity(cudaStream_t st) {
         cudaFree(p);
 }
 
+uint64_t fnv64(const float* v, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, v + i, 4);
+        for (int b = 0; b < 4; ++b) h = (h ^ ((u >> (8 * b)) & 0xFFu)) * 1099511628211ull;
+    }
+    return h;
+}
+
+// Scores over deep caches (up to 500000 positions, packed and pooled-stride rows), 1 to 16 rows: every row's scores are
+// hashed so two builds can be compared (the IDXHASH lines), the pooled layout must equal the packed one, a decode-sized
+// call must equal the wide call's rows, and sampled keys are checked against an FP64 reference.
+void test_idx_scores_depth(cudaStream_t st, bool bench) {
+    constexpr int kH = 4, kMaxRows = 16;
+    constexpr int64_t kMaxDepth = 500000, kPooled = 720;
+    struct Case {
+        int64_t depth;
+        int top_k;
+    };
+    const Case cases[] = {{1024, 512}, {2300, 2048}, {150000, 2048}, {300000, 2048}, {500000, 2048}};
+    std::mt19937 g(701);
+    std::vector<uint8_t> packed((size_t) kMaxDepth * kIdxRowBytes), pooled((size_t) kMaxDepth * kPooled, 0);
+    for (int64_t k = 0; k < kMaxDepth; ++k) {
+        uint8_t* row = packed.data() + (size_t) k * kIdxRowBytes;
+        for (int d = 0; d < kIdxDim; ++d) {
+            uint8_t c = (uint8_t) g();
+            if ((c & 0x7F) == 0x7F) c ^= 1;  // not the NaN codes
+            row[d] = c;
+        }
+        const float s = std::ldexp(1.0f, (int) (g() % 8) - 4);
+        std::memcpy(row + kIdxDim, &s, 4);
+        std::memcpy(pooled.data() + (size_t) k * kPooled, row, kIdxRowBytes);
+    }
+    SdsaCache c_packed{}, c_pooled{};
+    c_packed.fmt = c_pooled.fmt = KvFmt::Fp8;
+    c_pooled.cs = kPooled;
+    c_packed.idx = dev(packed);
+    c_pooled.idx = dev(pooled);
+    std::vector<float> qf_h((size_t) kMaxRows * kH * kIdxDim);
+    for (float& x : qf_h) {
+        uint8_t c = (uint8_t) g();
+        if ((c & 0x7F) == 0x7F) c ^= 1;
+        x = host_e4m3(c);
+    }
+    float* d_qf = dev(qf_h);
+    float* d_qw = dev(rnd((size_t) kMaxRows * kH, 0.1f, 1.f, 702));
+    const auto qw_h = host(d_qw, (size_t) kMaxRows * kH);
+    float* d_sc = zeros<float>((size_t) kMaxRows * kMaxDepth);
+    constexpr size_t kFlushBytes = size_t(256) << 20;
+    void* d_flush = zeros<uint8_t>(kFlushBytes);
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    ck(cudaEventCreate(&ev0), "ev0");
+    ck(cudaEventCreate(&ev1), "ev1");
+
+    for (const Case& cs_case : cases) {
+        const int64_t depth = cs_case.depth;
+        std::vector<uint64_t> wide_row_hash;
+        for (int rows : {16, 1, 2, 3, 4, 8}) {
+            std::vector<int32_t> pos_h((size_t) rows);
+            for (int r = 0; r < rows; ++r) pos_h[(size_t) r] = (int32_t) (depth - 1 - 37 * r);
+            int32_t* d_pos = dev(pos_h);
+            uint64_t total = 0;
+            for (int mode = 0; mode < 2; ++mode) {
+                const SdsaCache& c = mode == 0 ? c_packed : c_pooled;
+                ck(cudaMemsetAsync(d_sc, 0, (size_t) rows * depth * sizeof(float), st), "memset scores");
+                idx_scores(d_qf, d_qw, d_pos, rows, kH, cs_case.top_k, c, depth, d_sc, depth, st);
+                ck(cudaStreamSynchronize(st), "idx_scores depth");
+                const auto h = host(d_sc, (size_t) rows * depth);
+                char msg[160];
+                if (mode == 0) {
+                    std::vector<uint64_t> row_hash;
+                    for (int r = 0; r < rows; ++r) row_hash.push_back(fnv64(h.data() + (size_t) r * depth, (size_t) depth));
+                    total = fnv64(h.data(), h.size());
+                    if (rows == 16) wide_row_hash = row_hash;
+                    bool same_as_wide = true;
+                    for (int r = 0; r < rows; ++r) same_as_wide = same_as_wide && row_hash[(size_t) r] == wide_row_hash[(size_t) r];
+                    std::snprintf(msg, sizeof(msg), "idx_scores depth=%lld rows=%d rows equal the 16-row call's", (long long) depth, rows);
+                    expect(same_as_wide, msg);
+                    if (rows == 16) {  // sampled keys of row 0 against FP64
+                        double max_rel = 0.0;
+                        const int64_t n0 = pos_h[0] + 1;
+                        for (int64_t k = 0; k < n0; k += (k < 300 || k + 300 > n0) ? 1 : 4099) {
+                            const uint8_t* row = packed.data() + (size_t) k * kIdxRowBytes;
+                            float ks = 0.f;
+                            std::memcpy(&ks, row + kIdxDim, 4);
+                            double acc = 0.0, mag = 0.0;
+                            for (int hh = 0; hh < kH; ++hh) {
+                                double dot = 0.0, dmag = 0.0;
+                                for (int d = 0; d < kIdxDim; ++d) {
+                                    const double t = (double) qf_h[(size_t) hh * kIdxDim + d] * (double) host_e4m3(row[d]);
+                                    dot += t;
+                                    dmag += std::fabs(t);
+                                }
+                                acc += (double) qw_h[(size_t) hh] * std::max(dot, 0.0);
+                                mag += (double) qw_h[(size_t) hh] * dmag;
+                            }
+                            const double ref = acc * (double) ks;
+                            // the error is bounded by the rounding of a 128-term sum: relative to the terms' magnitude
+                            max_rel = std::max(max_rel, std::fabs((double) h[(size_t) k] - ref) / (mag * (double) ks + 1e-30));
+                        }
+                        std::snprintf(msg, sizeof(msg), "idx_scores depth=%lld vs fp64 (max_rel=%.2e)", (long long) depth, max_rel);
+                        expect(max_rel < 1e-5, msg);
+                    }
+                } else {
+                    std::snprintf(msg, sizeof(msg), "idx_scores depth=%lld rows=%d pooled rows equal packed rows", (long long) depth, rows);
+                    expect(fnv64(h.data(), h.size()) == total, msg);
+                }
+                if (bench && rows != 2 && rows != 3 && rows != 8 && depth >= 150000) {
+                    // each call on a cold L2, as in decode where a layer's cache was last read a layer-set ago
+                    const int iters = 30;
+                    std::vector<float> t_us;
+                    for (int i = 0; i < iters + 3; ++i) {
+                        ck(cudaMemsetAsync(d_flush, i, kFlushBytes, st), "flush");
+                        ck(cudaEventRecord(ev0, st), "ev0");
+                        idx_scores(d_qf, d_qw, d_pos, rows, kH, cs_case.top_k, c, depth, d_sc, depth, st);
+                        ck(cudaEventRecord(ev1, st), "ev1");
+                        ck(cudaEventSynchronize(ev1), "sync");
+                        float ms = 0.f;
+                        ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
+                        if (i >= 3) t_us.push_back(ms * 1000.f);
+                    }
+                    std::sort(t_us.begin(), t_us.end());
+                    const double us = t_us[t_us.size() / 2];
+                    const double bytes = (double) depth * kIdxRowBytes + (double) rows * depth * 4;
+                    std::printf("BENCH idx_scores cold depth=%-6lld rows=%-2d %-6s %8.2f us median of %d  (%7.1f GB/s)\n", (long long) depth,
+                                rows, mode == 0 ? "packed" : "pooled", us, iters, bytes / (us * 1e3));
+                }
+            }
+            std::printf("IDXHASH depth=%lld top_k=%d rows=%d %016llx\n", (long long) depth, cs_case.top_k, rows,
+                        (unsigned long long) total);
+            cudaFree(d_pos);
+        }
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    for (void* p : {(void*) c_packed.idx, (void*) c_pooled.idx, (void*) d_qf, (void*) d_qw, (void*) d_sc, d_flush}) cudaFree(p);
+}
+
 void test_idx_topk_parity(cudaStream_t st) {
     struct Case {
         const char* label;
@@ -557,6 +696,7 @@ int main(int argc, char** argv) {
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "cudaStreamCreate");
     test_idx_scores_parity(st);
+    test_idx_scores_depth(st, do_bench);
     test_idx_topk_parity(st);
     test_attend_and_q8_parity(st);
     if (do_bench) run_microbenches(st);
