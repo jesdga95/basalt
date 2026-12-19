@@ -73,7 +73,6 @@ struct DraftScratch {
 
 /// A session's drafter: its rings, what they hold, and its last block's drafts.
 constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::DraftTree)
-constexpr int kTreeWide = 12;    ///< the nodes a tree window takes at least, when the tree has them
 
 struct DraftState {
     std::vector<uint16_t*> dk, dv;   ///< [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
@@ -90,11 +89,11 @@ struct DraftState {
     int32_t* cpos_h = nullptr;       ///< [kBatchRows][3]
     int pending = 0;                 ///< drafts the last draft_begin started
     /// The block's drafts as a best-first tree (kernels::candidate_tree over the same candidates, the anchor its root): a
-    /// solo window verifies its first nodes in place of the path's drafts. Device, then its pinned copy.
+    /// solo window's drafts are its first nodes (draft_end), verified as a tree (tree_window). Device, then its pinned copy.
     kernels::DraftTree* tree = nullptr;
     kernels::DraftTree* tree_h = nullptr;
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
-    int tree_drafts = 0;             ///< the drafts that draft_begin offered (ids_h)
+    int tree_offered = 0;            ///< the nodes after the root that draft_end offered
     cudaStream_t tree_stream = nullptr;   ///< the tree's walk beside the path's
     cudaEvent_t tree_go = nullptr, tree_done = nullptr;
     ~DraftState() {

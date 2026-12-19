@@ -135,7 +135,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             ds.pending = kd[k];
-            if (count == 1) ds.tree_drafts = kd[k], ds.tree_ready = true;
+            if (count == 1) ds.tree_ready = true;
         }
     }
     cudaEventRecord(sh.draft_done, s);

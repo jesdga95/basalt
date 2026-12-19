@@ -34,42 +34,30 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     return {};
 }
 
-// A solo window over the drafter's tree (its first T nodes, best-first, so a prefix is a tree) in place of the path's
-// drafts the request holds: row t is node t at position pos + depth(t), its k and v in the cell of pos + t, its keys the
-// cells of its ancestors (attention.hpp's key table), so each row gets the bits of a path window of its own path. Row t
-// draws at its depth, as that window's row would; the kept path runs from the root through the nodes whose token is
-// their parent's pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window
-// of the kept drafts leaves it, and the output is the plain decode's. A split's windows run on several cards, which hold
-// no tree: they verify the path.
+// A solo window over the drafter's tree: the request's drafts are the tree's first nodes (draft_end; best-first, so a
+// prefix is a tree), row t node t at position pos + depth(t), its k and v in the cell of pos + t, its keys the cells of its
+// ancestors (attention.hpp's key table), so each row gets the bits of a path window of its own path. Row t draws at its
+// depth, as that window's row would; the kept path runs from the root through the nodes whose token is their parent's
+// pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window of the kept drafts
+// leaves it, and the output is the plain decode's. Rows after the tree's (a lookup's tokens the engine appended) are left
+// out: the kept path is shorter, never wrong. A split's windows run on several cards, which hold no tree: they verify
+// the path.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    const int T = r.n_tokens;
-    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || T < 2 || tr.n_nodes > kTreeNodes ||
-        T > ds_->tree_drafts + 1 || r.tokens[0] != tr.tokens[0] || m_.context() - r.pos < kTreeWide)
+    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+        r.tokens[0] != tr.tokens[0])
         return false;
-    for (int t = 1; t < T; ++t)
-        if (r.tokens[t] != ds_->ids_h[t - 1]) return false;   // not this drafter's drafts
-    // the window's nodes: the tree's first ones of depth below T (a kept path fits the request's rows), at least T and up
-    // to kTreeWide of them when the tree has them (a dozen rows cost a window little more than a few)
-    const int N_max = std::min(std::max(T, kTreeWide), kTreeNodes);
-    int32_t tok[kTreeNodes], par[kTreeNodes], dep[kTreeNodes], map[kTreeNodes];
-    int N = 0;
-    for (int i = 0; i < tr.n_nodes && N < N_max; ++i) {
-        map[i] = -1;
-        if (tr.depth[i] > T - 1) continue;
-        map[i] = N;
-        tok[N] = tr.tokens[i];
-        par[N] = i == 0 ? -1 : map[tr.parent[i]];
-        dep[N] = tr.depth[i];
-        ++N;
-    }
-    bool same = N == T;   // the window's nodes are the request's path: a plain window
-    for (int t = 1; t < N && same; ++t) same = par[t] == t - 1 && tok[t] == r.tokens[t];
-    if (same || N < 2) return false;
-    if (N > T)
-        if (model::Result b = kv_back(r.pos + N); !b.ok()) return false;
+    const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
+    int N = 1;
+    while (N < most && r.tokens[N] == tr.tokens[N]) ++N;
+    bool chain = true;   // a chain of nodes is a plain window (with whatever follows it)
+    for (int t = 1; t < N && chain; ++t) chain = tr.parent[t] == t - 1;
+    if (N < 2 || chain) return false;
+    const int32_t* tok = tr.tokens;
+    const int32_t* par = tr.parent;
+    const int32_t* dep = tr.depth;
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     int32_t pos[kTreeNodes];
