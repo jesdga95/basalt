@@ -135,6 +135,12 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return kRows; }
+    // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
+    int prompt_fold_window() const override { return kRows; }
+    int prompt_fold_rows() const override { return kRows; }
+    bool prompt_fold_with_company() const override { return true; }
+    int64_t prompt_fold_read_limit() const override { return chunk_from(); }
+    bool prompt_fold_headless() const override { return true; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's

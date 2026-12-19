@@ -23,8 +23,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
+    w.headless = w.reading && s.prompt_fold_headless();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, s.max_window());
+        const int fold_rows = s.prompt_fold_rows() > 0 ? s.prompt_fold_rows() : s.max_window();
+        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, fold_rows);
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;
@@ -38,7 +40,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.tokens = w.win.data();
         w.d.n_tokens = w.T;
         w.d.pos = sl.p;
-        w.d.next_token = &w.out[(size_t) w.T - 1];
+        w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];   // a forced row's pick is never used
         return;
     }
     const int own_limit = s.window_limit(sl.p);

@@ -336,6 +336,20 @@ public:
     virtual int prompt_fold_window() const { return 1; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
+    /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a
+    /// decode window holds). A model that reads its short prompts in windows of a set width returns it, so a folded prompt
+    /// is cut where its solo read is.
+    virtual int prompt_fold_rows() const { return 0; }
+    /// With prompt folding on: true when a prompt folds only beside company: the server says another request waits to be
+    /// admitted (BGEN more=1) or another slot still reads its prompt in the windows. A lone request or a one-at-a-time
+    /// refill then reads its prompt as it does without folding.
+    virtual bool prompt_fold_with_company() const { return false; }
+    /// With prompt folding on: the most rows before a prompt's last token that fold (default: no limit). A model whose own
+    /// read runs a longer prompt as chunks returns the rows its read runs as windows, so the fold takes only the prompts its
+    /// solo read cuts the same way.
+    virtual int64_t prompt_fold_read_limit() const { return INT64_MAX; }
+    /// With prompt folding on: true when a slot's forced prompt rows ask for no head (their picks are never used).
+    virtual bool prompt_fold_headless() const { return false; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
