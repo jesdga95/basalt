@@ -7,18 +7,26 @@ from __future__ import annotations
 
 import math
 import threading
+import time
+
+from serve.service_core import MIN_PP_RATE_TOKENS
+from serve.util.telemetry import THROTTLE_REASONS
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 TTFT_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
 E2E_BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 TPOT_BUCKETS = (0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0)
+PROMPT_TOKEN_BUCKETS = (16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576)
+OUTPUT_TOKEN_BUCKETS = (1, 4, 16, 64, 256, 1024, 4096, 16384, 65536)
 # arrival to the first read of the prompt: most requests wait no time, a full server makes them wait minutes
 QUEUE_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0)
 # why the KV pool answered a request: its prompt could not be backed ("admit", a 400), or a running request could
 # not grow while every running request waited for room ("grow", ended with an error, its conversation kept)
 KV_REFUSALS = ("admit", "grow")
 STATES = ("idle", "reading", "generating", "loading", "asleep", "unloaded")
+SLOT_STATES = ("idle", "prefill", "decoding", "preempted")
+MIB = 1048576
 
 
 class Histogram:
@@ -53,26 +61,36 @@ class PromStats:
         self.tpot = Histogram(TPOT_BUCKETS)
         self.queue = Histogram(QUEUE_BUCKETS)
         self.kv_refused = dict.fromkeys(KV_REFUSALS, 0)
+        self.prompt_hist = Histogram(PROMPT_TOKEN_BUCKETS)
+        self.output_hist = Histogram(OUTPUT_TOKEN_BUCKETS)
         self.finished: dict[str, int] = {}
+        self.by_endpoint: dict[str, int] = {}
         self.drafts_offered = 0
         self.drafts_accepted = 0
 
     def record(self, *, finish: str, ttft_s: float | None, duration_s: float | None,
                decode_ms: float | None, output_tokens: int,
                drafts_offered: int | None, drafts_accepted: int | None, queue_s: float | None = None,
-               kv_refused: str | None = None) -> None:
+               kv_refused: str | None = None, path: str | None = None,
+               prompt_tokens: int | None = None) -> None:
         reason = finish or "unknown"
         if queue_s is not None:                         # only a request the engine began to read
             self.queue.observe(max(0.0, queue_s))
         if kv_refused in self.kv_refused:
             self.kv_refused[kv_refused] += 1
         self.finished[reason] = self.finished.get(reason, 0) + 1
+        if path:
+            self.by_endpoint[path] = self.by_endpoint.get(path, 0) + 1
         if ttft_s is not None:
             self.ttft.observe(ttft_s)
         if duration_s is not None:
             self.e2e.observe(duration_s)
         if output_tokens > 0 and decode_ms is not None and decode_ms > 0:
             self.tpot.observe((decode_ms / 1000.0) / output_tokens)
+        if prompt_tokens and prompt_tokens > 0:
+            self.prompt_hist.observe(prompt_tokens)
+        if output_tokens and output_tokens > 0:
+            self.output_hist.observe(output_tokens)
         if drafts_offered:
             self.drafts_offered += int(drafts_offered)
         if drafts_accepted:
@@ -85,7 +103,10 @@ class PromStats:
             "tpot": self.tpot.snapshot(),
             "queue": self.queue.snapshot(),
             "kv_refused": dict(self.kv_refused),
+            "prompt_hist": self.prompt_hist.snapshot(),
+            "output_hist": self.output_hist.snapshot(),
             "finished": dict(self.finished),
+            "by_endpoint": dict(self.by_endpoint),
             "drafts_offered": self.drafts_offered,
             "drafts_accepted": self.drafts_accepted,
         }
@@ -116,7 +137,7 @@ def prom_entries(router, svcs: list) -> list[tuple[dict, dict]]:
     counters."""
     entries = []
     for svc in svcs:
-        m = router.metrics(svc, model_queue=True)
+        m = router.metrics(svc, model_queue=True, include_slots=True)
         live = m["live"]
         m["peaks"] = router.peaks.note(svc.model, running=int(live["slots"]["active"] or 0),
                                        waiting=int(live["queued"] or 0),
@@ -294,6 +315,10 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
             b.add("basalt_requests_finished_total", "counter", "Count of finished requests by finish reason.",
                   ml + [("finished_reason", reason)], count)
 
+        for path, count in sorted((p.get("by_endpoint") or {}).items()):
+            b.add("basalt_api_requests_total", "counter", "Count of finished requests by API path.",
+                  ml + [("endpoint", path)], count)
+
         b.add("basalt_draft_tokens_total", "counter",
               "Total number of speculative draft tokens proposed.", ml, int(p.get("drafts_offered") or 0))
         b.add("basalt_draft_tokens_accepted_total", "counter",
@@ -305,15 +330,23 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         b.add_histogram("basalt_time_per_output_token_seconds", "Histogram of time per output token in seconds.", ml, p["tpot"])
         b.add_histogram("basalt_request_queue_time_seconds", "Histogram of time from a request's arrival to the start "
                         "of its prompt read in seconds.", ml, p["queue"])
+        b.add_histogram("basalt_request_prompt_tokens", "Histogram of prompt tokens per finished request.", ml,
+                        p["prompt_hist"])
+        b.add_histogram("basalt_request_output_tokens", "Histogram of output tokens per finished request.", ml,
+                        p["output_hist"])
 
         # ---- Basalt-specific engine metrics ----
         cur_state = str(live.get("state") or "idle")
         for st in STATES:
             b.add("basalt_model_state", "gauge", "Current model state (1 for active state).",
                   ml + [("state", st)], 1 if cur_state == st else 0)
-        b.add("basalt_decode_tokens_per_second", "gauge", "Current live decode throughput in tokens per second.",
+        b.add("basalt_decode_tokens_per_second", "gauge",
+              "Live decode throughput in tokens per second: the tokens of the last 2 s summed over every "
+              "generating request of this model. Zero when it generates none.",
               ml, float(live.get("tok_s") or 0.0))
-        b.add("basalt_prefill_tokens_per_second", "gauge", "Current live prefill throughput in tokens per second.",
+        b.add("basalt_prefill_tokens_per_second", "gauge",
+              "Live prefill throughput in tokens per second: the engine's mean over the tokens read past the "
+              "prefix cache in the current prompt read. Zero when the model is idle.",
               ml, float(live.get("prefill_tok_s_mean") or 0.0))
         b.add("basalt_max_context_tokens", "gauge", "Configured maximum context length in tokens.",
               ml, int(engine.get("max_context") or 0))
@@ -481,6 +514,122 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                   "Tokens from the windows counted in basalt_engine_decode_busy_seconds_total.",
                   ml, int(gaps.get("decode_tokens") or 0))
 
+        # ---- session figures the console's footer, Stats pane and top bar show ----
+        # (the preemption figures are emitted above, from the live state and the engine's preempt clock)
+        since = totals.get("since")
+        if isinstance(since, (int, float)) and since > 0:
+            b.add("basalt_uptime_seconds", "gauge", "Seconds since the totals window opened.",
+                  ml, max(0.0, time.time() - float(since)))
+        best = m.get("best") or {}
+        for key, name, help_text in (("decode", "basalt_best_decode_tokens_per_second",
+                                      "Fastest whole request's decode rate since the server started, in tokens per second."),
+                                     ("prefill", "basalt_best_prefill_tokens_per_second",
+                                      "Fastest whole request's prefill rate since the server started, in tokens per second.")):
+            rec = best.get(key) or {}
+            if isinstance(rec.get("tok_s"), (int, float)):
+                b.add(name, "gauge", help_text, ml, float(rec["tok_s"]))
+        load = live.get("load") or {}
+        if load.get("kind") == "weights" and isinstance(load.get("percent"), (int, float)):
+            b.add("basalt_model_load_progress", "gauge", "Weight-load progress as a 0 to 1 ratio.",
+                  ml, float(load["percent"]) / 100.0)
+        queue = [q for q in (live.get("queue") or []) if isinstance(q, dict)]
+        b.add("basalt_requests_waiting_prompt_tokens", "gauge", "Prompt tokens of the requests waiting.",
+              ml, sum(int(q.get("prompt_tokens") or 0) for q in queue))
+        waited = [float(q.get("waited_s") or 0.0) for q in queue]
+        b.add("basalt_requests_waiting_longest_seconds", "gauge",
+              "How long the longest-waiting request has waited, in seconds.", ml, max(waited, default=0.0))
+        cost = totals.get("cost_usd")
+        if isinstance(cost, (int, float)):
+            b.add("basalt_cost_usd_total", "counter",
+                  "The cost of the work in the current totals window at the configured prices, in US dollars. "
+                  "Zero when no prices are configured. The value can decrease when totals are reset or when "
+                  "the server starts without persisted totals.",
+                  ml, float(cost))
+        # ---- a dense model's weights by where they live (the console's weights column) ----
+        for loc, key in (("gpu", "gpu_weight_bytes"), ("host", "host_weight_bytes"),
+                         ("host_embedding", "host_embedding_bytes"), ("host_vision", "host_vision_bytes")):
+            v = engine.get(key)
+            if isinstance(v, int):
+                b.add("basalt_model_weight_bytes", "gauge", "Model weight bytes by where they live.",
+                      ml + [("location", loc)], v)
+        if isinstance(spill_bytes, int):
+            b.add("basalt_model_weight_bytes", "gauge", "Model weight bytes by where they live.",
+                  ml + [("location", "ssd")], spill_bytes)
+
+        # ---- per-slot figures the console's Slots pane shows ----
+        # the finished requests, newest first: each slot's last finished request is the console's LAST REQUEST
+        requests = m.get("requests") or []
+        for row in m.get("slots") or []:
+            if not isinstance(row, dict):
+                continue
+            sl = ml + [("slot", str(row.get("id")))]
+            st = str(row.get("state") or "idle")
+            for s in SLOT_STATES:
+                b.add("basalt_slot_state", "gauge", "Slot state (1 for the active state).",
+                      sl + [("state", s)], 1 if st == s else 0)
+            b.add("basalt_slot_decode_tokens_per_second", "gauge",
+                  "The slot's live decode rate in tokens per second.", sl, float(row.get("tok_s") or 0.0))
+            b.add("basalt_slot_context_tokens", "gauge", "Context tokens the slot holds.",
+                  sl, int(row.get("ctx_used") or 0))
+            b.add("basalt_slot_context_max_tokens", "gauge", "The slot's maximum context in tokens.",
+                  sl, int(row.get("n_ctx") or 0))
+            b.add("basalt_slot_generated_tokens", "gauge",
+                  "Tokens the slot's current request generated.", sl, int(row.get("generated") or 0))
+            if isinstance(row.get("max_tokens"), int):
+                b.add("basalt_slot_max_output_tokens", "gauge",
+                      "The slot's current request output cap in tokens.", sl, int(row["max_tokens"]))
+            if isinstance(row.get("ttft_s"), (int, float)):
+                b.add("basalt_slot_ttft_seconds", "gauge",
+                      "The slot's current request's time to first token in seconds.", sl, float(row["ttft_s"]))
+            if isinstance(row.get("drafts_offered"), int):
+                b.add("basalt_slot_draft_tokens_offered", "gauge",
+                      "Draft tokens the slot's running or last request offered.", sl, int(row["drafts_offered"]))
+            if isinstance(row.get("drafts_accepted"), int):
+                b.add("basalt_slot_draft_tokens_accepted", "gauge",
+                      "Draft tokens the slot's running or last request accepted.", sl, int(row["drafts_accepted"]))
+            hit = row.get("hit") or {}
+            for tier, key in (("total", "lookups_s"), ("peer", "peer_s"), ("ram", "ram_s")):
+                if isinstance(hit.get(key), (int, float)):
+                    b.add("basalt_slot_expert_lookups_per_second", "gauge",
+                          "The slot's routed expert lookups a second, by tier.",
+                          sl + [("tier", tier)], float(hit[key]))
+            # the slot's last finished request, as the console's LAST REQUEST reads it: the newest history entry
+            # of this slot (a request the server placed in no slot ran in slot 0). The fields are the request's
+            # own and the history keeps them after it ends, so an idle slot keeps its last request's figures;
+            # a field the engine never reported stays out, never a zero of its own
+            last = next((r for r in requests if isinstance(r, dict)
+                         and (r.get("slot") == row.get("id")
+                              or (r.get("slot") is None and row.get("id") == 0))), None)
+            if last is not None:
+                prompt = last.get("prompt_tokens")
+                if isinstance(prompt, (int, float)):
+                    b.add("basalt_slot_last_request_prompt_tokens", "gauge",
+                          "Prompt tokens of the slot's last finished request.", sl, prompt)
+                ms = last.get("prompt_ms")
+                if isinstance(ms, (int, float)):
+                    b.add("basalt_slot_last_request_prompt_duration_seconds", "gauge",
+                          "Time the slot's last finished request spent reading its prompt, in seconds.",
+                          sl, float(ms) / 1000)
+                reused = last.get("reused")
+                if isinstance(prompt, (int, float)) and prompt > 0 and isinstance(reused, (int, float)):
+                    b.add("basalt_slot_last_request_prefix_cache_hit_ratio", "gauge",
+                          "Share of the slot's last finished request's prompt tokens the prefix cache served, 0 to 1.",
+                          sl, float(reused) / float(prompt))
+                # the rate of the tokens the cache did not serve: the console's per-request prefill figure, shown
+                # from MIN_PP_RATE_TOKENS newly read tokens on — the threshold shared with the server and the
+                # console; a field the engine never reported, a non-positive read time or a smaller read stays
+                # out, never a zero of its own
+                read = (float(prompt) - float(reused)
+                        if isinstance(prompt, (int, float)) and isinstance(reused, (int, float)) else None)
+                if read is not None and read >= MIN_PP_RATE_TOKENS and isinstance(ms, (int, float)) and ms > 0:
+                    b.add("basalt_slot_last_request_prefill_tokens_per_second", "gauge",
+                          "Mean prefill rate of the slot's last finished request, in tokens per second.",
+                          sl, read / (float(ms) / 1000))
+                rate = last.get("decode_tok_s")
+                if isinstance(rate, (int, float)):
+                    b.add("basalt_slot_last_request_decode_tokens_per_second", "gauge",
+                          "Mean decode rate of the slot's last finished request, in tokens per second.", sl, rate)
+
         # ---- Per-model GPU memory breakdown and expert slots ----
         hw = m.get("hardware") or {}
         hw_static_gpus = (m.get("hardware_static") or {}).get("gpus") or []
@@ -516,10 +665,58 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                     b.add("basalt_gpu_temperature_celsius", "gauge", "GPU temperature in Celsius.", gl, float(g["temp"]))
                 if g.get("power") is not None:
                     b.add("basalt_gpu_power_watts", "gauge", "GPU power draw in Watts.", gl, float(g["power"]))
+                if g.get("power_limit") is not None:
+                    b.add("basalt_gpu_power_limit_watts", "gauge", "The card's enforced power limit in Watts.",
+                          gl, float(g["power_limit"]))
+                if g.get("sm_clock") is not None:
+                    b.add("basalt_gpu_sm_clock_megahertz", "gauge", "The card's SM clock in MHz.", gl, int(g["sm_clock"]))
+                if g.get("mem_clock") is not None:
+                    b.add("basalt_gpu_memory_clock_megahertz", "gauge", "The card's memory clock in MHz.",
+                          gl, int(g["mem_clock"]))
+                if g.get("pcie_rx_mb") is not None:
+                    b.add("basalt_gpu_pcie_receive_bytes_per_second", "gauge",
+                          "PCIe receive rate in bytes per second.", gl, int(g["pcie_rx_mb"] * MIB))
+                if g.get("pcie_tx_mb") is not None:
+                    b.add("basalt_gpu_pcie_transmit_bytes_per_second", "gauge",
+                          "PCIe transmit rate in bytes per second.", gl, int(g["pcie_tx_mb"] * MIB))
+                gen = g.get("pcie_gen_max") if g.get("pcie_gen_max") is not None else g.get("pcie_gen")
+                if gen is not None:
+                    b.add("basalt_gpu_pcie_generation", "gauge",
+                          "The card's PCIe link generation, the maximum when the engine knows it.", gl, int(gen))
+                if g.get("pcie_width") is not None:
+                    b.add("basalt_gpu_pcie_width", "gauge", "The card's PCIe link width in lanes.", gl, int(g["pcie_width"]))
+                if g.get("h2d_gbps") is not None:
+                    b.add("basalt_gpu_host_to_device_gigabytes_per_second", "gauge",
+                          "Host-to-device bandwidth as the start measured it, in GB/s.", gl, float(g["h2d_gbps"]))
+                thr = g.get("throttle")
+                if isinstance(thr, str):
+                    active = {r.strip().replace(" ", "_") for r in thr.split(",") if r.strip()}
+                    for _, reason in THROTTLE_REASONS:
+                        label = reason.replace(" ", "_")
+                        b.add("basalt_gpu_clocks_throttled", "gauge",
+                              "A clocks-throttling reason (1 when it holds the clocks down).",
+                              gl + [("reason", label)], 1 if label in active else 0)
             if hw.get("ram_used") is not None:
                 b.add("basalt_ram_used_bytes", "gauge", "Host RAM used in bytes.", [], int(hw["ram_used"]))
             if hw.get("ram_total") is not None:
                 b.add("basalt_ram_total_bytes", "gauge", "Host RAM total in bytes.", [], int(hw["ram_total"]))
+            if hw.get("cpu") is not None:
+                b.add("basalt_cpu_utilization_ratio", "gauge", "Host CPU utilization ratio (0 to 1).",
+                      [], float(hw["cpu"]) / 100.0)
+            for i, v in enumerate(hw.get("cpu_ccd") or []):
+                if isinstance(v, (int, float)):
+                    b.add("basalt_cpu_ccd_utilization_ratio", "gauge",
+                          "One CCD's (a group of cores sharing an L3 cache) utilization ratio (0 to 1).",
+                          [("ccd", str(i))], float(v) / 100.0)
+            if hw.get("disk_read_mb") is not None:
+                b.add("basalt_disk_read_bytes_per_second", "gauge", "Host disk read rate in bytes per second.",
+                      [], int(hw["disk_read_mb"] * MIB))
+            static = m.get("hardware_static") or {}
+            info_fields = [("version", str(engine.get("version") or "")), ("commit", str(engine.get("commit") or "")),
+                           ("driver", str(static.get("driver") or "")), ("cuda", str(static.get("cuda") or "")),
+                           ("cpu_model", str(static.get("cpu_name") or ""))]
+            if any(v for _, v in info_fields):
+                b.add("basalt_build_info", "gauge", "Build and platform info; the value is always 1.", info_fields, 1)
             hw_emitted = True
 
     # Host RAM breakdown (emitted once per scrape, preferring a loaded model's ram_parts)
