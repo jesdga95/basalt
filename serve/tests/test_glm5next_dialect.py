@@ -96,6 +96,30 @@ class Parser(unittest.TestCase):
                 self.assertEqual([c.arguments for c in calls], [{"message": want}])
                 self.assertEqual(json.loads(streamed), {"message": want})
 
+    def test_nullable_string_and_string_enum_parameters_stay_text(self):
+        tools = [{"name": "lookup", "parameters": {"type": "object", "properties": {
+            "ticket_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "note": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+            "version": {"type": ["string", "null"]},
+            "code": {"enum": ["1", "2", "true", "null"]},
+        }}}]
+        cases = (
+            ({"ticket_id": "12345", "note": "true", "version": "1.0", "code": "true"},
+             {"ticket_id": "12345", "note": "true", "version": "1.0", "code": "true"}),
+            ({"ticket_id": "null", "note": "null", "version": "null", "code": "null"},
+             {"ticket_id": None, "note": None, "version": None, "code": "null"}),
+        )
+        for raw_args, want in cases:
+            text = call("lookup", **raw_args)
+            for cuts in ((), range(1, len(text))):
+                with self.subTest(raw_args=raw_args, cuts=bool(cuts)):
+                    _, _, calls, streamed = parse(text, thinking=False, tools=tools, cuts=cuts)
+                    self.assertEqual([c.arguments for c in calls], [want])
+                    self.assertEqual(json.loads(streamed), want)
+                    for k, expected in want.items():
+                        self.assertIs(type(calls[0].arguments[k]), type(expected))
+                        self.assertIs(type(json.loads(streamed)[k]), type(expected))
+
     def test_boolean_schema_parameter_parses_cleanly(self):
         tools = [
             {"name": "empty", "parameters": {"type": "object", "properties": {"raw": {}}}},
