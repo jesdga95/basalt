@@ -2,6 +2,7 @@
 // card's existing prompt sequence: the scratch ladder and field sum, bitwise equality of the pair outputs and combined
 // latent rows on two cards (two layers with distinct blob offsets, the forced 64/96-row blocks, chunk 16384 and layers
 // alternating cards), the block ladder's OOM halving and card disabling without a VRAM leak, and idempotent teardown.
+#include "basalt/core/cuda_cc.hpp"
 #include "prompt_peer_fixtures.hpp"
 
 namespace {
@@ -848,6 +849,17 @@ int main() {
     if (count < 2) {
         std::printf("mistral5_prompt_peer_parity: one device, skipped\n");
         return 77;
+    }
+    // The fixtures launch the main card's prompt kernels directly on the first two or three devices.
+    for (int dev = 0; dev < std::min(count, 3); ++dev) {
+        cudaDeviceProp prop{};
+        CK(cudaGetDeviceProperties(&prop, dev));
+        if (core::cuda_cc_is_ours(prop.major, prop.minor)) continue;
+        if (dev < 2) {
+            std::printf("mistral5_prompt_peer_parity: needs two prompt-capable devices, skipped\n");
+            return 77;
+        }
+        count = 2;
     }
     const Geometry g = make_geometry();
     test_ladder_and_fields(g);

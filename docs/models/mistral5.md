@@ -62,8 +62,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
   of up to 16,384 rows. When a full chunk cannot fit, smaller chunks can share a pass. Each layer whose experts are not
   all on one peer card stages them once for the pass while each chunk keeps its own residual streams and positions;
-  with two or more peer cards, a layer whose every expert has a home on one peer card computes its prompt experts and
-  their combine on that card instead.
+  with two or more peer cards, a layer whose experts all have homes on one Blackwell peer can compute its prompt
+  experts and their combine on that card. Older peers stage their layers on the main card.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
@@ -83,7 +83,7 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
-- **Prompt:** with two or more peer cards, a layer whose experts all reside on one peer can run its expert products
+- **Prompt:** with two or more peer cards, a layer whose experts all reside on one Blackwell peer can run its expert products
   there. For other layers the main card stages off-card experts two layers ahead. It copies peer weights directly
   when peer access and a test copy succeed, or through a page-locked host buffer otherwise. The expert hidden
   rows reuse the mixer's projection buffer, and DeltaProduct and sparse attention share scratch because only

@@ -1,6 +1,7 @@
 // src/models/mistral5/prompt_peer.cpp - see prompt_peer.hpp.
 #include "models/mistral5/prompt_peer.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -119,6 +120,7 @@ int lower_ladder(int br) {
 
 struct PromptPeer::Card {
     int device = -1;
+    bool prompt_kernels = false;
     cudaStream_t stream = nullptr;
     cudaEvent_t in_ev = nullptr, out_ev = nullptr, out_read_ev = nullptr;
     uint8_t* pin = nullptr;
@@ -199,6 +201,14 @@ bool PromptPeer::init(const Geometry& g, int main_device, const std::vector<int>
     for (int dev : devices) {
         auto c = std::make_unique<Card>();
         c->device = dev;
+        // Older peers have decode cubins only. Keep their index in the tier and stage their layers on the main card.
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+            err = "mistral5 prompt peer: cannot query device " + std::to_string(dev);
+            shutdown();
+            return false;
+        }
+        c->prompt_kernels = core::cuda_cc_is_ours(prop.major, prop.minor);
         cards_.push_back(std::move(c));
     }
     for (auto& up : cards_) {
@@ -272,6 +282,7 @@ void PromptPeer::classify(core::ExpertTier& tier) {
     for (int l = 0; l < n_layers_; ++l) {
         const int c = tier.peer_card_index(l);
         if (c < 0 || (size_t) c >= cards_.size()) continue;
+        if (!cards_[(size_t) c]->prompt_kernels) continue;
         if (!tier.peer_for(l) || tier.peer_for(l) != tier.peers()[(size_t) c].get()) continue;
         bool all = true;
         for (int e = 0; e < n_expert_; ++e) {
