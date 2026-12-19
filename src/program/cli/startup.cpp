@@ -65,6 +65,17 @@ std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*&
     return resolve_adapter(path, adapter, identity, saw_help);
 }
 
+// Invocations the server and machine-readable probes make: they carry no startup banner of their own.
+bool internal_invocation(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) return true;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--serve") == 0 || std::strcmp(argv[i], "--gpu-plan") == 0) return true;
+    if (argc >= 2 && (std::strcmp(argv[1], "doctor") == 0 || std::strcmp(argv[1], "config") == 0))
+        for (int i = 2; i < argc; ++i)
+            if (std::strcmp(argv[i], "--json") == 0) return true;
+    return false;
+}
+
 // What the flags left unset: each id is the pack's own token.
 void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
     basalt::core::ModelFile file;
@@ -110,8 +121,10 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) return basalt::program::print_build_version();
-    // `basalt serve` speaks the server's [server] console prefix from its first line; the other programs keep the bare line.
-    basalt::program::print_build_banner(argc >= 2 && std::strcmp(argv[1], "serve") == 0 ? "[server] " : "");
+    // `basalt serve` speaks the server's [server] console prefix from its first line; the other programs keep the bare
+    // line. Internal protocol, flag-list, plan and JSON invocations carry no banner.
+    if (!internal_invocation(argc, argv))
+        basalt::program::print_build_banner(argc >= 2 && std::strcmp(argv[1], "serve") == 0 ? "[server] " : "");
     if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) {   // the server's flag check: before anything touches CUDA
         for (const char* flag : model::built_flag_names()) std::printf("%s\n", flag);
         return 0;
