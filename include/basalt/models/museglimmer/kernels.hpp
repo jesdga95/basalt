@@ -114,6 +114,9 @@ struct Prep {
     float* q_out = nullptr;              ///< out: [rows][n_head][hd]
     KvSegs kv;
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
+    /// decode: the keys a segment's last row reads before its own position (its window's, at most this many, the
+    /// latest) are prefetched into L2 before the wait, so the attention after the prep finds them there (0: none)
+    int64_t warm_keys = 0;
 };
 void attn_prep(const Prep& p, int rows, void* stream);
 

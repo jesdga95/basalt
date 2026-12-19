@@ -60,7 +60,37 @@ __device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos
 }
 
 // ---- preparation: one warp per (row, item); items are the q heads, then the k heads, then the v heads
+// The cells of the keys before row blockIdx.y's position that its attention reads (the latest p.warm_keys of them) into L2,
+// when the row is the last of its segment: the blocks of the row split the cells' 128-byte lines. The keys are older than
+// the window's, written by earlier calls, so this runs before the wait.
+__device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
+    const int r = blockIdx.y;
+    if (r >= rows) return;
+    if (r + 1 < rows && (p.kv.at.n == 0 || bk::seg_of(p.kv.at, r + 1) == bk::seg_of(p.kv.at, r))) return;
+    const int64_t pos = p.pos[r];
+    int64_t lo = p.sh.window > 0 ? pos - p.sh.window + 1 : 0;
+    if (lo < pos - p.warm_keys) lo = pos - p.warm_keys;
+    if (lo < 0) lo = 0;
+    if (lo >= pos) return;
+    const SegKv& c = seg_kv(p.kv, r);
+    const int eb = p.kv_type == KvType::F16 ? 2 : 1;
+    const int64_t codes = (int64_t) p.sh.n_kv * kHeadDim * eb;
+    const int64_t len = p.kv_type == KvType::I8 ? (codes + (int64_t) p.sh.n_kv * (kHeadDim / kKvGroup) * 2 + 15) / 16 * 16 : codes;
+    const int64_t ks = c.cs ? c.cs : codes, vs = c.vcs ? c.vcs : codes;
+    const int L = (int) ((len + 127) / 128) + 1;   // a cell's lines, one more for a cell across a line
+    const int64_t n = (pos - lo) * 2 * L;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t key = lo + i / (2 * L);
+        const int kind = (int) (i / L) & 1, j = (int) (i % L);
+        const int64_t cell = key % c.cap;
+        const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
+        const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
+    }
+}
+
 __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
+    if (p.warm_keys > 0) warm_keys(p, rows);
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int lane = threadIdx.x & 31;
