@@ -1,8 +1,9 @@
 // tests/models/museglimmer/batch_draft_test.cpp - the drafter in batch rounds on a pack: four slots decode a window
 // together (the drafter's context of every segment committed in one pass) and four others the same windows alone; then
-// each slot of the first four drafts in one shared pass (draft_batch) and each of the others alone (draft_begin).  The
-// batch's next tokens, and every slot's draft ids and confidences, must be its lone twin's bit for bit: the rings the
-// batch wrote are the ones each slot's own commit writes, and a block drafted among others is the block drafted alone.
+// the first four draft in one shared pass (draft_batch) and their twins in two passes of two. The batch's next tokens,
+// and every slot's draft ids and confidences, must be its twin's bit for bit: the rings the batch wrote are the ones each
+// slot's own commit writes, and a block's path does not depend on the blocks beside it in its pass. A twin's block drafted
+// alone (draft_begin) offers the solo window's tree: its nodes marked by the chance 2, the first the path's first draft.
 // Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either.
 #include "models/museglimmer/adapter.hpp"
 
@@ -93,25 +94,37 @@ int main(int argc, char** argv) {
     for (int i = 0; i < kSlots; ++i) same_next = same_next && next[i] == next[kSlots + i];
     check(same_next, "the batch window's picks are the lone windows'");
     for (int i = 0; i < 2 * kSlots; ++i) pos[i] += kWindow;
-    // the first four draft in one pass, their twins alone
-    int n_want[kSlots];
-    for (int i = 0; i < kSlots; ++i) n_want[i] = kDrafts;
-    need(s[0]->draft_batch(s.data(), next, pos, n_want, kSlots), "draft_batch");
+    // the first four draft in one pass, their twins in two passes of two
+    int n_want[2 * kSlots];
+    for (int i = 0; i < 2 * kSlots; ++i) n_want[i] = kDrafts;
     int32_t ids[2 * kSlots][16] = {};
     float conf[2 * kSlots][16] = {};
     int n[2 * kSlots] = {};
+    need(s[0]->draft_batch(s.data(), next, pos, n_want, kSlots), "draft_batch");
     for (int i = 0; i < kSlots; ++i) need(s[(size_t) i]->draft_end(ids[i], conf[i], kDrafts, n[i], {}), "draft_end");
-    for (int i = kSlots; i < 2 * kSlots; ++i) {
-        need(s[(size_t) i]->draft_begin(next[i], pos[i], kDrafts), "draft_begin");
-        need(s[(size_t) i]->draft_end(ids[i], conf[i], kDrafts, n[i], {}), "draft_end");
+    for (int i = kSlots; i < 2 * kSlots; i += 2) {
+        need(s[(size_t) i]->draft_batch(s.data() + i, next + i, pos + i, n_want + i, 2), "draft_batch");
+        for (int k = i; k < i + 2; ++k) need(s[(size_t) k]->draft_end(ids[k], conf[k], kDrafts, n[k], {}), "draft_end");
     }
     for (int i = 0; i < kSlots; ++i) {
         const int t = kSlots + i;
-        std::printf("  slot %d: %d drafts, first %d %.4f (alone: %d drafts, first %d %.4f)\n", i, n[i], ids[i][0], conf[i][0], n[t], ids[t][0],
-                    conf[t][0]);
+        std::printf("  slot %d: %d drafts, first %d %.4f (twin: %d drafts, first %d %.4f)\n", i, n[i], ids[i][0], conf[i][0], n[t],
+                    ids[t][0], conf[t][0]);
         check(n[i] == kDrafts && n[t] == kDrafts && std::memcmp(ids[i], ids[t], sizeof ids[i]) == 0 &&
                   std::memcmp(conf[i], conf[t], sizeof conf[i]) == 0,
-              "slot " + std::to_string(i) + "'s drafts after the batch are its twin's bit for bit");
+              "slot " + std::to_string(i) + "'s drafts in the pass of four are its twin's in a pass of two, bit for bit");
+    }
+    // each twin alone: the solo window's tree
+    for (int i = kSlots; i < 2 * kSlots; ++i) {
+        int32_t tids[16] = {};
+        float tconf[16] = {};
+        int tn = 0;
+        need(s[(size_t) i]->draft_begin(next[i], pos[i], kDrafts), "draft_begin");
+        need(s[(size_t) i]->draft_end(tids, tconf, kDrafts, tn, {}), "draft_end");
+        bool marked = tn == kDrafts;
+        for (int k = 0; k < tn; ++k) marked = marked && tconf[k] == 2.0f;
+        check(marked && tids[0] == ids[i][0],
+              "slot " + std::to_string(i) + " alone offers a tree of " + std::to_string(kDrafts) + " marked nodes led by its path's first draft");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
