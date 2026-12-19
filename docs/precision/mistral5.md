@@ -16,7 +16,7 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Vision tower, merger, adapter | BF16 as stored |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
-| Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
+| Attention cache | FP8 (E4M3) or int8, 528 bytes per position and layer, with BF16 for MTP. Optional `--kv nvfp4` uses Hadamard-rotated E2M1 keys and values with one E4M3 scale per 16 channels, 288 bytes including scales, also for MTP. The FP8 indexer stays at 132 bytes in every mode. |
 
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
@@ -67,6 +67,28 @@ scales) is the format the model was trained in.
 
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
+
+### NVFP4 cache quality
+
+Keep FP8 for best agreement with the reference. Use `--kv nvfp4` when the smaller cache is worth a measurable
+loss of precision. At 131,072 positions with drafting off, the single-slot pool fell from 877 to 637 MiB.
+Both totals include 201 MiB of fixed state. The indexer and the model weights are unchanged.
+
+The paired run used the same 417 conversations and 491,059 assistant rows on an RTX 5090 at 475 W, with
+`--spec 0`, 15 CPU workers and the same frozen expert placement (220 GPU copies per layer on average).
+The baseline was `09a19e38d` and the NVFP4 build was `dafa00e94`. Each ± is one standard error from 2,000
+conversation bootstrap samples. The last row uses paired samples and unrounded values.
+
+| Cache | Mean KLD | Top-1 agreement | PPL / reference PPL |
+| --- | ---: | ---: | ---: |
+| FP8 | 0.006022 ± 0.000160 | 97.321 ± 0.062% | 1.005128 ± 0.000201 |
+| NVFP4 | 0.011154 ± 0.000291 | 96.335 ± 0.080% | 1.010790 ± 0.000348 |
+| NVFP4 minus FP8 | +0.005131 ± 0.000144 | −0.986 ± 0.032 percentage points | +0.005662 ± 0.000260 |
+
+The scorer used the top 256 predictions plus the remaining probability mass. It bounded missing reference
+IDs by the row minimum (2,736,864 occurrences for FP8 and 3,499,232 for NVFP4). All target tokens counted
+toward perplexity. This comparison measures the target model. Drafting speed is covered in the
+[model guide](../models/mistral5.md#speed).
 
 ## Reproduce
 
