@@ -386,7 +386,6 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 
                 unsigned sfb[4];
                 const uint8_t* bp[4];
-                const unsigned kt_pad = W4 ? 0u : (unsigned) (kt * kBlockBytes);
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
@@ -397,6 +396,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                         v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
                             (unsigned) p[3 * kB4Block] << 24;
                     } else {
+                        const unsigned kt_pad = (unsigned) (kt * kBlockBytes);
                         const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
                         const uint8_t* p = bs + sr * kBRowStride + pad;
                         bp[r] = p + 4;
