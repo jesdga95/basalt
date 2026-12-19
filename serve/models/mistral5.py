@@ -215,10 +215,14 @@ class Mistral5Parser:
     def _end_call(self, out: list) -> None:
         raw = "".join(self._args).strip()
         try:
-            args = json.loads(raw) if raw else {}
+            args = json.loads(raw)
         except ValueError:
             args = None
         if isinstance(args, dict):
+            # A client cannot retract a streamed call if the arguments later turn out to be plain text.
+            if self.stream_tools:
+                out.append(Event("tool_start", call=self.call))
+                out.append(Event("tool_args", raw, call=self.call))
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
         else:                             # arguments that do not parse: the text as the model wrote it
             self._emit(out, "content", CALL + self.call.name + ARGS + raw)
@@ -282,15 +286,11 @@ class Mistral5Parser:
             self.call = ToolCall(buf[:at].strip(), {})
             self.name_done = True
             self.buf = buf[at + len(ARGS):]
-            if self.stream_tools:
-                out.append(Event("tool_start", call=self.call))
             return True
         nxt = self._next_call(buf)
         piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, _CALL_HOLD)]
         if piece:
             self._args.append(piece)
-            if self.stream_tools:
-                out.append(Event("tool_args", piece, call=self.call))
         self.buf = buf[len(piece):]
         if nxt >= 0:
             self._end_call(out)

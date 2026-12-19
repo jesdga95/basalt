@@ -73,6 +73,23 @@ class Base(unittest.TestCase):
 class Replies(Base):
     MSG = [{"role": "user", "content": "weather in Paris and the time?"}]
 
+    def test_malformed_arguments_are_only_text_even_in_a_stream(self):
+        for raw in ('{"wait": "20}', '{"}', '{" }', '["Paris"]', ''):
+            with self.subTest(raw=raw):
+                text = '[TOOL_CALLS]get_weather[ARGS]' + raw
+                self.serve(text)
+                body = {"messages": self.MSG, "tools": TOOLS}
+                choice = self.post(body)["choices"][0]
+                self.assertEqual(choice["message"]["content"], text)
+                self.assertFalse(choice["message"].get("tool_calls"))
+                self.assertEqual(self.streamed(body), ("", text, [], "stop"))
+
+    def test_valid_call_after_invalid_arguments_still_streams(self):
+        bad = '[TOOL_CALLS]get_weather[ARGS]{"city":'
+        self.serve(bad + '[TOOL_CALLS]time[ARGS]{}')
+        self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
+                         ("", bad, [("time", "{}")], "tool_calls"))
+
     def test_reasoning_and_answer_split(self):
         self.serve(ANSWER)
         m = self.post({"messages": self.MSG})["choices"][0]
