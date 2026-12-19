@@ -185,7 +185,7 @@ inline void run_prompt_prefill_bench() {
 
     auto product_sort = [&](int rows) {
         bk::moe_sort(d_ids, rows, kK, kNE, sort_scr, bounds, tok, dst, exp_sorted, st);
-        mx::plan_blocks(bounds, kNE, blk, st);
+        mx::plan_blocks_w4(bounds, kNE, blk, st);
     };
     auto product_up = [&](int rows) {
         const int64_t pairs = (int64_t) rows * kK;
@@ -198,7 +198,7 @@ inline void run_prompt_prefill_bench() {
         up.act_rows = rows;
         up.bounds = bounds;
         up.blk_off = blk;
-        up.blocks = mx::max_blocks(pairs, kNE);
+        up.blocks = mx::max_blocks_w4(pairs, kNE);
         up.ids = tok;
         up.w_mxfp4 = true;
         up.relu2_act = xq_h;
@@ -217,7 +217,7 @@ inline void run_prompt_prefill_bench() {
         dn.act_rows = pairs;
         dn.bounds = bounds;
         dn.blk_off = blk;
-        dn.blocks = mx::max_blocks(pairs, kNE);
+        dn.blocks = mx::max_blocks_w4(pairs, kNE);
         dn.dst_ids = dst;
         dn.dst = d_out;
         dn.ld_dst = kH;

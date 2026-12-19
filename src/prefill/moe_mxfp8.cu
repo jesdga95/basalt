@@ -34,8 +34,14 @@ constexpr int kSmemBytes = kNS * (kAStage + kBStage);   // 70656 B (< 99 KiB)
 constexpr int kB4Block = 17;
 constexpr int kB4Row = 4 * kB4Block;                      // 68 B a row a stage
 constexpr int kB4Stage = kBR * kB4Row;                    // 8704 B
+constexpr int kTileTokensW4 = 32;
+constexpr int kBlockTilesW4 = 2;
+constexpr int kBT4 = kBlockTilesW4 * kTileTokensW4;      // 64 tokens per CTA
+constexpr int kACodeBytes4 = kBT4 * kBK;                 // 8192 B
+constexpr int kAScaleBytes4 = kBT4 * 4;                  // 256 B (1 uint32_t = 4 UE8M0 per row)
+constexpr int kAStage4 = kACodeBytes4 + kAScaleBytes4;
 constexpr int kNS4 = 2;
-constexpr int kSmemBytes4 = kNS4 * (kAStage + kB4Stage);   // 51200 B
+constexpr int kSmemBytes4 = kNS4 * (kAStage4 + kB4Stage);   // 34304 B
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -84,11 +90,12 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
 
-__global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ blk_off) {
+__global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ blk_off,
+                                   int block_tokens) {
     __shared__ int32_t bs[1024];
     const int j = threadIdx.x;
     const int cnt = j < n ? bounds[j + 1] - bounds[j] : 0;
-    bs[j] = (cnt + kBT - 1) / kBT;
+    bs[j] = (cnt + block_tokens - 1) / block_tokens;
     __syncthreads();
     for (int o = 1; o < (int) blockDim.x; o <<= 1) {
         const int32_t v = j >= o ? bs[j - o] : 0;
@@ -240,9 +247,14 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
                                            int brow0, int cnt, int first, const uint8_t* a_codes,
                                            const uint8_t* a_scales, int w_cols, const uint8_t* w_src,
                                            size_t row_bytes, int rb, int half) {
-    uint8_t* as = smem + stage * kAStage;
-    uint8_t* bs = smem + (W4 ? kNS4 : kNS) * kAStage + stage * (W4 ? kB4Stage : kBStage);
-    const int n_rows = ntiles * kTileTokens;
+    constexpr int Tile = W4 ? kTileTokensW4 : kTileTokens;
+    constexpr int ACodeBytes = W4 ? kACodeBytes4 : kACodeBytes;
+    constexpr int AStage = W4 ? kAStage4 : kAStage;
+    constexpr int NS = W4 ? kNS4 : kNS;
+    constexpr int BStage = W4 ? kB4Stage : kBStage;
+    uint8_t* as = smem + stage * AStage;
+    uint8_t* bs = smem + NS * AStage + stage * BStage;
+    const int n_rows = ntiles * Tile;
     for (int i = threadIdx.x; i < n_rows * 8; i += kThreads) {
         const int r = i >> 3, q = i & 7;
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
@@ -251,7 +263,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     if ((int) threadIdx.x < n_rows) {
         const int r = threadIdx.x;
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
-        cp_async4(as + kACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
+        cp_async4(as + ACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
     if constexpr (W4) {
         for (int i = threadIdx.x; i < kBR * (kB4Row / 4); i += kThreads) {
@@ -270,9 +282,17 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
 }
 
 template <bool GATHER, bool SWIGLU, bool W4>
-__global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
+__global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmArgs a) {
+    constexpr int BT = W4 ? kBT4 : kBT;
+    constexpr int Tile = W4 ? kTileTokensW4 : kTileTokens;
+    constexpr int BlockTiles = W4 ? kBlockTilesW4 : kBlockTiles;
+    constexpr int MT = Tile / 16;
+    constexpr int ACodeBytes = W4 ? kACodeBytes4 : kACodeBytes;
+    constexpr int AStage = W4 ? kAStage4 : kAStage;
+    constexpr int NS = W4 ? kNS4 : kNS;
+    constexpr int BStage = W4 ? kB4Stage : kBStage;
     extern __shared__ __align__(1024) uint8_t smem[];
-    __shared__ int32_t tok_s[kBT];
+    __shared__ int32_t tok_s[BT];
 
     const int y = blockIdx.y;
     if (y >= a.blk_off[a.n]) return;
@@ -285,16 +305,16 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     const int tp = y - a.blk_off[lo];
     const int rb = blockIdx.x;
     const int cnt = a.bounds[j + 1] - a.bounds[j];
-    const int first = tp * kBT;
+    const int first = tp * BT;
     if (first >= cnt) return;
-    const int ntiles = min(kBlockTiles, (cnt - first + kTileTokens - 1) / kTileTokens);
+    const int ntiles = min(BlockTiles, (cnt - first + Tile - 1) / Tile);
     const int nkt = a.w_cols / kBK;
     const size_t row_bytes = (size_t) nkt * (W4 ? kB4Row : kBlockBytes);
     const uint8_t* w_src = (a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride) + a.w_off;
     const int brow0 = a.bounds[j] + first;
 
     if constexpr (GATHER) {
-        if ((int) threadIdx.x < ntiles * kTileTokens)
+        if ((int) threadIdx.x < ntiles * Tile)
             tok_s[threadIdx.x] = a.ids[brow0 + (first + (int) threadIdx.x < cnt ? (int) threadIdx.x : 0)];
         __syncthreads();
     }
@@ -315,9 +335,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         b_base_mod16[r] = W4 ? 0u : (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
     }
 
-    float acc[4][4][4] = {};
-
-    constexpr int NS = W4 ? kNS4 : kNS;
+    float acc[MT][4][4] = {};
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
@@ -336,13 +354,13 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 
         if (live) {
             const int st = kt % NS;
-            const uint8_t* as = smem + st * kAStage;
-            const uint8_t* bs = smem + NS * kAStage + st * (W4 ? kB4Stage : kBStage);
-            const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + kACodeBytes);
+            const uint8_t* as = smem + st * AStage;
+            const uint8_t* bs = smem + NS * AStage + st * BStage;
+            const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + ACodeBytes);
 
-            unsigned sfa[4];
+            unsigned sfa[MT];
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) sfa[mt] = asc[warp_m * 64 + mt * 16 + sfa_row];
+            for (int mt = 0; mt < MT; ++mt) sfa[mt] = asc[warp_m * Tile + mt * 16 + sfa_row];
 
             unsigned sfb[4];
             const uint8_t* bp[4];
@@ -366,11 +384,11 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
             }
 
             auto step = [&]<int KS>() {
-                unsigned af[4][4];
+                unsigned af[MT][4];
 #pragma unroll
-                for (int mt = 0; mt < 4; ++mt)
+                for (int mt = 0; mt < MT; ++mt)
                     ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
-                          smem_addr(as + swa(warp_m * 64 + mt * 16 + a_row, KS * 32 + a_col)));
+                          smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     unsigned b0, b1;
@@ -386,7 +404,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                         b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
                     }
 #pragma unroll
-                    for (int mt = 0; mt < 4; ++mt) mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
+                    for (int mt = 0; mt < MT; ++mt) mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
                 }
             };
             step.template operator()<0>();
@@ -400,13 +418,13 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 
     if (!live) return;
 
-    const int base_m = warp_m * 64 + group;
+    const int base_m = warp_m * Tile + group;
     if constexpr (SWIGLU) {
         const bool scg = a.gate_softcap > 0.0f, scu = a.up_softcap > 0.0f;
         const float cg = a.gate_softcap, cu = a.up_softcap;
         const float inv_cg = scg ? 1.0f / cg : 0.0f, inv_cu = scu ? 1.0f / cu : 0.0f;
 #pragma unroll
-        for (int mt = 0; mt < 4; ++mt) {
+        for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int lr = base_m + mt * 16 + h * 8;
@@ -444,7 +462,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         const int64_t F = (int64_t) gridDim.x * kBR;
         const int blk = rb * (kBR / 32) + warp_n;
 #pragma unroll
-        for (int mt = 0; mt < 4; ++mt) {
+        for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int lr = base_m + mt * 16 + h * 8;
@@ -482,7 +500,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         }
     } else {
 #pragma unroll
-        for (int mt = 0; mt < 4; ++mt) {
+        for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int lr = base_m + mt * 16 + h * 8;
@@ -506,15 +524,23 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 
 size_t act_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * (size_t) (cols >> 5); }
 
-void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
+static void plan_blocks_for(const int32_t* bounds, int n, int32_t* blk_off, void* stream, int block_tokens) {
     if (n <= 0 || n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: plan_blocks n=%d", n);
         std::exit(1);
     }
     int p2 = 1;
     while (p2 < n) p2 <<= 1;
-    plan_blocks_kernel<<<1, p2, 0, (cudaStream_t) stream>>>(bounds, n, blk_off);
+    plan_blocks_kernel<<<1, p2, 0, (cudaStream_t) stream>>>(bounds, n, blk_off, block_tokens);
     ck("plan_blocks");
+}
+
+void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
+    plan_blocks_for(bounds, n, blk_off, stream, kBT);
+}
+
+void plan_blocks_w4(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
+    plan_blocks_for(bounds, n, blk_off, stream, kBT4);
 }
 
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
