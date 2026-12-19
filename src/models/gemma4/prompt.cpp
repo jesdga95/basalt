@@ -58,7 +58,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     for (int l = 0; l < g.n_layers; ++l)
         if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
     k16_ = one ? c.take<uint16_t>((size_t) context * one) : nullptr;
-    v16_ = one && kv == KvType::F8 ? c.take<uint16_t>((size_t) context * one) : nullptr;
+    v16_ = one && kv != KvType::F16 ? c.take<uint16_t>((size_t) context * one) : nullptr;
     if (!g.moe()) return;
     const size_t NE = (size_t) g.n_expert, P = C * (size_t) g.n_used, Fe = (size_t) g.n_ff_exp;
     tabs_ = c.take<unsigned long long>((size_t) g.n_layers * NE);
@@ -309,9 +309,9 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
         a.kv = caches[(size_t) l];
         if (s.one) {   // its keys rotated once into fp16, read in place with the values
-            const bool f8 = m.kv_type() == KvType::F8;
-            derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
-            a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
+            const bool unpack_v = m.kv_type() != KvType::F16;
+            derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, unpack_v ? v16_ : nullptr, st);
+            a.kv = {k16_, unpack_v ? v16_ : a.kv.k, a.kv.cap, 0, unpack_v ? 0 : a.kv.cs};
             a.sh.one = false;
             a.kv_type = KvType::F16;
         }

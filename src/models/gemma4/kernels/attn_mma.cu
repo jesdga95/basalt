@@ -14,6 +14,7 @@
 // current one is computed, and each tile is converted to fp16 key and value tiles first (a full layer whose keys are its
 // values derives K = rope(V * k_norm) there). The softmax is online, in fp32, base 2.
 #include "attn_split.cuh"
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 
@@ -106,6 +107,21 @@ __device__ __forceinline__ float quad_sum(float v) {
 __device__ __forceinline__ float raw_at(const uint8_t* row, int i, bool f8) {
     return f8 ? float(reinterpret_cast<const __nv_fp8_e4m3*>(row)[i]) : __half2float(reinterpret_cast<const __half*>(row)[i]);
 }
+// consecutive pair (i, i + 1) of a raw cache row (fp16, E4M3 or NVFP4; bitwise the same decode as derive_keys_kernel)
+__device__ __forceinline__ void raw_pair(const uint8_t* row, int hd, int i, KvType t, float& v0, float& v1) {
+    if (t == KvType::F4) {
+        const uint32_t b = row[i >> 1];
+        const float s = bk::kv4_e4m3_value(row[(hd >> 1) + (i >> 4)]) * 16384.0f;
+        v0 = bk::kv4_e2m1_value14(b & 15u) * s;
+        v1 = bk::kv4_e2m1_value14(b >> 4) * s;
+    } else if (t == KvType::F8) {
+        v0 = float(reinterpret_cast<const __nv_fp8_e4m3*>(row)[i]);
+        v1 = float(reinterpret_cast<const __nv_fp8_e4m3*>(row)[i + 1]);
+    } else {
+        v0 = __half2float(reinterpret_cast<const __half*>(row)[i]);
+        v1 = __half2float(reinterpret_cast<const __half*>(row)[i + 1]);
+    }
+}
 
 // DIRECT (an fp16 cache whose keys are stored): the cache rows go straight into the tiles, no conversion.
 template <int HD, int RG, int NS, bool DEC, bool DIRECT>
@@ -117,9 +133,9 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
     bk::pdl_launch_dependents();
     const LayerShape sh = a.sh;
     const int G = sh.n_head / sh.n_kv;
-    const bool f8 = a.kv_type == KvType::F8, one = sh.one;
-    const int eb = f8 ? 1 : 2;
-    const int raw_row = HD * eb;                              // bytes of a key's head row
+    const KvType kt = a.kv_type;
+    const bool one = sh.one;
+    const int raw_row = kv_row_bytes(HD, kt);                 // bytes of a key's head row
     const int raw_stage = kKeys * raw_row * (one ? 1 : 2);    // a tile's V rows, then its K rows
     uint8_t* raw = sm;
     // a decode row's derived keys as two fp16 terms (the rounding and what it leaves), so its scores keep fp32 keys
@@ -204,7 +220,9 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
             const void* base = which == 0 && !one ? cache.v : cache.k;
-            const uint8_t* src = static_cast<const uint8_t*>(base) + kv_elem(which == 0 && !one ? cache.vcs : cache.cs, ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, HD, eb) * eb + 16 * c;
+            const uint8_t* src = static_cast<const uint8_t*>(base) +
+                                 kv_row_off(which == 0 && !one ? cache.vcs : cache.cs,
+                                            ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, raw_row) + 16 * c;
             cp16(raw + buf * raw_stage + which * per_mat * 16 + j * raw_row + 16 * c, src, ok);
         }
     };
@@ -215,8 +233,9 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
             const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
-            const __half* src = static_cast<const __half*>(isv ? cache.v : cache.k) +
-                                kv_elem(isv ? cache.vcs : cache.cs, ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, HD, 2) + 8 * c;
+            const __half* src = reinterpret_cast<const __half*>(
+                static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
+                kv_row_off(isv ? cache.vcs : cache.cs, ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, HD * 2)) + 8 * c;
             cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
         }
     };
@@ -228,11 +247,8 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
                 const int j = it / (HD / 4), i = (it - j * (HD / 4)) * 2;
                 const uint8_t* row = rv + j * raw_row;
                 float x[2], y[2];
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    x[c] = raw_at(row, i + c, f8);
-                    y[c] = raw_at(row, i + H + c, f8);
-                }
+                raw_pair(row, HD, i, kt, x[0], x[1]);
+                raw_pair(row, HD, i + H, kt, y[0], y[1]);
                 *reinterpret_cast<__half2*>(Vt + j * C::kLd + i) = __floats2half2_rn(x[0], x[1]);
                 *reinterpret_cast<__half2*>(Vt + j * C::kLd + i + H) = __floats2half2_rn(y[0], y[1]);
                 const int pos = (int) (tile * kKeys + j);
@@ -267,7 +283,11 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
                 const int j = r / (HD / 8), d = (r - j * (HD / 8)) * 8;
                 const uint8_t* row = (isk ? rk : rv) + j * raw_row;
                 __half* dst = (isk ? Kt : Vt) + j * C::kLd + d;
-                if (f8) {
+                if (kt == KvType::F4) {
+                    const uint32_t codes = *reinterpret_cast<const uint32_t*>(row + (d >> 1));
+                    const uint32_t sc = row[(HD >> 1) + (d >> 4)];
+                    *reinterpret_cast<uint4*>(dst) = bk::kv4_decode8(codes, sc);
+                } else if (kt == KvType::F8) {
                     __half2 o[4];
 #pragma unroll
                     for (int c = 0; c < 4; ++c) o[c] = __floats2half2_rn(raw_at(row, d + 2 * c, true), raw_at(row, d + 2 * c + 1, true));
@@ -407,7 +427,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
 template <int HD, int RG, int NS, bool DEC>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<HD, RG, NS>;
-    const int raw_stage = kKeys * HD * kv_elem_bytes(a.kv_type) * (a.sh.one ? 1 : 2);
+    const int raw_stage = kKeys * kv_row_bytes(HD, a.kv_type) * (a.sh.one ? 1 : 2);
     const bool direct = a.kv_type == KvType::F16 && !a.sh.one;
     const size_t smem = C::smem(raw_stage, direct, DEC && !direct && a.sh.one);
     const auto run = [&](auto kernel) {

@@ -44,9 +44,16 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
 inline size_t rope_lo_floats(int hd) { return (size_t) 256 * hd; }
 inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((positions + 255) / 256) * hd; }
 
-/// The cache element type: fp16, or unit-scale E4M3 (keys are normed, so they fit).
-enum class KvType : int { F16 = 0, F8 = 1 };
-constexpr int kv_elem_bytes(KvType t) { return t == KvType::F8 ? 1 : 2; }
+/// The cache element type: fp16, unit-scale E4M3 (keys are normed, so they fit), or per-16 NVFP4 (E2M1 codes + E4M3 scale).
+enum class KvType : int { F16 = 0, F8 = 1, F4 = 2 };
+/// Bytes of one head row (`hd` values) in the cache: fp16 is 2 * hd, E4M3 is hd, NVFP4 is hd / 2 code bytes + hd / 16 scale bytes
+/// (144 B for hd = 256, 288 B for hd = 512 — both 16-byte aligned).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int kv_row_bytes(int hd, KvType t) {
+    return t == KvType::F4 ? hd / 2 + hd / 16 : t == KvType::F8 ? hd : hd * 2;
+}
 
 /// One conversation's caches of a layer: [cap][n_kv][hd] each, position p in cell p % cap (a window layer's ring; a full
 /// layer's cap is its context, so the cell is the position). A layer with `one` keeps only `k` (V; K derived).
@@ -58,13 +65,13 @@ struct SegKv {
     /// side (core::PooledKv::add_cells). 0: [cap][n_kv][hd] alone.
     int64_t cs = 0, vcs = 0;
 };
-/// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
+/// Head `h`'s byte offset in cell `cell` of a cache of n_kv heads of `row_bytes` bytes each, cells `cs` bytes apart
 /// (0: end to end).
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
-inline int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd, int eb) {
-    return cs ? cell * (cs / eb) + (int64_t) h * hd : (cell * n_kv + h) * hd;
+inline int64_t kv_row_off(int64_t cs, int64_t cell, int n_kv, int h, int row_bytes) {
+    return cs ? cell * cs + (int64_t) h * row_bytes : (cell * n_kv + h) * row_bytes;
 }
 /// The caches of the rows of one call: segment i's rows (at.row0[i]..) take c[i]'s; at.n = 0: every row takes c[0].
 struct KvSegs {
@@ -113,8 +120,8 @@ size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
 
 /// A layer whose keys are its values (sh.one): its keys 0..n-1 as fp16 rotated keys, K = rope(V * k_norm), into k16
-/// ([cell][n_kv][hd], cell = key % kv.cap), and with an E4M3 cache its values as fp16 into v16 (null with an fp16
-/// cache). The prompt attention then reads them as an fp16 cache with stored keys, its tiles straight from memory.
+/// ([cell][n_kv][hd], cell = key % kv.cap), and with a quantized (E4M3 or NVFP4) cache its values as fp16 into v16 (null
+/// with an fp16 cache). The prompt attention then reads them as an fp16 cache with stored keys, its tiles straight from memory.
 void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const LayerShape& sh, KvType kv_type, int64_t n,
                  void* k16, void* v16, void* stream);
 

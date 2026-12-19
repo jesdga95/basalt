@@ -47,9 +47,16 @@ constexpr uint64_t kCardSpare = (uint64_t) models::kGemma4Reserve.mib * kMiB;   
 // with the KV pool: what a session keeps beside the pool (the drafter's chain buffers, the sampling buffers)
 constexpr uint64_t kSessionOwn = 16 * kMiB;
 
+KvType parse_kv(const std::string& s) {
+    return s == "nvfp4" ? KvType::F4 : s == "fp8" ? KvType::F8 : KvType::F16;
+}
+const char* kv_name(KvType t) {
+    return t == KvType::F4 ? "nvfp4" : t == KvType::F8 ? "fp8" : "fp16";
+}
+
 uint64_t layer_cache_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
     const LayerShape s = g.shape(l);
-    const uint64_t cell = (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
+    const uint64_t cell = (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv) * (s.one ? 1 : 2);
     return cell * (s.window > 0 ? (uint64_t) s.window + kChunk : (uint64_t) context);
 }
 
@@ -67,7 +74,7 @@ bool pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     ring_cap = 0;
     for (int l = 0; l < g.n_layers; ++l) {
         const LayerShape s = g.shape(l);
-        const uint64_t cell = (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv);
+        const uint64_t cell = (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv);
         std::vector<uint64_t>& to = s.window > 0 ? ring : full;
         to.push_back(cell);
         if (!s.one) to.push_back(cell);
@@ -316,7 +323,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "gemma4: " + err};
     flags_ = req;
     cudaGetDevice(&device_);
-    kv_ = req.kv == "fp8" ? KvType::F8 : KvType::F16;
+    kv_ = parse_kv(req.kv);
     const Geometry& g = pack_.geo;
     desc_.arch = "gemma4";
     desc_.n_layers = g.n_layers;
@@ -540,7 +547,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                       "%lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
-                      (long long) ctx_, (unsigned long long) n_sess, kv_ == KvType::F8 ? "fp8" : "fp16");
+                      (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }
 
@@ -622,7 +629,7 @@ uint64_t Gemma4Model::position_bytes() const {
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) {
             const LayerShape s = g.shape(l);
-            n += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv_) * (s.one ? 1 : 2);
+            n += (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv_) * (s.one ? 1 : 2);
         }
     return n;
 }
@@ -718,7 +725,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const Pack& pack = read.pack;
     const Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
-    const KvType kv = ask.kv == "fp8" ? KvType::F8 : KvType::F16;
+    const KvType kv = parse_kv(ask.kv);
     const bool drafter = req.spec >= 2 && g.drafter.present;
     p.kv = ask.kv;
     p.context = want;
@@ -764,7 +771,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) {
             const LayerShape s = g.shape(l);
-            c.kv_per_token += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
+            c.kv_per_token += (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv) * (s.one ? 1 : 2);
         }
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);

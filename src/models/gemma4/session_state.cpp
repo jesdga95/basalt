@@ -62,7 +62,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 
 size_t Session::cell_bytes(int l) const {
     const LayerShape s = g_.shape(l);
-    return (size_t) s.n_kv * s.hd * kv_elem_bytes(m_.kv_type());
+    return (size_t) s.n_kv * (size_t) kv_row_bytes(s.hd, m_.kv_type());
 }
 
 size_t Session::cells_bytes(int64_t positions) const {

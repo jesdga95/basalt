@@ -132,14 +132,17 @@ int main() {
         check(kv_pool_context_refusal("m", p, first(32768)).empty() && !kv_pool_context_refusal("m", p, first(32768) - 1).empty(),
               "a start's one conversation is the first slot's");
     }
-    {   // Gemma 4's context refusal: the reserve inside the need is named, fp8 is suggested only to a run without it
+    {   // Gemma 4's context refusal: the reserve inside the need is named, narrower KV modes are suggested only when narrower
         using namespace basalt::models::gemma4;
-        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 2523 * kMiB, KvType::F8) ==
+        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 2523 * kMiB, KvType::F4) ==
                   "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 2523 MiB available; lower --max-context",
-              "fp8: the reserve is named and fp8 is not suggested");
+              "nvfp4: the reserve is named and no narrower KV is suggested");
+        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 2523 * kMiB, KvType::F8) ==
+                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 2523 MiB available; lower --max-context or use --kv nvfp4",
+              "fp8: the reserve is named and nvfp4 is suggested");
         check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 2523 * kMiB, KvType::F16) ==
-                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 2523 MiB available; lower --max-context or use --kv fp8",
-              "fp16: the reserve is named and fp8 is suggested");
+                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 2523 MiB available; lower --max-context or use --kv fp8 or --kv nvfp4",
+              "fp16: the reserve is named and fp8 or nvfp4 is suggested");
     }
     if (fails == 0) std::printf("kv_floor_test: ok\n");
     return fails == 0 ? 0 : 1;
