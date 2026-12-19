@@ -11,6 +11,7 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bia
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, media_of, openai_to_messages
 from serve.api.openai import checked_n, finish_reason
+from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens
@@ -297,6 +298,8 @@ class RawRoutes:
         `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
         messages, tools, kw = openai_to_messages(req)
         tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+        check_format(req.get("response_format"))
+        kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         prompt = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))[0]
         self._json(200, {"prompt": prompt})
 
@@ -305,6 +308,7 @@ class RawRoutes:
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
         stop_strings(req)                                 # same 400 as the request itself
+        kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))   # a schema the prompt states is counted
         if media := media_of(messages):
             self._take_turn()
             count = self.svc.count_media_tokens(messages, tools, kw, force, self._image_access(), media)

@@ -72,6 +72,10 @@ Generation stops on both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are
 the checkpoint's `generation_config.json` (temperature
 1.0, top-p 0.95, top-k 20); request fields win.
 
+With `reasoning_effort: "none"`, the prompt closes the thinking block. Any explanation the model writes
+afterward appears in `content`. The parser cannot tell an explanation from a quotation by its wording.
+For a separate reasoning channel, try `"low"` and validate the answer before parsing it.
+
 ## Images and video
 
 Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no

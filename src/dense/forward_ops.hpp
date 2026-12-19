@@ -17,6 +17,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
+#include "basalt/spec/dflash2_block.hpp"
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -705,12 +706,67 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
 }
 
 // The block drafter's rope: plain positions over the whole head.
-static inline kernels::RopeSpec block_rope(const BlockDrafter& bd) {
-    kernels::RopeSpec r;
-    r.rot = bd.head_dim;
-    r.theta = bd.theta;
-    return r;
+static inline kernels::RopeSpec block_rope(const BlockDrafter& bd) { return spec::dflash2::block_rope(bd.head_dim, bd.theta); }
+
+// The block drafter's shape for the shared passes (spec/dflash2_block.hpp).
+static inline spec::dflash2::Shape block_shape(const Model& m, const BlockDrafter& bd) {
+    spec::dflash2::Shape sh;
+    sh.H = m.g.n_embd;
+    sh.n_head = bd.n_head;
+    sh.n_kv = bd.n_kv;
+    sh.head_dim = bd.head_dim;
+    sh.conv_group = bd.conv_group;
+    sh.ld_dyn = bd.conv_group > 0 ? bd.layers[0].conv_a.rows : 0;
+    sh.window = bd.window;
+    sh.eps = bd.eps;
+    sh.rope = block_rope(bd);
+    return sh;
 }
+
+// The block drafter's products on the window scratch (spec/dflash2_block.hpp's Ops): each matrix in its own format.
+struct BlockOps {
+    Model& m;
+    const BlockDrafter& bd;
+    cudaStream_t s;
+    using Kind = spec::dflash2::Kind;
+    const Linear& lin(Kind k, int l) const {
+        const BlockDrafter::Layer& D = bd.layers[(size_t) l];
+        switch (k) {
+        case Kind::ConvA: return D.conv_a;
+        case Kind::Q: return D.q;
+        case Kind::O: return D.o;
+        case Kind::ConvF: return D.conv_f;
+        case Kind::Gate: return D.gate;
+        case Kind::Down: return D.down;
+        case Kind::K: return D.k;
+        }
+        return D.q;
+    }
+    spec::dflash2::LayerVecs layer(int l) const {
+        const BlockDrafter::Layer& D = bd.layers[(size_t) l];
+        return {D.attn_norm, D.ffn_norm, D.q_norm, D.k_norm, D.base_a, D.base_f};
+    }
+    int ff() const { return bd.layers[0].gate.rows; }
+    const void* norm(Kind k, int l, const uint16_t* x, const float* w, int R) {
+        return wnorm(m, x, w, m.ws.xn, lin(k, l).type, m.g.n_embd, R, bd.eps, s);
+    }
+    const void* act(Kind k, int l, const float* x, int cols, int R) { return wact(m, x, lin(k, l).type, cols, R, s); }
+    void prod(Kind k, int l, const void* xq, float* y, int R) { forward_detail::prod(m, lin(k, l), xq, y, R, s); }
+    void qkv(int l, const float* x, const void* xq, float* q, float* k, float* v, int R) {
+        const BlockDrafter::Layer& D = bd.layers[(size_t) l];
+        prod_group(m, x, xq, D.q.type, {{&D.q, q}, {&D.k, k}, {&D.v, v}}, R, s);
+    }
+    void swiglu(int l, const float* x, const void* xq, float* h, int R) {
+        const BlockDrafter::Layer& D = bd.layers[(size_t) l];
+        prod_swiglu(m, D.gate, D.up, x, xq, h, R, s);
+    }
+    // the context's keys: from xn (`kx`, null when the products take the packed rows alone)
+    const float* kx = nullptr;
+    void kv(int l, const void* xq, float* k, float* v, int n) {
+        const BlockDrafter::Layer& D = bd.layers[(size_t) l];
+        prod_group(m, kx, xq, D.k.type, {{&D.k, k}, {&D.v, v}}, n, s);
+    }
+};
 
 // The drafter's input rows: cat[t] = [norm_e(embedding) | norm_h(hidden)] into x via fc (window or chunk scratch).
 static inline void mtp_input(Model& m, const float* emb, const float* hid, float* cat, int n, cudaStream_t s) {

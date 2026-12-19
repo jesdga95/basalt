@@ -431,8 +431,12 @@ void bench_quality(const Options& o, const std::string& work, const std::string&
                             }
                         }
                         prev_off = cur_size;
-                        if (!basalt::program::quality::parse_basalt_rows(chunk.data(), chunk.size(), parsed, quality.err) ||
-                            !scorer.add_conversation(c, parsed, quality.err)) {
+                        if (!basalt::program::quality::parse_basalt_rows(chunk.data(), chunk.size(), parsed, quality.err)) {
+                            quality.err = fmt("conv %lld: %s", (long long) c, quality.err.c_str());
+                            ok = false;
+                            break;
+                        }
+                        if (!scorer.add_conversation(c, parsed, quality.err)) {
                             ok = false;
                             break;
                         }
