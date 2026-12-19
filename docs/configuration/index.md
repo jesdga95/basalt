@@ -275,7 +275,7 @@ In `/metrics`, `conversation.bytes` also includes the retained pageable reuse bu
 | `vision-exe` | entry or engine | path | none | The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary. |
 | `vision-cache-mib` | entry or engine | MiB | 1024 | Server cache for encoded images and videos per encoder. Raise it above the combined embedding size to reuse long videos. Active requests can exceed this budget. Zero drops entries after use. With `media-cache` on, verified bytes also occupy RAM. The engine handle cache has its own limit. |
 | `media-cache` | entry or engine | switch | off | With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it. |
-| `--vision-stream` | entry or engine | switch | off | Mistral 5 only. Stream the image encoder weights from the model file at encode time (small transient staging) instead of staging all 3.1 GiB in page-locked RAM at startup. |
+| `vision-stream` | entry or engine | switch | off | Mistral 5 only. Stream the image encoder weights from the model file at encode time (small transient staging) instead of staging all 3.1 GiB in page-locked RAM at startup. |
 | `image-url-host` | server | `HOST` or `HOST:PORT`, repeatable | none | Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md) |
 | `image-dir` | server | directory, repeatable | none | Allow image files under this directory from other machines. [image sources](image-sources.md) |
 | `image-remote-only` | server | switch | off | Treat this machine's requests as remote too. [image sources](image-sources.md) |
