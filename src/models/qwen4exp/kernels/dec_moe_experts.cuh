@@ -234,7 +234,9 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
     X(40, 40) X(46, 46) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8) \
-    X(12, 14) X(13, 14) X(14, 14) X(12, 13) X(23, 13) X(23, 12) X(12, 12) X(14, 12) X(13, 12)   // IQ3_S / IQ4_XS gate/up, Q8_0 down; Q4_K / Q5_K / Q6_K gate/up, Q6_K down; Q4_K, IQ4_XS gate/up, Q5_K down; IQ4_XS / Q4_K / Q5_K / Q6_K gate/up, Q4_K down
+    X(12, 14) X(13, 14) X(14, 14) \
+    X(12, 13) X(23, 13) X(8, 13) X(13, 13) \
+    X(23, 12) X(12, 12) X(14, 12) X(13, 12)
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 

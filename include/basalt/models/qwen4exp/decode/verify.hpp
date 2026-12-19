@@ -519,9 +519,10 @@ private:
     void size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t);
     // lays the arena out from `base` (null: counts only) for the head of form `head_form_`; its bytes
     uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t);
-    /// The windows run the tail now: always when the stage started with experts out of VRAM, and on a stage that started
-    /// with every expert resident only while some are out (ar_off_); its zero-doorbell windows use nothing of the tail.
-    bool tail_on() const { return dm_ != nullptr && !ar_on(); }
+    /// A zero-doorbell window needs no tail. A peer-only tail yields to the host when either card lends
+    /// enough space that an expert has no GPU copy. The two modes use the same alternate graph key.
+    bool peer_only_tail_ = false;
+    bool tail_on() const { return dm_ != nullptr && !ar_on() && !(peer_only_tail_ && ar_off_); }
     bool dm_init(std::string& err);
     // the head split by vocabulary with the peer card, when the peer streams its rows faster than CUDA0 does
     void hs_init();

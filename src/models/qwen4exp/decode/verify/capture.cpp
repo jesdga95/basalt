@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "peer_coverage.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -10,10 +11,19 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-// Whether the zero-doorbell graph is right for the next window: only while every expert of [lb_, le_) is in VRAM
+// Choose the next graph. The zero-doorbell graph applies only while every expert of [lb_, le_) is in VRAM
 // now (the host table is the one the device copy was uploaded from).  A stage with a device-planned tail changes its
 // commit's form with its graphs, so the last commit is settled in the old form first.
 bool Verifier::refresh_ar(std::string& err) {
+    if (peer_only_tail_) {
+        const bool off = !peer_coverage(hits_.h_res, peer_->residency(), (size_t) g_->n_layers * g_->n_expert);
+        if (off == ar_off_) return true;
+        if (!settle_commit(err)) return false;
+        ar_off_ = off;
+        basalt::log::info("basalt verify", "Q5_K down: %s", off ? "a GPU copy is missing, plan on the host"
+                                                               : "both cards cover every expert, plan on the device");
+        return true;
+    }
     if (!all_resident_ || ar_forced_ || hits_.h_res == nullptr || g_ == nullptr) return true;
     const int64_t ne = g_->n_expert;
     const int32_t* r = hits_.h_res + lb_ * ne;
