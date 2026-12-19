@@ -35,10 +35,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     std::vector<int32_t> device_home;   // [layer * n_expert + e] the slot of a home on either card, or -1
     if (homes_.main > 0 || homes_.peer > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
     if (!peers_.empty()) {   // peer_owner_ keeps the global slot l * homes_.peer + n; each card numbers its own from 0
+        const int peer_n = peer_layer_count();
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
-            for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? n_layers_ : blocks_.hi[c]); ++l) {
+            for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? peer_n : blocks_.hi[c]); ++l) {
                 const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), homes_.ram);
                 for (int s = 0; s < homes_.peer; ++s) {
                     if (split_.on() && split_.card[(size_t) s] != c) continue;   // another card's slot
@@ -63,14 +64,21 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // Copies-only beside a second card (ram_places_ > homes_.ram, set by open() only for a lead-copies tier): the hottest
     // experts the second card homes are held in RAM as well, as many a layer as the estimate counted (lead_dup_in_layer).
     int most = cover_;
+    std::vector<int64_t> held_count((size_t) n_layers_, 0);
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
+        core::policy::Homes homes_l = homes_;
         int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
+        if (!peers_.empty() && peer_for(l) == nullptr) {
+            homes_l.peer = 0;
+            homes_l.ram = std::max(0, n_expert_ - homes_l.main - homes_l.file);
+            dup_left = 0;
+        }
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
+            switch (core::policy::place_of_rank(homes_l, homes_l.main > 0 ? 0 : (int) base_n(l), r)) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {
@@ -117,6 +125,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             }
         }
         std::sort(held.begin(), held.end());
+        held_count[(size_t) l] = (int64_t) held.size();
         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
         most = std::max(most, (int) held.size());
     }
@@ -144,7 +153,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 }
                 ram_compact_span_[(size_t) l] = off;
             } else {
-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+                spare_[(size_t) l] = (int32_t) std::max<int64_t>(cover_, held_count[(size_t) l]);   // one more RAM place per layer takes the experts on the move
             }
         }
     }
@@ -154,18 +163,20 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
-        if (cover_ <= 0) continue;
+        if (cover_ <= 0 && held_count[(size_t) l] <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (std::max<int64_t>(cover_, held_count[(size_t) l]) + 1);
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     const bool all_devices = !peers_.empty();
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
-        if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        if (cover_ <= 0 && held_count[(size_t) l] <= 0) continue;
+        const uint64_t span = ram_compact_[(size_t) l]
+                                  ? ram_compact_span_[(size_t) l]
+                                  : el.blob_bytes * (uint64_t) (std::max<int64_t>(cover_, held_count[(size_t) l]) + 1);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;

@@ -63,6 +63,7 @@ struct ExpertTierSpec {
     /// The main card quantizes an expert's input with kernels::native_quantize_q8_1: a second card quantizes the same way, so an
     /// expert gives the same rows on either card.
     bool lead_quantizer = false;
+    int peer_layers = 0;   ///< > 0: only layers [0, peer_layers) receive peer homes (e.g., exclude main-only MTP layer)
     int n_embd = 0;     ///< width of an expert's input (the layer's input, or the latent a model projects it to)
     int n_ff = 0;       ///< width of an expert's hidden layer
     std::vector<Layer> layers;
@@ -391,12 +392,17 @@ public:
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
     core::PeerExperts* peer_for(int layer) const {
-        return peers_.empty() ? nullptr : peers_[(size_t) layer_card_[(size_t) layer]].get();
+        if (peers_.empty() || layer < 0 || layer >= (int) layer_card_.size() || layer_card_[(size_t) layer] < 0) return nullptr;
+        return peers_[(size_t) layer_card_[(size_t) layer]].get();
     }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
     /// Index into `peers()` for `layer`, or -1 without peers.
-    int peer_card_index(int layer) const { return peers_.empty() ? -1 : layer_card_[(size_t) layer]; }
+    int peer_card_index(int layer) const {
+        return (peers_.empty() || layer < 0 || layer >= (int) layer_card_.size()) ? -1 : layer_card_[(size_t) layer];
+    }
+    /// Number of layers eligible for peer homes (excludes trailing main-resident layers when peer_layers is set).
+    int peer_layer_count() const { return (s_.peer_layers > 0 && s_.peer_layers < n_layers_) ? s_.peer_layers : n_layers_; }
     /// The second card holding (layer, e) now (an index into peers()), or -1 when none does. With split homes it differs
     /// by expert within a layer; peer_card_index(layer) is then only the layer's prompt-share card.
     int home_card(int layer, int e) const;
@@ -424,7 +430,8 @@ public:
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
     prefill::PeerShare* share_for(int layer) const {
-        return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
+        if (shares_.empty() || layer < 0 || layer >= (int) layer_card_.size() || layer_card_[(size_t) layer] < 0) return nullptr;
+        return shares_[(size_t) layer_card_[(size_t) layer]].get();
     }
     /// Releases any temporary peer-side prompt reduction buffers across all second cards.
     void release_peer_reduce();

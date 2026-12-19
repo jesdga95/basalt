@@ -187,7 +187,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // The second cards (model::PeerHooks): each owns a block of layers and holds that block's second-card homes, so every
     // layer has one. They open here, before the prompt buffers and the RAM reading below, so the RAM tier sees their host
     // buffers; a card that would hold nothing is refused there, not left idle.
-    layer_card_.assign((size_t) n_layers_, 0);
+    layer_card_.assign((size_t) n_layers_, -1);
     peer_rows_ = h_rows;
     main_homes_ = main_homes;
     peer_compact_ = false;
@@ -702,11 +702,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free%s%s", (double) ram_floor / 1073741824.0,
                       (double) avail / 1073741824.0, commit ? " commit charge" : "",
                       commit ? (platform::commit_headroom_note() + "; a larger page file raises it").c_str() : "");
+    const int peer_n = peer_layer_count();
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
         const int nl = blocks_.hi[c] - blocks_.lo[c];
         if (split_.on())
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (%d in each of %d layers)", peers_[c]->device(),
-                              (long long) split_.per[c] * n_layers_, split_.per[c], n_layers_);
+                              (long long) split_.per[c] * peer_n, split_.per[c], peer_n);
         else if (peers_.size() == 1)
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts", peers_[c]->device(), (long long) nl * homes_.peer);
         else
@@ -785,7 +786,8 @@ uint64_t ExpertTier::peer_room(size_t card) const { return peers_[card - 1]->roo
 model::PeerSpec ExpertTier::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Blocks;
-    for (int l = 0; l < n_layers_; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
+    const int peer_n = (s_.peer_layers > 0 && s_.peer_layers < n_layers_) ? s_.peer_layers : n_layers_;
+    for (int l = 0; l < peer_n; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
     s.block_most = n_expert_;
     uint64_t prefill_keep = 0;
     if (s_.peer_prefill_reserve_bytes > 0 && !peers_.empty()) {

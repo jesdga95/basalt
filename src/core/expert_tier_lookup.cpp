@@ -248,11 +248,12 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
 }
 
 int ExpertTier::home_card(int layer, int e) const {
-    if (peers_.empty()) return -1;
+    if (peers_.empty() || layer < 0 || layer >= (int) layer_card_.size()) return -1;
     if (!split_.on()) {
         const int c = layer_card_[(size_t) layer];
-        return peers_[(size_t) c]->has(layer, e) ? c : -1;
+        return c >= 0 && peers_[(size_t) c]->has(layer, e) ? c : -1;
     }
+    if (layer_card_[(size_t) layer] < 0) return -1;
     for (size_t c = 0; c < peers_.size(); ++c)
         if (peers_[c]->has(layer, e)) return (int) c;
     return -1;
@@ -589,7 +590,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || spare_[(size_t) layer] < 0) return false;
+    if (homes_.peer == 0 || spare_[(size_t) layer] < 0 || peer_for(layer) == nullptr) return false;
     const size_t base = (size_t) layer * n_expert_;
     int32_t slot = -1;
     uint64_t oldest = ~0ull;
