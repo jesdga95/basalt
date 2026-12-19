@@ -11,11 +11,10 @@ namespace basalt::kernels::wgemm::detail {
 const Kernel& f8(int kw, int nt);
 const Kernel& bf16(int nt);
 const Kernel& q8(int nt);
-const Kernel& nvfp4(int nt);
-/// The SwiGLU pair's planning kernel: its rows and residency set the slices; every window runs nvfp4_swiglu_wide.
+/// NVFP4's planning kernels, alone and as a SwiGLU pair: their rows and residency set a call's slices.
+const Kernel& nvfp4();
 const Kernel& nvfp4_swiglu();
-/// NVFP4 windows of up to 16 rows (nt 1, 2), and SwiGLU pairs at every width: more rows a warp, the slices planned with
-/// nvfp4 / nvfp4_swiglu.
+/// NVFP4 windows at every width: more rows a warp, the slices planned with nvfp4 / nvfp4_swiglu.
 const Kernel& nvfp4_wide(int nt);
 const Kernel& nvfp4_swiglu_wide(int nt);
 
