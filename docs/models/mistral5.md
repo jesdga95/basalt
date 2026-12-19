@@ -144,6 +144,13 @@ A peer trades activations with the main card over PCIe on every token, so its li
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 
+On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
+(`(free - 512 MiB) x 24`). A peer filled to its reserve leaves room for only part of the RAM tier, and the layers left pageable
+are copied to the main card at about half the rate in every prompt chunk and keep their experts on the CPU in decode. So with
+one peer and the default `--peer-reserve-mib`, the start leaves the peer enough extra headroom for the limit to cover the RAM
+tier, or as much of it as the host budget allows (the log line `peer headroom for prompt copies: N MiB extra`). On two 16 GB
+cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-reserve-mib` is used as given.
+
 ## Flags
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).

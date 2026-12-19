@@ -248,7 +248,8 @@ public:
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
     /// copied before it returns. Homes stay.
     void lend_all();
-    bool reclaim(std::string& err, bool restore = false);
+    /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
+    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,

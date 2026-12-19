@@ -87,6 +87,9 @@ bool host_pin_budget(uint64_t& limit, std::string& why);
 /// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), capped at WDDM's
 /// 50% physical-RAM shared-memory commit ceiling.  `all_devices` queries the shared multi-adapter allowance.
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false);
+/// Extra peer headroom for shared host VMM when each peer byte replaces one byte of a RAM tier of `bytes`.
+/// The peer takes whole multiples of `unit`. Zero when the reserve suffices or the budget is unknown.
+uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target);
 const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts, const std::vector<const uint8_t*>& devices, uint64_t off);
