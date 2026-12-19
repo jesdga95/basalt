@@ -80,6 +80,7 @@ target_link_libraries(vision_core PUBLIC model_file platform Threads::Threads)
 # device side
 add_library(vision_cuda STATIC
   ${VISION_ROOT}/src/vision/encoder_cuda.cu
+  ${VISION_ROOT}/src/vision/encoder_cuda_stream.cpp
   ${VISION_ROOT}/src/vision/encoder_region.cpp
   ${VISION_ROOT}/src/vision/vision_kernels.cu)
 target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)

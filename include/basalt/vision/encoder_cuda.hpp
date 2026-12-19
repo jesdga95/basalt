@@ -22,8 +22,7 @@ public:
 
     /// Uploads the weights of `mp` to the current device and sizes the buffers for `max_tokens` merged tokens.
     /// `stream=false` stages the full weight image in host RAM as today; `stream=true` allocates no host image and
-    /// fills the device arena from the source model file at `init` (generic Qwen3-VL tower only; other tower layouts
-    /// are refused).
+    /// fills the device arena from the source model file at `init` (all tower layouts).
     bool init(const Mmproj& mp, int max_tokens, std::string& err, bool stream = false);
 
     /// The lent-memory form of `init`: `stage` copies the weights into one host image (page-locked when `pinned`, so
@@ -34,8 +33,8 @@ public:
     /// When `pinned` is requested and the driver refuses page-locked memory, `stage` logs a warning and falls back to
     /// pageable host memory.
     /// `stream=false` stages the full weight image in host RAM as today; `stream=true` allocates no host image and
-    /// fills the device arena from the source model file at `attach` (generic Qwen3-VL tower only; other tower
-    /// layouts are refused).
+    /// fills the device arena from the source model file at `attach` (all tower layouts; the pooled tower streams its
+    /// layers from the file during each encode).
     bool stage(const Mmproj& mp, bool pinned, std::string& err, bool stream = false);
     bool create(std::string& err);
     size_t weights_bytes() const;
