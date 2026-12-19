@@ -38,6 +38,21 @@ int main() {
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
 
+    // Below the stream count only the two per-expert indices grow. Above it each expert adds a product row too.
+    {
+        Dims p = d;
+        p.n_used = 3;
+        CHECK(residual_or_expert_floats(p.n_embd, p.n_used) == 4 * 5120);
+        const auto three = per_token_bytes(p);
+        p.n_used = 4;
+        CHECK(per_token_bytes(p) == three + 2 * sizeof(int32_t));
+        CHECK(residual_or_expert_floats(d.n_embd, d.n_used) == 6 * 5120);
+        CHECK(per_token_bytes(d) - per_token_bytes(p) == 2 * (5120 + 2) * sizeof(float));
+        // Doubling the width adds seven scratch rows, six shared rows and the q8 input per token.
+        p = d;
+        p.n_embd *= 2;
+        CHECK(per_token_bytes(p) - per_token_bytes(d) == 13 * 5120 * sizeof(float) + 5120 * 36 / 32);
+    }
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
     CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
     // a short chunk's launches hold its rows only; the long ones are capped
