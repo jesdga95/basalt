@@ -35,7 +35,7 @@ void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const
 }  // namespace
 
 void Session::drafter_tap(int j, const float* x, int rows) {
-    if (!m_.has_drafter()) return;
+    if (!m_.has_drafter() || (view_ && no_context(*view_))) return;
     DraftScratch& d = x_->draft;
     tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_);
 }

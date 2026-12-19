@@ -97,6 +97,10 @@ public:
     /// aggregate at 16 and 32 drafted is about two thirds of undrafted, at 8 about the same).
     int round_rows(int slots) const override { return slots >= kOneRowSlots ? slots : batch_rows(); }
     static constexpr int kOneRowSlots = 16;
+    /// A batch window of one row a slot from kOneRowSlots slots drafts nothing after it: its rows skip the drafter's taps and
+    /// context (their cost was the gap to undrafted rounds), and a slot's rings start again from the first window that
+    /// commits once it drafts (note_commit), the block reading the context from there.
+    static bool no_context(const model::BatchView& v) { return v.n >= kOneRowSlots && v.w.rows == v.n; }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)
