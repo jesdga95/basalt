@@ -85,7 +85,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   routing to can replace cached copies of experts it stopped using.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. With two or more peer cards, a layer whose every expert is resident on one peer
-  card computes its prompt experts on that card instead of staging them; the rest keep the staging path. The expert
+  card computes its prompt experts there. Other layers stage peer weights directly when peer access and a test copy
+  succeed, or through a page-locked host buffer otherwise. The expert
   hidden rows reuse the mixer's projection buffer, and DeltaProduct and sparse attention share scratch because only
   one runs in each block. The buffers and staging can borrow VRAM from cached copies until decode starts. Expert homes
   stay in place. If even a 512-row chunk cannot fit, the engine returns the borrowed memory and reads the remaining
