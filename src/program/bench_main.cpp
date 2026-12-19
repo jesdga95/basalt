@@ -6,6 +6,8 @@
 #include "bench_options.hpp"
 #include "bench_phases.hpp"
 
+#include "basalt/program/build_info.hpp"
+
 namespace {
 
 // The device the hardware measurements run through follows the same rule.
@@ -41,6 +43,7 @@ std::string plan_complaint(const std::string& log_path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    basalt::program::print_build_banner();
     Options o;
     std::string err;
     if (!parse_args(argc, argv, o, err)) {

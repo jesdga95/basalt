@@ -54,7 +54,15 @@ void usage(const std::string& engine) {
     if (!bin.empty() && fs::exists(bin)) {
         std::printf("\nEngine flags (passed to basalt):\n");
         std::fflush(stdout);
-        if (const auto help = basalt::platform::capture_output({bin, "--help"}, true)) std::fputs(help->c_str(), stdout);
+        if (const auto help = basalt::platform::capture_output({bin, "--help"}, true)) {
+            std::string text = *help;
+            const std::string banner = "Basalt v";
+            if (text.rfind(banner, 0) == 0) {
+                const size_t nl = text.find('\n');
+                if (nl != std::string::npos) text.erase(0, nl + 1);
+            }
+            std::fputs(text.c_str(), stdout);
+        }
     }
 }
 

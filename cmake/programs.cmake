@@ -52,7 +52,8 @@ if(BUILD_TESTING AND NOT WIN32)
   target_include_directories(vram_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME vram_reserve_test COMMAND vram_reserve_test ${CMAKE_CURRENT_SOURCE_DIR}/docs/configuration/index.md)
   basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
-  set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}\r?\n$")
+  set_tests_properties(version_flag_test PROPERTIES
+    PASS_REGULAR_EXPRESSION "^Basalt v${_version_regex}(-dev)?( \\([0-9a-f]+(-dirty)?\\))?\r?\n$")
   # the server asks the binary for its flags; the list is one flag a line, with its own name among them
   basalt_cpu_test(NAME list_flags_test COMMAND basalt --list-flags)
   set_tests_properties(list_flags_test PROPERTIES PASS_REGULAR_EXPRESSION "(^|\n)--list-flags\r?\n")
@@ -69,15 +70,18 @@ include(${CMAKE_CURRENT_LIST_DIR}/doctor.cmake)   # `basalt doctor` and its test
 # `basalt serve` runs the Python server from the directory above bin/; the engine reads its expert profiles from data/profiles
 
 # The standard benchmark: a host-only program that drives the engine over its stdin/stdout protocol.
-# The commit stamp is refreshed on every build (not only at configure time), by a target that rewrites the header
-# only when the commit changed.
-set(_git_stamp ${CMAKE_BINARY_DIR}/stamp/basalt_git.h)
+# The build identification and commit stamp are refreshed on every build (not only at configure time), by a target
+# that rewrites each header only when its content changes, so an unchanged build recompiles nothing.
 add_custom_target(git_stamp
-  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${_git_stamp} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_stamp.cmake
-  BYPRODUCTS ${_git_stamp}
-  COMMENT "Refreshing the commit stamp")
-execute_process(COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${_git_stamp}
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_stamp.cmake)
+  COMMAND "${CMAKE_COMMAND}"
+          "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}"
+          "-DVERSION=${PROJECT_VERSION}"
+          "-DOUT=${BASALT_VERSION_HEADER}"
+          "-DGIT_OUT=${BASALT_GIT_HEADER}"
+          -P "${BASALT_BUILD_INFO_SCRIPT}"
+  BYPRODUCTS ${BASALT_VERSION_HEADER} ${BASALT_GIT_HEADER}
+  COMMENT "Refreshing build metadata"
+  VERBATIM)
 # the engine driven as a child process and the report logic, used by basalt-bench
 add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/auto_plan.cpp src/program/community_row.cpp src/program/model_registry.cpp src/program/host_rates.cpp
             src/program/gpu_select.cpp src/program/image_loan.cpp)
@@ -185,8 +189,12 @@ if(BUILD_TESTING)
   endif()
 endif()
 add_dependencies(basalt-bench basalt basalt-device)
+add_dependencies(basalt git_stamp)
+if(TARGET model_qwen4exp)
+  add_dependencies(model_qwen4exp git_stamp)
+endif()
 add_dependencies(basalt_bench_objects git_stamp)
-add_dependencies(serve_shared git_stamp)   # the engine's INFO commit=
+add_dependencies(serve_shared git_stamp)   # the engine's INFO commit= and version
 target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(basalt_bench_objects PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt_bench_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})

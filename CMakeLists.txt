@@ -17,10 +17,18 @@ if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
 endif()
 basalt_check_host_compiler()
 include(cmake/target_arch.cmake)
-# The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
-# as a definition on every compile command: a new version recompiles those sources alone.
-file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
-     CONTENT "#define BASALT_VERSION \"@PROJECT_VERSION@\"\n" @ONLY)
+# The version and build identification reach the sources that print them as a generated header (on the include path
+# of the targets that hold them), not as a definition on every compile command: a changed identification recompiles
+# those sources alone. cmake/git_stamp.cmake writes it now and a build target refreshes it when the checkout moves.
+set(BASALT_BUILD_INFO_SCRIPT ${CMAKE_CURRENT_LIST_DIR}/cmake/git_stamp.cmake)
+set(BASALT_VERSION_HEADER ${CMAKE_BINARY_DIR}/generated/basalt_version.h)
+set(BASALT_GIT_HEADER ${CMAKE_BINARY_DIR}/stamp/basalt_git.h)
+execute_process(COMMAND "${CMAKE_COMMAND}"
+                "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}"
+                "-DVERSION=${PROJECT_VERSION}"
+                "-DOUT=${BASALT_VERSION_HEADER}"
+                "-DGIT_OUT=${BASALT_GIT_HEADER}"
+                -P "${BASALT_BUILD_INFO_SCRIPT}")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
