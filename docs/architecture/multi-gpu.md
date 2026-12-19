@@ -201,7 +201,9 @@ Model-specific peer behaviour worth knowing when extending:
   mapped page-locked memory, the final-normed rows back to the main card for the head; a prompt chunk or a picture runs each
   card's prompt path in turn. Its window products plan by the main card's SM count and a later card's prompt products run the
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
-  without a flag. Prompts are read between the windows, not beside them.
+  without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
+  later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
+  there after the main card's own taps, in their order, so the drafts are those of one card.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

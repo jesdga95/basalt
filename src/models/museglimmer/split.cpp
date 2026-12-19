@@ -58,14 +58,16 @@ namespace {
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what its first launches load
 
-// The main card's own part: the embedding, the head and the final norm (the image encoder's and the drafter's weights are
-// not on the card: the tower is staged in RAM), the head's scratch and the side scratch beyond a later card's, every
-// session's own buffers and fixed region, and the image encoder's room beyond the prompt path's buffers it borrows.
-uint64_t main_fixed_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool vision) {
+// The main card's own part: the embedding, the head, the final norm and the drafter when it runs (the image encoder's
+// weights are not on the card: the tower is staged in RAM), the head's scratch and the side scratch beyond a later
+// card's, every session's own buffers and fixed region, and the image encoder's room beyond the prompt path's buffers it
+// borrows.
+uint64_t main_fixed_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool vision, bool draft) {
     const Geometry& g = pack.geo;
     uint64_t n = 0;
     for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
         if (const TensorRef* r = pack.find(t)) n += r->bytes;
+    if (draft) n += drafter_card_bytes(pack);
     n += (uint64_t) g.n_embd * 4;   // the final norm's factors
     const uint64_t all = attach_bytes(pack, context, kv, sessions), later = later_card_bytes(g, sessions);
     n += all > later ? all - later : 0;
@@ -87,7 +89,7 @@ uint64_t main_reserve(const model::LoadRequest& req) {
 
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
     const int n = std::max(flags_.sessions, 1);
-    return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, split_want_, kv_, n, flags_.vision),
+    return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, split_want_, kv_, n, flags_.vision, flags_.draft && pack_.geo.draft.layers > 0),
                          card_fixed_bytes(pack_.geo, split_want_, n), main_reserve(flags_));
 }
 
@@ -168,7 +170,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     model::GpuCards cards = ask.req.gpus;
     for (size_t i = 0; i < cards.cards.size() && i < ask.cards.size(); ++i) cards.cards[i].free = ask.cards[i].free;
     const uint64_t reserve = main_reserve(ask.req);
-    const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, want, kv, n, ask.req.vision),
+    const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, want, kv, n, ask.req.vision, ask.req.draft && g.draft.layers > 0),
                                                 card_fixed_bytes(g, want, n), reserve);
     model::SplitKv sk;
     const uint64_t cell = (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd);
