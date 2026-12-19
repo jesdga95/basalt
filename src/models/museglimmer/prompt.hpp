@@ -80,9 +80,10 @@ private:
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]
     float *qg_ = nullptr, *qp_ = nullptr, *att_ = nullptr;      // [C][qgkv rows], [C][n_head hd] x 2
-    float* g_ = nullptr;                                        // the SwiGLU [C][n_ff]
-    void* a4_ = nullptr;                                        // the MLP's FP4 activations
-    float* gs_ = nullptr;                                       // and their scales [C]
+    void* a4_ = nullptr;                                        // the MLP's FP4 input [C][n_embd]
+    float* gs_ = nullptr;                                       // and its token scales [C]
+    void* a4d_ = nullptr;                                       // the SwiGLU as the down product's FP4 input [C][n_ff]
+    float* gsd_ = nullptr;                                      // and its token scales [C]
     void* act_ = nullptr;                                       // bf16 rows [C][max(E, qd)]
     uint16_t *wq_ = nullptr, *wo_ = nullptr;                    // the q/gate/k/v and o matrices' values as bf16
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
