@@ -28,10 +28,15 @@ namespace {
 
 // init_slots' device arena for S sessions under windows of up to max_t rows: where each of its parts starts, and its bytes
 struct SlotsArena {
+    // qsa_extra = the loop adapter's extra passes' QSA layers (loop_extra_qsa): init_slots indexes
+    // and copies n_qsa_layers + qsa_extra of them, so an arena sized on the base count alone is
+    // overrun by the last copies when the adapter runs (passes >= 2) - the cudaMemcpy then returns
+    // invalid argument, latched unread until a later kernel's check() steals its name.
     uint64_t tail_snap, segb, segf, qrows, ple_slots, ple_work, qslots, bytes;
-    SlotsArena(const ModelGeometry& g, int64_t S, int64_t max_t) {
+    SlotsArena(const ModelGeometry& g, int64_t S, int64_t max_t, int64_t qsa_extra = 0) {
         using namespace basalt::kernels;
-        const int64_t CB = 2 + max_t, TS = (shapes_of(g).idx_block - 1) * g.idx_key_dim, nQ = std::max<int64_t>(g.n_qsa_layers(), 1);
+        const int64_t CB = 2 + max_t, TS = (shapes_of(g).idx_block - 1) * g.idx_key_dim,
+                      nQ = std::max<int64_t>(g.n_qsa_layers() + qsa_extra, 1);
         const auto up = [](uint64_t v) { return (v + 255) & ~255ull; };
         tail_snap = up((uint64_t) S * CB * 4);
         segb = up(tail_snap + (uint64_t) S * nQ * TS * 4);
@@ -46,8 +51,8 @@ struct SlotsArena {
 
 }  // namespace
 
-uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t) {
-    return slots > 0 ? SlotsArena(g, slots, plan_rows(g, k, max_t)).bytes : 0;
+uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, int64_t qsa_extra) {
+    return slots > 0 ? SlotsArena(g, slots, plan_rows(g, k, max_t), qsa_extra).bytes : 0;
 }
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
@@ -126,7 +131,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             batch_stream_ = batch_stream_ || st.kv_mode == 1;
         }
     }
-    const SlotsArena at(*g_, S, max_t_);
+    const SlotsArena at(*g_, S, max_t_, loop_extra_qsa(*g_, lp_, lb_, le_));   // sized for the same nQ the copies below use (n_qsa_layers + the adapter's extra passes)
     if (cudaMalloc(&d, at.bytes) != cudaSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;

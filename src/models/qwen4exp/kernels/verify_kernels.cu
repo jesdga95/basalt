@@ -305,12 +305,12 @@ void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* strea
     check("gdn_commit_layers_dyn");
 }
 
-void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks) {
+void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, const char* site) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
     gdn_commit_finish_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
         a, conv_blocks, ctl, wait_abort_device_word());
-    check("gdn_commit_finish");
+    check(site);   // the caller names itself: an async error latched earlier must not read as this launch's
 }
 
 

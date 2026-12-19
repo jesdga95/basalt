@@ -202,7 +202,7 @@ public:
                                 int64_t max_cells, int max_t);
     /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
     /// rows with `k` routed experts a token.
-    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
+    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, int64_t qsa_extra = 0);
     /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
     /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
     static void prepare_device();

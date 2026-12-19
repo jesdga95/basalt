@@ -72,7 +72,8 @@ bool Verifier::settle_commit(std::string& err) {
     const OnDevice on_device(device_);
     try {
         // the finisher a window of the same graphs would have started with: nothing is left to claim, it marks the epoch
-        basalt::kernels::gdn_commit_finish(commit_gdn_args(), commit_ctl_, cs_, fin_blocks_);
+        basalt::kernels::gdn_commit_finish(commit_gdn_args(), commit_ctl_, cs_, fin_blocks_,
+                                           "gdn_commit_finish@settle_commit");
     } catch (const std::exception& e) {
         err = std::string("verify: settling the commit: ") + e.what();
         return false;

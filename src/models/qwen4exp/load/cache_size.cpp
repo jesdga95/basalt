@@ -173,6 +173,9 @@ int cache_size(Context& context) {
         la.mtp = *context.mtp_on;
         la.prompt_reads = o.prefill_chunk > 0;
         la.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;
+        // the batch arena init_slots allocates is indexed by n_qsa_layers + the adapter's extra
+        // passes, so the room check must size it with them too (cache_size.cpp:25-26 pattern)
+        la.qsa_extra = context.loop != nullptr ? basalt::core::loop_extra_qsa(g, context.loop->config(), 0, g.n_layers) : 0;
         // the deferred checkpoint copy's spare device buffer: one running state of the first card's layers, its head
         // included (on a layer split too)
         la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? (multi_gpu ? (*context.split_at)[0] : g.n_layers) : 0;

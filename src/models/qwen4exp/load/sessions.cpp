@@ -441,7 +441,9 @@ int sessions(Context& context) {
                         stage_ss.qsa_states[stage_ss.qsa_primary()].max_cells, rows) : 0;
                     spc.verify_copies = (*context.pipe_batch_want && k == 1) ? 2 : 1;
                     if (slot_windows)
-                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss.k, n_slots, rows);
+                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(
+                            g, stage_ss.k, n_slots, rows,
+                            loop != nullptr ? basalt::core::loop_extra_qsa(g, loop->config(), 0, g.n_layers) : 0);
                     spc.start_runtime = serve::kStartRuntimeBytes;
                     if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
                     spc.prompt_own = own_pf_b;

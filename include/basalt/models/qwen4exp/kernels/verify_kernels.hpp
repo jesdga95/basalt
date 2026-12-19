@@ -74,7 +74,8 @@ void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* strea
 /// The first node of a verify window.  With the newest epoch not yet finished (its begin kernel has run: the host
 /// checks `begun` before launching the window) the blocks claim the epoch's remaining items, then wait until all are
 /// done and `pre` is published, and the epoch is marked finished; otherwise every block returns.
-void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks);
+void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks,
+                       const char* site = "gdn_commit_finish");
 /// The newest epoch's commit of the layers in `a` (as gdn_commit_layers), its items claimed in order from the epoch's
 /// lazy counter: every item of the first `must_layers` not claimed yet, then further ones while *stop != stop_value
 /// (device word; null: none).  A launch after the epoch's earlier ones finds their items done.

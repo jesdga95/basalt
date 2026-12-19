@@ -19,7 +19,7 @@ constexpr int64_t kGraphBytesPerCount = 22ll << 20;
 uint64_t window_bytes(const LateAsk& a, int rows) {
     if (!a.serve) return 0;
     return basalt::core::Verifier::arena_bytes(*a.g, a.head, a.n_vocab, a.k, a.max_cells, rows) +
-           basalt::core::Verifier::slots_arena_bytes(*a.g, a.k, a.window_slots, rows);
+           basalt::core::Verifier::slots_arena_bytes(*a.g, a.k, a.window_slots, rows, a.qsa_extra);
 }
 
 uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows) {
