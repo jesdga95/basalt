@@ -49,7 +49,8 @@ public:
     }
     PreTokenizer pretokenizer() const override { return {"museglimmer", pretok_museglimmer, true}; }
     // gpu-mode split over up to 8 cards (split.hpp); no peer: a dense model has no experts to lend
-    program::GpuModes gpu_modes() const override { return {0, kSplitCards, 0}; }
+    // the split fills the main card first: a later card is often the slower one
+    program::GpuModes gpu_modes() const override { return {0, kSplitCards, 0, false, true}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }

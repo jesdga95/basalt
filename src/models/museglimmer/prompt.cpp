@@ -1,6 +1,7 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -63,6 +64,8 @@ PromptPath::~PromptPath() {
     if (beside_) cudaStreamDestroy(beside_);
     if (dq_) cudaStreamDestroy(dq_);
     if (staged_) cudaEventDestroy(staged_);
+    for (cudaEvent_t e : {tap_sent_, tap_used_})
+        if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
@@ -105,6 +108,16 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
         main_bits_ = std::make_unique<MainCardBlas>();
         if (!main_bits_->init(m.device(), err)) return false;
+        if (m.has_drafter()) {
+            bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
+            const core::OnDevice on(m.device());
+            ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
+            if (!ok) {
+                cudaGetLastError();
+                err = "cannot create the prompt path's tap events";
+                return false;
+            }
+        }
     }
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
