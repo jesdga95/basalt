@@ -25,8 +25,11 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   the shared CPU kernels. The card and the CPU sum the same product in a different order, so a greedy reply can depend on which
   experts sit where.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
-  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
-  fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
+  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. In a read of at
+  most 2,048 rows with the off-card experts in RAM, an off-card expert that at most 8 of a layer's pairs route to is computed
+  by the CPU from the FP32 latent rows with q8_1 activations, as in decode, so its pairs round as decoded rows do. A read of
+  32 rows or fewer (96 with the off-card experts in RAM on one card, 320 with experts off the card otherwise) runs as decode
+  windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
   a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
   FP32 bits; both are within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention

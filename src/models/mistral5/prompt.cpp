@@ -10,7 +10,9 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -46,6 +48,12 @@ PromptPath::~PromptPath() {
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
+    if (ids_h_) cudaFreeHost(ids_h_);
+    cpu_wait();
+    if (lat_h_) cudaFreeHost(lat_h_);
+    if (cpu_out_) cudaFreeHost(cpu_out_);
+    if (ids_d_) cudaFree(ids_d_);
+    if (acts_) platform::free_aligned(acts_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
     const auto& peers = m_.tier()->peers();
@@ -127,6 +135,30 @@ bool PromptPath::init(std::string& err) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
         return false;
+    }
+    // a layer's choices come back to the host, where a routed-only read picks the experts it copies in
+    if (cudaHostAlloc((void**) &ids_h_, (size_t) kRoutedOnlyRows * m_.geo().n_used * 4, cudaHostAllocDefault) != cudaSuccess) {
+        ids_h_ = nullptr;
+        err = "cannot pin the prompt's routed choices";
+        return false;
+    }
+    // the CPU's share of a routed-only read: the latent rows back on the host, the card's share of the choices, the
+    // activations the pool reads
+    if (kCpuRows > 0) {
+        const Geometry& g = m_.geo();
+        const size_t R = kRoutedOnlyRows;
+        if (cudaHostAlloc((void**) &lat_h_, R * g.n_latent * 4, cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc((void**) &ids_d_, R * g.n_used * 4) != cudaSuccess ||
+            !(acts_ = (uint8_t*) platform::alloc_aligned(R * bk::cpu::kNativeActBytes, 64))) {
+            cudaGetLastError();
+            err = "cannot allocate the CPU's share of the prompt's experts";
+            return false;
+        }
+        cnt_.assign((size_t) g.n_expert, 0);
+        job_of_.assign((size_t) g.n_expert, -1);
+        cpu_dst_.assign(R * g.n_used, 0);
+        quant_.assign(R, 0);
+        jobs_.reserve((size_t) g.n_expert);
     }
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
@@ -327,6 +359,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     ram_.assign((size_t) NL, {});
+    off_k_.assign((size_t) NL, std::vector<int32_t>((size_t) NE, -1));
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0;
@@ -334,6 +367,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             const core::ExpertTier::Source src = tier->locate(l, e);
             const uint8_t* dev = src.dev;
             if (!dev) {
+                off_k_[(size_t) l][(size_t) e] = k;
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
                 Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
@@ -358,13 +392,38 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = "cannot write the prompt's expert tables";
         return false;
     }
+    // routed-only staging: a short read with every expert off the card in RAM (page-locked or not)
+    routed_only_ = most > 0 && rows <= kRoutedOnlyRows && pass_cap() == 1 && routed_from() > 0;
+    for (int l = 0; routed_only_ && l < NL; ++l)
+        for (const Staged& x : ram_[(size_t) l])
+            if (!x.host) routed_only_ = false;
+    if (routed_only_) {
+        seen_.assign((size_t) stage_n_, 0);
+        ++ro_reads_;
+    }
     began_ = true;
     return true;
+}
+
+// Never with a second card: its experts travel two layers ahead, as before.
+int PromptPath::routed_from() const {
+    core::ExpertTier* tier = m_.tier();
+    return tier && !tier->peers().empty() ? 0 : kRoutedFrom;
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
+    // what routed-only reads copied in and what the CPU computed, for the first reads and every hundredth
+    cpu_wait();
+    if (routed_only_ && (ro_reads_ <= 5 || ro_reads_ % 100 == 0))
+        basalt::log::info("basalt mistral5",
+                          "routed-only staging: read %llu, %.1f experts a layer copied in, %.1f computed by the CPU "
+                          "(%.1f pairs) on average",
+                          (unsigned long long) ro_reads_, ro_layers_ ? (double) ro_copies_ / (double) ro_layers_ : 0.0,
+                          ro_layers_ ? (double) ro_cpu_experts_ / (double) ro_layers_ : 0.0,
+                          ro_layers_ ? (double) ro_cpu_pairs_ / (double) ro_layers_ : 0.0);
+    routed_only_ = false;
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
     free_all();
@@ -483,6 +542,7 @@ void PromptPath::start(cudaStream_t st) {
     if (!staging_) return;
     cudaEventRecord(done_[0], st);   // the chunk before's last reads of the staging come first
     cudaEventRecord(done_[1], st);
+    if (routed_only_) return;   // each layer copies in its own experts, in experts()
     for (int l = 0; l < std::min(2, m_.geo().n_moe); ++l) issue(l);
 }
 
@@ -607,11 +667,114 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
     const int LT = m_.geo().n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
+    lat_d_ = lat;   // the CPU's share reads the unrounded rows, as a decode window's CPU does
 }
 
 void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
+    // Routed-only staging: the layer's choices back to the host, then only the experts off the card they name copied into
+    // their slots on the session stream, ahead of the products that read them. The layer's slots of the other experts keep
+    // what they had: no pair reads them.
+    if (staging_ && routed_only_) {
+        const int n = rows * g.n_used;
+        const int b = l & 1;
+        const uint64_t slot = m_.stage_slot();
+        // the CPU's share: the experts off the card few pairs route to stay in RAM, and the pool computes them
+        core::ExpertTier* tier = m_.tier();
+        const int cpu_max = lat_h_ && tier->pool() ? kCpuRows : 0;
+        const int LT = g.n_latent;
+        cpu_wait();
+        cudaMemcpyAsync(ids_h_, ids, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
+        if (cpu_max > 0) cudaMemcpyAsync(lat_h_, lat_d_, (size_t) rows * LT * 4, cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        std::fill(seen_.begin(), seen_.end(), 0);
+        const std::vector<int32_t>& offk = off_k_[(size_t) l];
+        int copies = 0;
+        cpu_n_ = 0;
+        if (cpu_max > 0) {
+            std::fill(cnt_.begin(), cnt_.end(), 0);
+            for (int i = 0; i < n; ++i) {
+                const int e = ids_h_[i];
+                if (e >= 0 && e < NE && offk[(size_t) e] >= 0) ++cnt_[(size_t) e];
+            }
+            int want = 0;
+            for (int e = 0; e < NE; ++e)
+                if (cnt_[(size_t) e] > 0 && cnt_[(size_t) e] <= cpu_max) want += cnt_[(size_t) e];
+            if ((size_t) want > cpu_out_n_) {   // the stream is idle: the last layer's copies out of it have landed
+                if (cpu_out_) cudaFreeHost(cpu_out_);
+                cpu_out_ = nullptr;
+                cpu_out_n_ = 0;
+                const size_t cap = std::max((size_t) want * 2, (size_t) 1024);
+                if (cudaHostAlloc((void**) &cpu_out_, cap * LT * 4, cudaHostAllocDefault) == cudaSuccess) cpu_out_n_ = cap;
+                else cudaGetLastError();
+            }
+            if ((size_t) want > cpu_out_n_) std::fill(cnt_.begin(), cnt_.end(), 0);   // no room: copy them all in
+            jobs_.clear();
+            std::fill(job_of_.begin(), job_of_.end(), -1);
+            std::fill(quant_.begin(), quant_.begin() + rows, 0);
+        }
+        for (int i = 0; i < n; ++i) {
+            const int e = ids_h_[i];
+            if (e < 0 || e >= NE) continue;
+            const int k = offk[(size_t) e];
+            if (k < 0) continue;
+            if (cpu_max > 0 && cnt_[(size_t) e] > 0 && cnt_[(size_t) e] <= cpu_max) {
+                int& j = job_of_[(size_t) e];
+                if (j < 0) {
+                    j = (int) jobs_.size();
+                    jobs_.emplace_back();
+                    jobs_.back().blob = ram_[(size_t) l][(size_t) k].host;
+                }
+                bk::cpu::ExpertJobMulti& job = jobs_[(size_t) j];
+                const int r = i / g.n_used;
+                job.nact[job.nt] = acts_ + (size_t) r * bk::cpu::kNativeActBytes;
+                job.out[job.nt++] = cpu_out_ + (size_t) cpu_n_ * LT;
+                cpu_dst_[(size_t) cpu_n_++] = i;
+                quant_[(size_t) r] = 1;
+                ids_h_[i] = -1;   // the card leaves the pair out
+                continue;
+            }
+            if (seen_[(size_t) k]) continue;
+            seen_[(size_t) k] = 1;
+            const Staged& x = ram_[(size_t) l][(size_t) k];
+            uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
+            if (x.batch) {
+                batch_dst_.push_back(to);
+                batch_src_.push_back(x.host);
+                batch_len_.push_back(x.bytes);
+            } else {
+                cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, st);
+            }
+            ++copies;
+        }
+        flush_copies(cudaMemcpyHostToDevice, st);
+        ro_copies_ += (uint64_t) copies;
+        ++ro_layers_;
+        const int32_t* card_ids = ids;
+        if (cpu_n_ > 0) {
+            // the card's share first (it runs while the pool works), then the pool from the rows as they came back
+            cudaMemcpyAsync(ids_d_, ids_h_, (size_t) n * 4, cudaMemcpyHostToDevice, st);
+            card_ids = ids_d_;
+            ro_cpu_pairs_ += (uint64_t) cpu_n_;
+            ro_cpu_experts_ += (uint64_t) jobs_.size();
+        }
+        expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                        reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, card_ids, rows,
+                        (int64_t) rows * g.n_used, out, st);
+        if (cpu_n_ > 0) {
+            const bk::cpu::NativeFmt* f = &tier->fmt(l);
+            bk::cpu::ExpertPool* pool = tier->pool();
+            cpu_fut_ = std::async(std::launch::async, [this, f, pool, rows, LT] {
+                for (int r = 0; r < rows; ++r)
+                    if (quant_[(size_t) r])
+                        bk::cpu::native_quant_act(*f, lat_h_ + (size_t) r * LT, acts_ + (size_t) r * bk::cpu::kNativeActBytes);
+                pool->run_split_multi_native(*f, jobs_.data(), (int) jobs_.size());
+            });
+            cpu_pending_ = true;
+        }
+        return;
+    }
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
@@ -620,6 +783,25 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
     }
+}
+
+void PromptPath::cpu_wait() {
+    if (!cpu_pending_) return;
+    cpu_fut_.wait();
+    cpu_pending_ = false;
+}
+
+void PromptPath::cpu_merge(float* out, cudaStream_t st) {
+    if (!cpu_pending_) return;
+    cpu_wait();
+    const int LT = m_.geo().n_latent;
+    for (int j = 0; j < cpu_n_; ++j) {
+        batch_dst_.push_back(out + (size_t) cpu_dst_[(size_t) j] * LT);
+        batch_src_.push_back(cpu_out_ + (size_t) j * LT);
+        batch_len_.push_back((size_t) LT * 4);
+    }
+    flush_copies(cudaMemcpyHostToDevice, st);
+    cpu_n_ = 0;
 }
 
 }  // namespace basalt::models::mistral5

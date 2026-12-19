@@ -112,11 +112,16 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+// The rows from which a read runs as a chunk rather than windows: a chunk that copies in every expert the card lacks
+// (about a second when most are off it, the time of some 300 rows in windows) runs from kCopiedFrom; a routed-only chunk
+// (prompt.hpp) copies in only the experts its rows route to, and runs from PromptPath::routed_from().
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
+    if (m_.experts()->off_card()) {
+        const int from = prompt_->routed_from();
+        return from > 0 ? from : kCopiedFrom;
+    }
+    return 2 * kRows;
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
