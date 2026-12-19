@@ -11,12 +11,14 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
+#include "basalt/model/flag_defaults.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -461,6 +463,16 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.vram_reserve_mib = reserve_mib_;   // the floor the tier's copies never grow into
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
+    // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
+    if (req.gpus.cards.size() == 2 && req.peer_reserves_mib.empty() &&
+        req.peer_reserve_mib == model::flag_default::peer_reserve_mib && !req.resident_budget && req.diag_tier_ram < 0) {
+        const uint64_t unit = slot * layers;
+        const uint64_t bytes = unit * (g.n_expert + 1);   // one swap spare per layer
+        s.peer_prefill_reserve_bytes = core::host_vmm_peer_reserve(req.gpus.cards[1].device, req.peer_reserve_mib * kMiB, bytes, unit);
+        if (s.peer_prefill_reserve_bytes)
+            basalt::log::info(s.area.c_str(), "peer headroom for prompt copies: %.1f MiB extra",
+                              (double) s.peer_prefill_reserve_bytes / kMiB);
+    }
     s.expert_cache = req.expert_cache;
     s.resident_budget = req.resident_budget;
     s.pool_workers = req.pool_workers;
