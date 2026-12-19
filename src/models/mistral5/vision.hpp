@@ -34,8 +34,8 @@ ImagePlan plan_image(int w, int h, int image_size);
 /// 0-255 values, then (v / 255 - mean) / std with the CLIP statistics.
 void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>& planar);
 
-/// --vision: the encoder's BF16 weights staged in page-locked RAM once; an encode streams them through the card a layer at
-/// a time and takes its work buffers for the picture, then gives them back.
+/// --vision: the encoder's BF16 weights stay in the model file; an encode streams them a layer at a time through
+/// transient pinned staging and takes its work buffers for the picture, then gives them back.
 class ImageEncoder {
 public:
     ImageEncoder();
@@ -43,7 +43,7 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Stages the pack's v.* tensors (read from `fd`).
+    /// Validates the pack's v.* tensors and records their file offsets in `fd`; allocates nothing and reads no bytes.
     bool stage(const Pack& pack, int fd, std::string& err);
     bool staged() const { return impl_ != nullptr; }
     uint64_t weights_bytes() const;
