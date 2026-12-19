@@ -103,6 +103,45 @@ void test_ernie55_tool_form() {
     CHECK(!pre(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls</parameter>\n</invoke>\n</ernie:tool_call>"));
 }
 
+// A model that writes each call as a message of its own (Muse Glimmer): the join closes one message and opens the next
+// to the tool that call names, and the reply ends on the last call.
+void test_message_per_call_form() {
+    const ToolForm saved = tool_form();
+    ToolForm f;
+    f.call_open = "<fc>\n";
+    f.call_close = "</fc>";
+    f.fn_open = "<inv name=\"";
+    f.fn_mid = "\">\n";
+    f.fn_close = "</inv>\n";
+    f.param_open = "<p name=\"";
+    f.param_mid_text = f.param_mid_value = "\">";
+    f.param_close = "</p>\n";
+    f.text_end = "</p>";
+    f.trigger = "<fc>";
+    f.call_join = "<eom><start>to=";
+    f.call_join_end = "<msg>";
+    set_tool_form(f);
+    std::string err;
+    const char* tools = R"([{"name":"fact","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}},{"name":"ping"}])";
+    auto g = Grammar::parse(tool_call_gbnf(tools, ToolGrammarOptions{}, err), err);
+    ToolGrammarOptions single;
+    single.multiple_calls = false;
+    auto one = Grammar::parse(tool_call_gbnf(tools, single, err), err);
+    set_tool_form(saved);
+    CHECK(g && one);
+    if (!g || !one) return;
+    const std::string fact5 = "<fc>\n<inv name=\"fact\">\n<p name=\"n\">5</p>\n</inv>\n</fc>";
+    const std::string fact7 = "<fc>\n<inv name=\"fact\">\n<p name=\"n\">7</p>\n</inv>\n</fc>";
+    const std::string ping = "<fc>\n<inv name=\"ping\">\n</inv>\n</fc>";
+    CHECK(ok(g, fact5));
+    CHECK(ok(g, fact5 + "<eom><start>to=fact<msg>" + fact7));
+    CHECK(ok(g, fact5 + "<eom><start>to=fact<msg>" + fact7 + "<eom><start>to=ping<msg>" + ping));
+    CHECK(!pre(g, fact5 + fact7));                                   // a call is a message of its own
+    CHECK(!pre(g, fact5 + "<eom><start>to=ping<msg>" + fact7));      // the header names the call's tool
+    CHECK(!pre(g, fact5 + "<eom><start>to=other"));                  // a tool of the request
+    CHECK(ok(one, fact5) && !pre(one, fact5 + "<eom>"));              // parallel calls off: one call
+}
+
 void test_shared_block_tool_form() {
     // calls_share_block = true accepts adjacent and newline-separated calls inside one block
     const ToolForm saved = tool_form();
