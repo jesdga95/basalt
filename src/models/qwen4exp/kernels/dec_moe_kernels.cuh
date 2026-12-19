@@ -16,47 +16,60 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     pdl_wait();   // DEC_PDL2: launched during the router's tail
     if (tid == 0) { s_ncpu = 0; s_npeer = 0; }
     if (tid < kDmMaxX) s_nx[tid] = 0;
-    if (tid < n) s_ids[tid] = a.ids[tid];
+    for (int i = tid; i < n; i += kDmThreads) s_ids[i] = a.ids[i];
     __syncthreads();
-    if (tid < n) {
-        const int32_t e = s_ids[tid];
+    for (int i = tid; i < n; i += kDmThreads) {
+        const int32_t e = s_ids[i];
         // an id past the table or repeated within its token goes to the CPU pool: a device group then holds at most
         // one entry per token (at most the window rows; the persistent kernels run a longer group as tiles)
         bool ok = e >= 0 && e < a.n_expert;
-        for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
-        s_kind[tid] = ok ? dm_tier(a, e) : -1;
+        for (int j = i - i % a.k; ok && j < i; ++j) ok = s_ids[j] != e;
+        s_kind[i] = ok ? dm_tier(a, e) : -1;
     }
     __syncthreads();
     if (a.peer_cap > 0) {   // the peer's groups past peer_cap (distinct ids in routing order) go to the CPU pool
         __shared__ int32_t s_pf[kDmCap];
-        int first = tid;
-        const bool pe = tid < n && s_kind[tid] == 2;
-        if (pe)
-            for (int j = 0; j < tid; ++j)
-                if (s_ids[j] == s_ids[tid] && s_kind[j] == 2) { first = j; break; }
-        if (tid < kDmCap) s_pf[tid] = pe && first == tid;
+        constexpr int kPasses = (kDmCap + kDmThreads - 1) / kDmThreads;
+        int first_r[kPasses];
+        bool pe_r[kPasses];
+#pragma unroll
+        for (int u = 0; u < kPasses; ++u) {
+            const int i = tid + u * kDmThreads;
+            int first = i;
+            const bool pe = i < n && s_kind[i] == 2;
+            if (pe)
+                for (int j = 0; j < i; ++j)
+                    if (s_ids[j] == s_ids[i] && s_kind[j] == 2) { first = j; break; }
+            first_r[u] = first;
+            pe_r[u] = pe;
+            if (i < kDmCap) s_pf[i] = pe && first == i;
+        }
         __syncthreads();
-        int rank = 0;
-        if (pe)
-            for (int j = 0; j < first; ++j) rank += s_pf[j];
-        __syncthreads();
-        if (pe && rank >= a.peer_cap) s_kind[tid] = -1;
+#pragma unroll
+        for (int u = 0; u < kPasses; ++u) {
+            const int i = tid + u * kDmThreads;
+            int rank = 0;
+            if (pe_r[u])
+                for (int j = 0; j < first_r[u]; ++j) rank += s_pf[j];
+            if (pe_r[u] && rank >= a.peer_cap) s_kind[i] = -1;
+        }
         __syncthreads();
     }
-    if (tid < n) {
-        if (s_kind[tid] < 0) atomicAdd(&s_ncpu, 1);
-        else if (s_kind[tid] == 2) atomicAdd(&s_npeer, 1);
-        else if (s_kind[tid] >= 3) atomicAdd(&s_nx[s_kind[tid] - 3], 1);
+    for (int i = tid; i < n; i += kDmThreads) {
+        if (s_kind[i] < 0) atomicAdd(&s_ncpu, 1);
+        else if (s_kind[i] == 2) atomicAdd(&s_npeer, 1);
+        else if (s_kind[i] >= 3) atomicAdd(&s_nx[s_kind[i] - 3], 1);
     }
     __syncthreads();
     int npeers = s_npeer;   // every peer's entries
     for (int q = 0; q < a.n_x; ++q) npeers += s_nx[q];
     const bool plan = a.mode != 2, pub = a.mode != 1;
     if (blockIdx.x == 0 && !plan) {   // the ring's header only
-        if (tid < n) {
-            a.ring_m->ids[tid] = s_ids[tid];
-            a.ring_m->kind[tid] = s_kind[tid];
-            if (a.kinds) a.plan->kind[tid] = s_kind[tid];
+        for (int i = tid; i < n; i += kDmThreads) {
+            a.ring_m->ids[i] = s_ids[i];
+            a.ring_m->kind[i] = s_kind[i];
+            if (a.weights != nullptr) a.ring_m->w[i] = a.weights[i];
+            if (a.kinds) a.plan->kind[i] = s_kind[i];
         }
         if (a.kinds && tid == 0) {
             a.plan->counts[2] = npeers;
@@ -76,21 +89,22 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     } else if (blockIdx.x == 0) {
         DmPlan* p = a.plan;
         dm_group(s_ids, s_kind, n, 0, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, p->start, &s_ng, &s_ne);
-        if (tid < n) {
-            const int32_t kd = s_kind[tid];
-            p->kind[tid] = kd;
+        for (int i = tid; i < n; i += kDmThreads) {
+            const int32_t kd = s_kind[i];
+            p->kind[i] = kd;
             if (kd == 0) {
-                p->dst[s_pos[tid]] = tid;
-                p->tok[s_pos[tid]] = tid / a.k;
-                if (s_first[tid]) {
-                    const int32_t slot = a.res0[s_ids[tid]];
-                    p->ptr[s_gidx[tid]] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot]
+                p->dst[s_pos[i]] = i;
+                p->tok[s_pos[i]] = i / a.k;
+                if (s_first[i]) {
+                    const int32_t slot = a.res0[s_ids[i]];
+                    p->ptr[s_gidx[i]] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot]
                                                                                               : (size_t) slot * (size_t) a.blob));
                 }
             }
             if (pub) {
-                a.ring_m->ids[tid] = s_ids[tid];
-                a.ring_m->kind[tid] = kd;
+                a.ring_m->ids[i] = s_ids[i];
+                a.ring_m->kind[i] = kd;
+                if (a.weights != nullptr) a.ring_m->w[i] = a.weights[i];
             }
         }
         if (tid == 0) {

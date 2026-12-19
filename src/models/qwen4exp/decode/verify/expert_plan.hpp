@@ -62,6 +62,7 @@ struct DecMoe {
     float* rs = nullptr;
     bool pq2 = false;   // a layer's gate/up is Q2_0: the peer kernel's Q2_0 build
     bool ptile = false; // every layer is NVFP4 on the tiles and every peer card runs them: the peers' rows are f16 and their kernel the tile build
+    bool precombine = false; // single-peer tile mode: peer pre-combines exact FP32 w*y per token before PCIe write
     bool peer_live = false;                  ///< a peer window was launched and not yet waited for
     /// a further peer card: its own residency, ring, doorbell and done word ([0], [16], [32] of h_w as the first's)
     /// and its own persistent window; the FFN input's q8_1 rows and the rows it writes are the first peer's.  With

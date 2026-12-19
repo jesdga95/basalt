@@ -45,39 +45,59 @@ __device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int la
 }
 
 // ---------------------------------------------------------------- tier plan
-// Entry i (tid < n) of kind `want`: its group (distinct ids in routing order) and position.  s_* are block arrays.
+// Entry i (i < n) of kind `want`: its group (distinct ids in routing order) and position.  s_* are block arrays.
+// Supports kDmCap > kDmThreads (e.g. 512 entries on a 256-thread block) and compact integer types in DmTileShared.
 // Writes start[0..ng], and per entry pos[i] (its place in the entry list) for entries of kind `want`, -1 else.
-__device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_kind, int n, int want, int tid,
-                                         int32_t* s_first, int32_t* s_cnt, int32_t* s_gstart, int32_t* s_gidx,
-                                         int32_t* s_pos, int32_t* start, int32_t* s_ng, int32_t* s_ne) {
-    int first = tid, rank = 0, cnt = 0;
-    const bool mine = tid < n && s_kind[tid] == want;
-    if (mine) {
-        const int32_t e = s_ids[tid];
-        for (int j = 0; j < n; ++j)
-            if (s_ids[j] == e && s_kind[j] == want) {
-                if (j < first) first = j;
-                if (j < tid) ++rank;
-                ++cnt;
-            }
-    }
-    if (tid < kDmCap) {
-        s_first[tid] = mine && first == tid;
-        s_cnt[tid] = mine && first == tid ? cnt : 0;
+template<class KindT, class FlagT, class IdxT>
+__device__ __forceinline__ void dm_group(const int32_t* s_ids, const KindT* s_kind, int n, int want, int tid,
+                                         FlagT* s_first, IdxT* s_cnt, IdxT* s_gstart, IdxT* s_gidx,
+                                         IdxT* s_pos, int32_t* start, int32_t* s_ng, int32_t* s_ne) {
+    constexpr int kPasses = (kDmCap + kDmThreads - 1) / kDmThreads;
+    int first_r[kPasses], rank_r[kPasses];
+    bool mine_r[kPasses];
+#pragma unroll
+    for (int u = 0; u < kPasses; ++u) {
+        const int i = tid + u * kDmThreads;
+        int first = i, rank = 0, cnt = 0;
+        const bool mine = i < n && (int) s_kind[i] == want;
+        if (mine) {
+            const int32_t e = s_ids[i];
+            for (int j = 0; j < n; ++j)
+                if (s_ids[j] == e && (int) s_kind[j] == want) {
+                    if (j < first) first = j;
+                    if (j < i) ++rank;
+                    ++cnt;
+                }
+        }
+        first_r[u] = first;
+        rank_r[u] = rank;
+        mine_r[u] = mine;
+        if (i < kDmCap) {
+            s_first[i] = (FlagT) (mine && first == i ? 1 : 0);
+            s_cnt[i] = (IdxT) (mine && first == i ? cnt : 0);
+        }
     }
     __syncthreads();
-    if (mine && first == tid) {
-        int gi = 0, es = 0;
-        for (int j = 0; j < tid; ++j) { gi += s_first[j]; es += s_cnt[j]; }
-        s_gidx[tid] = gi;
-        s_gstart[tid] = es;
-        start[gi] = es;
+#pragma unroll
+    for (int u = 0; u < kPasses; ++u) {
+        const int i = tid + u * kDmThreads;
+        if (mine_r[u] && first_r[u] == i) {
+            int gi = 0, es = 0;
+            for (int j = 0; j < i; ++j) { gi += (int) s_first[j]; es += (int) s_cnt[j]; }
+            s_gidx[i] = (IdxT) gi;
+            s_gstart[i] = (IdxT) es;
+            start[gi] = es;
+        }
     }
     __syncthreads();
-    if (tid < kDmCap) s_pos[tid] = mine ? s_gstart[first] + rank : -1;
+#pragma unroll
+    for (int u = 0; u < kPasses; ++u) {
+        const int i = tid + u * kDmThreads;
+        if (i < kDmCap) s_pos[i] = (IdxT) (mine_r[u] ? (int) s_gstart[first_r[u]] + rank_r[u] : -1);
+    }
     if (tid == 0) {
         int ng = 0, ne = 0;
-        for (int j = 0; j < n; ++j) { ng += s_first[j]; ne += s_cnt[j]; }
+        for (int j = 0; j < n; ++j) { ng += (int) s_first[j]; ne += (int) s_cnt[j]; }
         start[ng] = ne;
         *s_ng = ng;
         *s_ne = ne;
@@ -90,8 +110,8 @@ __device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_
 __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int tid, int32_t* s_first, int32_t* s_cnt,
                                               int32_t* s_gstart, int32_t* s_gidx, int32_t* start, int32_t* s_ng,
                                               int32_t* s_ne, int& first_out, int& rank_out) {
-    static_assert(kDmCap % 32 == 0, "the scan divides kDmCap across 32 lanes");
-    constexpr int kPerLane = kDmCap / 32;
+    static_assert(kDmGlueCap % 32 == 0, "the scan divides kDmGlueCap across 32 lanes");
+    constexpr int kPerLane = kDmGlueCap / 32;
     int first = tid, rank = 0, cnt = 0;
     const int32_t e = tid < n ? s_key[tid] : -1;
     const bool mine = e >= 0;
@@ -110,7 +130,7 @@ __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int t
         }
     }
     const bool is_first = mine && first == tid;
-    if (tid < kDmCap) {
+    if (tid < kDmGlueCap) {
         s_first[tid] = is_first;
         s_cnt[tid] = is_first ? cnt : 0;
     }
@@ -170,10 +190,11 @@ __device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const
                                  const int32_t* nx, int n_vram, int n_cpu) {
     for (int q = 0; q < a.n_x; ++q) {
         DmRing* r = a.xring_m[q];
-        if (tid < n) {
-            const int32_t kd = kind[tid];
-            r->ids[tid] = ids[tid];
-            r->kind[tid] = kd == 3 + q ? 2 : kd >= 0 ? 0 : -1;
+        for (int i = tid; i < n; i += kDmThreads) {
+            const int32_t kd = kind[i];
+            r->ids[i] = ids[i];
+            r->kind[i] = kd == 3 + q ? 2 : kd >= 0 ? 0 : -1;
+            if (a.weights != nullptr) r->w[i] = a.weights[i];
         }
         if (tid == 0) {
             r->n_tok = a.n_tok;

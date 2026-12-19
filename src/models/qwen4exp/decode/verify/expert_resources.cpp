@@ -31,10 +31,12 @@ namespace basalt::core {
 
 int Verifier::tile_type(int64_t l) const {
     // NVFP4: CUDA0's groups run on the tiles whichever tier the window's other experts sit in (the CPU share runs the q8_1
-    // dot on its own rows). Beside a peer card or a layer split's stage, CUDA0 keeps the tiles for the all-resident graph.
+    // dot on its own rows). Beside a tile-capable peer card (dm_->ptile), CUDA0 also runs the 16-bit tiles so both cards
+    // share identical A16 tile math and Blackwell tensor cores; a non-tile peer or layer split keeps the all-resident gate.
     const int t = tile_format(l);
-    const bool alone = peer_ == nullptr && xpeers_.empty() && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
-    return t == 40 && !(ar_on() || alone) ? 0 : t;
+    const bool main_card = lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
+    const bool peer_ok = (peer_ == nullptr && xpeers_.empty()) || (dm_ != nullptr && dm_->ptile);
+    return t == 40 && !(ar_on() || (main_card && peer_ok)) ? 0 : t;
 }
 
 int Verifier::tile_format(int64_t l) const {
@@ -251,10 +253,18 @@ bool Verifier::dm_init(std::string& err) {
         }
     }
     if (d->pdev >= 0) {
+        d->precombine = d->ptile && d->xp.empty() && (g.n_embd % 4 == 0) && ss_->k <= 10;
+        if (d->precombine) {
+            d->rows_words = (size_t) (T * N);
+            for (size_t i = 0; i < d->rows_words; ++i)
+                ((volatile uint32_t*) d->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
+        }
         hs_init();
         gs_init();
     }
-    if (cpu_warm && codes_ok) {
+    // When the peer window uses 16-bit tiles (d->ptile), dm_route_kernel writes f16 rows (h_xh) and never populates
+    // q8_1 rows (h_xq); skip CpuWarm so workers do not score zeroed h_xq buffers every layer.
+    if (cpu_warm && codes_ok && !d->ptile) {
         CpuWarm* w = new CpuWarm;
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
@@ -269,7 +279,7 @@ bool Verifier::dm_init(std::string& err) {
         served = ", the peer card served by a persistent kernel (" + std::to_string(d->pblocks) + " blocks";
         for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
         served += ")";
-        if (d->ptile) served += " on the 16-bit tiles";
+        if (d->ptile) served += d->precombine ? " on the 16-bit tiles (exact FP32 peer pre-combine)" : " on the 16-bit tiles";
     }
     basalt::log::info("basalt verify", "the MoE tail planned on the device%s%s", served.c_str(),
                  all_resident_ ? ", for the windows with experts out of VRAM" : "");

@@ -20,7 +20,8 @@
 
 namespace basalt::kernels {
 
-constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
+constexpr int kDmCap = 512;          ///< entries per window (up to 64 rows x top-8 routed experts)
+constexpr int kDmGlueCap = 256;      ///< entries for non-tile glue / pk_moe kernels (<= 32 tokens, 256-thread single pass)
 constexpr int kDmMixMaxT = 12;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 
@@ -30,6 +31,7 @@ struct DmRing {
     int32_t ids[kDmCap] = {};
     int32_t kind[kDmCap] = {};       ///< 0: CUDA0's VRAM tier, 2: the peer card, 3 + q: further peer q, -1: the CPU
                                      ///< pool; a further peer's own ring holds its entries as 2 and every other GPU's as 0
+    float w[kDmCap] = {};            ///< router weights for peer-side exact FP32 weighted pre-combine
 };
 
 /// CUDA0's grouped plan (native_expert_grouped's lists) and every entry's tier, on the device.
@@ -44,6 +46,7 @@ struct DmPlan {
 
 struct DmRouteArgs {
     const int32_t* ids = nullptr;    ///< device: n_tok * k routed experts
+    const float* weights = nullptr;  ///< device: n_tok * k router weights (published to ring_m->w when non-null)
     const float* x = nullptr;        ///< device: n_tok * n_embd FFN input
     int n_tok = 0, k = 0, n_embd = 0, n_expert = 0, layer = 0;
     const int32_t* res0 = nullptr;   ///< this layer's CUDA0 residency row (slot or -1)
@@ -168,6 +171,7 @@ struct DmPeerArgs {
     const float* mx_m = nullptr;                 ///< mapped: ring s's fp32 rows, as many per ring as xq_stride holds q8_1 rows
     const DmMixLayer* mixl = nullptr;            ///< peer device: [steps] (the layer's slice; rec.x is the rows' copy)
     float* part_m = nullptr;                     ///< mapped: the out projection's partial, token t at t * n_embd
+    bool precombine = false;                     ///< TILE: accumulate exact FP32 w*y on peer into rows_m[tok * n_embd]
 };
 /// CUDA0: the mixer doorbell of `ring` (DmPeerArgs::mix): n_tok q8_1 rows of n_embd from xq to xq_m, then seq_m.
 /// `work`: the peer computes its heads (bit 30).
@@ -278,6 +282,6 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                      const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m, uint32_t ring,
                      void* stream, bool dep = false, const volatile uint32_t* tag_done = nullptr,
                      const volatile uint32_t* cpu_done = nullptr, unsigned int* cpu_seen = nullptr,
-                     const float* shared_gate = nullptr);
+                     const float* shared_gate = nullptr, bool peer_precombine = false);
 
 }  // namespace basalt::kernels

@@ -42,7 +42,7 @@ inline constexpr int kVerifyHostMaxT = 64;
 /// entry a thread of a block, kDmCap of them, at the model's routed experts (8 routed experts: kDmCap / 8), at most this
 /// many; a batch window of more rows plans its experts on the host.  A peer's expert groups run in tiles of kDmTileEnt
 /// entries, so its window is as wide as CUDA0's.
-inline constexpr int kVerifyDmMaxRows = 32;
+inline constexpr int kVerifyDmMaxRows = 64;
 /// Entries of one expert group the grouped GPU kernels take (s2_expert_grouped.cu): a plan splits an expert that more
 /// rows of a window route to into several groups of one blob.
 inline constexpr int kGroupMaxEntries = 8;

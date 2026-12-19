@@ -37,7 +37,7 @@ __device__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const in
         if (pe)
             for (int j = 0; j < tid; ++j)
                 if (r_ids[j] == r_ids[tid] && r_kind[j] == 2) { first = j; break; }
-        if (tid < kDmCap) r_pf[tid] = pe && first == tid;
+        if (tid < kDmGlueCap) r_pf[tid] = pe && first == tid;
         __syncthreads();
         int rank = 0;
         if (pe)
@@ -102,7 +102,7 @@ __device__ __forceinline__ void dm_xh_rows(const float* x, uint4* dst, int n_tok
 // DEC_GLUE & 2: dm_route_kernel's mode 2 (with kinds) in one block, the mapped q8_1 rows copied from `xq` (the
 // same q8_1_store bits); called after the block's pdl_wait
 __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
-    __shared__ int32_t r_ids[kDmCap], r_kind[kDmCap], r_pf[kDmCap], r_cnt[3 + kDmMaxX];
+    __shared__ int32_t r_ids[kDmGlueCap], r_kind[kDmGlueCap], r_pf[kDmGlueCap], r_cnt[3 + kDmMaxX];
     const int n = a.n_tok * a.k;
     if (tid < 3 + kDmMaxX) r_cnt[tid] = 0;
     const int n16 = a.n_tok * (a.n_embd / 32) * 36 / 16;
@@ -160,7 +160,7 @@ __device__ __forceinline__ void dm_landed_wait(const DmGlueArgs& a, unsigned nee
 // top-10 runs; once the ids are out, the kinds and the header, then one fence and every doorbell.  It reads nothing the
 // read writes before those counts, so it needs no pdl_wait; with `reset` it zeroes them for the layer's next window.
 __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, int32_t* s_res, bool reset) {
-    __shared__ int32_t r_ids[kDmCap], r_kind[kDmCap], r_pf[kDmCap], r_cnt[3 + kDmMaxX];
+    __shared__ int32_t r_ids[kDmGlueCap], r_kind[kDmGlueCap], r_pf[kDmGlueCap], r_cnt[3 + kDmMaxX];
     const int n = a.n_tok * a.k;
     int32_t* const res0 = s_res;
     int32_t* const res1 = a.res1 != nullptr ? s_res + a.n_expert : nullptr;
@@ -220,9 +220,9 @@ template<int TG, int TU = TG>
 __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, NativeExpertLayout L,
                                                             float* __restrict__ gate, float* __restrict__ up,
                                                             block_q8_1* __restrict__ hq) {
-    __shared__ int32_t s_ids[kDmCap], s_start[kDmCap + 1], s_tok[kDmCap];
-    __shared__ unsigned long long s_ptr[kDmCap];
-    constexpr int kDmWarps = kDmCap / 32;
+    __shared__ int32_t s_ids[kDmGlueCap], s_start[kDmGlueCap + 1], s_tok[kDmGlueCap];
+    __shared__ unsigned long long s_ptr[kDmGlueCap];
+    constexpr int kDmWarps = kDmGlueCap / 32;
     __shared__ uint32_t s_tab[kDmGlueExperts];
     __shared__ uint16_t s_gs[kDmGlueExperts];
     __shared__ int2 s_wtot[kDmWarps];

@@ -48,7 +48,7 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
             if ((++spins & 255u) != 0u) continue;
             if (*(volatile unsigned int*) w.abort != 0u) { ok = false; break; }
             if (blockIdx.x == 0 && *w.seq_m == 0xffffffffu) {
-                dm_abort(w, nullptr, 3u, 2u, -1, v, target);
+                dm_abort(w, static_cast<const DmShared*>(nullptr), 3u, 2u, -1, v, target);
                 ok = false;
                 break;
             }
@@ -73,9 +73,10 @@ __device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return *(
 // them in the L2.  Each part is skipped or cut short once the doorbell is in (kDmWarmGo).  Writes nothing the rings
 // read.  Not inlined: the rings' expert loop keeps its own register allocation.  `a` is taken by value: a reference to
 // the kernel parameter makes ptxas build a local copy that the non-inlined callee reads through an unset base.
-template<bool XH>
-__device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const uint8_t* rows, int n_tok, int layer,
-                                     uint32_t next, float* logits, unsigned long long* list, unsigned int ring_arrivals) {
+template<bool XH, class SmT>
+__device__ __noinline__ void dm_warm(DmPeerArgs a, SmT& sm, uint8_t* warm_smem, int warm_smem_bytes, const uint8_t* rows,
+                                     int n_tok, int layer, uint32_t next, float* logits, unsigned long long* list,
+                                     unsigned int ring_arrivals) {
     __shared__ int32_t s_last, s_go;   // block-uniform decisions (go moves while the block reads it)
     __shared__ unsigned int s_n;
     unsigned int* go = a.arrive + kDmWarmGo;
@@ -91,11 +92,10 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const uint8_t* 
     }
     __syncthreads();
     // the predictor reads at most kDmWarmTok tokens' rows, staged in the block's shared memory (int8 values and the
-    // block scales) over the rings' grid, SwiGLU and output buffers
-    constexpr int kSx = (int) (sizeof(sm.grid) + sizeof(sm.hq) + sizeof(sm.out));
-    const int pt = min(min(n_tok, kDmWarmTok), kSx / (a.n_embd + nblk * 4));
+    // block scales) over the caller's scratch buffer (tsmem in TILE mode, grid/hq/out otherwise)
+    const int pt = min(min(n_tok, kDmWarmTok), warm_smem_bytes / (a.n_embd + nblk * 4));
     if (on && (int) (blockIdx.x - 1) * WB < ne && !s_go) {
-        int8_t* sx = (int8_t*) sm.grid;
+        int8_t* sx = (int8_t*) warm_smem;
         float* sd = (float*) (sx + (size_t) pt * a.n_embd);
         for (int i = tid; i < pt * nblk; i += kDmThreads) {
             if constexpr (XH) {   // f16 rows (pairs at xh_pos): the block's 32 values to int8 with one scale, in value order
@@ -164,7 +164,7 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const uint8_t* 
     }
     __syncthreads();
     if (s_last && on && !s_go) {   // the last to arrive: the list
-        int32_t* first = (int32_t*) sm.grid;   // restaged by the next ring's experts
+        int32_t* first = (int32_t*) warm_smem;   // restaged by the next ring's experts
         for (int i = tid; i < kDmPredExperts; i += kDmThreads) first[i] = INT32_MAX;
         const int k = a.k, n = pt * k;
         if (warp < pt) {
