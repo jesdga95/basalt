@@ -345,6 +345,8 @@ public:
     /// read runs a longer prompt as chunks returns the rows its read runs as windows, so the fold takes only the prompts its
     /// solo read cuts the same way.
     virtual int64_t prompt_fold_read_limit() const { return INT64_MAX; }
+    /// With prompt folding on: true when a slot's forced prompt rows ask for no head (their picks are never used).
+    virtual bool prompt_fold_headless() const { return false; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
