@@ -71,7 +71,7 @@ uint64_t main_fixed_bytes(const Pack& pack, int64_t context, KvType kv, int sess
     n += (uint64_t) g.n_embd * 4;   // the final norm's factors
     const uint64_t all = attach_bytes(pack, context, kv, sessions), later = later_card_bytes(g, sessions);
     n += all > later ? all - later : 0;
-    n += (uint64_t) std::max(sessions, 1) * (kSessionOwn + pool_fixed_bytes(g));
+    n += (uint64_t) std::max(sessions, 1) * (kSessionOwn + pool_fixed_bytes(g, draft));
     return n + vision_room(pack, vision);
 }
 
@@ -137,7 +137,7 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
         uint64_t taken = 0;
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c)) taken += floor_shapes_[(size_t) k].plan.conv(want) + (k == 0 ? shared_bytes(g, want, kv_, n_sess) : later_card_bytes(g, n_sess));
-        core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, gran, cut_.begin(c), cut_.end(c), c == 0);
+        core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), gran, cut_.begin(c), cut_.end(c), c == 0);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own = c == 0 ? shared_bytes(g, want, kv_, n_sess) + kSessionOwn : later_card_bytes(g, n_sess) + kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
@@ -181,7 +181,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         sk.layer_full.push_back(at);
         sk.layer_token.push_back(ring ? 0 : 2 * cell);
     }
-    sk.fixed = {(uint64_t) n * pool_fixed_bytes(g)};
+    sk.fixed = {(uint64_t) n * pool_fixed_bytes(g, ask.req.draft && g.draft.layers > 0)};
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
         return;
