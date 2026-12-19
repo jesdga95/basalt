@@ -83,11 +83,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
-- **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
-  two layers ahead of the products. With two or more peer cards, a layer whose every expert is resident on one peer
-  card computes its prompt experts there. Other layers stage peer weights directly when peer access and a test copy
-  succeed, or through a page-locked host buffer otherwise. The expert
-  hidden rows reuse the mixer's projection buffer, and DeltaProduct and sparse attention share scratch because only
+- **Prompt:** with two or more peer cards, a layer whose experts all reside on one peer can run its expert products
+  there. For other layers the main card stages off-card experts two layers ahead. It copies peer weights directly
+  when peer access and a test copy succeed, or through a page-locked host buffer otherwise. The expert hidden
+  rows reuse the mixer's projection buffer, and DeltaProduct and sparse attention share scratch because only
   one runs in each block. The buffers and staging can borrow VRAM from cached copies until decode starts. Expert homes
   stay in place. If even a 512-row chunk cannot fit, the engine returns the borrowed memory and reads the remaining
   rows in smaller decode windows. This is slower and logs a warning.
@@ -145,11 +144,6 @@ use one peer. A layer split (`--gpu-mode split`) is not available, and a start t
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
-
-With two or more peer cards, a prompt layer whose experts all have a home on one card computes its prompt experts there
-instead of staging them on the main card; the rest keep the staging path. On six RTX 5060 Ti at 176 W
-(`--gpu 0,1,2,3,4,5 --gpu-mode peer`, every expert a layer peer-resident), the 16K prompt read rose from 3,566 to 5,570
-tok/s, while decode was unchanged (conversation / structured / prose 121 / 178 / 118 tok/s).
 
 ## Flags
 
