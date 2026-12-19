@@ -135,6 +135,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
             if (diag(l)) dump("ffn_out-" + std::to_string(l), mlp2_, (int64_t) R * E);
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
+        if (bk::cvec().covers(l)) bk::cvec_apply(Xn_, l, R, (int64_t) bk::kHcMult * E, nullptr, 0, nullptr, 0, false, bk::kHcMult, stream_);
         std::swap(X_, Xn_);
         if (!m_.diag_dump().empty()) dump("l_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
         if (prefill_live_ && *prefill_live_ && l + 1 < g_.n_layers)
@@ -207,6 +208,7 @@ bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l
             bk::rms_norm_rows(mlp_, F(l, "post_ffw_norm.weight"), mlp2_, R, E, g_.rms_eps, stream_);
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
+        if (bk::cvec().covers(l)) bk::cvec_apply(Xn_, l, R, (int64_t) bk::kHcMult * E, nullptr, 0, nullptr, 0, false, bk::kHcMult, stream_);
         std::swap(X_, Xn_);
     }
     return true;
