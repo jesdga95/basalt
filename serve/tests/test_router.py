@@ -347,6 +347,42 @@ class PoolRouting(Base):
         self.router.leave(named)
         self.router.leave(followup)
 
+    def test_turn_avoids_a_replica_reading_a_prompt(self):
+        primary, replica = self.router.pools[self.svcs["A"]]
+        primary.engine.batch = replica.engine.batch = 2
+
+        def join(session=None, prefix=""):
+            turn = self.router.join(primary, generation=True, session=session, prefix=prefix)
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        def reading(service, on):
+            with service.status_lock:
+                if on:
+                    service.live_reqs[0] = ({"busy": True, "first_token": None}, None)
+                else:
+                    service.live_reqs.pop(0, None)
+
+        named = join(session="conversation")
+        self.assertIs(named.replica, primary)
+        seed = join(prefix="A long system prompt. First question.")
+        self.assertIs(seed.replica, replica)
+        reading(primary, True)
+        fresh = join()
+        self.assertIs(fresh.replica, replica)  # equal load, the primary reads a prompt: the other card takes it
+        self.router.leave(fresh)
+        followup = join(session="conversation")
+        self.assertIs(followup.replica, primary)  # a session keeps its card while that card reads
+        self.router.leave(followup)
+        reading(primary, False)
+        reading(replica, True)
+        hinted = join(prefix="A long system prompt. First question. Second question.")
+        self.assertIs(hinted.replica, primary)  # a prompt head does not hold a turn behind a read
+        self.router.leave(hinted)
+        reading(replica, False)
+        self.router.leave(seed)
+        self.router.leave(named)
+
     def test_replica_with_room_keeps_its_requests(self):
         primary = self.svcs["A"]
         replica = self.router.pools[primary][1]

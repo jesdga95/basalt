@@ -10,7 +10,8 @@ mixed traffic cannot starve or thrash:
     finished their running requests.
   * A loaded model takes all the requests queued for it at that moment, in one batch.
   * A pooled model's generation request takes a replica only once one has a free slot; until then it waits here, unbound,
-    and goes to its preferred replica when that one has room, else to whichever card freed first.
+    and goes to its preferred replica when that one has room, else to whichever card freed first. Among replicas with
+    room one that is reading no prompt goes first (an engine reads one prompt at a time); a session's card still wins.
   * A failed load fails that batch with the load's error and the queue moves on; the next request for it tries again.
 With one model loaded at a time, every waiting request for another model needs the loaded one gone, so a request waits
 whenever another does.
@@ -692,10 +693,13 @@ class Router(RouterStatus):
                 # Rotate a local sequence so unseen sessions alternate across equal replicas.
                 cursor = self.pool_session_cursors[turn.svc] % len(pool)
                 replicas = pool[cursor:] + pool[:cursor]
-            # The least loaded replica by how full it is (requests over its slots), so a card with fewer slots
-            # ("max-running": "16,8") gets its share and not half; ties go to the one with more slots. With equal
-            # slots this orders exactly as the raw request count did.
-            least = min(replicas, key=lambda r: (self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
+            # The least loaded replica: one with a free slot, then one reading no prompt (an engine reads one prompt
+            # at a time, so a turn sent to a reading card waits for that read whatever slots are free), then by how
+            # full it is (requests over its slots), so a card with fewer slots ("max-running": "16,8") gets its share
+            # and not half; ties go to the one with more slots.
+            reading = {r: self._reading(r) for r in replicas}
+            least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
+                                                 self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
@@ -703,13 +707,16 @@ class Router(RouterStatus):
             elif turn.prefix:
                 def affinity(replica):
                     length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[replica]), default=0)
-                    busy = self.in_flight[replica]
-                    return (-busy, length) if self.pool_spread else (length, -busy)
+                    busy, idle = self.in_flight[replica], not reading[replica]
+                    room = busy < self._replica_slots(replica)
+                    return (room, idle, -busy, length) if self.pool_spread else (length, idle, -busy)
 
                 best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
                 if self.pool_spread:
                     least = candidate
-                elif best[0]:
+                elif best[0] and not (reading[candidate] and not reading[least]):
+                    # a prompt head is a weak hint of where the K/V sits: it does not hold a turn behind a read
+                    # while a card that reads nothing has room
                     preferred = candidate
             turn.replica = least
             if preferred is not None and self._affinity_takes(preferred, least):
@@ -750,6 +757,15 @@ class Router(RouterStatus):
         if not (replicas and turn.generation and turn.holds):
             return True
         return any(self.in_flight[r] < self._replica_slots(r) for r in replicas)
+
+    @staticmethod
+    def _reading(replica) -> int:
+        """The requests on `replica` with no token yet: reading their prompt, or waiting for the engine's one read."""
+        lock, live = getattr(replica, "status_lock", None), getattr(replica, "live_reqs", None)
+        if lock is None or not isinstance(live, dict):
+            return 0
+        with lock:
+            return sum(1 for st, _ in live.values() if st.get("busy") and st.get("first_token") is None)
 
     def _replica_slots(self, replica) -> int:
         """The slots a replica generates at once, as its engine reports them; one until it says otherwise."""
