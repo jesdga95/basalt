@@ -13,9 +13,10 @@ Shared::~Shared() {
 namespace {
 
 // The forward's scratch of `R` rows, one allocation each through `a` (bytes -> pointer, null once one failed): what
-// Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits.
+// Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits; `head`: the head's rows (a split's
+// later card runs no head).
 template <class A>
-void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a) {
+void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true) {
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -23,7 +24,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a) {
     s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
     s.act_h = a(wg::act_bytes(g.n_ff));
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
-    s.hraw = f(R * g.vocab_rows());
+    s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     if (g.draft.layers > 0) lay_draft(s.draft, g, R, a);
@@ -80,7 +81,19 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
     return sum;
 }
 
-bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err) {
+uint64_t later_card_bytes(const Geometry& g, int sessions) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    Shared s;
+    lay_shared(s, g, window_rows(sessions), false, count, false);
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g));
+}
+
+bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
     R = rows;
     bool ok = true;
     auto a = [&](size_t bytes) -> void* {
@@ -92,7 +105,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a);
+    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
@@ -111,7 +124,9 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    split_sync();
     graphs_.clear();
+    split_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
@@ -128,35 +143,41 @@ bool Session::init(std::string& err) {
     caches_.assign((size_t) g_.n_layers, SegKv{});
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
-    // while the session holds a conversation
-    uint8_t* fixed = (uint8_t*) pooled_.add_fixed(pool_fixed_bytes(g_), err);
+    // while the session holds a conversation. On a split each card's layers from its own pool.
+    pooled_.clear();
+    pooled_.resize((size_t) m_.cut().cards());
+    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_), err);
     if (!fixed) return false;
-    std::vector<void*> full_at, ring_at;
-    int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
-    {
-        std::vector<uint64_t> full, ring;
-        pool_cells(g_, m_.kv_type(), full, ring, ring_cap);
-        if (!full.empty() && (full_cs = pooled_.add_cells(full, m_.context(), full_at, err)) == 0) return false;
-        if (!ring.empty() && (ring_cs = pooled_.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
-    }
-    size_t full_next = 0, ring_next = 0;
-    for (int l = 0; l < g_.n_layers; ++l) {
-        SegKv& c = caches_[(size_t) l];
-        if (g_.swa[(size_t) l]) {
-            c.cap = ring_cap;
-            c.k = ring_at[ring_next++];
-            c.v = ring_at[ring_next++];
-            c.cs = c.vcs = ring_cs;
-        } else {
-            c.cap = m_.context();
-            c.k = full_at[full_next++];
-            c.v = full_at[full_next++];
-            c.cs = c.vcs = full_cs;
+    for (int card = 0; card < m_.cut().cards(); ++card) {
+        const core::OnDevice on(m_.device_of(card));
+        core::PooledKv& pooled = pooled_[(size_t) card];
+        std::vector<void*> full_at, ring_at;
+        int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
+        {
+            std::vector<uint64_t> full, ring;
+            pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
+            if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
+            if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
+        size_t full_next = 0, ring_next = 0;
+        for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
+            SegKv& c = caches_[(size_t) l];
+            if (g_.swa[(size_t) l]) {
+                c.cap = ring_cap;
+                c.k = ring_at[ring_next++];
+                c.v = ring_at[ring_next++];
+                c.cs = c.vcs = ring_cs;
+            } else {
+                c.cap = m_.context();
+                c.k = full_at[full_next++];
+                c.v = full_at[full_next++];
+                c.cs = c.vcs = full_cs;
+            }
+        }
+        pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
     }
     logits_ = (float*) fixed;
-    pooled_.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
-    m_.set_least(pooled_.least_backing());
+    m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, [&](size_t bytes) { return alloc(bytes, ok); });
     if (ds_ && ok) {   // the rings start empty; the drafts' and the commits' pinned staging
@@ -195,7 +216,7 @@ bool Session::init(std::string& err) {
         m_.shared() = sh_;
     }
     x_ = sh_.get();
-    return true;
+    return !m_.cut().split() || split_init(err);
 }
 
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err) {

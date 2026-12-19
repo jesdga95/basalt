@@ -27,6 +27,7 @@
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/prompt.hpp"
+#include "models/museglimmer/split_run.hpp"
 
 #include <cuda_runtime.h>
 
@@ -70,10 +71,11 @@ struct Shared {
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     PromptPath prompt;
     std::unique_ptr<Shared> side;
+    std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
     std::vector<void*> bufs;
-    // session.cpp
+    // session.cpp; `head`: the head's rows (not on a split's later card)
     ~Shared();
-    bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err);
+    bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
 };
 
 class Session final : public model::BatchSession {
@@ -99,6 +101,8 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
+    // a split runs its windows' graphs itself, one a card (split_window)
+    bool batch_captured() const override { return !m_.cut().split(); }
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
@@ -150,7 +154,8 @@ public:
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
-    int prefill_window_rows() const override { return kChunk; }
+    // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
+    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
     int prefill_beside_rows() const override { return 1; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
@@ -178,6 +183,14 @@ private:
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
     void draft_reset(int64_t pos);
+    // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
+    // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
+    bool split_init(std::string& err);
+    bool split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err);
+    void split_card_body(int card, int rows, int64_t full_keys);
+    void split_main_body(int rows, int head, int64_t full_keys, float* logits);
+    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0);
+    bool split_sync() const;
 
     MuseGlimmerModel& m_;
     const Geometry& g_;
@@ -185,11 +198,13 @@ private:
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
-    core::PooledKv pooled_;                  // the global layers' cells, the rings and the logits
+    std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: global layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, one a card
+    const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
     float* lp_ = nullptr;

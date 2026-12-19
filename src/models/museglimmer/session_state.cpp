@@ -5,9 +5,14 @@
 namespace basalt::models::museglimmer {
 
 size_t Session::running_bytes() const {
-    for (int l = 0; l < g_.n_layers; ++l)
-        if (g_.swa[(size_t) l]) return (size_t) g_.window * (size_t) caches_[(size_t) l].cs;   // every ring in one range
-    return 0;
+    size_t n = 0;
+    for (int c = 0; c < m_.cut().cards(); ++c)   // a card's rings in one range
+        for (int l = m_.cut().begin(c); l < m_.cut().end(c); ++l)
+            if (g_.swa[(size_t) l]) {
+                n += (size_t) g_.window * (size_t) caches_[(size_t) l].cs;
+                break;
+            }
+    return n;
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
@@ -15,26 +20,45 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save && (int64_t) hist_.size() - pos > kChunk)
         return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
-    bool rings_done = false;
-    for (int l = 0; l < g_.n_layers; ++l)
-        if (g_.swa[(size_t) l]) {
-            // cells pos - window .. pos - 1 in ring order: a run to the ring's end, then its start (two pieces at every
-            // position; the second is empty when the run does not wrap). Before the window fills, the cells of the
-            // negative positions are ones a later row writes before it reads them. Rings side by side in one range (the
-            // KV pool): the same two runs hold every window layer's cells.
-            const SegKv& c = caches_[(size_t) l];
-            if (rings_done) continue;
-            rings_done = true;
-            uint8_t* base = static_cast<uint8_t*>(c.k);   // the range's first cache
-            if (pos < g_.window) {   // (the ring maps only the positions held: cells 0 .. pos - 1)
-                st.regions.push_back({base, (size_t) pos * c.cs});
-                continue;
+    st.peer_regions.clear();
+    st.further.clear();
+    for (int card = 0; card < m_.cut().cards(); ++card) {
+        // a later card's rings: the first one's in peer_regions, the rest's in further
+        std::vector<core::DeviceRegion> regions;
+        bool rings_done = false;
+        for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l)
+            if (g_.swa[(size_t) l]) {
+                // cells pos - window .. pos - 1 in ring order: a run to the ring's end, then its start (two pieces at every
+                // position; the second is empty when the run does not wrap). Before the window fills, the cells of the
+                // negative positions are ones a later row writes before it reads them. Rings side by side in one range (the
+                // KV pool): the same two runs hold every window layer's cells.
+                const SegKv& c = caches_[(size_t) l];
+                if (rings_done) continue;
+                rings_done = true;
+                uint8_t* base = static_cast<uint8_t*>(c.k);   // the range's first cache
+                if (pos < g_.window) {   // (the ring maps only the positions held: cells 0 .. pos - 1)
+                    regions.push_back({base, (size_t) pos * c.cs});
+                    continue;
+                }
+                const int64_t w = g_.window, first = ((pos - w) % c.cap + c.cap) % c.cap;
+                const int64_t run = std::min(w, c.cap - first);
+                regions.push_back({base + (size_t) first * c.cs, (size_t) run * c.cs});
+                regions.push_back({base, (size_t) (w - run) * c.cs});
             }
-            const int64_t w = g_.window, first = ((pos - w) % c.cap + c.cap) % c.cap;
-            const int64_t run = std::min(w, c.cap - first);
-            st.regions.push_back({base + (size_t) first * c.cs, (size_t) run * c.cs});
-            st.regions.push_back({base, (size_t) (w - run) * c.cs});
+        if (card == 0) {
+            st.regions.insert(st.regions.end(), regions.begin(), regions.end());
+        } else if (card == 1) {
+            st.peer_regions = std::move(regions);
+            st.peer_stream = sh_->split->cards[1].stream;
+            st.peer_device = m_.device_of(1);
+        } else {
+            core::RunningState::LaterCard later;
+            later.regions = std::move(regions);
+            later.stream = sh_->split->cards[(size_t) card].stream;
+            later.device = m_.device_of(card);
+            st.further.push_back(std::move(later));
         }
+    }
     st.stream = stream_;
     return {};
 }
@@ -58,6 +82,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
     cudaStreamSynchronize(stream_);
+    if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     kv.clear();
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
@@ -90,6 +115,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     cudaStreamSynchronize(stream_);
     draft_reset(positions);
+    if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
@@ -114,37 +140,56 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
-    bool refused = false;
-    std::string err;
-    if (pooled_.back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), m_.clear_stream(), refused, err)) return {};
-    return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
+    for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
+        bool refused = false;
+        std::string err;
+        const core::OnDevice on(m_.device_of(c));
+        if (!pooled_[(size_t) c].back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(c), m_.clear_stream(c), refused, err))
+            return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
+    }
+    return {};
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
+        split_sync();
         graphs_.clear();
         direct_.clear();
+        split_graphs_.clear();
     }
-    pooled_.trim(positions, m_.kv_pool());
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        const core::OnDevice on(m_.device_of(c));
+        pooled_[(size_t) c].trim(positions, m_.kv_pool(c));
+    }
 }
 
 std::string Session::kv_pool_line() const {
-    if (pooled_.empty()) return {};
+    if (pooled_.empty() || pooled_[0].empty()) return {};
+    uint64_t free = 0, budget = 0, backing = 0;
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        free += m_.kv_pool(c).pool.free();
+        budget += m_.kv_pool(c).pool.budget();
+        backing += pooled_[(size_t) c].backing();
+    }
     char line[200];
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
-                  (double) m_.kv_pool().pool.free() / 1048576.0, (double) m_.kv_pool().pool.budget() / 1048576.0,
-                  (long long) pooled_.backed(), (double) pooled_.backing() / 1048576.0);
+    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)", (double) free / 1048576.0,
+                  (double) budget / 1048576.0, (long long) pooled_[0].backed(), (double) backing / 1048576.0);
     return line;
 }
 
-std::vector<Session::CardKv> Session::kv_by_card() const { return {{m_.device(), pooled_.backing()}}; }
+std::vector<Session::CardKv> Session::kv_by_card() const {
+    std::vector<CardKv> v;
+    for (int c = 0; c < m_.cut().cards(); ++c) v.push_back({m_.device_of(c), pooled_[(size_t) c].backing()});
+    return v;
+}
 
 std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
-    const uint64_t held = m_.kv_pool().reservoir.free_bytes();
-    if (held == 0) return {};
-    return {{m_.device(), held}};
+    std::vector<CardKv> v;
+    for (int c = 0; c < m_.cut().cards(); ++c)
+        if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes()) v.push_back({m_.device_of(c), held});
+    return v;
 }
 
 }  // namespace basalt::models::museglimmer
