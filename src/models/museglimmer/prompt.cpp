@@ -6,6 +6,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/split_blas.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -99,6 +100,12 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         return false;
     }
     blas_ = h;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
+        main_bits_ = std::make_unique<MainCardBlas>();
+        if (!main_bits_->init(m.device(), err)) return false;
+    }
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
     return unpark(err);
@@ -127,18 +134,24 @@ bool PromptPath::unpark(std::string& err) {
     return true;
 }
 
-void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
-    const int E = m_->geo().n_embd;
+const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
     cudaEventSynchronize(staged_);
-    for (int i = 0; i < n; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) n * 4, cudaMemcpyHostToDevice, st);
+    for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
-    cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
-    cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
-    forward(0, m_->geo().n_layers, n, pos0, io_ + kChunk, caches, st, false);
+    return io_ + kChunk;
 }
 
-void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
+void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1) {
+    const int E = m_->geo().n_embd;
+    const int32_t* pos = positions(n, pos0, st);
+    cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
+    forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false);
+}
+
+void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
+                       int l1) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);
@@ -152,7 +165,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     const Mat& em = m.embedding();
     embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
-    forward(0, g.n_layers, rows, pos0, pos, caches, st, paced);
+    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
 
 // The chunk's layers. The attention's products are A16: the release's NVFP4 weights against the bf16 rows decode packs,
@@ -167,6 +180,11 @@ void PromptPath::gemm(const Mat& w, const uint16_t* wb, float* y, int64_t ld, co
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    if (main_bits_) {   // [split] a later card: the main card's algorithm
+        if (!main_bits_->gemm(w.rows, rows, w.K, w.scale, wb, act, zero_, y, ld, blas_ws_, kBlasWorkspace, st))
+            throw std::runtime_error("museglimmer prompt: the main card's cuBLAS algorithm does not run on this card");
+        return;
+    }
     const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.scale, wb, CUDA_R_16BF,
                                           (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);

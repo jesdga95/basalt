@@ -30,12 +30,14 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
     }
     cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
+    staged_h_ = io;
     return full_keys_of(last);
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
     const int64_t keys = stage(tokens, rows, pos0, nullptr);
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+    if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct

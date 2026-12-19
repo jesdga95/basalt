@@ -4,6 +4,7 @@
 // to card as fp32 rows, so the cut rounds nothing.
 #pragma once
 
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
@@ -41,5 +42,8 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
 
 /// What every card keeps free past its part.
 constexpr uint64_t kSplitMargin = 512ull << 20;
+
+/// The dry run of a split start (memory_plan.hpp): the cut over the asked cards and each card's part.
+void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p);
 
 }  // namespace basalt::models::museglimmer
