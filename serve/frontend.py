@@ -647,6 +647,9 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
         if schema is not None and not isinstance(schema, dict):
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '
                              f"parameters), not {type(schema).__name__}")
+        if isinstance(schema, dict) and schema.get("properties") is not None and not isinstance(schema["properties"], dict):
+            raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}.properties" must be an object, '
+                             f'not {type(schema["properties"]).__name__}')
     return stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
 
 
