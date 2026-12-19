@@ -32,11 +32,13 @@ They hold no CUDA libraries and no Python environment. Needs:
   CUDA support for RTX Spark devices.
   On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
   update the driver before anything else.
-- cuBLAS 13 (`libcublas.so.13` and `libcublasLt.so.13`; `cublas64_13.dll` and `cublasLt64_13.dll` on Windows), from the
-  CUDA 13 toolkit or its cuBLAS package, where the system finds it: the loader's path on Linux (`ldconfig` or
-  `LD_LIBRARY_PATH`; a source build also looks in the folder of the toolkit it was built with), a `PATH` directory on Windows (a Windows-on-Arm toolkit keeps it in its `bin\arm64`, a CUDA 13.5 x64
-  toolkit in its `bin\x64`). The CUDA runtime is linked into the programs. Without cuBLAS the programs still start;
-  `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
+- cuBLAS 13 (`libcublas.so.13` and `libcublasLt.so.13`; `cublas64_13.dll` and `cublasLt64_13.dll` on Windows), where the
+  system finds it: on Linux, the loader's path (`ldconfig` or `LD_LIBRARY_PATH`; a source build also looks in the folder
+  of the toolkit it was built with); on Windows, download a CUDA 13 `libcublas` zip from
+  `https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/` (`windows-arm64/` on Arm64) and
+  copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `basalt.exe` (or put
+  that folder on `PATH`), or install the CUDA 13 toolkit. The CUDA runtime is linked into the programs. Without cuBLAS
+  the programs still start; `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
   On a Windows-on-Arm machine the x64 archive cannot load the Arm64 cuBLAS (an x64 process cannot load Arm64 DLLs)
   and refuses the sm_121 GPU: use `windows-arm64` there.
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
