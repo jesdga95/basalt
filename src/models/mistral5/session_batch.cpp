@@ -75,20 +75,29 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 void Session::stage_row_kv(int slot, bool mtp) {
     BatchScratch& b = m_.batch();
     const int L = g_.sdsa_layers() + 1;
-    const uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
+    const uint8_t** h = b.row_kv_h + (size_t) slot * 2 * L * kBatchCap;
+    const uint8_t** hi = h + (size_t) L * kBatchCap;   // the indexer keys' table after the keys'
     for (const Seg& sg : segs_)
         for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
-            if (mtp) h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
-            else
-                for (int l = 0; l + 1 < L; ++l) h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].kv;
+            if (mtp) {
+                h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
+                hi[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.idx;
+            } else
+                for (int l = 0; l + 1 < L; ++l) {
+                    h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].kv;
+                    hi[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].idx;
+                }
         }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(b.row_ik + first, hi + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
     if (mtp) return;
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     for (size_t i = 0; i < segs_.size(); ++i) {
         const Session& t = *segs_[i].s;
-        gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
+        // a one-row segment cannot be rolled back (the next call keeps its row), so its scan updates the kept state in place
+        gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, segs_[i].rows == 1 ? t.gs_ : t.gs_win_, segs_[i].row0,
+                       segs_[i].rows};
     }
     cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
 }
@@ -118,6 +127,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     win_pos_ = r.pos;
     win_rows_ = sg.rows;
+    win_inplace_ = sg.rows == 1;
     win_row0_ = sg.row0;
     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;

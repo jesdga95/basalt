@@ -93,6 +93,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     ex->end_window(rows, stream_);
     win_pos_ = pos0;
     win_rows_ = rows;
+    win_inplace_ = rows == 1;
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
@@ -144,7 +145,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
             // the records keep the inputs and the prepared rows
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
+            gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
         gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
@@ -182,8 +183,13 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
     };
     if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
-    else
-        for (const Seg& sg : segs_) keys_of_rows(seg_cache(sg, state), sg.row0, sg.rows);
+    else {   // every segment's rows in one launch each, each row to its own session's cache (the batch's row tables)
+        const SdsaCache& c0 = seg_cache(segs_[0], state);
+        const size_t li = (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap;
+        kv_store_rows(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, m_.batch().row_kv + li, c0, stream_);
+        idx_prepare_rows(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, m_.batch().row_ik + li, c0,
+                         w.qf, w.qw, stream_);
+    }
 }
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
