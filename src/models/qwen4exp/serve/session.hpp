@@ -191,7 +191,11 @@ private:
         drawn_bank_ = 0;
     }
     bool solo_now() const { return e_.solo() || solo_win_; }
+    /// Every expert of every layer has a slot on the main card, which plans each window's experts on the device: the
+    /// batch rounds can draft their slots in one pass.
+    bool experts_all_resident() const;
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
+    float batch_scale_ = 1.0f;   ///< the factor on the slot's draft threshold in its last batch round
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
 };
 

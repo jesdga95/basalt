@@ -23,7 +23,17 @@ void sort_small(int* v, int n, Less less) {
         v[j] = x;
     }
 }
+// A batch slot's draft threshold (host and device) is its own times this while some expert has no slot on the main
+// card: its windows then wait on host or peer expert work, so a row one slot adds delays every slot of the round. With
+// every expert resident, and in a lone slot's rounds, the threshold stays its own.
+constexpr float kPartialResidencyBatchScale = 1.4f;
 }  // namespace
+
+bool Session::experts_all_resident() const {
+    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
+    return e_.stages.empty() && !e_.peer.valid() && e_.xpeers.empty() && e_.ver.zero_doorbell() && experts > 0 &&
+           (int64_t) e_.host_res.size() == experts && experts_home(e_.host_res, 0, experts);
+}
 
 Session::Session(Engine& e, int b) : e_(e), b_(b) {
     draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
@@ -298,6 +308,9 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         return ss[x1]->acc_ + 0.05 * (double) ss[x1]->since_draft_ > ss[x2]->acc_ + 0.05 * (double) ss[x2]->since_draft_;
     });
     const int nfull = std::min(count, MR - count);
+    const bool resident = experts_all_resident();
+    const float bscale = resident ? 1.0f : kPartialResidencyBatchScale;
+    for (int i = 0; i < count; ++i) ss[i]->batch_scale_ = bscale;
     if (rt.dm_on) {   // the MTP proposes T1 per slot, the DMTP block drafts T2..T7 behind it: proposals [T1, d1..d6]
         const cudaStream_t st = ch.v0->stream();
         const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
@@ -431,14 +444,17 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
+    struct HostTh {   // the host threshold a lone slot set, scaled for this round's slots and restored after
+        basalt::core::MtpDrafter& m;
+        float th;
+        ~HostTh() { m.set_host_th(th); }
+    } host_back{rt.mtp, rt.mtp.host_th()};
+    if (host_back.th >= 0.0f) rt.mtp.set_host_th(bscale * host_back.th);
     // the drafting slots' first drafts in one pass and their chains in passes over the slots still drafting, each in
     // its own store (MtpDrafter::draft_slots); slot by slot otherwise.
     // The current end-to-end gain is verified on a single card with every target expert resident. Keep the
     // slot-by-slot draft path when the verifier has host or peer expert work, including during a cache loan.
-    const int64_t experts = rt.g.n_layers * rt.g.n_expert;
-    bool one_pass = nfull >= 2 && rt.stages.empty() && !rt.peer.valid() && rt.xpeers.empty() &&
-                    rt.ver.zero_doorbell() && experts > 0 && (int64_t) rt.host_res.size() == experts &&
-                    experts_home(rt.host_res, 0, experts);
+    bool one_pass = nfull >= 2 && resident;
     int pass_check = 0;
 #ifdef BASALT_MTP_SLOT_CHECKS
     // Test engine only: --exp mtp_slot_pass: 0 slot by slot; 2 the
@@ -460,7 +476,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
             basalt::core::MtpDrafter::SlotDraft& d = sd[(size_t) ci];
             d.id = s.b_; d.R_rows = Rw + (size_t) s.r0_ * HCN; d.T = s.rows_; d.tokens = picks; d.p = s.pos0_;
-            d.a = s.kept_ - 1; d.cap = want != nullptr ? want[ord[ci]] : 0; d.cum_th = s.cum_.th();
+            d.a = s.kept_ - 1; d.cap = want != nullptr ? want[ord[ci]] : 0; d.cum_th = bscale * s.cum_.th();
             d.ple = rt.bslot_ss[0][(size_t) s.b_].get();
             d.drafts = s.dr_; d.probs = s.dp_; d.n_drafts = &s.n_dr_;
         }
@@ -481,7 +497,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
         s.n_dr_ = 0;
         if (ci < nfull) {
-            rt.mtp.set_cum_th(s.cum_.th());
+            rt.mtp.set_cum_th(bscale * s.cum_.th());
             rt.mtp.set_draft_cap(want != nullptr ? want[ord[ci]] : 0);   // the drafts the next round can take
             int nd = 0;
             const bool ok = rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd);
@@ -539,7 +555,8 @@ int Session::own_window(const float* chance, int n) const {
     // rows cost less than another round. The 0.7 on every block drafter is the factor a sweep of 0.5-1.4 on a RTX 5090
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
     constexpr float kBlockKeep = 0.7f;
-    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * cum.th();
+    const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
+    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
