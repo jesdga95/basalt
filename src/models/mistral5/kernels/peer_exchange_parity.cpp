@@ -56,17 +56,6 @@ std::vector<T> host(const T* p, size_t n) {
 // queues it) answers each pair with a copy of the row it was sent, through the copy engine; the main card's merge takes those
 // rows. Every layer of a window shares one return buffer, so a copy that starts early overwrites an earlier layer's rows.
 void test_peer_exchange() {
-    int n = 0;
-    cudaGetDeviceCount(&n);
-    int ok01 = 0, ok10 = 0;
-    if (n >= 2) {
-        cudaDeviceCanAccessPeer(&ok01, 0, 1);
-        cudaDeviceCanAccessPeer(&ok10, 1, 0);
-    }
-    if (!ok01 || !ok10) {
-        std::printf("peer exchange: needs two cards that reach each other (skipped)\n");
-        return;
-    }
     constexpr int kLayers = 4, kExperts = 64, kK = 8;
     int32_t* lost = nullptr;
     cudaHostAlloc((void**) &lost, 4, cudaHostAllocPortable | cudaHostAllocMapped);
@@ -197,6 +186,20 @@ void test_peer_exchange() {
 }  // namespace
 
 int main() {
+    int n = 0, ok01 = 0, ok10 = 0;
+    cudaError_t status = cudaGetDeviceCount(&n);
+    if (status == cudaSuccess && n >= 2) {
+        status = cudaDeviceCanAccessPeer(&ok01, 0, 1);
+        if (status == cudaSuccess) status = cudaDeviceCanAccessPeer(&ok10, 1, 0);
+    }
+    if (status != cudaSuccess && status != cudaErrorNoDevice) {
+        std::printf("FAIL peer capability query: %s\n", cudaGetErrorString(status));
+        return 1;
+    }
+    if (!ok01 || !ok10) {
+        std::printf("peer exchange: needs two cards that reach each other (skipped)\n");
+        return 77;
+    }
     try {
         test_peer_exchange();
     } catch (const std::exception& e) {
