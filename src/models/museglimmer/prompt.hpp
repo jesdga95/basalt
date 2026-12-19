@@ -51,7 +51,10 @@ public:
     cudaStream_t beside_stream() const { return beside_; }
     /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
     /// block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
+    /// On a split's later card the tap's rows go to the main card's path (taps_to) and its block runs there, in j order.
     void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
+    /// [split] A later card's taps: into the main card's path `main` (its x_rows() as their staging) on `main_st`.
+    void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
@@ -86,6 +89,9 @@ private:
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
     std::unique_ptr<MainCardBlas> main_bits_;                   // [split] on a later card: the main card's algorithms
+    PromptPath* main_ = nullptr;                                // [split] on a later card: the main card's path, its taps' home
+    cudaStream_t main_st_ = nullptr;
+    cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
     float* zero_ = nullptr;                                     // the products' beta
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]

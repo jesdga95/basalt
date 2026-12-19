@@ -141,7 +141,7 @@ SplitCut split_cut(const GpuCards& c, const SplitSpec& s) {
             return cut;
         }
         cut.first[1] = c.diag_cut;
-    } else if (s.main_first && sh.from != "gpu-share") {
+    } else if (c.main_first && sh.from != "gpu-share") {
         // each card in turn takes the layers its room holds, leaving every card after it one at least
         for (size_t i = 0; i + 1 < n; ++i) {
             int e = cut.first[i] + 1;
@@ -202,7 +202,7 @@ SplitCut split_cut(const GpuCards& c, const SplitSpec& s) {
         if (cut.need[i] > room(i)) {
             cut.error = "gpu-mode split: " + c.cards[i].label + " takes " + cut_layers(cut, i, L) +
                         (c.diag_cut > 0                              ? " at --diag-gpu-cut " + std::to_string(c.diag_cut)
-                         : s.main_first && sh.from != "gpu-share" ? std::string(" with the cards before it full")
+                         : c.main_first && sh.from != "gpu-share" ? std::string(" with the cards before it full")
                                                                   : " at share " + share_text(sh.of[i])) +
                         " and needs " + gib(cut.need[i]) + ", " + gib(room(i)) +
                         " free; lower its gpu-share, max-context or parallel";
@@ -278,6 +278,10 @@ std::string gpu_start_line(const GpuCards& c) {
     else if (!c.given.empty()) sh = shares_for(c, ShareUse::Split);
     else sh = {std::vector<double>(c.cards.size(), 1.0 / (double) c.cards.size()), "equal"};
     std::string line = std::string("gpus: ") + mode;
+    if (c.mode == program::GpuMode::Split && c.main_first && c.given.empty()) {   // the cut comes with the layers' bytes
+        for (size_t i = 0; i < c.cards.size(); ++i) line += "; " + card_name(c.cards[i]) + (i == 0 ? " main" : " split");
+        return line + " (main card first)";
+    }
     for (size_t i = 0; i < c.cards.size(); ++i)
         line += "; " + card_name(c.cards[i]) + (i == 0 ? " main" : std::string(" ") + mode) + ", share " + share_text(sh.of[i]);
     return line + " (" + sh.from + ")";

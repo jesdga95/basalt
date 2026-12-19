@@ -3,6 +3,7 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/kernels/elementwise.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -174,8 +175,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
         ffn_end(fe, rows, E, st);
-        for (int j = 0; j < kTaps; ++j)
-            if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);
+        for (int j = 0; j < kTaps; ++j) {
+            if (kTapLayers[j] != l) continue;
+            if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
+            else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
+        }
     }
 }
 

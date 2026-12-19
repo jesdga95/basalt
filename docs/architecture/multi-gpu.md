@@ -83,7 +83,7 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
-| split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer boundary nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start; a model that sets `SplitSpec::main_first` (Muse Glimmer) fills the main card first and gives each later card what the cards before it cannot hold |
+| split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer boundary nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start; a model whose `GpuModes::split_main_first` is set (Muse Glimmer) fills the main card first and gives each later card what the cards before it cannot hold, and its start line names no shares |
 | peer, experts | the experts outside the main card, dealt hottest first to the peers by share; the main card always fills first | the peers' measured host links when the model gives one for every peer, otherwise their free VRAM |
 | peer, prompt stages | the layers of a long prompt's chunk: the main card reads the first part, each stage card the next part by share | memory bandwidth (a slow card must not take a large part of a chunk's layers); with two cards the cut then moves toward the main card by what long reads show (`model::StageTuner`) |
 | peer, the main card's hot share | only when `gpu-share` is given (Flash-Next): the hottest experts are interleaved between the main card and a peer by share | off: the main card keeps the hottest |
@@ -155,7 +155,7 @@ hold nothing, or whose part still does not fit, is refused. Then it calls `split
 | `split_part(card)` | The card's own part beside its layers for the start line; empty: nothing more to say. |
 
 `split_report(card)` prefixes `layers a-b` to the model's part. The cut is the layer boundary where the cumulative bytes come
-nearest the shares of every card's bytes, fixed included. A spec with `main_first` (and no `gpu-share`) cuts instead by filling
+nearest the shares of every card's bytes, fixed included. With `GpuCards::main_first` (the model's `GpuModes::split_main_first`) and no `gpu-share`, the cut is made instead by filling
 each card in turn from the main one, every later card holding a layer at least: a dense model whose later cards are slower keeps
 its layers on the main card as far as they fit. Without `gpu-share`, when that cut does not fit, layers move onto a
 card with room. `gpu-share` and `--diag-gpu-cut` stay as given, and a part that does not fit is refused. A saved checkpoint

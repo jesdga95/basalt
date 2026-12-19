@@ -58,7 +58,9 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     }
     // the hand-off: the flags, then each later card's input (x fp32, act bf16), then the rows back
     const size_t x = (size_t) rows * E * 4, act = (size_t) rows * E * 2, flags = 256;
-    const size_t bytes = flags + (size_t) (n - 1) * (x + act) + x;
+    int taps = 0;
+    for (int j = 0; j < kTaps; ++j) taps += m.has_drafter() && m.card_of(kTapLayers[j]) > 0;
+    const size_t bytes = flags + (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -86,6 +88,13 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     }
     ret_flag = flag;
     ret = reinterpret_cast<float*>(at);
+    at += x;
+    tap.assign(kTaps, nullptr);
+    for (int j = 0; j < kTaps; ++j)
+        if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
+            tap[(size_t) j] = reinterpret_cast<float*>(at);
+            at += x;
+        }
     return true;
 }
 
@@ -122,6 +131,11 @@ void Session::split_main_body(int rows, int head, int64_t full_keys, float* logi
     bk::copy_from_mapped(h.act, static_cast<const float*>(x.act), n / 2, stream_);
     bk::signal_flag(h.flag, 1, stream_);
     bk::wait_flag_ge(sp.ret_flag, 1, stream_);
+    for (int j = 0; j < kTaps; ++j)   // the later cards' taps, in j order after the main card's
+        if (sp.tap[(size_t) j]) {
+            bk::copy_from_mapped(x.mlp, sp.tap[(size_t) j], n, stream_);
+            drafter_tap(j, x.mlp, rows);
+        }
     if (head <= 0) return;
     bk::copy_from_mapped(x.xn + (size_t) (rows - head) * E, sp.ret + (size_t) (rows - head) * E, (int64_t) head * E, stream_);
     bk::PdlScope pdl(true, true);
@@ -223,6 +237,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         }
         const core::OnDevice on(cd.dev);
         PromptPath& p = cd.sh->prompt;
+        p.taps_to(&sh_->prompt, stream_);
         cudaStreamWaitEvent(cd.stream, before.done, 0);
         const int32_t* pos = p.positions(n, pos0, cd.stream);
         cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream);
