@@ -1,35 +1,41 @@
-# Mistral 5 Nano
+# Mistral 5 (Nano and Flash)
 
-Mistral's **Mistral 5 Nano Preview** ([Hugging Face](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
-under the Mistral 5 Ecosystem Open-Weight License, a modified MIT: see the checkpoint's `LICENSE.md` for its commercial
-terms): 95B parameters, about 7B active a token, text and images. Runs with the same command as any model:
-`basalt serve PACK`. What it supports next to the others: [models](index.md).
+Mistral's **Mistral 5** preview family (under the Mistral 5 Ecosystem Open-Weight License, a modified MIT: see the
+checkpoint's `LICENSE.md` for its commercial terms):
+
+- **Mistral 5 Nano Preview** ([Hugging Face](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)): 95B
+  parameters, about 7B active a token, text and images.
+- **Mistral 5 Flash Preview** ([Hugging Face](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)): 422B
+  parameters, about 24B active a token, text and images.
+
+Both run with the same command as any model: `basalt serve PACK`. What they support next to the others: [models](index.md).
 
 ## Pack
 
-The pack is [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) on Hugging Face:
+For Nano, a prebuilt pack is [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) on Hugging Face:
 
 ```sh
 hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
 ```
 
-Or build it yourself from Mistral's consolidated release (`consolidated-*.safetensors`, `params.json`, `tekken.json`):
+Or build either Nano or Flash yourself from Mistral's consolidated release (`consolidated-*.safetensors`, `params.json`, `tekken.json`):
 
 ```sh
-hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./Mistral-5-Nano-Preview
+hf download mistralai/NemoChonk-Flash-422B-A24B-Preview --local-dir ./Mistral-5-Flash-Preview
 python3 tools/convert/convert.py \
-  --checkpoint ./Mistral-5-Nano-Preview \
-  --out models/Mistral-5-Nano-Preview-MXFP4.basalt \
+  --checkpoint ./Mistral-5-Flash-Preview \
+  --out models/Mistral-5-Flash-422B-MXFP4.basalt \
   --workers 16
 ```
 
-`--no-vision` leaves the image encoder out. The pack is 55.15 GiB with vision.
+`--no-vision` leaves the image encoder out. Nano is 55.15 GiB with vision; Flash 422B is about 224.5 GiB without vision
+(or about 228 GiB with vision).
 
 - Routed experts: MXFP4 as released (the release's E2M1 values and power-of-two scales, packed bit-exact), each expert
   one blob of its up rows and its down rows (no gate).
-- Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
-  indexer's queries, the MTP input projection): MXFP8 with those scales, one rounding from BF16. The DeltaProduct
-  projections and the output head: MXFP8 with the smallest power-of-two scale per 32 values, one rounding from BF16.
+- Projections: where the release stores block-32 power-of-two scales (`qscale_weight` in F32 with BF16 weights, or U8
+  E8M0 with native `F8_E4M3`), MXFP8 with those scales; plain BF16 projections (as in Flash 422B, GDP projections and
+  the output head) are quantized to MXFP8 with the smallest power-of-two scale per 32 values, one rounding from BF16.
 - Routers, latent projections, decay and beta projections, the indexer's keys and head weights, the token embedding and
   the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
@@ -38,20 +44,25 @@ python3 tools/convert/convert.py \
 
 The `mistral5` architecture (code in `src/models/mistral5`):
 
-- **Residual:** three streams. Each sublayer reads a normed mix of them and writes its update back through learned
-  read, write and retain weights (a stream forgets at most a tenth a sublayer).
-- **Sublayers:** 72 in a fixed pattern: 32 DeltaProduct mixers, 8 sparse attention layers, 28 expert layers (each run
-  right after the mixer before it) and 4 dense MLPs.
-- **DeltaProduct:** a linear-attention state per head, three Householder steps a token, a short causal convolution in
-  front, a gated group norm behind. Its state is the cache: its size does not grow with the context.
-- **Sparse attention:** 16 query heads of 256 over one key and value row a position, no rotary positions. A small
-  indexer (4 heads of 128) scores every earlier position and the attention reads the best 2,048 of them.
-- **Experts:** 512 a layer, sigmoid router, top 10. The experts work in a latent of 768 values: the input projected down,
-  each chosen expert's up rows, a capped squared ReLU, its down rows, the weighted sum normed and projected back up,
-  beside a shared expert.
+- **Residual:** three streams (`dim` 3,072 on Nano, 5,632 on Flash). Each sublayer reads a normed mix of them and writes
+  its update back through learned read, write and retain weights (a stream forgets at most a tenth a sublayer).
+- **Sublayers:**
+  - **Nano (72 sublayers):** 32 DeltaProduct mixers, 8 sparse attention layers, 28 expert layers and 4 dense MLPs.
+  - **Flash (92 sublayers):** 40 DeltaProduct mixers, 12 sparse attention layers, 36 expert layers and 4 dense MLPs.
+- **DeltaProduct:** a linear-attention state per head (24 heads on Nano; 40 heads with a `-20.0` log-decay floor on
+  Flash), three Householder steps a token, a short causal convolution in front, a gated group norm behind. Its state is
+  the cache: its size does not grow with the context.
+- **Sparse attention:** 16 query heads (Nano) or 32 query heads (Flash) of 256 over one key and value row a position, no
+  rotary positions. A small indexer (4 heads on Nano, 8 heads on Flash, each of width 128) scores every earlier position
+  and the attention reads the best 2,048 of them.
+- **Experts:** 512 a layer, sigmoid router, top 10 (score-space router bias on Nano, logit-space router bias on Flash).
+  The experts work in a latent of 768 (Nano) or 1,536 (Flash) values: the input projected down, each chosen expert's up
+  rows, a capped squared ReLU, its down rows, the weighted sum normed and projected back up, beside a shared expert.
 - **Head:** the final norm and an untied output head.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
-  layer of its own, the same head; it chains up to three drafts.
+  layer of its own (shortcut MoE on Nano, post-attention MoE on Flash), the same head; it chains up to three drafts.
+  Flash automatically selects `data/draft-vocab/mistral5-flash-mtp.txt` when `--draft-vocab` is omitted, and keeps its
+  MTP experts resident on the main card while peer cards split the 36 base routed layers evenly.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
