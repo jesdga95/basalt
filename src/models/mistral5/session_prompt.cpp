@@ -174,7 +174,6 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
     const bool borrow = tier && free_b < tier->free_floor() + room;
-    bool lent = false, shrunk = false;
     if (borrow) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -184,33 +183,25 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             if (!tier->lend(room))
                 return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
                                                   " MiB)"};
-            lent = true;
         } else if (tier->main_card_homes() > 0) {
             tier->shrink();
-            tier->settle();
-            shrunk = true;
-            if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-            if (free_b < tier->free_floor() + room) {
-                tier->grow();
-                std::string rerr;
-                (void) m_.experts()->prompt_begin(stream_, rerr);
-                (void) cudaStreamSynchronize(stream_);
-                return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                                  " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
-            }
         } else {
             tier->lend_all();
-            tier->settle();
-            lent = true;
+        }
+        tier->settle();
+        const auto status = core::gpu_mem_info(&free_b, &total_b);
+        if (status != cudaSuccess || free_b < tier->free_floor() + room) {
+            if (status != cudaSuccess) (void) cudaGetLastError();
+            if (!prompt_->restore_tier(stream_, err)) return {model::Status::Error, "mistral5: " + err};
+            if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};
+            return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
+                                              " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
         }
     }
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
-    if (lent || shrunk) {
+    if (borrow) {
         std::string rerr;
-        if (lent && !tier->reclaim(rerr, true)) return {model::Status::Error, "mistral5: " + rerr};
-        tier->grow();
-        if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: " + rerr};
+        if (!prompt_->restore_tier(stream_, rerr)) return {model::Status::Error, "mistral5: " + rerr};
     }
     if (!encoded) return {model::Status::Error, "mistral5: " + err};
     grid = {};

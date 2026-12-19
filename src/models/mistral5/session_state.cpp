@@ -2,6 +2,7 @@
 // (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
@@ -51,13 +52,14 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             pool_short = pk_.growth(positions) > pool.pool.free();
         }
         if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
+            if ((lent || shrunk) && !prompt_->restore_tier(stream_, err)) return false;
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
         }
         const bool homes_exhausted = shrunk && tier->main_card_homes() > 0;
         if (tier->frozen() || attempt == 3 || homes_exhausted) {
-            if ((lent || shrunk) && !take_back(err)) return false;
+            if ((lent || shrunk) && !prompt_->restore_tier(stream_, err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
             if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
@@ -83,17 +85,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    return (!lent && !shrunk) || take_back(err);
-}
-
-// The tier's copies back where the card has room for them (they refill), its tables rebuilt.
-bool Session::take_back(std::string& err) {
-    core::ExpertTier* const tier = m_.tier();
-    std::string r;
-    if (!tier->reclaim(r, true))
-        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
-    tier->grow();
-    return m_.experts()->prompt_begin(stream_, err) && cudaStreamSynchronize(stream_) == cudaSuccess;
+    return (!lent && !shrunk) || prompt_->restore_tier(stream_, err);
 }
 
 model::Result Session::ensured(int64_t positions) {

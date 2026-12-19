@@ -257,17 +257,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need);
-        if (!lent && rows_ > kMinChunk) {   // pick the widest multiple of kMinChunk that fits beside the staging
-            const uint64_t stage_b = 2 * (uint64_t) most * slot;
-            int best = kMinChunk;
-            for (int r = ((rows_ - 1) / kMinChunk) * kMinChunk; r >= kMinChunk; r -= kMinChunk) {
-                if (work_bytes(r) + kMargin + stage_b <= avail) {
-                    best = r;
-                    break;
-                }
-            }
-            if (best >= rows_) best = std::max(kMinChunk, rows_ - kMinChunk);
-            rows_ = fit_ = best;
+        if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
+            rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
             own = work_bytes(rows_) + kMargin;
