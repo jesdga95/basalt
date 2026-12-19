@@ -193,6 +193,10 @@ private:
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
+    // A window may return with its drafter commit still running when the model has one session: no other session's call
+    // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
+    // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
+    bool alone() const { return m_.sessions() == 1; }
     // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
                         const int32_t* offsets = nullptr);
