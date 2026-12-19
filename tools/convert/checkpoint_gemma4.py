@@ -43,6 +43,7 @@ import time
 import numpy as np
 
 import checkpoint as C
+from checkpoint_gemma4_config import normalize_text_config as _normalize_text_config
 import checkpoint_qwen35 as Q
 import model_sections as S
 
@@ -97,6 +98,7 @@ class Plan:
         if mt not in MODEL_TYPES or tc.get("model_type") != MODEL_TYPES[mt]:
             raise S.ConvertError(f"config.json: model_type {mt} / {tc.get('model_type')}, expected one of "
                                  + ", ".join(f"{a} / {b}" for a, b in MODEL_TYPES.items()))
+        tc = _normalize_text_config(tc)
         for k, want in (("attention_bias", False), ("hidden_size_per_layer_input", 0), ("num_kv_shared_layers", 0),
                         ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh")):
             if tc.get(k, want) != want:
@@ -180,6 +182,7 @@ class Plan:
         if mt not in ASSIST_TYPES or tc.get("model_type") != ASSIST_TYPES[mt]:
             raise S.ConvertError(f"{dr.dir}/config.json: model_type {mt} / {tc.get('model_type')}, expected one of "
                                  + ", ".join(f"{a} / {b}" for a, b in ASSIST_TYPES.items()))
+        tc = _normalize_text_config(tc)
         if int(c["backbone_hidden_size"]) != self.h:
             raise S.ConvertError("the drafter's backbone width is not the model's")
         if c.get("use_ordered_embeddings"):
@@ -661,7 +664,7 @@ def tokenizer_kv(ck: C.Checkpoint) -> dict:
 
 # ------------------------------------------------------------------ metadata
 def model_kv(ck: C.Checkpoint, drafter: C.Checkpoint | None, name: str | None) -> dict:
-    c, tc = ck.config, ck.text
+    c, tc = ck.config, _normalize_text_config(ck.text)
     A = ARCH + "."
     d = ck.dir
     gen = json.loads((d / "generation_config.json").read_text(encoding="utf-8")) if (d / "generation_config.json").is_file() else {}
@@ -715,7 +718,7 @@ def model_kv(ck: C.Checkpoint, drafter: C.Checkpoint | None, name: str | None) -
         kv.update({A + "expert_count": int(tc["num_experts"]), A + "expert_used_count": int(tc["top_k_experts"]),
                    A + "expert_feed_forward_length": int(tc["moe_intermediate_size"])})
     if drafter is not None:
-        dc, dt = drafter.config, drafter.text
+        dc, dt = drafter.config, _normalize_text_config(drafter.text)
         D = A + "assistant."
         gen_d = drafter.dir / "generation_config.json"
         n_draft = json.loads(gen_d.read_text(encoding="utf-8")).get("num_assistant_tokens", 0) if gen_d.is_file() else 0
