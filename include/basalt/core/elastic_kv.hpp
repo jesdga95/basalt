@@ -13,9 +13,17 @@ namespace basalt::core {
 constexpr int64_t kElasticKvBase = 32768;       ///< cells a session backs at start, with a context above it
 constexpr int64_t kElasticKvBaseBatch = 4096;   ///< the same for each session of a model's slots
 
+inline bool elastic_kv_short(int64_t cells, int sessions, int64_t full) {
+    return sessions > 0 && cells >= 0 && cells < full / sessions;
+}
+
 /// The start line: `cells` fit in `sessions` sessions (`full` at full context) before the expert cache reaches the
 /// `floor_slots`-slot floor (`all_cards`: the sum over a layer split's cards).
 inline void log_elastic_kv_ceiling(int64_t cells, int sessions, int64_t full, int64_t floor_slots, bool all_cards = false) {
+    if (elastic_kv_short(cells, sessions, full))
+        basalt::log::warn("basalt serve", "elastic KV room of about %lld tokens is below --max-context %lld even for "
+                          "one conversation. Reduce --max-context or free VRAM before sending long prompts",
+                          (long long) cells, (long long) (full / sessions));
     basalt::log::info("basalt serve", "elastic KV: about %lld cells fit in the %d session%s (%lld at full context) before the expert cache "
                       "reaches its %lld-slot floor%s",
                       (long long) cells, sessions, sessions == 1 ? "" : "s", (long long) full, (long long) floor_slots,

@@ -424,7 +424,7 @@ class GiveWayCancel(unittest.TestCase):
 
         e._take_control = take_control
         e._control = control
-        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None: picked
+        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None: picked
         return e
 
     def test_a_given_way_read_that_is_cancelled_clears_its_yield(self):
@@ -898,6 +898,15 @@ class SessionAffinity(PickSlot):
         e.slot_busy[0] = False
         self.assertIsNone(e.slot_choice_note(1, meet, 587182, "t", turns))      # another session's slot: kept by design
         self.assertIsNone(e.slot_choice_note(1, [1000, 0, 0], 1050, "s"))       # a short shared head: no line
+        # Another session owning a longer-matching slot must not hide bypassing this session's own matching slot.
+        e2 = self.engine(3); e2.claim_slot(0, "other"); e2.claim_slot(1, "s"); e2.slot_held = [600000, 585600, 0]
+        masked = e2.slot_choice_note(2, [600000, 584157, 0], 587182, "s", ())
+        self.assertIn("slot 1 holds 584157 of them (585600 held)", masked)
+        self.assertIn("no turn checkpoint", masked)
+        e3 = self.engine(3); e3.claim_slot(0, "other"); e3.slot_held = [600000, 0, 0]
+        self.assertIsNone(e3.slot_choice_note(1, [600000, 0, 0], 605000, "s", ()))
+        e4 = self.engine(3); e4.claim_slot(0, "other"); e4.slot_held = [600000, 585600, 0]
+        self.assertIn("slot 1 holds 584157 of them (585600 held)", e4.slot_choice_note(2, [600000, 584157, 0], 587182, None, ()))
 
     def test_a_repeated_session_takes_its_own_slot(self):
         e = self.engine(3)

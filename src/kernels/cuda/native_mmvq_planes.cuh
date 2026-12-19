@@ -53,6 +53,15 @@ struct Q8Planes {
     const half* scales;       // per 32 values of a row, or
     const float* row_scales;  // one per row (the int8-row form: every block's d_w is 1, the sum times the row's scale)
 };
+// a launch's matrices: segment i's rows are rows of w[i] (the segments of one matrix name it in each)
+struct Q8PlanesSegs {
+    Q8Planes w[3];
+};
+__device__ __forceinline__ Q8Planes seg_planes(const Q8PlanesSegs& m, const SegArgs& a, int b) {
+    return b < a.end[0] ? m.w[0] : b < a.end[1] ? m.w[1] : m.w[2];
+}
+// one matrix for every segment: the kernel reads it straight from its parameters
+__device__ __forceinline__ Q8Planes seg_planes(const Q8Planes& w, const SegArgs&, int) { return w; }
 
 
 // Q8_0 planes times Q8_1 columns in one fixed order at every column count: y[col][row] is (c0 + c1) + (c2 + c3), chain c
@@ -96,12 +105,13 @@ template<int CT, int CG, int RW> constexpr int kQcStageBytes = (8 * CT * CG + 16
 // a step, not once a fragment)
 template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
 
-template<int CT, int CG, int RW, int MT>
-__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8Planes w, SegArgs a, int n_in, int ncols, float softcap) {
+template<int CT, int CG, int RW, int MT, class W>   // W: Q8Planes or Q8PlanesSegs
+__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W ws, SegArgs a, int n_in, int ncols, float softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NS = kQcStages<CT, CG>, ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
     extern __shared__ __align__(128) uint8_t qc_smem[];
     const SegPick p = seg_pick(a, int(blockIdx.y));
+    const Q8Planes w = seg_planes(ws, a, int(blockIdx.y));
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int nb = n_in / 32, steps = nb / 4;
     const int c0 = int(blockIdx.x) * COLS, nc = min(COLS, ncols - c0);
@@ -378,19 +388,30 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     }
 }
 
-template<int CT, int CG, int RW, int MT>
-void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
+template<int CT, int CG, int RW, int MT, class W>
+void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
+        if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT, W>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
             throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
         raised[dev].store(true, std::memory_order_release);
     }
     constexpr int COLS = 8 * CT * CG;
-    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
+    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, W>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
                kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
+}
+
+// past 8 columns: 32 x 16 up to 16, else the blocks of `shape` (launch_q8p_chain's)
+template<class W>
+void launch_q8p_chain_wide(const W& w, const SegArgs& a, int shape, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
+    if (ncols <= 16) launch_q8p_chain_as<2, 1, 2, 1>(w, a, tiles, n_in, ncols, s, softcap);
+    else if (shape == 0) launch_q8p_chain_as<2, 4, 8, 2>(w, a, tiles, n_in, ncols, s, softcap);
+    else if (shape == 1) launch_q8p_chain_as<2, 4, 4, 2>(w, a, tiles, n_in, ncols, s, softcap);
+    else if (shape == 2) launch_q8p_chain_as<2, 2, 4, 2>(w, a, tiles, n_in, ncols, s, softcap);
+    else launch_q8p_chain_as<2, 4, 2, 1>(w, a, tiles, n_in, ncols, s, softcap);
 }
 
 // The card's SMs, once per device
@@ -409,9 +430,12 @@ int sm_count() {
 // The segments' (up to 3) rows for ncols columns, in the order above: 4 rows a block up to 3 columns, 32 x 8 up to 8,
 // 32 x 16 up to 16, else the widest of 128 x 64, 64 x 64 and 64 x 32 whose blocks fill the card, or 32 x 64 (a small
 // matrix: the shared expert's). The wider blocks read the columns' activations once for more rows (a warp 32 rows x 16
-// columns); every shape gives a value the same chain.
-void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
-                      int ncols, cudaStream_t s, float softcap) {
+// columns); every shape gives a value the same chain. `tiles`: 1 to 3 columns take the 32 x 8 blocks too. Segment i's
+// rows are rows of w[i]; the four-row blocks take one matrix's segments. Past 8 columns a launch of one matrix takes the
+// kernel that reads it from its parameters (no per-block select); up to 8 every launch takes the per-segment one.
+void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
+                      int ncols, cudaStream_t s, float softcap, bool tiles = false) {
+    const bool gemv = ncols <= 3 && !tiles;
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;
@@ -423,12 +447,16 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
             if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
         }
     }
-    const int rows = ncols <= 3 ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
+    const int rows = gemv ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
+    Q8PlanesSegs ws{};
+    bool one = true;   // every segment's rows are rows of w[0]
     int end = 0;
     for (int i = 0; i < 3; ++i) {
         const int k = i < n_seg ? i : n_seg - 1;
         if (i < n_seg) end += (n_out[k] + rows - 1) / rows;
+        one = one && w[k].codes == w[0].codes && w[k].scales == w[0].scales && w[k].row_scales == w[0].row_scales;
+        ws.w[i] = w[k];
         a.end[i] = end;
         a.row0[i] = row0[k];
         a.n_out[i] = n_out[k];
@@ -436,19 +464,20 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
         a.y[i] = y[k];
         if (((uintptr_t) x[k] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
     }
-    if (ncols <= 3) {
+    if (gemv && !one) throw std::invalid_argument("native MMVQ: the four-row blocks take one matrix's segments");
+    if (gemv) {
         switch (ncols) {
-        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         }
     } else if (ncols <= 8) {
-        launch_q8p_chain_as<1, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
-    } else if (ncols <= 16) launch_q8p_chain_as<2, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
-    else if (shape == 0) launch_q8p_chain_as<2, 4, 8, 2>(w, a, end, n_in, ncols, s, softcap);
-    else if (shape == 1) launch_q8p_chain_as<2, 4, 4, 2>(w, a, end, n_in, ncols, s, softcap);
-    else if (shape == 2) launch_q8p_chain_as<2, 2, 4, 2>(w, a, end, n_in, ncols, s, softcap);
-    else launch_q8p_chain_as<2, 4, 2, 1>(w, a, end, n_in, ncols, s, softcap);
+        launch_q8p_chain_as<1, 1, 2, 1>(ws, a, end, n_in, ncols, s, softcap);
+    } else if (one) {
+        launch_q8p_chain_wide(w[0], a, shape, end, n_in, ncols, s, softcap);
+    } else {
+        launch_q8p_chain_wide(ws, a, shape, end, n_in, ncols, s, softcap);
+    }
 }
 
 }  // namespace

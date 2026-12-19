@@ -8,7 +8,7 @@ import time
 from serve.engine.console import LINES as CONSOLE_LINES
 from serve.engine.errors import EngineError, KvRoomRefused, split_err
 from serve.engine.flags import flag_value
-from serve.prompt import kv_room_error
+from serve.prompt import ContextOverflow, kv_room_error
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT
 from serve.engine.progress import server_line
@@ -166,7 +166,12 @@ def request_err(err: str, shown: str | None = None) -> ValueError:
     """The exception for a request's ERR text, raised with `shown` when given: ValueError when the request caused it,
     else EngineError. A prompt the KV pool cannot back is a KvRoomRefused, worded as the API words a prompt over the
     context on every path (a slot's admission has no text prompt to explain it)."""
-    code, _, message = split_err(err)
+    code, fields, message = split_err(err)
     if code == "context_kv_room":
         return KvRoomRefused(shown if shown is not None else str(kv_room_error(message)))
+    if code == "context_overflow" and {"prompt", "context", "max_new"} <= fields.keys():
+        return ContextOverflow(message if shown is None else shown, prompt=fields["prompt"],
+                               context=fields["context"], max_new=fields["max_new"])
+    if code == "context_no_room" and {"prompt", "context"} <= fields.keys():
+        return ContextOverflow(message if shown is None else shown, prompt=fields["prompt"], context=fields["context"])
     return (ValueError if message.startswith(REQUEST_ERRS) else EngineError)(message if shown is None else shown)

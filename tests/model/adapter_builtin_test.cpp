@@ -103,6 +103,11 @@ int main(int argc, char** argv) {
 #else
     expect("glm5next", false);
 #endif
+#ifdef BASALT_MODEL_MISTRAL5
+    expect("mistral5", true);
+#else
+    expect("mistral5", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
@@ -196,6 +201,9 @@ int main(int argc, char** argv) {
     check(model::find_flag("--route-prior", "qwen35") == nullptr && model::find_flag("--route-prior", "hy4flash") != nullptr,
           "a dense model does not take the routing flags");
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
+        const program::GpuModes gm = e->gpu_modes();
+        check(gm.peer == 6 && gm.split == 2 && gm.tensor == 0,
+              "ernie55 peer takes the main card and five peers, split two cards");
         const auto tf = e->tool_form();
         check(tf.call_open == "<ernie:tool_call>\n" && tf.call_close == "\n</ernie:tool_call>" &&
                   tf.fn_open == "<invoke name=\"" && tf.fn_mid == "\">" && tf.fn_close == "</invoke>" &&
@@ -207,6 +215,11 @@ int main(int argc, char** argv) {
         check(rf.think_open == "<ernie:think>" && rf.think_close == "</ernie:think>" &&
                   rf.header.empty() && rf.answer_open.empty(),
               "ernie55 reply_form uses <ernie:think> / </ernie:think>");
+    }
+    if (const model::ModelAdapter* mt = model::find_adapter("mistral5")) {
+        const program::GpuModes gm = mt->gpu_modes();
+        check(gm.peer == 6 && gm.split == 0 && gm.tensor == 0,
+              "mistral5 peer takes the main card and five peers, no split");
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;
@@ -306,7 +319,7 @@ int main(int argc, char** argv) {
         const std::map<std::string, std::string> doc_arch = {
             {"Flash-Next", "qwen4exp"}, {"Qwen4-35B-A3B", "qwen4exp"}, {"DeepSeek", "deepseek41"}, {"Qwen3.8-27B", "qwen35"},
             {"Qwen3.6-35B-A3B", "qwen35moe"}, {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
-            {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}};
+            {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}, {"Mistral 5 Nano", "mistral5"}};
         const auto trim = [](std::string t) {
             const size_t b = t.find_first_not_of(' '), e = t.find_last_not_of(' ');
             return b == std::string::npos ? std::string() : t.substr(b, e - b + 1);

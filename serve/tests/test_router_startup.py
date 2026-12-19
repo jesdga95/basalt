@@ -118,7 +118,16 @@ class Startup(unittest.TestCase):
             raise ValueError("unknown argument: --spec")
         code, err, _, reg = self.run_main({"models": [{"model": "a.basalt", "spec": 7}, {"model": "b.basalt", "spec": 7}]}, plan)
         self.assertEqual(code, 2)
-        self.assertIn("no model passed its checks", err)
+        self.assertRegex(err, "no model passed its checks: .*a.basalt: unknown argument: --spec")
+
+    def test_removed_kv_in_final_error(self):
+        def plan(*args, **kwargs):
+            raise ValueError("bad format")
+        code, err, _, _ = self.run_main({"models": [{"model": "a.basalt", "kv": "q4_0"}]}, plan)
+        self.assertEqual(code, 2)
+        self.assertIn("requested --kv q4_0", err.split("no model passed its checks")[-1])
+        from serve.config import slots_text
+        self.assertIn("requested --max-running 2", slots_text(1, 786432, "full", 2))
 
     def test_a_kv_the_entry_cannot_take_fails_it_and_a_top_level_one_is_skipped(self):
         def plan(engine_bin, path, gpu, words, mode=None, share=None):

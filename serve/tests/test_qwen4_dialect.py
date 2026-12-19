@@ -120,6 +120,17 @@ class EffortTest(unittest.TestCase):
 
 
 class ParserTest(unittest.TestCase):
+    def test_orphan_controls_at_the_end_of_prose(self):
+        tools = [{"name": "read", "parameters": {"type": "object"}}]
+        tail = "\n</parameter>\n</function>\n</tool_call>"
+        for cuts in ((), tuple(range(1, 55))):
+            for end in (tail, tail + "\n", "<tool_call>"):
+                self.assertEqual(split(events("Story." + end, False, tools, cuts)), ("", "Story.", []))
+            for text in ("Example:" + tail + "\nMore", "Example:\n```" + tail):
+                self.assertEqual(split(events(text, False, tools, cuts)), ("", text, []))
+        parser = Qwen4().parser(False, tools)
+        self.assertEqual(split(parser.feed("Literal" + tail) + parser.finish())[1], "Literal" + tail)
+
     def test_compact_thinking_then_the_answer(self):
         for cuts in ((), (5, 9), tuple(range(1, 40, 3))):
             r, c, calls = split(events("let me see</think>The answer is 4.", cuts=cuts))
