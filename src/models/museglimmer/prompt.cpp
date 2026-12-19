@@ -40,10 +40,8 @@ void PromptPath::layout(Carve& c, const Geometry& g) {
     io_ = c.take<int32_t>(2 * C);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
-    a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) E)), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+    a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
-    act_ = c.take<uint16_t>(C * std::max(E, qd));
-    wq_ = c.take<uint16_t>((2 * qd + 2 * kd) * E), wo_ = c.take<uint16_t>(E * qd);
     wb_ = c.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);   // the drafter's matrices (its fc blocks [E][E] the largest)
     blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
     zero_ = c.take<float>(1);
@@ -58,10 +56,9 @@ uint64_t PromptPath::bytes(const Geometry& g) {
 }
 
 PromptPath::~PromptPath() {
-    for (cudaEvent_t e : {pace_[0], pace_[1], q_ready_, o_ready_, q_used_, o_used_, start_})
+    for (cudaEvent_t e : {pace_[0], pace_[1]})
         if (e) cudaEventDestroy(e);
     if (beside_) cudaStreamDestroy(beside_);
-    if (dq_) cudaStreamDestroy(dq_);
     if (staged_) cudaEventDestroy(staged_);
     for (cudaEvent_t e : {tap_sent_, tap_used_})
         if (e) cudaEventDestroy(e);
@@ -82,16 +79,9 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "out of memory for the prompt path's staging";
         return false;
     }
-    for (cudaEvent_t* e : {&q_ready_, &o_ready_, &q_used_, &o_used_, &start_})
-        if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            err = "cannot create the prompt path's events";
-            return false;
-        }
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&dq_, cudaStreamNonBlocking, hi) != cudaSuccess) {
+    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
         cudaGetLastError();
         err = "cannot create the prompt path's stream";
         return false;
@@ -180,15 +170,11 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
 
-// The chunk's layers. The attention's products are A16: the release's NVFP4 weights against the bf16 rows decode packs,
-// on the BF16 tensor cores (cuBLAS, FP32 accumulation) from the matrix's values written out as bf16 for the call (exact),
-// its tensor scale applied to the sums.
+// The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
+// accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
     bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
-    gemm(w, wb_, y, ld, act, rows, st);
-}
-
-void PromptPath::gemm(const Mat& w, const uint16_t* wb, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+    const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
@@ -209,17 +195,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
-    // the bf16 matrices come from the side stream dq_: a layer's o while its q/gate/k/v product runs, the next layer's
-    // q/gate/k/v while the rest of the layer runs; each waits for the product that last read its buffer
-    auto product = [&](const Mat& w, const uint16_t* wb, float* y, int64_t ld, const void* act) { gemm(w, wb, y, ld, act, rows, st); };
-    if (l0 == 0) wg::norm_pack(x_, m.layer(0).attn_norm, g.rms_eps, E, rows, act_, nullptr, st);
-    cudaEventRecord(start_, st);   // the last chunk's products are done with the buffers
-    cudaStreamWaitEvent(dq_, start_, 0);
-    if (l0 < l1) {
-        const Mat& q = m.layer(l0).qgkv;
-        bk::nvfp4p::to_bf16(q.w, q.rows, q.K, wq_, dq_);
-        cudaEventRecord(q_ready_, dq_);
-    }
+    // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
+    const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
+    if (l0 == 0) attn_input(0);
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
@@ -229,18 +207,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
-        if (l > l0) cudaStreamWaitEvent(dq_, o_used_, 0);
-        bk::nvfp4p::to_bf16(w.o.w, w.o.rows, w.o.K, wo_, dq_);
-        cudaEventRecord(o_ready_, dq_);
-        cudaStreamWaitEvent(st, q_ready_, 0);
-        product(w.qgkv, wq_, qg_, QG, act_);
-        cudaEventRecord(q_used_, st);
-        if (l + 1 < l1) {
-            const Mat& q = m.layer(l + 1).qgkv;
-            cudaStreamWaitEvent(dq_, q_used_, 0);
-            bk::nvfp4p::to_bf16(q.w, q.rows, q.K, wq_, dq_);
-            cudaEventRecord(q_ready_, dq_);
-        }
+        // the attention's products W4A4: their inputs (the normed residual, from the layer before; the gated attention)
+        // rounded to NVFP4 with per-token scales
+        fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.kv_type();
@@ -251,10 +220,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.kv_type(), a.kv = caches[(size_t) l];
         a.out = att_;
         attn_prompt(a, rows, st);
-        wg::pack(att_, qd, qd, rows, act_, st);
-        cudaStreamWaitEvent(st, o_ready_, 0);
-        product(w.o, wo_, tmp_, E, act_);
-        cudaEventRecord(o_used_, st);
+        fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+        fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         // the MLP W4A4 as the release's recipe runs it: its input and the SwiGLU rounded to NVFP4 with the release's
         // static activation scales, gate and up in one product, their SwiGLU in fp32 rounded once
@@ -263,8 +230,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-        if (l + 1 < g.n_layers) fe.next_w = m.layer(l + 1).attn_norm, fe.act = act_;
         ffn_end(fe, rows, E, st);
+        if (l + 1 < g.n_layers) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
