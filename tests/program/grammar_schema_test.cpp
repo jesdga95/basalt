@@ -885,6 +885,24 @@ static void test_schema_regressions() {
 }
 
 // Strict free text applies only to a parameter whose value is free text; an enum keeps its listed values.
+static void test_additional_key_cap() {
+    // Additional keys are length-capped so a literal-boundary slip terminates instead of absorbing the
+    // rest of the generation into one endless string; realistic keys still write, values stay unbounded.
+    auto g = build(R"({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":true})");
+    CHECK(g);
+    if (!g) return;
+    auto keyed = [&](int n) {
+        return std::string(R"({"path":"/a","content":"x",")") + std::string(n, 'k') + R"(":1})";
+    };
+    CHECK(ok(g, keyed(30)));                                        // realistic additional keys write
+    CHECK(ok(g, keyed(49)));                                        // the first-char-divergence boundary
+    CHECK(!ok(g, keyed(50)));
+    CHECK(!pre(g, keyed(200)));                                     // the absorbing trap is dead
+    CHECK(ok(g, R"({"path":"/a","content":"x","path'":1})"));       // the corruption shape stays finite valid json
+    std::string bigval = std::string(R"({"path":"/a","content":")") + std::string(300, 'v') + R"("})";
+    CHECK(ok(g, bigval));                                           // string values are not capped
+}
+
 static void test_strict_keeps_required_enum() {
     std::string err;
     auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"unit":{"type":"string","enum":["c","f"]},"city":{"type":"string"}},"required":["unit","city"]}}])",
@@ -967,6 +985,7 @@ int run_grammar_schema_test() {
     test_schema_regressions();
     test_unordered_nested_objects();
     test_mixed_union_and_param_close_exclusion();
+    test_additional_key_cap();
     test_strict_keeps_required_enum();
     test_required_text_or_object();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }

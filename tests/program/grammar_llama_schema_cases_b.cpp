@@ -445,7 +445,7 @@ void llama_schema_cases_b(const std::function<void(const TestCase &)> & test) {
         })""",
         R"""(
             a-kv ::= "\"a\"" space ":" space number
-            additional-k ::= ["] ( [a] char+ | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* )? ["]
+            additional-k ::= ["] ( [a] char{1,48} | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48} )? ["]
             additional-kv ::= additional-k ":" space string
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
@@ -470,7 +470,7 @@ void llama_schema_cases_b(const std::function<void(const TestCase &)> & test) {
         R"""(
             a-kv ::= "\"a\"" space ":" space number
             a-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] char+ | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* )? ["]
+            additional-k ::= ["] ( [a] char{1,48} | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char{0,48} )? ["]
             additional-kv ::= additional-k ":" space number
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}

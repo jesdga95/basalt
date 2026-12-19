@@ -268,7 +268,7 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
     std::string char_rule = prim("char");
     std::ostringstream out;
     if (trie.nodes[0].children.empty()) {
-        out << "[\"] " << char_rule << (trie.nodes[0].pattern >= 0 ? "+" : "*") << " [\"]";
+        out << "[\"] " << char_rule << (trie.nodes[0].pattern >= 0 ? "{1,48}" : "{0,48}") << " [\"]";
         return out.str();
     }
 
@@ -307,7 +307,7 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
                 out << ")";
                 if (trie.nodes[child].pattern < 0) out << "?";
             } else {
-                out << " " << char_rule << "+";
+                out << " " << char_rule << "{1,48}";
             }
         }
         if (after_bs) {
@@ -317,9 +317,9 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
                     rem_esc += class_char((uint32_t) (unsigned char) ec);
                 }
             }
-            if (!rem_esc.empty()) out << " | [" << rem_esc << "] " << char_rule << "*";
+            if (!rem_esc.empty()) out << " | [" << rem_esc << "] " << char_rule << "{0,48}";
             if (node.children.find((uint32_t) 'u') == node.children.end()) {
-                out << " | \"u\" [0-9a-fA-F]{4} " << char_rule << "*";
+                out << " | \"u\" [0-9a-fA-F]{4} " << char_rule << "{0,48}";
             }
         } else if (hex_rem > 0) {
             std::string rem_hex;
@@ -331,14 +331,14 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
             if (!rem_hex.empty()) {
                 out << " | [" << rem_hex << "]";
                 if (hex_rem > 1) out << " [0-9a-fA-F]{" << (hex_rem - 1) << "}";
-                out << " " << char_rule << "*";
+                out << " " << char_rule << "{0,48}";
             }
         } else if (!node.children.empty()) {
             if (has_backslash_child) {
-                out << " | [^\"\\\\\\x7F\\x00-\\x1F" << rejects << "] " << char_rule << "*";
+                out << " | [^\"\\\\\\x7F\\x00-\\x1F" << rejects << "] " << char_rule << "{0,48}";
             } else {
                 out << " | ([^\"\\\\\\x7F\\x00-\\x1F" << rejects << "] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})) "
-                    << char_rule << "*";
+                    << char_rule << "{0,48}";
             }
         }
     };
