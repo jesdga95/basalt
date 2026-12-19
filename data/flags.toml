@@ -167,8 +167,11 @@ checkpoint-pool-mib.flag = {value = "N", type = "count", limit = "mib", default 
 checkpoint-pool-mib.help = "--serve: page-locked RAM every slot's checkpoints share, held from the start\n(default {default}); past it the least recently used checkpoint leaves"
 checkpoint-pool-mib.doc = {type = "MiB", default = "4096", text = "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."}
 conversation-cache-mib.flag = {value = "N", type = "count", limit = "mib", default = 0, label = "ram-cache"}
-conversation-cache-mib.help = "--serve: RAM budget for parked conversations, held page-locked\nwhile they stay parked (default {default} = off)"
-conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked."}
+conversation-cache-mib.help = "--serve: RAM budget for parked conversations, including idle slots\n(default {default} = off)"
+conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, including those from idle slots."}
+conversation-cache-page-lock.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "on", error = "--conversation-cache-page-lock: on or off"}
+conversation-cache-page-lock.help = "--serve: page-lock parked conversations while they stay\nparked (default {default}). Off keeps the RAM cache pageable"
+conversation-cache-page-lock.doc = {type = "`\"on\"` or `\"off\"`", default = "on", text = "Page-lock the parked conversation RAM tier. With `\"off\"` the tier still works and the OS can swap its pages out."}
 conversation-cache-prefault-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
 conversation-cache-prefault-mib.help = "--serve: background RAM buffer budget for parking (default {default})"
 conversation-cache-prefault-mib.doc = {type = "MiB", default = "0 (off)", text = "Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled."}
