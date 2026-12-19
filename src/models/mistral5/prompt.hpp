@@ -3,10 +3,12 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The squared ReLU of the MLPs
-// and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
-// buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
-// when the conversation decodes again (end).
+// card's from the tier, the others copied from the RAM tier (or a second card's homes, through pinned bounce memory)
+// into a staging two layers ahead. A MoE layer whose every expert has a home on one peer card runs its prompt expert
+// products and latent combine on that peer card (PromptPeer); the layers that are not all-peer keep the staging path.
+// The squared ReLU of the MLPs and the routed experts runs in the up product's epilogue, which writes the down product's
+// MXFP8 rows. The path's buffers and the staging are borrowed from the tier's copies while prompts are read
+// (ExpertTier::lend) and given back when the conversation decodes again (end).
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -26,6 +28,12 @@ struct RouterArgs;
 
 namespace basalt::models::mistral5 {
 
+/// The layer whose staging copy follows layer `l` in the two-layer pipeline (`l + 2`), or -1 past the last MoE layer or
+/// while a pass holds the staging. A layer computed on a peer card advances the pipeline exactly as a staged one does:
+/// the slot parity follows the layer index, so a skipped advance leaves a staged layer two after it uncopied.
+inline int staging_next_layer(int l, int n_moe, bool hold) { return !hold && l + 2 < n_moe ? l + 2 : -1; }
+
+class PromptPeer;
 class Session;
 struct Work;
 
@@ -101,6 +109,13 @@ public:
     /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// The active peer card of MoE layer `l`'s prompt experts, or -1 (main card's staging).
+    int peer_card(int l) const;
+    /// A peer layer's chunk: its latent rows, choices and weights to its card, which computes the products and their
+    /// latent combine; peer_join brings the combined rows into the session's latn.
+    void experts_peer(int l, const float* lat, const int32_t* ids, const float* rw, int rows, cudaStream_t st);
+    void peer_join(int l, int rows, float* latn, cudaStream_t st);
+    bool failed(std::string& err) const;
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -108,11 +123,13 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
+    void advance_staging(int l, cudaStream_t st);
     cudaError_t alloc_all();
     bool restore_tier(cudaStream_t st, std::string& err);
-    void free_all();
+    void free_all(bool peer = true);
     uint64_t work_bytes(int R) const;
-
+    std::unique_ptr<PromptPeer> peer_;
+    std::vector<const float*> lat_norm_;   // [moe layer] the latent norm on the main card
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
