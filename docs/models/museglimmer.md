@@ -47,6 +47,15 @@ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with 
 The slots' caches come from the KV pool ([continuous batching](../architecture/continuous.md)); one request runs at a
 time unless `--max-running N` asks for up to 64.
 
+## Several cards
+
+`--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
+cells, the main card also the embedding, the head and sampling. Without `--gpu-share` the main card takes every layer it has
+room for at the context and the later cards the rest, so a model that nearly fits one card keeps its decode speed there;
+`--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise those of one card, at every
+`--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
+with fp16 cells), or two 16 GB cards for the pack.
+
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included. A reply
@@ -59,4 +68,4 @@ is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
 - Images and video: the vision tower is not converted.
 - A drafter: `--spec` is 0.
-- More than one card: `--gpu-mode peer` and `split` are refused.
+- `--gpu-mode peer`: a dense model has no experts to lend; it runs split.
