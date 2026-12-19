@@ -86,11 +86,19 @@ int Session::batch_capacity() const {
     if (e_.solo() || e_.turns) return 0;
     return std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t());
 }
-int Session::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+int Session::max_window() const {
+    // a batch of several slots is a segment a slot: the segmented kernels hold kSegMaxT rows.  One slot is the window
+    // its own verifier takes (--spec, up to kVerifySegMaxT), as the one-slot verifier always did.
+    return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1)
+                     : e_.batch_spec ? (e_.o.batch > 1 ? std::min(e_.S, basalt::kernels::kSegMaxT)
+                                                       : std::min(e_.S, basalt::kernels::kVerifySegMaxT)) : 1;
+}
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
 // decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
 int Session::prompt_fold_window() const {
-    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec ? e_.S : 1;
+    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec
+               ? std::min(e_.S, basalt::kernels::kSegMaxT)
+               : 1;
 }
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }

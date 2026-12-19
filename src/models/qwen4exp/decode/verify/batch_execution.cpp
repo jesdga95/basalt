@@ -46,8 +46,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     for (int s = 0; s < S; ++s) {
         bool dup = false;
         for (int u = 0; u < s; ++u) dup = dup || slots[u] == slots[s];
-        if (slots[s] < 0 || slots[s] >= (int) slots_.size() || dup || (lens != nullptr && lens[s] < 1)) {
-            err = "verify: a batch segment's slot is out of range or twice, or its length is empty";
+        // a segment never takes more rows than its kernel holds: the start clamps windows to kSegMaxT
+        // (session.cpp's max_window), so this catches a wider segment where it is staged
+        if (slots[s] < 0 || slots[s] >= (int) slots_.size() || dup ||
+            (lens != nullptr && (lens[s] < 1 || lens[s] > kSegMaxT))) {
+            err = "verify: a batch segment's slot is out of range or twice, or its length is outside 1..kSegMaxT";
             return false;
         }
     }

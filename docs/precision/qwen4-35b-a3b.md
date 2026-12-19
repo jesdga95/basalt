@@ -11,6 +11,8 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
   prompt chunk that commits only its tail moves that floor past the gap. One-slot serving keeps the usual draft window
   for checkpoint resumes and conversation restores.
+  A verify window wider than 16 rows (opt-in `--spec`, up to 32) runs the recurrence in the 32-row tree kernel;
+  `dec_gdn_parity_wide` checks its rows bitwise equal across T = 1..32 (the default window stays 8).
 - **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
   passes sized to the prompt workspace; a smaller chunk takes the drafter's own decode pass. Where MMQ is built and fits,
   the batched pass's input branches and K/V projections use the drafter's Q8_0 matrices through MMQ, where the drafter's

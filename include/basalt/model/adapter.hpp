@@ -20,6 +20,7 @@
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -340,6 +341,12 @@ public:
     /// are verified the same way, so only speed changes. Sessions returning false receive grammar draft pruning only
     /// by design, never forced appends.
     virtual bool copy_drafts() const { return false; }
+    virtual bool owns_side_table() const { return false; }
+    /// The proposals a window's prompt lookup may carry to replace a drafter's launch.
+    /// A model that owns a per-token side table has a drafter worth filling the
+    /// whole window for, so its lookup asks for the window's own room; every other model keeps
+    /// LONG_ORDER, which is what it asked for before.
+    virtual int lookup_fill_cap() const { return owns_side_table() ? max_window() : spec::SuffixDrafter::LONG_ORDER; }
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }

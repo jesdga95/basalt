@@ -181,8 +181,11 @@ int cache_size(Context& context) {
         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b);
+                                          (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
         o.window_rows = rows;
+        // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
+        // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)
+        if (o.batch <= 1 && rows < want) o.spec = rows;
         context.window_arena_planned =
             o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
         // the start's graphs of the batch windows' bucketed row counts: what is left beside every expert, never a slot of
