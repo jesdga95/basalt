@@ -1,0 +1,36 @@
+{
+  "submitter": "rezin77",
+  "date": "2026-12-14",
+  "commit": "ed20014c89",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.9
+    }
+  ],
+  "ram_gib": 377,
+  "cpu": "AMD Ryzen Threadripper PRO 9985WX, 64 cores",
+  "ram_gbps": 310.5,
+  "os": "Linux",
+  "quant": "STQ_P1_N64",
+  "kv": "int8",
+  "prefill_16k_tps": 13896.7,
+  "prefill_64k_tps": 17244.9,
+  "decode_tps": 844.4,
+  "decode_conv_tps": 469.8,
+  "decode_struct_tps": 1071.2,
+  "decode_prose_tps": 421.1,
+  "accept_conv_pct": 58.6,
+  "accept_struct_pct": 93.5,
+  "accept_prose_pct": 53.4,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.4,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

@@ -5,6 +5,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/options.hpp"
@@ -62,51 +63,27 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"ernie55", pretok_ernie55}; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0}; }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { ErnieModel::plan_memory(ask, out); }
     int max_slots() const override { return 1; }   // one slot: no slot flags
 
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        if (model::parse_route_flag(a, args, o.route, code)) return true;
-        if (a == "--kv") {
-            o.kv = args.next("--kv");
-            return true;
-        }
-        if (a == "--spec") {
-            o.spec = std::atoi(args.next("--spec"));
-            o.spec_given = true;
-            return true;
-        }
-        if (a == "--suffix-draft") {
-            o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
-            return true;
-        }
-        if (a == "--draft-log") {
-            basalt::core::diagnostics().draft_log = args.next("--draft-log");
-            return true;
-        }
-        if (a == "--diag-rows") {
-            o.diag_rows = std::atoi(args.next("--diag-rows"));
-            return true;
-        }
-        if (a == "--draft-experts") {
-            const int v = std::atoi(args.next("--draft-experts"));
-            o.draft_experts = v < 0 ? -1 : v;   // any negative is the auto probe's sentinel; 0..128 is the user's number
-            draft_experts_given_ = true;
-            return true;
-        }
-        return false;
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id != model::Flag::draft_experts) return false;
+        o.draft_experts = value.number < 0 ? -1 : (int) value.number;   // any negative is the auto probe's sentinel; 0..128 is the user's number
+        draft_experts_given_ = true;
+        return true;
     }
+
+    model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp16"}}; }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         // The drafter's GPU cache of hot experts (slots per stage): auto by the head card's free VRAM unless given
         // (-1), so a roomy card caches hot draft experts while a small one leaves every byte to the main model's
         // expert tier, and the draft stays off pageable host copies on the drafter's stream either way.
         if (!draft_experts_given_) o.draft_experts = -1;
-        if (o.kv.empty()) o.kv = "fp8";
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt ernie55")) return code;
+        if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
         ctxp::CacheFormat fmt = ctxp::CacheFormat::Fp8;
-        if (!ctxp::cache_format(o.kv, fmt)) {
-            basalt::log::error("basalt ernie55", "--kv %s: ERNIE-5.5 supports fp8 (default) or fp16", o.kv.c_str());
-            return 2;
-        }
+        (void) ctxp::cache_format(o.kv, fmt);   // the list took the name
         core::ModelFile file;
         std::string err;
         const bool opened = !o.model.empty() && file.open(o.model, err);

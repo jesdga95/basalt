@@ -12,6 +12,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/pack_json.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/file.hpp"
@@ -30,8 +31,6 @@
 namespace basalt::models::hy4flash {
 namespace {
 constexpr uint64_t kGiB = 1ull << 30;
-constexpr uint64_t kPoolModuleRoom = 512ull << 20;   // the KV pool leaves the kernel modules and graphs still to load their room
-constexpr uint64_t kPoolPromptRoom = 1ull << 30;     // ... and a prompt chunk's buffers
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBF16 = 30;   // ggml's BF16
@@ -160,7 +159,10 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
     s.vram_reserve_mib = vram_reserve().mib;
+    s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
+    s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = flags_.peer_reserve_mib;
+    s.peer_reserves_mib = flags_.peer_reserves_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
     if (cards() == 1) {
@@ -200,31 +202,13 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
 
 namespace {
 
-// The session's row constants (session.cpp): the rows of one attention step inside a chunk, and the indexer's raw ring.
+// The session's row constants (session_bufs.hpp): the rows of one attention step inside a chunk, and the indexer's raw ring.
 constexpr int kSplitAttRows = 2048;
 constexpr int kSplitRawRing = kSplitAttRows + 16;
-constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window (session.cpp kSwaStep)
+constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window (session_bufs.hpp kSwaStep)
 // what a card holds for the forward's row buffers and state whatever its layers (the prompt path halves its chunk until
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
-
-/// The layer `name` belongs to ("blk.<l>.*"), -1 for a global tensor.
-int tensor_layer(const std::string& name) {
-    if (name.compare(0, 4, "blk.") != 0) return -1;
-    size_t i = 4;
-    int l = 0;
-    while (i < name.size() && name[i] >= '0' && name[i] <= '9') l = l * 10 + (name[i++] - '0');
-    return i < name.size() && name[i] == '.' && i > 4 ? l : -1;
-}
-
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
-    if (name == "output.weight" && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
-    if (name.size() > kRouterSuffix.size() && name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0 &&
-        t.type == kTypeF32)
-        return t.bytes / 2;
-    return t.bytes;
-}
 
 /// Makes `dev` the current card while it lives and puts the previous one back on the way out; reads the card wrong, it touches nothing.
 class OnDevice {
@@ -244,6 +228,14 @@ private:
 
 }  // namespace
 
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
+    if (name == "output.weight" && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
+    if (name.size() > kRouterSuffix.size() && name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0 &&
+        t.type == kTypeF32)
+        return t.bytes / 2;
+    return t.bytes;
+}
+
 model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
     const int64_t want = req_->max_context > 0 ? req_->max_context : kDefaultContext;
@@ -253,7 +245,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         if (g.swa[(size_t) l])
             bytes += (uint64_t) (g.window + kSplitSwaStep) * ctxp::kRowWidth * (f32_ ? 4 : 2);   // the window layer's ring
         else
@@ -264,7 +256,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     // buffers' floor on both
     uint64_t head_side = 0;
     for (const auto& [name, t] : pack_.tensors)
-        if (tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
+        if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
             head_side += tensor_dev_bytes(name, t);
     if (req_ && req_->draft) {   // the drafter rides with the head: count it before dfly_plan allocates it
         uint64_t dfly_b = 0;
@@ -467,7 +459,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             d.bytes = t.bytes / 2;
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
-        const int tl = tensor_layer(name);
+        const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         OnDevice here(d.device);
         // the prompt products (MMQ) read the last row of a matrix whose rows are not a multiple of 256 values on to the next
@@ -578,27 +570,38 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) vram_reserve().mib << 20) +
-                              kPoolModuleRoom + kPoolPromptRoom;
+        const uint64_t keep = ((uint64_t) vram_reserve().mib << 20) + kPoolKeep;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
+    // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
+    // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
+    for (int c = 0; r.ok() && c < cards() && req.kv_floor != 0; ++c) {
+        OnDevice here(card_device(c));
+        std::string e;
+        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, kv_floor_shape(c), kv_pool_[(size_t) c].pool.budget(), e, true))
+            r = {model::Status::Error, e};
+    }
+    const auto check_floors = [&] {
+        std::vector<core::KvFloorCheck> floors;
+        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
+        if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
+    };
+    // one slot: no slot's buffers come out of the budgets later, so the floors are checked before the tier opens
+    if (r.ok() && req.sessions <= 1) check_floors();
     if (r.ok()) r = sessions.front()->prepare();
     // the slots beside the first, once the tier is placed: the start's placement is the one-slot placement, and what they
     // take now comes out of the pools' budget
-    std::array<uint64_t, 2> before{};
-    for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
     for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
         std::unique_ptr<model::ModelSession> s = make_session(*this, err);
         if (!s) r = {model::Status::Error, "hy4flash: " + err};
         else sessions.push_back(std::move(s));
     }
     for (int c = 0; r.ok() && c < cards() && sessions.size() > 1; ++c) {
-        uint64_t after = 0;
-        if (!card_free(c, after)) break;
         core::KvPool& p = kv_pool_[(size_t) c].pool;
-        const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
+        const uint64_t took = (uint64_t) (sessions.size() - 1) * slot_buffer_bytes(c);
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
+    if (r.ok() && sessions.size() > 1) check_floors();
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
     return r;

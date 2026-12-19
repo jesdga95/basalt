@@ -8,12 +8,19 @@ typed SSE events.
     `/cancel` route are a 404 (`not_found`) naming the stateless contract. A `store: true` is not refused (OpenAI's
     SDKs send `store: false`; a client that asks is served the answer it wants and just cannot retrieve it later).
   * Leading `instructions`/`developer` messages merge into one system message so the cache prefix is stable.
-  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped; `additional_tools` items,
+  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped except `tool_search`, which
+    Codex serves itself (its calls leave as dedicated `tool_search_call` items); `additional_tools` items,
     the tool declarations Codex replays from a session's history, are skipped.
+  * Replayed agent messages retain explicit input text as assistant history. Encrypted parts are unavailable.
   * Foreign compaction items are skipped. Visible history before and after them is retained.
     If no readable conversation remains, the request is refused.
-  * Thinking returns as `reasoning_text` (no summaries) and, on request, as an opaque `encrypted_content` (base64,
-    not encrypted); either form sent back is restored into the prompt.
+  * Thinking returns on exactly one channel. A request that asks for a summary (`reasoning.summary` `auto`,
+    `concise` or `detailed`, as Codex sends) gets it on the summary channel (the `response.reasoning_summary_*`
+    events and the item's `summary`), with no `content`: the raw thinking, not a compression of it (a local model
+    has no summarizer). Any other request (no summary, `null` or `"none"`) gets it as `reasoning_text` (the
+    `response.reasoning_text.*` events and the item's `content`) with an empty `summary`, as open-weight servers
+    send it. An opaque `encrypted_content` (base64, not encrypted) rides along on request; one form of a replayed
+    item is restored into the prompt (content, else our encrypted_content, else the summary), never two.
   * Event order: response.created, response.in_progress, output_item.added, deltas, done events,
     output_item.done, then response.completed / incomplete / failed.
 
@@ -32,6 +39,7 @@ from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
 COMPACTION_ITEMS = ("compaction", "context_compaction")
+SUMMARY_LEVELS = ("auto", "concise", "detailed")  # reasoning.summary values that put the thinking on the summary channel
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
 
@@ -110,8 +118,35 @@ def _content(content, param):
     return _parts_of(parts)
 
 
+def _agent_history(item, param) -> str:
+    """Keep explicit text in a replayed agent message without interpreting encrypted bytes."""
+    content = item.get("content")
+    if not isinstance(content, list):
+        raise ResponsesError("agent message content must be an array", param + ".content")
+    texts = []
+    readable = False
+    for j, part in enumerate(content):
+        path = f"{param}.content[{j}]"
+        if not isinstance(part, dict):
+            raise ResponsesError("expected a content part object", path)
+        kind = part.get("type")
+        if kind == "encrypted_content":
+            texts.append("[Encrypted part unavailable]")
+        elif kind == "input_text":
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise ResponsesError("text must be a string", path + ".text")
+            if text.strip():
+                readable = True
+                texts.append(text)
+        else:
+            raise ResponsesError(f"agent message content parts of type {kind!r} are not supported",
+                                 path + ".type", "unsupported_parameter")
+    return "[Inter-agent message]\n" + "\n".join(texts) if readable else ""
+
+
 def _reasoning_text(item, param) -> str:
-    """The thinking of a reasoning item: reasoning_text content, else our own encrypted_content."""
+    """The thinking of a reasoning item: reasoning_text content, else our own encrypted_content, else a summary part."""
     content = item.get("content")
     if content is not None and not isinstance(content, list):
         raise ResponsesError("reasoning content must be an array", param + ".content")
@@ -134,6 +169,13 @@ def _reasoning_text(item, param) -> str:
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
                                  "invalid_encrypted_content") from None
+    # A client that replays what it kept: summary parts carry the thinking when no content or encrypted_content does.
+    summary = item.get("summary")
+    if isinstance(summary, list):
+        sums = [p.get("text") for p in summary if isinstance(p, dict) and p.get("type") == "summary_text"
+                and isinstance(p.get("text"), str)]
+        if sums:
+            return "".join(sums)
     return ""
 
 
@@ -150,6 +192,19 @@ def _arguments(raw, param) -> dict:
     except ValueError:
         return {"arguments": raw}
     return value if isinstance(value, dict) else {"arguments": value}
+
+
+def _search_arguments(raw) -> dict:
+    """A tool_search call's arguments as the JSON object the client's router deserializes."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return {"query": raw}
+        return value if isinstance(value, dict) else {"query": raw}
+    return {"query": str(raw)} if raw is not None else {}
 
 
 def _tool_output(item, param):
@@ -178,6 +233,7 @@ def input_messages(req: dict) -> list[dict]:
     thinking = []                                    # reasoning waiting for the assistant turn it belongs to
     open_turn = None                                 # the assistant message the next function_call joins
     skipped_compaction = False
+    skipped_agent_history = False
 
     def turn(content=""):
         nonlocal open_turn
@@ -236,11 +292,45 @@ def input_messages(req: dict) -> list[dict]:
             messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": call_id})
             open_turn = None
             thinking.clear()
+        elif kind == "tool_search_call":
+            # replayed history: the model's own tool_search call, which the client executed itself
+            call_id = item.get("call_id")
+            if call_id is not None and not isinstance(call_id, str):
+                raise ResponsesError("call_id must be a string", param + ".call_id")
+            args = item.get("arguments")
+            if not isinstance(args, dict):
+                args = _search_arguments(args)
+            target = open_turn if open_turn is not None and not thinking else turn()
+            target.setdefault("tool_calls", []).append({"function": {"name": "tool_search", "arguments": args},
+                                                        "_call_id": call_id})
+        elif kind == "tool_search_output":
+            # the client's search result: the deferred tools it found, as this call's tool result
+            call_id = item.get("call_id")
+            if call_id is not None and not isinstance(call_id, str):
+                raise ResponsesError("call_id must be a string", param + ".call_id")
+            tools = item.get("tools")
+            if isinstance(tools, list) and tools:
+                content = json.dumps(tools, ensure_ascii=False)
+            elif isinstance(tools, str):
+                content = tools
+            else:
+                content = "No matching deferred tools were found."
+            messages.append({"role": "tool", "content": content, "_call_id": call_id})
+            open_turn = None
+            thinking.clear()
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")
         elif kind == "additional_tools":
             continue                                # replayed tool declarations; the request's tools are the live set
+        elif kind == "agent_message":
+            content = _agent_history(item, param)
+            open_turn = None
+            thinking.clear()
+            if content:
+                messages.append({"role": "assistant", "content": content})
+            else:
+                skipped_agent_history = True
         elif kind in COMPACTION_ITEMS:
             skipped_compaction = True
             open_turn = None
@@ -248,9 +338,10 @@ def input_messages(req: dict) -> list[dict]:
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
-    if skipped_compaction and not any(m["role"] != "system" and (m["content"] or m.get("tool_calls"))
+    if (skipped_compaction or skipped_agent_history) and not any(m["role"] != "system" and (m["content"] or m.get("tool_calls"))
                                       for m in messages):
-        raise ResponsesError("no conversation remains after skipping unreadable compaction history; "
+        omitted = "compaction history" if skipped_compaction else "inter-agent history"
+        raise ResponsesError(f"no conversation remains after skipping unreadable {omitted}; "
                              "resend readable history or send a new message", "input", "unsupported_parameter")
     _order_tool_results(messages)
     # leading system/developer messages merge into one system message; later ones become user messages
@@ -299,6 +390,8 @@ def request_tools(req: dict):
         if not isinstance(name, str) or not name:
             raise ResponsesError("a tool needs a name", param + ".name")
         flat = f"{namespace}.{name}" if namespace else name
+        if names.get(flat) == (None, "tool_search", "tool_search"):
+            raise ResponsesError("tool_search conflicts with a declared tool", param + ".name")
         description = tool.get("description")
         if description is not None and not isinstance(description, str):
             raise ResponsesError("tool description must be a string", param + ".description")
@@ -345,14 +438,109 @@ def request_tools(req: dict):
                 if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
                 add({"type": "function", **member}, f"{param}.tools[{j}]", ns_name, ns_desc or "")
+        elif kind == "tool_search":
+            # Codex loads its deferred tool namespaces (goals, apps, MCP) through tool_search and
+            # serves the call itself. The declaration goes to the model as a plain function tool,
+            # but its calls must leave as dedicated tool_search_call items (execution "client"):
+            # the client's tool_search handler rejects plain function_call items as an unsupported
+            # payload, so a passthrough function_call would kill the turn.
+            if tool.get("execution") not in (None, "client"):
+                skipped.append(kind)
+                continue
+            if tool.get("name") not in (None, "tool_search"):
+                raise ResponsesError("the hosted tool_search has a fixed name", param + ".name")
+            if "tool_search" in names:
+                raise ResponsesError("tool_search conflicts with a declared tool", param + ".name")
+            params = tool.get("parameters")
+            if not isinstance(params, dict):
+                params = {"type": "object",
+                          "properties": {"query": {"type": "string",
+                                                   "description": "Search query for deferred tools."},
+                                         "limit": {"type": "number",
+                                                   "description": "Maximum number of tools to return."}},
+                          "required": ["query"]}
+            add({"type": "function", "name": "tool_search",
+                 "description": tool.get("description")
+                                or "Search the available deferred tools (apps, namespaces) by keyword",
+                 "parameters": params}, param)
+            names["tool_search"] = (None, "tool_search", "tool_search")
         elif kind in HOSTED_TOOLS or isinstance(kind, str):
             skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
             raise ResponsesError("a tool needs a type", param + ".type")
+    # Codex defers tools until tool_search finds them, but the request's tools array stays the
+    # live set: found tools are not re-advertised, and the engine can only call tools the template
+    # advertises. Re-advertise what earlier tool_search_output items in the history found. A
+    # namespaced tool keeps its namespace (advertised as the flat "ns.tool"): the client resolves a
+    # call to ToolName{namespace, name}, so a flattened plain name misses the registration (the goal
+    # tools live under the "goals" namespace) and is rejected as an unsupported call.
+    input_items = req.get("input")
+    if names.get("tool_search") == (None, "tool_search", "tool_search") and isinstance(input_items, list):
+        def redeclare(entry, namespace=None, ns_description=""):
+            if not isinstance(entry, dict):
+                return
+            if entry.get("type") == "namespace":
+                ns, members = entry.get("name"), entry.get("tools")
+                desc = entry.get("description")
+                if namespace is None and isinstance(ns, str) and ns and isinstance(members, list):
+                    for member in members:
+                        redeclare(member, ns, desc if isinstance(desc, str) else "")
+                return
+            if entry.get("type") not in (None, "function"):
+                return
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                return
+            flat = f"{namespace}.{name}" if namespace else name
+            if flat in names:
+                return
+            params = entry.get("parameters")
+            desc = entry.get("description")
+            add({"type": "function", "name": name,
+                 "description": desc if isinstance(desc, str) else "",
+                 "parameters": params if isinstance(params, dict) else None},
+                "input.tool_search_output.tools", namespace, ns_description)
+
+        for item in input_items:
+            if isinstance(item, dict) and item.get("type") == "tool_search_output":
+                found = item.get("tools")
+                if isinstance(found, list):
+                    for entry in found:
+                        redeclare(entry)
     choice = req.get("tool_choice")
     if choice == "none":
         return None, names, skipped
     return (stable_tool_order(tools, lambda t: t["name"]) if tools else None), names, skipped
+
+
+def allowed_tool_choice(choice, tools, names):
+    """Resolve a Responses allowlist against the tools this server can offer."""
+    if not isinstance(choice, dict) or choice.get("type") != "allowed_tools":
+        return tools, choice
+    mode = choice.get("mode")
+    if mode not in ("auto", "required"):
+        raise ResponsesError("allowed_tools mode must be auto or required", "tool_choice.mode")
+    entries = choice.get("tools")
+    if not isinstance(entries, list) or not entries:
+        raise ResponsesError("allowed_tools needs a non-empty list of tools", "tool_choice.tools")
+    selected = set()
+    for i, entry in enumerate(entries):
+        param = f"tool_choice.tools[{i}]"
+        if not isinstance(entry, dict):
+            raise ResponsesError("expected a tool object", param)
+        kind, name, namespace = entry.get("type"), entry.get("name"), entry.get("namespace")
+        if kind not in ("function", "custom") or not isinstance(name, str) or not name:
+            raise ResponsesError("expected a named function or custom tool", param)
+        if namespace is not None and (not isinstance(namespace, str) or not namespace):
+            raise ResponsesError("namespace must be a non-empty string", param + ".namespace")
+        flat = f"{namespace}.{name}" if namespace else name
+        if names.get(flat) != (namespace, name, kind):
+            raise ResponsesError("the allowed tool must match a tool declared in this request", param)
+        selected.add(flat)
+    filtered = [tool for tool in tools or [] if tool["name"] in selected]
+    if len(filtered) != len(selected):
+        raise ResponsesError("allowed tool names must be unambiguous", "tool_choice.tools")
+    return filtered, mode
 
 
 def text_format(req: dict):
@@ -398,6 +586,9 @@ def check_request(req: dict) -> None:
     reasoning = req.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ResponsesError("reasoning must be an object", "reasoning")
+    summary = (reasoning or {}).get("summary")
+    if summary is not None and summary not in (*SUMMARY_LEVELS, "none"):
+        raise ResponsesError("reasoning.summary must be one of auto, concise, detailed or none", "reasoning.summary")
 
 
 def requested_logprobs(req: dict) -> int | None:
@@ -427,6 +618,8 @@ class Assembler:
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
+        self._chunks: list[str] = []                 # buffered text deltas for the open item
+        self._call_idx: int | None = None            # index of the open call item in self.calls
         self.lps: list[dict] = []                    # the answer tokens' logprobs not yet in a delta
         # Basalt's: a reasoning item's and each call item's tokens, on the item as `logprobs`
         self.want_lp = req.get(LOGPROBS_KEY) is not None
@@ -434,6 +627,9 @@ class Assembler:
         self.lps_tools: dict[int, list[dict]] = {}
         self.calls: list[dict] = []                  # the call items, in order: tool call i is calls[i]
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+        # The thinking rides one channel: the summary when the request asks for one (the raw thinking, not a
+        # compression of it: a local model has no summarizer), else reasoning_text.
+        self.summary_channel = reasoning.get("summary") in SUMMARY_LEVELS
         self.response = {
             "id": rid or new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
             "background": False, "error": None, "incomplete_details": None,
@@ -453,7 +649,32 @@ class Assembler:
         self.seq += 1
         return e
 
+    def _flush_text(self) -> None:
+        """Materialize buffered deltas into the open item before reading or closing it."""
+        if not self._chunks or self.item is None:
+            return
+        chunk = "".join(self._chunks)
+        self._chunks.clear()
+        kind = self.item["type"]
+        if kind in ("message", "reasoning"):
+            part = self._thought(self.item) if kind == "reasoning" else self.item["content"][0]
+            part["text"] = part["text"] + chunk if part["text"] else chunk
+        elif kind == "function_call":
+            self.item["arguments"] = self.item["arguments"] + chunk if self.item["arguments"] else chunk
+
+    def _thought(self, item) -> dict:
+        """The part of a reasoning item that carries its thinking: the summary part or the reasoning_text part."""
+        return item["summary"][0] if self.summary_channel else item["content"][0]
+
+    def _reasoning_delta(self, item_id, delta, **extra) -> dict:
+        if self.summary_channel:
+            return self.event("response.reasoning_summary_text.delta", item_id=item_id, output_index=self.index,
+                              summary_index=0, delta=delta, **extra)
+        return self.event("response.reasoning_text.delta", item_id=item_id, output_index=self.index,
+                          content_index=0, delta=delta, **extra)
+
     def snapshot(self) -> dict:
+        self._flush_text()
         return copy.deepcopy(self.response)
 
     def start(self) -> list[dict]:
@@ -467,9 +688,12 @@ class Assembler:
     def _open(self, item) -> list[dict]:
         self.response["output"].append(item)
         self.item = item
+        self._chunks.clear()
+        self._call_idx = None
         if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call"):
             item["logprobs"] = []
             if item["type"] != "reasoning":
+                self._call_idx = len(self.calls)
                 self.calls.append(item)
         out = [self.event("response.output_item.added", output_index=self.index, item=copy.deepcopy(item))]
         if item["type"] == "message":
@@ -484,13 +708,15 @@ class Assembler:
         return len(self.response["output"]) - 1
 
     def close(self, status="completed") -> list[dict]:
-        item, self.item = self.item, None
-        if item is None:
+        if self.item is None:
             return []
-        at, out = self.response["output"].index(item), []
+        self._flush_text()
+        item, call_idx = self.item, self._call_idx
+        self.item, self._call_idx = None, None
+        at, out = self.index, []
         item["status"] = status
-        if self.want_lp and item in self.calls:
-            item["logprobs"] += self.lps_tools.pop(self.calls.index(item), [])
+        if call_idx is not None:
+            item["logprobs"] += self.lps_tools.pop(call_idx, [])
         if item["type"] == "message":
             part = item["content"][0]
             if self.lps:
@@ -505,12 +731,17 @@ class Assembler:
         elif item["type"] == "reasoning":
             if self.want_lp and self.lps_reasoning:
                 item["logprobs"] += self.lps_reasoning
-                out.append(self.event("response.reasoning_text.delta", item_id=item["id"], output_index=at,
-                                      content_index=0, delta="", logprobs=self.lps_reasoning))
+                out.append(self._reasoning_delta(item["id"], "", logprobs=self.lps_reasoning))
                 self.lps_reasoning = []
-            text = item["content"][0]["text"]
-            out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
-                                  content_index=0, text=text))
+            text = self._thought(item)["text"]
+            if self.summary_channel:
+                out += [self.event("response.reasoning_summary_text.done", item_id=item["id"], output_index=at,
+                                   summary_index=0, text=text),
+                        self.event("response.reasoning_summary_part.done", item_id=item["id"], output_index=at,
+                                   summary_index=0, part=copy.deepcopy(item["summary"][0]))]
+            else:
+                out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
+                                      content_index=0, text=text))
             if self.encrypted:
                 item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
                     json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")).decode("ascii")
@@ -541,15 +772,23 @@ class Assembler:
                 return out
             if self.item is None or self.item["type"] != "reasoning":
                 out += self.close()
-                out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
-                                   "content": [{"type": "reasoning_text", "text": ""}]})
-            self.item["content"][0]["text"] += ev.text
+                item = {"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": []}
+                if self.summary_channel:
+                    item["summary"].append({"type": "summary_text", "text": ""})
+                else:
+                    item["content"] = [{"type": "reasoning_text", "text": ""}]
+                out += self._open(item)
+                if self.summary_channel:
+                    out.append(self.event("response.reasoning_summary_part.added", item_id=self.item["id"],
+                                          output_index=self.index, summary_index=0,
+                                          part=copy.deepcopy(self.item["summary"][0])))
+            self._chunks.append(ev.text)
             extra = {}
             if self.want_lp:
-                self.item["logprobs"] += self.lps_reasoning
+                if self.lps_reasoning:
+                    self.item["logprobs"] += self.lps_reasoning
                 extra, self.lps_reasoning = {"logprobs": self.lps_reasoning}, []
-            out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
-                                  content_index=0, delta=ev.text, **extra))
+            out.append(self._reasoning_delta(self.item["id"], ev.text, **extra))
         elif kind == "content":
             if not ev.text:
                 return out
@@ -557,11 +796,14 @@ class Assembler:
                 out += self.close()
                 out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
                                    "role": "assistant", "content": []})
-            self.item["content"][0]["text"] += ev.text
-            self.item["content"][0]["logprobs"] += self.lps
+            self._chunks.append(ev.text)
+            if self.lps:
+                self.item["content"][0]["logprobs"] += self.lps
+                lps, self.lps = self.lps, []
+            else:
+                lps = []
             out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
-                                  content_index=0, delta=ev.text, logprobs=self.lps))
-            self.lps = []
+                                  content_index=0, delta=ev.text, logprobs=lps))
         elif kind == "tool_start":
             out += self.close()
             out += self._open(self._call_item(ev))
@@ -570,11 +812,13 @@ class Assembler:
             if item is None or item.get("call_id") != ev.call.id:
                 return out
             if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
-                item["arguments"] += ev.text
+                if ev.text:
+                    self._chunks.append(ev.text)
                 extra = {}
-                if self.want_lp and item in self.calls:   # the call's tokens so far ride its delta
-                    got = self.lps_tools.pop(self.calls.index(item), [])
-                    item["logprobs"] += got
+                if self._call_idx is not None:          # the call's tokens so far ride its delta
+                    got = self.lps_tools.pop(self._call_idx, [])
+                    if got:
+                        item["logprobs"] += got
                     extra = {"logprobs": got}
                 out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                       output_index=self.index, delta=ev.text, **extra))
@@ -588,6 +832,8 @@ class Assembler:
                     item["arguments"] = json.dumps(ev.call.arguments, ensure_ascii=False)
                     out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                           output_index=self.index, delta=item["arguments"]))
+            if item["type"] == "tool_search_call":                  # the arguments travel whole, as an object
+                item["arguments"] = _search_arguments(ev.call.arguments)
             if item["type"] == "custom_tool_call":
                 value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
@@ -601,6 +847,10 @@ class Assembler:
         if kind == "custom":
             item = {"id": new_id("ctc"), "type": "custom_tool_call", "status": "in_progress", "call_id": ev.call.id,
                     "name": name, "input": ""}
+        elif kind == "tool_search":
+            # the hosted envelope the client parses: no name field; arguments travel as a JSON object
+            item = {"id": new_id("tsc"), "type": "tool_search_call", "status": "in_progress",
+                    "call_id": ev.call.id, "execution": "client", "arguments": {}}
         else:
             item = {"id": new_id("fc"), "type": "function_call", "status": "in_progress", "call_id": ev.call.id,
                     "name": name, "arguments": ""}
@@ -609,10 +859,11 @@ class Assembler:
         return item
 
     def finish(self, done: dict) -> list[dict]:
-        """Close open items, then response.completed (or .incomplete on length)."""
+        """Close open items, then complete the response or mark a cut-off reply incomplete."""
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
-        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
+        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call",
+                                                                     "tool_search_call")
         out = self.close("incomplete" if length or unfinished else "completed")
         if self.lps:                                         # held-back answer tokens after the message item closed
             msg = next((o for o in reversed(self.response["output"]) if o["type"] == "message"), None)
@@ -635,9 +886,10 @@ class Assembler:
             "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
             "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
             "total_tokens": prompt + n}
-        if length:
+        if length or unfinished:
             self.response["status"] = "incomplete"
-            self.response["incomplete_details"] = {"reason": "max_output_tokens"}
+            if length:
+                self.response["incomplete_details"] = {"reason": "max_output_tokens"}
             return out + [self.event("response.incomplete", response=self.snapshot())]
         self.response["status"] = "completed"
         self.response["completed_at"] = int(time.time())
@@ -646,8 +898,10 @@ class Assembler:
     def failed(self, message: str, code: str = "server_error") -> dict:
         """response.failed: an error after the stream started (the HTTP status is already sent)."""
         if self.item is not None:
+            self._flush_text()
             self.item["status"] = "incomplete"
             self.item = None
+            self._call_idx = None
         self.response["status"] = "failed"
         self.response["error"] = {"code": code, "message": message}
         return self.event("response.failed", response=self.snapshot())

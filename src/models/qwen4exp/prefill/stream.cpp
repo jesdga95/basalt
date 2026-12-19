@@ -87,7 +87,7 @@ bool Prefill::Run::Chunk::start_stream() {
                     if (!b) { err = "prefill: expert source has no blob"; return false; }
                     if (!m.src->pinned(l, e)) {
                         job = (int) js.size();
-                        js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_bytes(l)));
+                        js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_size(l, e)));
                     }
                 }
                 seq.push_back({(int32_t) l, e, b, job, nullptr});
@@ -122,7 +122,7 @@ bool Prefill::Run::Chunk::start_stream() {
                         if (cudaEventQuery(route_snapshot.ready[(size_t) layer]) != cudaSuccess) return nullptr;
                         return route_snapshot.counts + (size_t) layer * g.n_expert;
                     });
-                const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                const size_t bytes = (size_t) lay0.blob_size(en.l, en.e);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                 if (!skip) {
                     if (en.pdev != nullptr) {

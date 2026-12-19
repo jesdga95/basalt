@@ -23,7 +23,7 @@ Plan plan_context_f(int64_t requested, int64_t native, uint64_t free_bytes, cons
     return plan_context(requested, native, free_bytes, ratios, basalt::models::deepseek41::CacheFormat::Fp8);
 }
 
-// ops_kernels.cpp's layer role: the kv source whose compressed rows a layer reads.
+// ops_kernels_internal.hpp's layer role: the kv source whose compressed rows a layer reads.
 int kv_source(int il) {
     if (il < 2) return -1;
     if (il < 8) return 2;

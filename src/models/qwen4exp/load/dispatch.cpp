@@ -37,6 +37,7 @@ int dispatch(Context& context) {
     auto& stage_of = context.stage_of;
     auto& profile_all = *context.profile_all;
     auto& kv_floor = *context.kv_floor;
+    auto& kv_pools = context.kv_pools;
     auto& bslot_ss = *context.bslot_ss;
     auto& slot_cap = *context.slot_cap;
     auto& slot0_is_solo = *context.slot0_is_solo;
@@ -88,8 +89,8 @@ int dispatch(Context& context) {
         // the arena holds every expert in RAM (opening it fails when it cannot), so nothing it serves is file-backed
         const bool arena_ok = srcp == &arena_src && arena_src.mapped();
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_bytes(l);
             for (int64_t e = 0; e < g.n_expert; ++e) {
+                const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_size(l, e);
                 const size_t i = (size_t) (l * g.n_expert + e);
                 bool on_gpu = (i < host_res.size() && host_res[i] >= 0);
                 for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
@@ -183,6 +184,7 @@ int dispatch(Context& context) {
             .stage_of = stage_of,
             .profile_all = profile_all,
             .kv_floor = kv_floor,
+            .kv_pools = kv_pools,
             .bslot_ss = bslot_ss,
             .slot_cap = slot_cap,
             .slot0_is_solo = slot0_is_solo,

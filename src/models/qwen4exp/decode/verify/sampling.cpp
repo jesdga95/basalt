@@ -8,6 +8,8 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -19,28 +21,6 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
-    if (next_ && !next_->set_logit_bias(bias, err)) return false;
-    if (next_) return true;   // an earlier stage: the head, and so the sampling, is on the last one
-    const OnDevice on_device(device_);
-    if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
-        err = "logit_bias: the vocabulary size does not match";
-        return false;
-    }
-    if (bias != logit_bias_host_ && !bias.empty()) {
-        const size_t bytes = bias.size() * sizeof(float);
-        if ((!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) ||
-            // on cs_, the stream the draws run on: a plain cudaMemcpy does not order against it
-            cudaMemcpyAsync(logit_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "logit_bias: the upload failed";
-            return false;
-        }
-    }
-    logit_bias_host_ = bias;
-    sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
-    return true;
-}
-
 int Verifier::head_keep() const {
     using namespace basalt::kernels;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
@@ -51,6 +31,7 @@ int Verifier::head_keep() const {
     if (phase_.active() ? sampling_.think_temperature <= 0.0f : (sampling_.greedy || sampling_.temperature <= 0.0f))
         return 1;
     const int n = sampler_list_len(sampling_.top_k, (int) n_vocab_);
+    static_assert(kQ80pKeepMax == kI8pKeepMax, "both screened heads keep up to 64 rows a column");
     return n <= kQ80pKeepMax ? n : 0;
 }
 
@@ -67,7 +48,12 @@ void Verifier::set_head_keep(int keep) {
 bool Verifier::head_exact_again() const {
     if (!head_screened_) return true;
     const OnDevice on_device(device_);
-    basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
+    if (head_->i8p() != nullptr) {
+        // a replayed window leaves the plane's host record at the last capture's: round it again from the head input
+        basalt::kernels::w8a8_quantize(head_mixed_, xq_, (int) g_->n_embd, last_t_, cs_);
+        basalt::kernels::i8p_head(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, xq_, last_t_, head_logits_, cs_);
+    } else
+        basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
     head_screened_ = false;
     return cudaPeekAtLastError() == cudaSuccess;
 }

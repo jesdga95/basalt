@@ -6,33 +6,27 @@
 
 namespace basalt::kernels {
 
-// Fast Walsh-Hadamard Transform for N = 256: one warp per row, 8 values per lane in registers. Orthonormal (scale
-// 1/sqrt(256) = 1/16), so it is its own inverse. Element i of the row is reg[i] at index i * 32 + lane, so the
-// caller loads and stores the row strided by a warp and only the butterflies happen here.
-__device__ __forceinline__ void fwht256_regs(float (&reg)[8], int lane, float scale) {
-    constexpr int warp_size = 32;
-    constexpr int N = 256;
-    constexpr int el_w = N / warp_size;   // 8
+// Fast Walsh-Hadamard Transform for N = 256 in two stages. Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own
+// inverse. Element i of a row has its low five index bits in the lane (i = 32 j + lane).
 
+// The low five bits' butterflies of one element (index 32 j + lane, any j), scaled first: one warp holds the 32 elements
+// of that j.
+__device__ __forceinline__ float fwht256_lane_bits(float v, int lane, float scale) {
+    v *= scale;
 #pragma unroll
-    for (int i = 0; i < el_w; ++i) reg[i] *= scale;
-
-    // the low 5 index bits live across lanes
-#pragma unroll
-    for (int h = 1; h < warp_size; h *= 2) {
-#pragma unroll
-        for (int j = 0; j < el_w; ++j) {
-            const float val = reg[j];
-            const float val2 = __shfl_xor_sync(0xffffffffu, val, h, warp_size);
-            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
-        }
+    for (int h = 1; h < 32; h *= 2) {
+        const float v2 = __shfl_xor_sync(0xffffffffu, v, h, 32);
+        v = (lane & h) == 0 ? v + v2 : v2 - v;
     }
-    // the high 3 bits across each lane's registers
+    return v;
+}
+
+// The high three bits' butterflies of the eight elements 32 j + lane (reg[j]), after their lane bits.
+__device__ __forceinline__ void fwht256_high_bits(float (&reg)[8]) {
 #pragma unroll
-    for (int h = warp_size; h < N; h *= 2) {
-        const int step = h / warp_size;
+    for (int step = 1; step < 8; step *= 2) {
 #pragma unroll
-        for (int j = 0; j < el_w; j += 2 * step) {
+        for (int j = 0; j < 8; j += 2 * step) {
 #pragma unroll
             for (int k = 0; k < step; ++k) {
                 const float x = reg[j + k];
@@ -42,6 +36,14 @@ __device__ __forceinline__ void fwht256_regs(float (&reg)[8], int lane, float sc
             }
         }
     }
+}
+
+// The whole transform with one warp per row, 8 values per lane in registers: reg[j] is element 32 j + lane, so the
+// caller loads and stores the row strided by a warp and only the butterflies happen here.
+__device__ __forceinline__ void fwht256_regs(float (&reg)[8], int lane, float scale) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) reg[j] = fwht256_lane_bits(reg[j], lane, scale);
+    fwht256_high_bits(reg);
 }
 
 }  // namespace basalt::kernels

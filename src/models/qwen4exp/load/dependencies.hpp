@@ -77,7 +77,6 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/ppl_gate.hpp"
-#include "basalt/program/probe_rates.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"

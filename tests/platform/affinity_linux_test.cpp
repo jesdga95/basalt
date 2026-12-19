@@ -176,6 +176,12 @@ static bool topology_core_classes() {
         std::printf("core classes: one class (%zu cores, capacity %ld..%ld)\n", caps.size(), lo, hi);
         return true;
     }
+    // Capacities that name one class leave the classes to the kernel's hybrid CPU lists, which platform_cpu_test checks.
+    if ((long long) hi * 10 <= (long long) lo * 11) {
+        std::printf("core classes: %d fast / %d slow from the kernel's hybrid CPU lists (capacity %ld..%ld)\n",
+                    topology.p_cores, topology.e_cores, lo, hi);
+        return true;
+    }
     if ((size_t) topology.p_cores != fast || (size_t) topology.e_cores + (size_t) topology.p_cores != caps.size()) {
         std::fprintf(stderr,
                      "affinity test: %zu cores above the capacity midpoint %ld (%ld..%ld) but the topology counted %d "

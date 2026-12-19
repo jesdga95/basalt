@@ -14,7 +14,7 @@
 namespace basalt::prefill {
 using namespace detail;
 
-void Prefill::Run::Chunk::Experts::Group::prepare_products() {
+bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
     if (use_mmq || mx8_l) {
         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
         if (mx8_l) {   // the activations as MXFP8, once per token: the gate/up product reads a row's token
@@ -37,9 +37,10 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
             int32_t* bh = m.grp_host + 3 * m.grp_tk;
             std::memcpy(bh, m.bounds_host.data(), m.bounds_host.size() * 4);
             copy_i32(m.bounds_dev, m.grp_dev + 3 * m.grp_tk, (int64_t) m.bounds_host.size(), m.cs);
-        } else {
-            cudaMemcpyAsync(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * 4,
-                            cudaMemcpyHostToDevice, m.cs);
+        } else if (cudaMemcpyAsync(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+            err = "prefill: cannot submit expert row bounds";
+            return false;
         }
         if (fp4_l) {   // the activations as FP4, once per token: the gate/up product reads a row's token
             const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
@@ -49,7 +50,7 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
     } else {
         gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
     }
-    // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
+    return true;
 }
 
 void Prefill::Run::Chunk::Experts::Group::flush() {
@@ -134,7 +135,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
     mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
                 scaled ? grp_scales(m.grp_d) : nullptr,
-                m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx);
+                m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx, experts.scale_form());
     mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
     mmq::Product dn;
     dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;

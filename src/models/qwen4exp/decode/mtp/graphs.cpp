@@ -25,17 +25,6 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 }
 }  // namespace
 
-bool MtpDrafter::capture_prefill(int T, std::string& err) {
-    if (prefill_exec_[T]) return true;
-    using namespace basalt::kernels;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    copy_i32_from_mapped(tok_, m_tok_, T, cs_);
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
-    return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
-}
-
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (prefill_dev_exec_[T]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
@@ -54,7 +43,7 @@ bool MtpDrafter::record_round(int T, bool all_rows, std::string& err) {
     const int ra = 2 * max_t_ - 1;
     {   // the catch-up reads rows below 2T only: the draft row's records are staged with the rest
         MtpStageSeg sg[6] = {{tok_, m_tok_, T}, {step_, m_step_, (int) (rows * 4)}, {pos_, m_pos_, (int) (rows * NH)},
-                             {row_, m_row_, all_rows ? 4 + kDraftRuleWords : 2}, {}, {}};
+                             {row_, m_row_, all_rows ? 5 + kDraftRuleWords : 2}, {}, {}};
         int ns = 4;
         if (!all_rows) {
             sg[ns++] = {step_ + ra * 4, m_step_ + ra * 4, 4};

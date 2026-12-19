@@ -34,7 +34,7 @@ class RecordingEng(Eng):
 
 def sidecar():
     v = Vision.__new__(Vision)
-    v.dir = EngineVision({}).dir
+    v._init_workdir("basalt-vision")
     v.lock, v.cache, v.cache_bytes, v.pinned, v.videos = threading.Lock(), {}, 0, {}, {}
 
     def enc(img, out):
@@ -75,6 +75,28 @@ class VisionCache(unittest.TestCase):
                     yield v
                 finally:
                     shutil.rmtree(v.dir, ignore_errors=True)
+
+    def test_missing_workdir_is_replaced_before_the_next_encode(self):
+        for name, make in PATHS.items():
+            with self.subTest(path=name):
+                v = make()
+                self.addCleanup(lambda v=v: shutil.rmtree(v.dir, ignore_errors=True))
+                missing = v.dir
+                shutil.rmtree(missing)
+                path, tokens = v.encode(blobs(["first image"]))
+                self.assertEqual(tokens, [7])
+                self.assertNotEqual(v.dir, missing)
+                self.assertFalse(missing.exists())
+                self.assertEqual(Path(path).read_bytes(), SVE)
+
+    def test_closed_encoder_does_not_replace_its_workdir(self):
+        v = dynamic()
+        v.close()
+        missing = v.dir
+        with self.assertRaisesRegex(ValueError, "vision encoder has shut down"):
+            v.encode(blobs(["late image"]))
+        self.assertEqual(v.dir, missing)
+        self.assertFalse(missing.exists())
 
     def readable(self, v, names):
         combined, counts = v.encode(blobs(names))

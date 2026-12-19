@@ -68,14 +68,15 @@ int main() {
     {
         AutoInputs in = base(128, false);
         in.hybrid = true; in.p_cores = 8; in.e_cores = 16; in.worker_cores = 23;
-        CHECK(choose_auto(in).pool_workers == 15);   // auto affinity: P-cores - 1, plus half the E-cores
+        CHECK(choose_auto(in).pool_workers == 23);   // auto affinity: P-cores - 1, plus the E-cores
+        CHECK(choose_auto(in).pool_workers_low == 15);   // measured against P-cores - 1 plus half the E-cores
         in.given.pool_affinity = true; in.given.pool_affinity_value = AutoAffinity::All;
-        CHECK(choose_auto(in).pool_workers == 23);
+        CHECK(choose_auto(in).pool_workers == 23 && choose_auto(in).pool_workers_low == 0);   // a given affinity: no measuring
         in.given.pool_affinity_value = AutoAffinity::PCores;
         CHECK(choose_auto(in).pool_workers == 7);
         in = base(128, false);
         in.p_cores = 8; in.e_cores = 0; in.worker_cores = 7;
-        CHECK(choose_auto(in).pool_workers == 7);   // plain CPU: every worker core
+        CHECK(choose_auto(in).pool_workers == 7 && choose_auto(in).pool_workers_low == 0);   // plain CPU: every worker core
         in.cpu_quota = 4.5;
         CHECK(choose_auto(in).pool_workers == 3);   // quota fit
         in.cpu_quota = 1.0;
@@ -85,15 +86,17 @@ int main() {
         in = base(128, false);
         in.hybrid = true; in.p_cores = 8; in.e_cores = 16; in.worker_cores = 23;
         in.cpu_quota = 5.0;
-        CHECK(choose_auto(in).pool_workers == 4);   // hybrid: the quota fit caps the P-core count
+        CHECK(choose_auto(in).pool_workers == 4 && choose_auto(in).pool_workers_low == 0);   // hybrid: the quota fit caps both counts
         in.given.pool_affinity = true; in.given.pool_affinity_value = AutoAffinity::All;
         CHECK(choose_auto(in).pool_workers == 4);   // and the all-cores count
         CHECK(auto_pool_workers(in, AutoAffinity::PCores) == 4);
         in.cpu_quota = 0;
-        CHECK(auto_pool_workers(in, AutoAffinity::All) == 23 && auto_pool_workers(in, AutoAffinity::Auto) == 15);
+        CHECK(auto_pool_workers(in, AutoAffinity::All) == 23 && auto_pool_workers(in, AutoAffinity::Auto) == 23);
         CHECK(auto_pool_workers(in, AutoAffinity::PCores) == 7);
         in.p_cores = 6; in.e_cores = 4; in.worker_cores = 9;
-        CHECK(auto_pool_workers(in, AutoAffinity::Auto) == 7);   // 5 P-cores and 2 of the 4 E-cores
+        CHECK(auto_pool_workers(in, AutoAffinity::Auto) == 9);   // 5 P-cores and the 4 E-cores
+        in.p_cores = 1; in.e_cores = 8; in.worker_cores = 8;
+        CHECK(auto_pool_workers(in, AutoAffinity::Auto) == 8);   // one P-core, the host's: the E-cores alone
     }
     // Each setting given: it is kept, marked Given, and left out of the line.
     {
@@ -119,7 +122,7 @@ int main() {
         in = base(64, true);
         in.given.pool_workers = true; in.given.pool_workers_value = 8;
         p = choose_auto(in);
-        CHECK(p.pool_workers == 8 && p.pool_workers_src == AutoSource::Given);
+        CHECK(p.pool_workers == 8 && p.pool_workers_src == AutoSource::Given && p.pool_workers_low == 0);
         CHECK_STR(auto_flags_line(p), "auto flags: peer-exclusive on, resident 40.0 GB, pool-affinity auto");
 
         // Everything given: no line.

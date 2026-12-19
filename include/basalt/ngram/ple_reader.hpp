@@ -13,8 +13,8 @@
 // in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
 // computes.
 //
-// THE ROW CACHE IS NOT THE TABLE. It keeps rows this process has already fetched (90 bytes each, bounded,
-// clock eviction). Within one long prompt a fraction of rows recur. Capacity 0 disables it.
+// The cache allocates eight bytes of index per slot up front and row data in blocks of up to 4096 slots on demand.
+// Each set evicts its least recently used row. Capacity rounds down to a multiple of eight. Zero disables it.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"

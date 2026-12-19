@@ -21,7 +21,8 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
                                                     const int32_t* __restrict__ res, int n_expert,
                                                     const uint8_t* cache_base, const unsigned long long* slot_off,
                                                     long long blob, int32_t* __restrict__ pl, long long capx,
-                                                    uint32_t* skip, uint32_t ring, volatile uint32_t* plan_err) {
+                                                    uint32_t* skip, uint32_t ring, volatile uint32_t* plan_err,
+                                                    uint32_t* tally = nullptr) {
     __shared__ int32_t s_ids[kResidentPlanEntries];
     __shared__ uint16_t s_rank[kResidentPlanEntries];   // an entry's place among its expert's entries
     __shared__ int32_t s_cnt[kResidentPlanExperts];
@@ -34,6 +35,7 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
         const int32_t eid = ids[j];
         s_ids[j] = eid;
         if (eid < 0 || eid >= n_expert || res[eid] < 0) atomicOr(&s_bad, 1);
+        else if (tally != nullptr) atomicAdd(&tally[eid], 1u);   // the expert map's routed counts
     }
     __syncthreads();
     if (s_bad || n > kResidentPlanEntries || n_expert > kResidentPlanExperts) {

@@ -14,7 +14,8 @@ from unittest import mock
 
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate, OutputParser, ends_in_a_quote
-from serve.service import QUOTE_CONTINUE_MAX, Service
+from serve.service_core import QUOTE_CONTINUE_MAX
+from serve.service import Service
 from serve.util.text import ByteTokenizer, IM_END
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -81,6 +82,21 @@ class ReplyOverHttp(unittest.TestCase):
         text = "".join(e.text or "" for e in evs if e.kind == "content")
         self.last = done
         return engine, text, "".join(e.text or "" for e in evs if e.kind == "reasoning")
+
+    def test_an_apostrophe_in_a_word_is_no_quote(self):
+        # "it's called 'strata'" holds one pair of quotes and an apostrophe, so a turn-end marker after it ends the turn
+        # rather than being read as a marker the model writes about (which forced another pass)
+        for text in ("It's called 'strata'", "He said \"yes\"", "the value 'x^2'", "don't rewrite 'x'"):
+            with self.subTest(text=text[-16:]):
+                p = OutputParser(thinking=False)
+                p.feed(text)
+                self.assertFalse(ends_in_a_quote(p))
+        # a single quote that opens one still does, after a space or a colon, and after a word as in `print(f'`
+        for text in ("it is '", "He said: '", "print(f'", '\u4ed6\u56de\u7b54\uff1a"'):
+            with self.subTest(text=text[-16:]):
+                p = OutputParser(thinking=False)
+                p.feed(text)
+                self.assertTrue(ends_in_a_quote(p))
 
     def test_the_reply_goes_on_after_a_marker_in_a_quote(self):
         # the first pass ends where the model quotes the marker; the second one writes the rest of the sentence

@@ -17,9 +17,12 @@ union DmPeerShared {
 // the window (a record in diag_m, done_m past every ring) and the kernel exits.
 // Q2: Q2_0 gate/up rows two a warp as well (a build of its own, so the other formats' kernel stays as it was)
 // MIX: the GDN mixer split's item (a build of its own, so the window without the split keeps its kernel)
-template<bool Q2, bool MIX>
-__global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
+// TILE: the experts run on the tensor-core tiles (dm_tile_experts) over f16 rows from CUDA0 instead of q8_1 rows (a build
+// of its own for the a-variant architecture: every layer the window serves is NVFP4, 2048 wide with 512 rows)
+template<bool Q2, bool MIX, bool TILE>
+__global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPeerArgs a) {
     __shared__ DmPeerShared su;
+    extern __shared__ __align__(128) uint8_t tsmem[];   // TILE: one item's stages
     DmShared& sm = su.d;
     __shared__ uint32_t s_seq;
     __shared__ int32_t s_ok;
@@ -28,14 +31,16 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
     const int nb = gridDim.x;
     float* gate = (float*) a.scratch;
     float* up = gate + (size_t) kDmCap * a.n_ff;
-    block_q8_1* xq0 = (block_q8_1*) (up + (size_t) kDmCap * a.n_ff);
-    DmRing* hdr = (DmRing*) (xq0 + (size_t) kVerifyDmMaxRows * (a.n_embd / 32));
+    // a ring's rows (q8_1, or f16 for TILE) in a buffer of the f16 rows' size
+    const size_t rbytes = (size_t) kVerifyDmMaxRows * a.n_embd * 2;
+    uint8_t* xq0 = (uint8_t*) (up + (size_t) kDmCap * a.n_ff);
+    DmRing* hdr = (DmRing*) (xq0 + rbytes);
     unsigned int* done = (unsigned int*) (hdr + 1);
     float* wlog = (float*) (done + kDmCap + 4);
     unsigned long long* wlist = (unsigned long long*) (wlog + kVerifyDmMaxRows * kDmPredExperts);
     // with the warm-up the rings alternate two row buffers: the router pass may still read a ring's rows while
     // block 0 fetches the next ring's
-    block_q8_1* xq2 = (block_q8_1*) (wlist + kDmCap);
+    uint8_t* xq2 = (uint8_t*) (wlist + kDmCap);
     const bool warm = a.rq != nullptr && a.rs != nullptr && nb > 1;
     // a.arrive (zeroed before every launch): [0] ring arrivals, [1] the grid barrier, [2] the abort word, [3, 8) the
     // warm-up's words
@@ -58,7 +63,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
     };
     for (int s = 0; s < a.steps; ++s) {
         const uint32_t ring = (uint32_t) s + 1u;
-        block_q8_1* xq = warm && (s & 1) ? xq2 : xq0;
+        uint8_t* xq = warm && (s & 1) ? xq2 : xq0;
         w.ring = ring; w.layer = -1; w.n_tok = 0; w.n = 0;
         if (a.mix != nullptr && a.mix[s]) {   // the layer's mixer doorbell, ahead of its MoE ring
             if (blockIdx.x == 0) {
@@ -155,9 +160,10 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
             } else if ((v >> 28) & 3u) {         // the header and the ring's q8_1 rows, in one pass
                 const int nt = (int) ((v >> 16) & 0xffu);
                 const uint4* src = (const uint4*) (a.rings_m + s);
-                const uint4* xs = (const uint4*) (a.xq_m + (size_t) s * a.xq_stride);
+                const uint4* xs = (const uint4*) ((TILE ? a.xh_m + (size_t) s * a.xh_stride : a.xq_m + (size_t) s * a.xq_stride));
                 constexpr int h16 = (int) (sizeof(DmRing) / 16);
-                const int n16 = h16 + min(nt, kVerifyDmMaxRows) * (a.n_embd / 32) * (int) sizeof(block_q8_1) / 16;
+                const int row16 = TILE ? a.n_embd * 2 / 16 : (a.n_embd / 32) * (int) sizeof(block_q8_1) / 16;
+                const int n16 = h16 + min(nt, kVerifyDmMaxRows) * row16;
                 // a thread's loads all go out before its first store: one round trip over the link, not one a pass
                 constexpr int kLd = 4;
                 for (int i0 = tid; i0 < n16; i0 += kLd * kDmThreads) {
@@ -187,7 +193,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
         const int w_tok = min(hdr->n_tok, kVerifyDmMaxRows), w_layer = hdr->layer;
         if (hdr->n_peer == 0) {                  // block 0 rewrites the header next ring
             if (!dm_grid_sync(w, bar, ++bars * (unsigned int) nb, &s_ok)) return;
-            if (warm_next) dm_warm(a, sm, xq, w_tok, w_layer, ring + 1u, wlog, wlist, 0u);
+            if (warm_next) dm_warm<TILE>(a, sm, xq, w_tok, w_layer, ring + 1u, wlog, wlist, 0u);
             continue;
         }
         const int n_tok = min(hdr->n_tok, min(kVerifyDmMaxRows, kDmCap / a.k)), layer = hdr->layer, n = n_tok * a.k;
@@ -215,13 +221,21 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
         }
         if (big && tid == 0) dm_abort(w, &sm, 2u, 0u, -1, 0u, 0u);
         stamp(s, 2);
+        if constexpr (TILE) {
+            if (tid == 0) sm.ntile = dm_tile_count(sm);
+            __syncthreads();
+        }
         if (!bad && !big) {
-            dm_experts_any<Q2>(sm, xq, a.lay[layer], gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
+            if constexpr (TILE)
+                dm_tile_experts(std::bool_constant<TILE>{}, sm, (const uint16_t*) xq, a.lay[layer], (uint16_t*) gate, a.rows_m,
+                                done, blockIdx.x, nb, &w, tsmem);
+            else
+                dm_experts_any<Q2>(sm, (const block_q8_1*) xq, a.lay[layer], gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
         }
         stamp(s, 3);
         __threadfence_system();
         ++served;
-        if (dm_arrive(a.arrive, served * (unsigned int) nb, done, sm.ng)) {
+        if (dm_arrive(a.arrive, served * (unsigned int) nb, done, TILE ? sm.ntile : sm.ng)) {
             __threadfence_system();
             *(volatile uint32_t*) a.done_m = ring;
             __threadfence_system();
@@ -233,7 +247,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
                 a.stamps_m[s * 8 + 4] = t;
             }
         }
-        if (warm_next) dm_warm(a, sm, xq, w_tok, w_layer, ring + 1u, wlog, wlist, served * (unsigned int) nb);
+        if (warm_next) dm_warm<TILE>(a, sm, xq, w_tok, w_layer, ring + 1u, wlog, wlist, served * (unsigned int) nb);
     }
 }
 

@@ -87,6 +87,30 @@ int main() {
                                           std::max(p_rows * (in_row + out_row) / r.link1, p_rows / r.rows1));
         const SharePlan p_free = peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, 0.0);
         CHECK(p_free.none_seconds == hand_free);
+
+        // once-per-layer activation transfer with full-duplex rx/tx on the second card
+        const double act_bytes = 25.0 * in_row;
+        const double in_b = std::min(act_bytes, p_rows * in_row);
+        const double t_in = in_b / r.link0 + in_b / r.link1;
+        const double p_bus = std::max((double) ram_rows.size() * blob, p_rows * out_row);
+        const double hand_fd = std::max(std::max(m_bytes / r.link0, m_rows / r.rows0),
+                                        t_in + std::max(p_bus / r.link1, p_rows / r.rows1));
+        const SharePlan p_fd = peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes);
+        CHECK(p_fd.none_seconds == hand_fd);
+        CHECK(peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes) == p_fd.take);
+
+        // peer-side reduction caps return bytes at out_cap_bytes and prices the serial return transfer
+        const double out_cap = 25.0 * out_row;
+        const double ret_cap = std::min(out_cap, p_rows * out_row);
+        const double m_bytes_cap = main_bytes + ret_cap;
+        const double t_ret = ret_cap / std::min(r.link0, r.link1);
+        const double hand_cap = std::max(std::max(m_bytes_cap / r.link0, m_rows / r.rows0),
+                                         t_in + std::max((double) ram_rows.size() * blob / r.link1, p_rows / r.rows1) + t_ret);
+        const SharePlan p_cap =
+            peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes, out_cap);
+        CHECK(p_cap.none_seconds == hand_cap);
+        CHECK(peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes, out_cap) ==
+              p_cap.take);
     }
 
     if (g_fail == 0) std::printf("share_rates_test: ok\n");

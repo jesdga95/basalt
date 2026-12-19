@@ -5,11 +5,14 @@
 // one pool from four run_split_multi_native drivers and from three start/finish pairs (the decode window's pair,
 // whose finish may land on another thread than its start), checks the >kMaxSplitMulti batch that ends inside start
 // leaves the pool free again, and that a batch's outputs are the ones a lone run writes.  A watchdog turns a hang
-// (a gate that was never given back) into a failure.
+// (a gate that was never given back) into a failure.  It also checks the tuning of a pool started with a low count:
+// the schedule and the pick, then a pool whose start/finish pairs, or decode-marked run_split_multi_native calls, switch
+// its active count while the outputs stay put.
 //
 //   pool_shared_test [seconds-per-driver]   (default 40 iterations per driver)
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -30,6 +33,95 @@ constexpr int kWidth = 2560, kFF = 640, NJ = 4;
 
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 40;
+    {   // the tuning's schedule and pick, no threads
+        using P = cpu::ExpertPool;
+        const int R = P::kTuneRuns;
+        const int want_order[] = {3, 8, 8, 3};   // after the warm-up block, low and high in ABBA order
+        bool ok = P::tune_count(0, 3, 8) == 8 && P::tune_count(R - 1, 3, 8) == 8 &&
+                  P::tune_count(R * (1 + P::kTuneBlocks), 3, 8) == 0;
+        for (int b = 0; b < P::kTuneBlocks; ++b)
+            ok = ok && P::tune_count(R * (1 + b), 3, 8) == want_order[b % 4] && P::tune_count(R * (2 + b) - 1, 3, 8) == want_order[b % 4];
+        ok = ok && P::tune_pick(3, 8, 1.0, 0.9) == 8;    // all the workers clearly faster
+        ok = ok && P::tune_pick(3, 8, 0.9, 1.0) == 3;    // the fewer clearly faster
+        ok = ok && P::tune_pick(3, 8, 1.0, 0.99) == 3;   // within the margin: the fewer
+        ok = ok && P::tune_pick(3, 8, 1.0, 1.0) == 3;
+        if (!ok) {
+            std::printf("pool_shared_test: FAILED (tuning schedule or pick)\n");
+            return 1;
+        }
+    }
+    {   // L3-group worker balancing planner and YieldSpin, no threads
+        auto count_groups = [](const std::vector<std::vector<int>>& plan, const std::vector<std::vector<int>>& want,
+                               size_t prefix) {
+            std::vector<int> counts(want.size(), 0);
+            for (size_t i = 0; i < prefix; ++i) {
+                bool matched = false;
+                for (size_t g = 0; g < want.size(); ++g) {
+                    if (plan[i] == want[g]) {
+                        ++counts[g];
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return std::vector<int>{};
+            }
+            return counts;
+        };
+        bool ok = true;
+        // 1. Two 8-core L3 groups (0..7, 8..15), 15 workers, host on 0 -> 7 on group 0, 8 on group 1, prefixes balanced
+        const std::vector<std::vector<int>> l3_2 = {{0, 1, 2, 3, 4, 5, 6, 7}, {8, 9, 10, 11, 12, 13, 14, 15}};
+        const std::vector<int> a16 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        const auto p15 = cpu::plan_l3_worker_groups(15, 0, l3_2, a16);
+        ok = ok && p15.size() == 15;
+        auto c15 = count_groups(p15, l3_2, 15);
+        ok = ok && c15 == std::vector<int>{7, 8};
+        for (size_t k = 1; k <= 15; ++k) {
+            auto ck = count_groups(p15, l3_2, k);
+            // Counting the unpinned host thread on group 0, total threads per L3 group stay within 1 at every prefix.
+            ok = ok && ck.size() == 2 && std::abs((ck[0] + 1) - ck[1]) <= 1;
+        }
+        // 2. SMT sibling host CPU (64 in group 0) with primary-only allowed list -> still reserves slot on group 0
+        const std::vector<std::vector<int>> l3_2_smt = {
+            {0, 1, 2, 3, 4, 5, 6, 7, 64, 65, 66, 67, 68, 69, 70, 71},
+            {8, 9, 10, 11, 12, 13, 14, 15, 72, 73, 74, 75, 76, 77, 78, 79},
+        };
+        const auto p15_smt = cpu::plan_l3_worker_groups(15, 64, l3_2_smt, a16);
+        ok = ok && p15_smt.size() == 15 && count_groups(p15_smt, l3_2, 15) == std::vector<int>{7, 8};
+        // 3. Eight 8-core L3 groups (63 workers, host on 0) -> 7 on group 0, 8 on groups 1..7
+        std::vector<std::vector<int>> l3_8(8);
+        std::vector<int> a64;
+        for (int g = 0; g < 8; ++g)
+            for (int c = 0; c < 8; ++c) {
+                l3_8[(size_t) g].push_back(g * 8 + c);
+                a64.push_back(g * 8 + c);
+            }
+        const auto p63 = cpu::plan_l3_worker_groups(63, 0, l3_8, a64);
+        ok = ok && p63.size() == 63 && count_groups(p63, l3_8, 63) == std::vector<int>{7, 8, 8, 8, 8, 8, 8, 8};
+        // 4. Asymmetric two L3 groups (4 + 8 cores, 11 workers, host on 0) -> 3 on group 0, 8 on group 1
+        const std::vector<std::vector<int>> asym = {{0, 1, 2, 3}, {8, 9, 10, 11, 12, 13, 14, 15}};
+        const std::vector<int> a12 = {0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15};
+        const auto p11 = cpu::plan_l3_worker_groups(11, 0, asym, a12);
+        ok = ok && p11.size() == 11 && count_groups(p11, asym, 11) == std::vector<int>{3, 8};
+        // 5. Full physical core count (16 workers on 2x8 cores) -> 7 on group 0 (+ host), 9 on group 1;
+        //    worker counts above physical cores return empty so SMT threads remain available.
+        const auto p16 = cpu::plan_l3_worker_groups(16, 0, l3_2, a16);
+        ok = ok && p16.size() == 16 && count_groups(p16, l3_2, 16) == std::vector<int>{7, 9};
+        ok = ok && cpu::plan_l3_worker_groups(24, 0, l3_2, a16).empty();
+        // 6. No-op guards: single L3, single-core group, cross-64 group, degenerate worker count
+        ok = ok && cpu::plan_l3_worker_groups(7, 0, {{0, 1, 2, 3, 4, 5, 6, 7}}, {0, 1, 2, 3, 4, 5, 6, 7}).empty();
+        ok = ok && cpu::plan_l3_worker_groups(8, 0, l3_2, {0, 8, 9, 10, 11, 12, 13, 14, 15}).empty();
+        ok = ok && cpu::plan_l3_worker_groups(2, 0, l3_2, {0, 8}).empty();
+        ok = ok && cpu::plan_l3_worker_groups(4, 62, {{62, 63, 64, 65}, {66, 67, 68, 69}},
+                                              {62, 63, 64, 65, 66, 67, 68, 69}).empty();
+        ok = ok && cpu::plan_l3_worker_groups(1, 0, l3_2, a16).empty();
+        // 7. YieldSpin short and timed-yield iterations complete cleanly
+        cpu::YieldSpin spin(std::chrono::microseconds(1));
+        for (int i = 0; i < 256; ++i) spin();
+        if (!ok) {
+            std::printf("pool_shared_test: FAILED (L3 worker balancing or YieldSpin)\n");
+            return 1;
+        }
+    }
     if (!cpu::cpu_avx2_ok()) {
         std::printf("CPU lacks AVX2: pool_shared_test SKIPPED\n");
         return 0;
@@ -169,6 +261,35 @@ int main(int argc, char** argv) {
         pool.run_split_multi_native(fmt, jobs.data(), NJ);   // the gate is free: this would hang if it were not
         for (int e = 0; e < NJ; ++e)
             if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
+    }
+    // a tuning pool, driven by start/finish pairs and by run_split_multi_native marked decode: the warm-up with every
+    // worker, then the schedule's counts, and at the end one of the two; outputs as a lone run's.  Each decode run is
+    // followed by an unmarked one (a prompt's batch), which must not move the schedule.
+    for (const bool pairs : {true, false}) {
+        cpu::ExpertPool tp(cpu::PoolCount{8, 3}, cpu::PoolAffinity::All);
+        Outs my = alloc_outs();
+        std::vector<cpu::ExpertJobMulti> jobs;
+        make_jobs(jobs, my);
+        const auto check = [&] {
+            for (int e = 0; e < NJ; ++e)
+                if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
+            for (auto& v : my) std::fill(v.begin(), v.end(), 0.f);
+        };
+        const int runs = cpu::ExpertPool::kTuneRuns * (1 + cpu::ExpertPool::kTuneBlocks);
+        for (int r = 0; r < runs; ++r) {
+            if (tp.active_workers() != cpu::ExpertPool::tune_count(r, 3, 8)) bad.fetch_add(1);
+            if (!pairs) tp.run_split_multi_native(fmt, jobs.data(), NJ, /*decode=*/true);
+            else if (tp.start_split_multi_native(fmt, jobs.data(), NJ)) tp.finish_split_multi_native();
+            check();
+            if (!pairs) {
+                tp.run_split_multi_native(fmt, jobs.data(), NJ);
+                check();
+            }
+            beat.fetch_add(1);
+        }
+        const int kept = tp.active_workers();
+        if (kept != 3 && kept != 8) bad.fetch_add(1);
+        std::printf("  tuning pool (%s) kept %d of 8 workers active\n", pairs ? "start/finish" : "run_split", kept);
     }
     finished.store(true);
     dog.join();

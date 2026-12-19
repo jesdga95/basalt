@@ -124,7 +124,7 @@ int64_t video_nvdec_bytes(const std::string& path) {
     const Ffmpeg* F = ffmpeg(why);
     if (F == nullptr) return -1;
     ff::AVFormatContext* fmt = nullptr;
-    if (F->avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return -1;
+    if (F->open_video_input(&fmt, path) < 0) return -1;
     int64_t need = -1;
     const ff::AVCodec* dec = nullptr;
     if (F->avformat_find_stream_info(fmt, nullptr) >= 0) {
@@ -237,8 +237,14 @@ struct Reader {
     std::string nvdec_why;   // why NVDEC was not asked, when it was wanted
 
     bool open(const std::string& path, std::string& err, int gpu = -1, void* cuda_context = nullptr, int64_t spare = -1) {
-        int r = F.avformat_open_input(&fmt, path.c_str(), nullptr, nullptr);
-        if (r < 0) { fmt = nullptr; err = "FFmpeg cannot open the video: " + F.error_text(r); return false; }
+        int r = F.open_video_input(&fmt, path);
+        if (r < 0) {
+            fmt = nullptr;   // a format off the list is refused as an invalid argument
+            err = r == ff::kErrorInval ? "the video is not in a container read here (MP4, MOV, Matroska, WebM, AVI, MPEG-TS and "
+                                         "the like); playlists, manifests and scripts are refused"
+                                       : "FFmpeg cannot open the video: " + F.error_text(r);
+            return false;
+        }
         if ((r = F.avformat_find_stream_info(fmt, nullptr)) < 0) { err = "FFmpeg cannot read the video: " + F.error_text(r); return false; }
         const ff::AVCodec* dec = nullptr;
         index = F.av_find_best_stream(fmt, ff::kMediaTypeVideo, -1, -1, &dec, 0);

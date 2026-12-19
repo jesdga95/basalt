@@ -47,6 +47,15 @@ int main() {
     }
     // nothing to take
     CHECK(peer_take(ShareRates{30e9, 30e9, 1e12, 1e12}, {}, 10, 0, 10, blob, in_row, out_row) == 0);
+    // full-duplex once-per-layer activation transfer lets the second card take at least as many RAM experts
+    {
+        const ShareRates r{60e9, 60e9, 2e6, 2e6};
+        const std::vector<int64_t> rows(120, 320);
+        const int k_half = peer_take(r, rows, 115 * 320, 0, 133 * 320, 18e6, 5760, 20480, 0.04, -1.0, -1.0);
+        const int k_full = peer_take(r, rows, 115 * 320, 0, 133 * 320, 18e6, 5760, 20480, 0.04, -1.0, 16384.0 * 5760.0);
+        CHECK(k_full > k_half);
+        CHECK(k_full <= (int) rows.size());
+    }
     if (g_fail == 0) std::printf("peer_take_test: ok\n");
     return g_fail ? 1 : 0;
 }

@@ -1,7 +1,7 @@
 #pragma once
 // Reader for the .basalt model file (the layout is in model_format.hpp), and the byte ranges the loaders read.
 //
-// Every loader takes a FileRange: a path, an offset and a size; `--model` gives the sections of one file.
+// Every loader takes a FileRange: a path, an offset and a size; `--model` gives the sections of the pack's files.
 // A section is 2 MiB aligned in the file, so a range can be mapped, and read with O_DIRECT at its own offsets.
 //
 // The source tensors in the `gguf` section are served through the GGUF reader (basalt/artifact/gguf_reader.hpp):
@@ -27,11 +27,13 @@
 
 namespace basalt::core {
 
-/// A byte range of a file.  `bytes == 0` means to the end of the file.
+/// A byte range of a file.  `bytes == 0` means to the end of the file.  A range whose bytes were read and checked
+/// before (`held`) answers from them, so every reader sees the same bytes whatever the file holds later.
 struct FileRange {
     std::string path;
     uint64_t offset = 0;
     uint64_t bytes = 0;
+    std::shared_ptr<const std::vector<uint8_t>> held;   ///< the whole range's bytes, when read once up front
 
     FileRange() = default;
     explicit FileRange(std::string p, uint64_t off = 0, uint64_t n = 0) : path(std::move(p)), offset(off), bytes(n) {}
@@ -85,12 +87,20 @@ public:
         std::string name;
         uint64_t offset = 0;
         uint64_t bytes = 0;
+        std::string path;   ///< the part file that holds it; `offset` is inside that file
     };
 
-    /// Opens `path`: checks the magic, the version, the size and every section's bounds, and reads the table.
-    bool open(const std::string& path, std::string& err);
+    /// Opens `path`, part 1 of the pack (the only part `--model` takes): checks the magic, the version, the size and
+    /// every section's bounds, reads the table, and finds the other parts beside it (NAME-02.basalt for NAME-01.basalt;
+    /// `err` is "<file>: not part 1", "<file>: missing" or "<file>: not this pack" when one is not right).
+    /// A loader that reads every tensor at an offset of one file (not each section from its own part) leaves
+    /// `allow_parts` false and a pack of several parts is refused; the ranges of `range()` name each section's own file.
+    bool open(const std::string& path, std::string& err, bool allow_parts = false);
     const std::string& path() const { return path_; }
-    uint64_t file_bytes() const { return file_bytes_; }
+    uint64_t file_bytes() const { return file_bytes_; }   ///< part 1's size
+    uint64_t pack_bytes() const { return pack_bytes_; }   ///< every part's size together
+    /// Every part's path in order (one for a one-file pack).
+    const std::vector<std::string>& part_paths() const { return part_paths_; }
     const std::vector<Section>& sections() const { return sections_; }
     const Section* find(const std::string& name) const;
     /// The section as a range of the file; an empty range when there is no such section.
@@ -101,12 +111,14 @@ public:
     bool load_meta(std::string& err);
     const Json& meta() const { return meta_; }
 
-    /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of the `gguf` section.
+    /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of the `gguf` section (read from the
+    /// part that holds it).
     bool register_gguf_view(std::string& err) const;
 
 private:
     std::string path_;
-    uint64_t file_bytes_ = 0;
+    uint64_t file_bytes_ = 0, pack_bytes_ = 0;
+    std::vector<std::string> part_paths_;
     std::vector<Section> sections_;
     Json meta_;
     bool meta_loaded_ = false;
@@ -120,7 +132,8 @@ struct ModelSources {
     FileRange dmtp;      ///< the DMTP block drafter's safetensors, stored whole (meta.dmtp maps it)
     /// The vision projector GGUF (`vision/mmproj`), opened in place by the image encoders.
     FileRange vision;
-    /// The file that serves the source GGUF tensors and metadata when they come from a .basalt, else empty.
+    /// The file that serves the source GGUF tensors and metadata when they come from a .basalt (`--model`; the part that
+    /// holds the `gguf` section is mapped for it), else empty.
     std::string model_path;
 };
 

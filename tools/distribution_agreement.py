@@ -138,10 +138,9 @@ def main() -> int:
         k = 0.0
         mx = 0.0
         for tok in shared:
-            pk, qk = pd[tok], qd[tok]
-            if pk > 0 and qk > 0:
-                k += pk * math.log(pk / qk)
-            mx = max(mx, abs(pk - qk))
+            lp, lq = pd[tok], qd[tok]   # natural-log probabilities, as the engine's P lines give them
+            k += math.exp(lp) * (lp - lq)
+            mx = max(mx, abs(lp - lq))
         kl.append(k)
         max_dp = max(max_dp, mx)
 

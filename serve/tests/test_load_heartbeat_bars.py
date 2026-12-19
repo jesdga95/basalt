@@ -13,14 +13,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from serve.engine import progress
 from serve.engine.progress import narrate_start
+from serve.tests.support import Tty
 
 TOTAL = 12 * 1024**3
-
-
-class Tty(io.StringIO):
-    def isatty(self) -> bool:
-        return True
 
 
 def narrate(log: Path, out, **kw):
@@ -231,35 +228,41 @@ class DroughtLockLines(unittest.TestCase):
     that spacing, every later read falls past twice the cadence: the row must not freeze as standing still forever."""
 
     def test_off_a_terminal_gaps_past_twice_the_cadence_still_rate(self):
-        seed, gap = 0.6, 1.5
         total = 100 * 2**30
+        gap = 1.5
+        samples = {0.125: total // 20, 0.75: total // 10, 1.375: total * 3 // 8,
+                   2.875: total * 4 // 8, 4.375: total * 5 // 8, 5.875: total * 6 // 8}
+        # Heartbeats between samples keep the fallback rate distinct from the row's rate.
+        clock = mock.Mock()
+        now = 0.0
+        clock.time.side_effect = clock.monotonic.side_effect = lambda: now
+        done = mock.Mock(spec=threading.Event)
+        out = io.StringIO()
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "engine.log"
-            log.touch()
-            out = io.StringIO()
-            t, done = narrate(log, out, heartbeat=0.4)
-            with open(log, "a") as f:
-                f.write(f"basalt load: total {total}\n")
-                for i in range(1, 3):              # the read-out starts tighter than it settles
-                    f.write(f"basalt load: weights {total * i // 20} {total}\n")
-                    f.flush()
-                    time.sleep(seed)
-                for i in range(3, 7):              # the steady 1%-read-out: gap > STALL x cadence
-                    f.write(f"basalt load: weights {total * i // 8} {total}\n")
-                    f.flush()
-                    time.sleep(gap)
-            done.set()
-            t.join(2)
-            cap = out.getvalue()
-        rows = weights_rows(cap)
+            log.write_text(f"basalt load: total {total}\n")
+
+            def poll(_timeout):
+                nonlocal now
+                now += 0.125
+                if now > 6.25:
+                    return True
+                if now in samples:
+                    with log.open("a") as f:
+                        f.write(f"basalt load: weights {samples[now]} {total}\n")
+                return False
+
+            done.wait.side_effect = poll
+            with mock.patch.object(progress, "time", clock):
+                narrate_start(str(log), 0, done, heartbeat=0.375, out=out)
+
+        rows = weights_rows(out.getvalue())
         want = total / 8 / 1e6 / gap
-        late = [l for l in rows if float(re.search(r"(\d+\.\d)/", l).group(1)) > total / 2**30 / 4]
-        self.assertGreater(len(late), 1, cap)
-        for l in late:                             # the freeze symptom: every such row lacks MB/s
-            self.assertIsNotNone(re.search(r"(\d+) MB/s", l), (l, cap))
-        for l in late[-2:]:                        # once the cadence catches up, the value is right
-            m = re.search(r"(\d+) MB/s", l)
-            self.assertLess(abs(int(m.group(1)) / want - 1), 0.35, (l, want))
+        for amount in (62.5, 75.0):
+            with self.subTest(amount=amount):
+                row = [line for line in rows if f"{amount:.1f}/100.0 GiB" in line]
+                self.assertEqual(len(row), 1, out.getvalue())
+                self.assertEqual(row[0].rsplit("  ", 1)[-1], f"{want:.0f} MB/s", row[0])
 
 
 class TerminalRates(unittest.TestCase):

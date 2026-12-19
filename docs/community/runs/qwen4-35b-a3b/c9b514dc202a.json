@@ -1,0 +1,36 @@
+{
+  "submitter": "lucy",
+  "date": "2026-12-10",
+  "commit": "815d623c05",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti Laptop GPU",
+      "vram_gib": 12,
+      "power_w": 140,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.4
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 9 8940HX, 16 cores",
+  "ram_gbps": 34.8,
+  "os": "Linux",
+  "quant": "STQ_P1_N60",
+  "kv": "int8",
+  "prefill_16k_tps": 5652.9,
+  "prefill_64k_tps": 6202.1,
+  "decode_tps": 359.1,
+  "decode_conv_tps": 227.6,
+  "decode_struct_tps": 467.9,
+  "decode_prose_tps": 188.6,
+  "accept_conv_pct": 67.7,
+  "accept_struct_pct": 93.3,
+  "accept_prose_pct": 62.4,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

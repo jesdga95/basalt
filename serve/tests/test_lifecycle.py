@@ -433,6 +433,31 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(code, 503)
         self.assertIn("the next request restarts it", body["error"]["message"])
 
+    def test_idle_timeout_starts_after_load_completes(self):
+        idle_timeout = 8.0
+        tick = 0.125
+        template = ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja")
+        for duration in (0.0, tick, idle_timeout, 2 * idle_timeout):
+            with self.subTest(load_duration=duration):
+                tok = ByteTokenizer()
+                engine = ResidentEngine(tok)
+                svc = Service(engine, tok, template)
+                restart = engine.restart
+
+                with mock.patch.object(time, "time", return_value=100.0) as clock:
+                    def timed_restart():
+                        restart()
+                        clock.return_value += duration
+
+                    engine.restart = timed_restart
+                    svc.load()
+                    ready = clock.return_value
+                    self.assertEqual(svc.unload(idle_for=idle_timeout), "busy")
+                    clock.return_value = ready + idle_timeout - tick
+                    self.assertEqual(svc.unload(idle_for=idle_timeout), "busy")
+                    clock.return_value = ready + idle_timeout
+                    self.assertEqual(svc.unload(idle_for=idle_timeout), "unloaded")
+
     def test_explicit_load_and_model_matching(self):
         self.assertEqual(self.request("/v1/load", {"model": "other-model"})[0], 404)
         self.assertEqual(self.engine.starts, 0)

@@ -1,7 +1,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
+#include "peer_keep.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -82,7 +84,7 @@ int resident_plan(Context& context) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
-                const uint64_t b = lay.blob_bytes(l);
+                const uint64_t b = lay.blob_size(l, e);
                 total += b;
                 if (srcp->pinned(l, e)) pinned += b;
             }
@@ -101,9 +103,18 @@ int resident_plan(Context& context) {
     // refills after the prompt, and the refill is the PCIe link's.  When experts stream from RAM, every chunk streams
     // them again, so fewer, longer chunks read faster and that card keeps the larger cap; so do cards in a mode of their
     // own (gpu-mode peer, layer split).
+    // STQ PAIR1 packs dequantize routed experts to FP16 per chunk, so splitting a ~16K-24K prompt into two chunks
+    // doubles expert dequant and GEMM launch work; allow up to 32768 tokens per chunk (bounded by lendable cache slots).
+    const auto& ex_lay = basalt::kernels::cpu::expert_layout();
+    bool stq_dequant = false;
+    if (ex_lay.native) {
+        for (const auto& lf : ex_lay.fmt)
+            if (basalt::kernels::cpu::stq_pair_supported(lf.gu_type)) { stq_dequant = true; break; }
+    }
     const bool experts_in_vram = cache_fill_bytes >= expert_total_bytes;
-    const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram ? 16384
-                                  : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
+    const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram
+                                      ? (stq_dequant ? 32768 : 16384)
+                                      : ex_lay.max_blob > (3u << 19) ? 65536 : (stq_dequant ? 32768 : 16384);
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
@@ -115,7 +126,9 @@ int resident_plan(Context& context) {
         cudaGetDevice(&d0);
         // the RAM copy, when it is registered after the start's pass, maps itself on each card then
         const uint64_t pin_map = basalt::core::pin_mapping_bytes(context.src->pin_pending());
-        const uint64_t first_keep = (uint64_t) peer_split_bytes(d0) + peer_prompt_bytes();
+        // the keep each peer holds before its deal (peer_keep.hpp): the free figure is measured after the tier loads, so
+        // the tier's term is 0; the first peer's split and prompt rows load after its tier fills
+        const engine_local::PeerKeep keep{0, pin_map, (uint64_t) peer_split_bytes(d0), peer_prompt_bytes()};
         TierPeers::Open in;
         in.profile = &profile;
         in.main = &xcache;
@@ -127,9 +140,12 @@ int resident_plan(Context& context) {
         in.n_embd = g.n_embd;
         in.n_ff = g.n_ff;
         in.reserve = (uint64_t) std::max(o.peer_reserve_mib, 128) << 20;
-        in.keep = [pin_map, first_keep](size_t card) -> uint64_t {
-            return ((card == 1 ? first_keep : 0) + pin_map + (1 << 20) - 1) >> 20 << 20;   // whole MiB
-        };
+        if (!o.peer_reserves_mib.empty() && o.gpus.cards.size() > 1) {
+            in.reserves.reserve(o.gpus.cards.size() - 1);
+            for (size_t p = 0; p + 1 < o.gpus.cards.size(); ++p)
+                in.reserves.push_back((uint64_t) std::max(o.peer_reserve_for(p), 128) << 20);
+        }
+        in.keep = [keep](size_t card) -> uint64_t { return engine_local::peer_keep_bytes(keep, card == 1); };
         // the prompt stages, when the split is still wanted with its stages laid out (prompt_split cuts their layers)
         in.stages = context.split_want != nullptr && *context.split_want && context.pstages != nullptr && !context.pstages->empty();
         // copies need the RAM copy behind them: an exclusive tier's experts have none
@@ -146,7 +162,7 @@ int resident_plan(Context& context) {
     basalt::core::FileCache file_cache;
     for (int64_t l = 0; l < g.n_layers; ++l)
         file_cache.layer_bytes = std::max<uint64_t>(file_cache.layer_bytes,
-                                                    (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l));
+                                                    basalt::kernels::cpu::expert_layout().layer_total_bytes(l));
     // --serve: free places in the RAM copy take the evicted experts (no exchange buffers)
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
     // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
@@ -200,7 +216,7 @@ int resident_plan(Context& context) {
             const int32_t slot = stp->cache.slot_of(pr.first, pr.second);
             if (slot < 0) continue;
             if (slot < first) stage_held.push_back(pr);
-            else stage_lent_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(pr.first);
+            else stage_lent_bytes += basalt::kernels::cpu::expert_layout().blob_size(pr.first, pr.second);
         }
     }
     // the elastic KV's tail keeps its experts in RAM too (a slot lent to the KV becomes a CPU miss read from RAM),
@@ -281,7 +297,7 @@ int resident_plan(Context& context) {
             if (o.serve) { std::printf("%s\n", line.c_str()); std::fflush(stdout); }
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
-        auto& pool = pool_store.emplace(plan.pool_workers, affinity);
+        auto& pool = pool_store.emplace(cpu::PoolCount{plan.pool_workers, plan.pool_workers_low}, affinity);
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
             basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",
@@ -304,7 +320,7 @@ int resident_plan(Context& context) {
             for (int64_t e = 0; e < g.n_expert; ++e)
                 if (peer.has(l, e)) {
                     peer_only.emplace_back((int32_t) l, (int32_t) e);
-                    peer_only_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(l);
+                    peer_only_bytes += basalt::kernels::cpu::expert_layout().blob_size(l, e);
                 }
     }
 

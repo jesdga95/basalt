@@ -13,6 +13,7 @@
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/attn_dense.hpp"
+#include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 
 #include <cuda_runtime.h>
@@ -28,12 +29,6 @@ int kv_source(int il) {
     if (il < 14) return 8;
     if (il < 20) return 14;
     return 20;
-}
-int index_source(int il) {
-    int s = -1;
-    for (int c : {2, 8, 14, 20, 24, 28, 32, 36})
-        if (c <= il) s = c;
-    return s;
 }
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 
@@ -85,6 +80,20 @@ public:
 
     bool init(std::string& err) {
         namespace mmq = basalt::prefill::mmq;
+        // Unlike the norm and compressor tensors, these five projections go
+        // straight to MMQ. Check before quantize selects its activation layout.
+        for (int il = 0; il < g_.n_layers; ++il) {
+            const auto fits = [&](const char* name, int rows) {
+                const DevTensor* w = m_.tensor(il, name);
+                if (!w || mmq::fits(w->type, rows)) return true;  // missing weights are reported by dense_in/out
+                err = "deepseek41: batched attention cannot use blk." + std::to_string(il) + "." + name +
+                      " (ggml type " + std::to_string(w->type) + ", " + std::to_string(rows) + " MMQ rows)";
+                return false;
+            };
+            if (!fits("attn_kv.weight", kLatent) || !fits("attn_q_a.weight", kAttnQRank) ||
+                !fits("attn_q_b.weight", kAttnHeads * kAttnHeadDim) || !fits("attn_output_a.weight", kAttnOutRank) ||
+                !fits("attn_output_b.weight", kAttnEmbd)) return false;
+        }
         const size_t C = (size_t) cap_, S = kSub;
         const Sizes z = sizes(c_.format);
         bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&

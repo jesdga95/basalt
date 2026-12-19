@@ -29,7 +29,7 @@ constexpr int kDecodeTokens = 8;                // tokens one decode call scores
 constexpr int64_t kLegacyContext = 8192;        // the maximum of a pack that names no context length
 constexpr int64_t kMinContext = 1024;
 
-/// Single source of truth for the kv-source layers (shared by owns_cache, split_cuts, and ops_kernels.cpp's kv_source).
+/// Single source of truth for the kv-source layers (shared by owns_cache, split_cuts, and ops_kernels_internal.hpp's kv_source).
 inline constexpr int kSplitCuts[] = {2, 8, 14, 20};
 
 /// The kv-source layers: the ones that own compressed caches (ratio != 0 and one of the source layer indices).
