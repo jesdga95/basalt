@@ -73,7 +73,7 @@ struct DraftScratch {
 
 /// A session's drafter: its rings, what they hold, and its last block's drafts.
 constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::DraftTree)
-constexpr int kTreeWide = 8;     ///< the nodes a tree window takes at least, when the tree has them
+constexpr int kTreeWide = 12;    ///< the nodes a tree window takes at least, when the tree has them
 
 struct DraftState {
     std::vector<uint16_t*> dk, dv;   ///< [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
