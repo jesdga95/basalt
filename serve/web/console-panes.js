@@ -259,6 +259,11 @@ function drawReq(live, reqs, total) {
   html(q, queuePane(live));
   reqTable(t, live, reqs, total > 1);
 }
+// a row's key: the request's id, with a #n suffix when the same id repeats (the Running rows carry no id of their own)
+function reqKeys(rows) {
+  const occ = {};
+  return rows.map(r => { const id = r.live ? "run" : r.id, n = occ[id] = (occ[id] || 0) + 1; return n > 1 ? `${id}#${n}` : id; });
+}
 // rows keyed by request id: finished rows keep their nodes, and a row is rewritten, cell by cell, only when its
 // content changed, so the table's steady state is no mutations at all and a live row moves a handful of cells
 let reqScratch = null;
@@ -270,13 +275,16 @@ function reqTable(host, live, reqs, multi) {
   const hth = host.querySelector("thead"), tb = host.querySelector("tbody");
   if (!hth || !tb || hth.innerHTML !== src.querySelector("thead").innerHTML) {
     host.innerHTML = reqScratch.innerHTML;   // first draw, or the columns came and went: rebuild the table
+    const tb2 = host.querySelector("tbody");   // the rebuilt rows carry their keys, so the next tick pairs them whole
+    if (tb2) reqKeys(reqRows(live, reqs, multi)).forEach((k, i) => { if (tb2.children[i]) tb2.children[i].dataset.k = k; });
     return;
   }
-  const rows = reqRows(live, reqs, multi), srcTr = src.querySelectorAll("tbody tr"), occ = {}, old = new Map();
+  const rows = reqRows(live, reqs, multi), keys = reqKeys(rows), srcTr = src.querySelectorAll("tbody tr");
+  const old = new Map(), paired = new Set();
   for (const tr of [...tb.children]) old.set(tr.dataset.k, tr);
   let cursor = tb.firstElementChild;
   rows.forEach((r, i) => {
-    const id = r.live ? "run" : r.id, n = occ[id] = (occ[id] || 0) + 1, k = n > 1 ? `${id}#${n}` : id;
+    const k = keys[i];
     let tr = old.get(k);
     old.delete(k);
     if (!tr) {
@@ -285,10 +293,12 @@ function reqTable(host, live, reqs, multi) {
     } else if (tr.children.length !== srcTr[i].children.length) tr.innerHTML = srcTr[i].innerHTML;
     else for (let j = 0; j < srcTr[i].children.length; j++)
       if (tr.children[j].innerHTML !== srcTr[i].children[j].innerHTML) tr.children[j].innerHTML = srcTr[i].children[j].innerHTML;
+    paired.add(tr);
     if (tr === cursor) cursor = cursor.nextElementSibling;
     else { tb.insertBefore(tr, cursor); cursor = tr.nextElementSibling; }
   });
-  for (const tr of old.values()) tr.remove();
+  // every row this tick did not pair goes, keyed or not, so a stray can never drain one tick at a time
+  for (const tr of [...tb.children]) if (!paired.has(tr)) tr.remove();
 }
 return { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq };
 })();
