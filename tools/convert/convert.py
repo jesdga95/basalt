@@ -594,6 +594,8 @@ def main():
     ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --drafter or --dmtp: add it to this pack, whose other sections stay as they are")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
+    ap.add_argument("--replace-dspark", action="store_true",
+                    help="with --dspark, --into and --undo-dir: replace the existing dspark/gguf section in a deepseek41 pack")
     ap.add_argument("--out", help="the .basalt file to write")
     ap.add_argument("--max-part-gb", type=float, default=480, metavar="GB",
                     help="largest file of a pack, in GB of 10^9 bytes (default 480; Hugging Face takes 500): a pack over it "
@@ -709,6 +711,15 @@ def main():
         or (not a.gguf and not (a.requant_dense_q6k or a.exl3 or a.checkpoint))
     ):
         ap.error("--dry-run goes with --gguf conversion only")
+    if a.replace_dspark and (
+        not a.into or not a.undo_dir or not a.dspark
+        or a.dfly or a.drafter or a.dmtp or a.roll_back
+        or a.mtp or a.splice or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.dense_i8
+        or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2
+        or a.verify or a.nvfp4 or a.dense_q6k or a.force or a.name or a.trunk_bf16
+        or a.mtp_source or a.mtp_dense or a.draft_vocab or a.head
+    ):
+        ap.error("--replace-dspark takes --dspark, --into and --undo-dir, and nothing else")
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
                 or a.dense_i8 or a.into or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:

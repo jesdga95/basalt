@@ -1,5 +1,6 @@
 """A tiny synthetic deepseek41 GGUF converted end to end: sections, meta, expert layout and the Engram section."""
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
 import verify_pack  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
+from model_file import SECTION_ALIGN, ModelFile, resplit  # noqa: E402
 
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
 TOKENS = ["a", "b", "c", "d"]
@@ -235,13 +236,15 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(meta["vision"]["mmproj"], "vision/mmproj")
         self.assertEqual(meta["vision"]["mmproj_bytes"], proj.stat().st_size)
 
-    def drafter(self, fc="Q8_0"):
+    def drafter(self, fc="Q8_0", *, name="dspark.gguf", fill=b"\7"):
         g = GGUFWriter()
         g.add("general.architecture", "dflash")
         g.add("dflash.block_count", 3, "u32")
-        g.add_raw("fc.weight", [32, 2], fc, b"\7" * (68 if fc == "Q8_0" else 128))
+        g.add_raw("fc.weight", [32, 2], fc, fill * (68 if fc == "Q8_0" else 128))
         g.add_f32("enc.output_norm.weight", np.arange(64, dtype=np.float32))
-        return g.write(self.t / "dspark.gguf")
+        path = self.t / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return g.write(path)
 
     def test_dspark_becomes_its_own_section(self):
         d = self.drafter()
@@ -268,7 +271,7 @@ class DeepSeek41Test(unittest.TestCase):
             convert.convert(self.args(dspark=str(self.drafter(fc="BF16"))))
 
     def into_args(self, **kw):
-        d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False)
+        d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False, replace_dspark=False)
         d.update(kw)
         return type("A", (), d)()
 
@@ -307,6 +310,78 @@ class DeepSeek41Test(unittest.TestCase):
         with self.assertRaises(SystemExit):   # it has one already
             convert.add_dspark(self.into_args(dspark=str(d)))
         self.assertFalse((self.t / "undo").exists())
+
+    def test_replace_dspark_cli_and_rollback(self):
+        old_drafter = self.drafter()
+        new_drafter = self.drafter(name="corrected.gguf", fill=b"\x13")
+        convert.convert(self.args(dspark=str(old_drafter)))
+        pack = self.t / "out.basalt"
+        undo = self.t / "undo"
+        original = pack.read_bytes()
+        before = ModelFile(str(pack))
+        command = [sys.executable, convert.__file__, "--into", str(pack), "--undo-dir", str(undo)]
+        attach = ["--dspark", str(new_drafter)]
+        replace = [*attach, "--replace-dspark"]
+        for args in (attach, [*replace, "--dry-run"], ["--replace-dspark", "--dspark", str(self.gguf)]):
+            failed = subprocess.run([*command, *args], capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(pack.read_bytes(), original)
+            self.assertFalse(undo.exists())
+        edited = subprocess.run([*command, *replace], capture_output=True, text=True)
+        self.assertEqual(edited.returncode, 0, edited.stderr)
+        after = ModelFile(str(pack))
+        self.assertEqual(set(after.names()), set(before.names()))
+        for name in after.names():
+            self.assertTrue(after.verify(name), name)
+            if name not in ("meta", "dspark/gguf"):
+                self.assertEqual(after.sections[name], before.sections[name], name)
+        self.assertEqual(after.read("dspark/gguf"), new_drafter.read_bytes())
+        meta = json.loads(after.read("meta"))
+        self.assertEqual(meta["dspark"]["bytes"], new_drafter.stat().st_size)
+        self.assertEqual(meta["sources"][-1]["path"], new_drafter.name)
+        restored = subprocess.run([*command, "--roll-back"], capture_output=True, text=True)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(pack.read_bytes(), original)
+
+    def test_replace_dspark_rolls_back_in_order(self):
+        first = self.drafter()
+        second = self.drafter(name="second.gguf", fill=b"\x13")
+        third = self.drafter(name="third.gguf", fill=b"\x29")
+        convert.convert(self.args(dspark=str(first)))
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        undo_a, undo_b = (str(self.t / name) for name in ("undo-a", "undo-b"))
+        convert.add_dspark(self.into_args(dspark=str(second), undo_dir=undo_a, replace_dspark=True))
+        once = pack.read_bytes()
+        convert.add_dspark(self.into_args(dspark=str(third), undo_dir=undo_b, replace_dspark=True))
+        twice = pack.read_bytes()
+        with self.assertRaises(SystemExit):
+            convert.add_dspark(self.into_args(undo_dir=undo_a, roll_back=True))
+        self.assertEqual(pack.read_bytes(), twice)
+        convert.add_dspark(self.into_args(undo_dir=undo_b, roll_back=True))
+        self.assertEqual(pack.read_bytes(), once)
+        convert.add_dspark(self.into_args(undo_dir=undo_a, roll_back=True))
+        self.assertEqual(pack.read_bytes(), original)
+
+    def test_replace_dspark_resplit_copy_preserves_sections(self):
+        old_drafter = self.drafter()
+        new_drafter = self.drafter(name="corrected.gguf", fill=b"\x13")
+        convert.convert(self.args(dspark=str(old_drafter)))
+        pack = self.t / "out.basalt"
+        convert.add_dspark(self.into_args(dspark=str(new_drafter), replace_dspark=True))
+        replaced = ModelFile(str(pack))
+        out = self.t / "resplit"
+        out.mkdir()
+        limit = 17 << 20
+        parts = resplit(str(pack), str(out), limit)
+        self.assertEqual(len(parts), 2)
+        self.assertTrue(all(Path(part).stat().st_size <= limit for part in parts))
+        copied = ModelFile(parts[0])
+        self.assertEqual(set(copied.names()), set(replaced.names()))
+        for name in copied.names():
+            self.assertTrue(copied.verify(name), name)
+            self.assertEqual(copied.read(name), replaced.read(name), name)
+        self.assertEqual(copied.read("dspark/gguf"), new_drafter.read_bytes())
 
     def test_foreign_mmproj_is_refused(self):
         with self.assertRaises(SystemExit):

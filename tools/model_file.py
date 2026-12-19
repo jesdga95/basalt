@@ -209,21 +209,27 @@ def _write_zeros(f, n: int) -> None:
         n -= k
 
 
-def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: str) -> None:
-    """Adds a section to a file without moving or changing any other: the section and `new_meta` go past the file's end,
-    then one write replaces the header and table, then the old meta's bytes, now a gap, are zeroed. Until that one write the
-    file reads as it did. `undo_dir` (new) keeps what undo_append restores."""
+def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: str, *, replace: bool = False) -> None:
+    """Adds (or with `replace=True`, replaces) a section in a file without moving or changing any other: the section and
+    `new_meta` go past the file's end, then one write replaces the header and table, then the old meta's bytes, now a gap,
+    are zeroed (replaced section data stays at its original offset). Until that one write the file reads as it did.
+    `undo_dir` (new) keeps what undo_append restores."""
     m = ModelFile(path)
     if len(m.parts) > 1:
         raise ValueError(f"{path}: a pack of several parts takes no new section; join it first (tools/resplit.py)")
-    if name in m.sections or len(name.encode()) >= 64:
+    if name == "meta" or len(name.encode()) >= 64:
+        raise ValueError(f"{path}: cannot {'replace' if replace else 'add'} a section named {name}")
+    if replace:
+        if name not in m.sections:
+            raise ValueError(f"{path}: has no section named {name} to replace")
+    elif name in m.sections:
         raise ValueError(f"{path}: cannot add a section named {name}")
     if not os.path.isfile(src):
         raise FileNotFoundError(src)
     with open(path, "r+b") as f:
         head = f.read(HEADER_BYTES)
         magic, version, n, file_bytes, _part, _extra, _, _pid = HEADER.unpack_from(head, 0)
-        if n + 1 > MAX_SECTIONS:
+        if not replace and n + 1 > MAX_SECTIONS:
             raise ValueError(f"{path}: the section table is full")
         if os.path.getsize(path) != file_bytes:
             raise ValueError(f"{path}: {os.path.getsize(path)} bytes, its table says {file_bytes}")
@@ -257,10 +263,17 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             end = meta_off + len(new_meta)
             _sync(f)
 
-            table = [(k, 0, v[0], v[1], v[2]) for k, v in m.sections.items() if k != "meta"]
-            table += [(name, 0, off, size, h.digest()),
-                      ("meta", 0, meta_off, len(new_meta), hashlib.sha256(new_meta).digest())]
+            drop = {"meta", name} if replace else {"meta"}
+            table = [(k, 0, v[0], v[1], v[2]) for k, v in m.sections.items() if k not in drop]
+            sec_digest = h.digest()
+            meta_digest = hashlib.sha256(new_meta).digest()
+            table += [(name, 0, off, size, sec_digest),
+                      ("meta", 0, meta_off, len(new_meta), meta_digest)]
             new_head = build_header(0, 0, b"\0" * 32, end, table, version=version)
+            if replace:
+                with open(os.path.join(undo_dir, "replacement-header.bin"), "xb") as u:
+                    u.write(new_head)
+                    _sync(u)
             header_touched = True
             f.seek(0)
             f.write(new_head)
@@ -303,13 +316,25 @@ def undo_append(path: str, undo_dir: str) -> None:
     old_off, old_size, old_digest = old_sections["meta"]
     if old_off + old_size > file_bytes or len(old_meta) != old_size or hashlib.sha256(old_meta).digest() != old_digest:
         raise ValueError(f"{undo_dir}: meta.bin does not match header.bin")
-    cur = ModelFile(path)
-    for k, v in old_sections.items():
-        if k != "meta" and cur.sections.get(k) != v:
-            raise ValueError(f"{path}: does not match {undo_dir} (section {k})")
-    if cur.sections != old_sections:
-        if len(cur.sections) != len(old_sections) + 1 or "meta" not in cur.sections or cur.section("meta")[0] < file_bytes:
+    replacement_path = os.path.join(undo_dir, "replacement-header.bin")
+    try:
+        replacement = _read_head(replacement_path)
+        if len(replacement) != HEADER_BYTES:
+            raise ValueError(f"{undo_dir}: invalid replacement header")
+    except FileNotFoundError:
+        replacement = None
+    if replacement is not None:
+        # The replacement leaves the old section intact. Match the complete committed table before restoring it.
+        if _read_head(path) not in (head, replacement):
             raise ValueError(f"{path}: does not match {undo_dir}")
+    else:
+        cur = ModelFile(path)
+        for k, v in old_sections.items():
+            if k != "meta" and cur.sections.get(k) != v:
+                raise ValueError(f"{path}: does not match {undo_dir} (section {k})")
+        if cur.sections != old_sections:
+            if len(cur.sections) != len(old_sections) + 1 or "meta" not in cur.sections or cur.section("meta")[0] < file_bytes:
+                raise ValueError(f"{path}: does not match {undo_dir}")
     if os.path.getsize(path) < file_bytes:
         raise ValueError(f"{path}: shorter than {undo_dir}'s recorded size ({file_bytes})")
     with open(path, "r+b") as f:
