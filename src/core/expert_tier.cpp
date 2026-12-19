@@ -178,7 +178,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     peer_init_room_.clear();
     if (!peer_open(s_.gpus, err)) return false;
     for (const auto& p : peers_) peer_init_room_.push_back(p->room());
-    const int uniform_peer_slots = peers_.empty() ? 0 : peer_placement().homes;
+    const int uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.total() : peer_placement().homes;
     std::vector<std::vector<uint64_t>> ranked_bytes;
     auto peer_compact_count = [&](const std::vector<int>& rank_offset) -> int {
         if (!any_per_expert || peers_.empty()) return 0;
@@ -445,6 +445,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             homes_.file = n_expert_ - homes_.main - homes_.peer - homes_.ram;
         }
     }
+    if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
     if (!peers_.empty()) peer_set_homes(homes_.peer);
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
@@ -582,7 +583,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                       (double) avail / 1073741824.0);
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
         const int nl = blocks_.hi[c] - blocks_.lo[c];
-        if (peers_.size() == 1)
+        if (split_.on())
+            basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (%d in each of %d layers)", peers_[c]->device(),
+                              (long long) split_.per[c] * n_layers_, split_.per[c], n_layers_);
+        else if (peers_.size() == 1)
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts", peers_[c]->device(), (long long) nl * homes_.peer);
         else
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (layers %d-%d)", peers_[c]->device(),
@@ -679,6 +683,25 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
         blocks_.lo.push_back(p.first[c]);
         blocks_.hi.push_back(p.end[c]);
         for (int l = p.first[c]; l < p.end[c]; ++l) layer_card_[(size_t) l] = (int) c - 1;
+    }
+    // Split homes: card c's share of a layer is its block's bytes of the deal over one slot in every layer, so no card
+    // holds more than the block deal gave it. The blocks stay as each layer's prompt-share card.
+    split_ = {};
+    bool per_expert = false;
+    for (const ExpertTierSpec::Layer& el : s_.layers) per_expert = per_expert || el.has_per_expert();
+    if (s_.peer_split && blocks_.lo.size() > 1 && p.homes > 0 && !per_expert) {
+        std::vector<uint64_t> block_unit(blocks_.lo.size(), 0);
+        uint64_t all_unit = 0;
+        for (size_t c = 0; c < blocks_.lo.size(); ++c)
+            for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) {
+                const uint64_t u = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+                block_unit[c] += u;
+                all_unit += u;
+            }
+        const std::vector<int> per = core::policy::split_counts(p.homes, block_unit, all_unit);
+        bool every = true;
+        for (int k : per) every = every && k > 0;
+        if (every) split_ = core::policy::split_homes(per);
     }
     fill_share_rates();
     return true;
