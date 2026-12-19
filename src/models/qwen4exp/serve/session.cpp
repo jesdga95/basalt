@@ -813,6 +813,13 @@ int Session::prefill_alone_rows() const {
     return kAloneRows;
 }
 
+// --prompt-cache-every, where the cache holds every expert: a shorter part costs little there. Else each chunk streams the experts
+// it routes, and a read across cards overlaps its chunks: both stay one part.
+int64_t Session::prompt_checkpoint_rows() const {
+    if (!e_.stages.empty() || e_.split_ready || e_.xcache.slots() < e_.g.n_layers * e_.g.n_expert) return 0;
+    return std::max<int64_t>(e_.o.prompt_cache_every, 0);
+}
+
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {

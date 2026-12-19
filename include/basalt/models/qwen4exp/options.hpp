@@ -143,7 +143,7 @@ struct Options : CommonOptions {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
-    /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
+    /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
 };
 

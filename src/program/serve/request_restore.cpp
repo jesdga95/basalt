@@ -430,7 +430,7 @@ Flow Request::restore() {
             if (slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
                 resumed_from0 = runtime_.bs[(size_t) slot_source].partial_from0;
                 resumed_chunk = runtime_.bs[(size_t) slot_source].partial_chunk;
-                for (const ConvCheckpoint& c : runtime_.bs[(size_t) slot_source].checks) runtime_.checks.push_back(c);
+                runtime_.checks = share_chain(runtime_.bs[(size_t) slot_source].checks);
                 runtime_.bs[(size_t) slot_source].partial = false;
             }
             // the slot's root comes along (slot_root_checkpoint), ahead of the point the resume starts at; a read
@@ -478,12 +478,12 @@ Flow Request::restore() {
     }
     if (incoming && incoming_lent) {
         // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
-        // where it leaves, and the conversation goes back to the cache if it has room
+        // where it leaves (of the strides the one it resumes at), and the conversation goes back to the cache if it has room
         runtime_.live = incoming->live.ids;
         runtime_.live_imgs = incoming->live.imgs;
         runtime_.checks.clear();
         for (const ConvCheckpoint& c : incoming->checkpoints)
-            if ((int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
+            if (is_stride(c) ? (int64_t) c.ids.size() == in_tokens : (int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
         runtime_.cvec_cached = incoming->cvec;
         resume = in_tokens;
         from_live = in_live;
@@ -554,6 +554,7 @@ Flow Request::restore() {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
+    runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too
     draft_begin();
     mark_first_phase(FirstTokenTiming::Restore);
     // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it

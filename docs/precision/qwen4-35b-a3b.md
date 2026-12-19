@@ -81,6 +81,29 @@ The published pack over the whole quality suite (417 conversations, 205,459 assi
 | long | 4,011 | 0.0590 ± 0.0027 | 94.54 ± 0.19% | 1.0404 |
 | all | 205,459 | 0.0721 ± 0.0037 | 93.71 ± 0.25% | 1.0473 |
 
+### Checkpoints inside a message (`--prompt-cache-every`)
+
+The suite's scored request takes no checkpoints, so each conversation is first sent as a plain greedy request of its scored prompt
+(one new token): that read takes the stops a served request takes and leaves its checkpoints, and the scored request resumes from
+them. In the "edited" run the primed prompt has its token 300 before the end replaced, so the scored request resumes from the stop
+before the edit (6,144 to 28,672 tokens in) and reads the rest. All 417 conversations, 205,459 assistant rows, a self-converted
+NVFP4 pack (SHA-256 `09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0`), `--max-context 32768`, RTX 5090 at 600 W:
+
+| Run | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| the suite's request, main | 0.0711 ± 0.0038 | 93.66 ± 0.25% | 1.0467 |
+| primed, `--prompt-cache-every 0` | 0.0712 ± 0.0038 | 93.69 ± 0.25% | 1.0467 |
+| primed, `--prompt-cache-every 2048` | 0.0711 ± 0.0038 | 93.69 ± 0.25% | 1.0469 |
+| primed and edited, `--prompt-cache-every 2048` | 0.0711 ± 0.0038 | 93.69 ± 0.25% | 1.0469 |
+| primed, `--prompt-cache-every 512` | 0.0711 ± 0.0038 | 93.69 ± 0.25% | 1.0468 |
+
+Paired against the primed run at 0, KLD moves by -0.00001 ± 0.00005 at 2048 and -0.00002 ± 0.00003 at 512. The edited run's rows
+are bit-identical to the unedited run's: a read resumed at a stop gives what a fresh read with the same stops gives. Only the long
+kind's seven conversations take a stop at either spacing (none lies within half a spacing of the root or of the read's end). On
+their 4,011 rows the KLD is 0.0609 ± 0.0025 for the suite's request, 0.0587 ± 0.0027 primed at 0, 0.0581 ± 0.0029 at 2048 and
+0.0574 ± 0.0026 at 512; row by row, 2048 keeps the primed-at-0 run's top-1 id on 96.96% of them and 512 on 97.43%. Reading the
+prompt as a served request instead of a scored one moves rows too (97.60% same top-1 over all rows), also at no measurable cost.
+
 ### 8-bit packs on one ruler
 
 Unsloth quotes KLD 0.0171 for its UD-Q8_K_XL GGUF of this model, as the mean over its own evaluation sets against a reference

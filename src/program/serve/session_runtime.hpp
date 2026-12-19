@@ -132,6 +132,10 @@ public:
     bool slot_copy_possible(int b, int64_t positions) override {
         return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
     }
+    bool checkpoint_copies(int b, int64_t positions) const override {
+        return bs.size() > 1 && !bs[(size_t) b].swapped &&
+               sessions_[b == 0 ? 1 : 0]->can_copy_cells_from(*sessions_[(size_t) b], positions);
+    }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
@@ -345,6 +349,7 @@ private:
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     Flow prompt_end() override;
     bool turn_checkpoint_at_last_token() const override { return true; }
+    int64_t prompt_checkpoint_rows() const override { return rt_.check_pool > 0 ? rt_.session().prompt_checkpoint_rows() : 0; }
     DoneCounts done_counts() override;
     void report_request(const DoneCounts& dc) override { report_expert_counts(dc); }
     void progress_line(const char* tag, int64_t at_pos);
