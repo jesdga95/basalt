@@ -98,8 +98,8 @@ __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ 
     float wv[kHeld];
 #pragma unroll
     for (int j = 0; j < kHeld; ++j) wv[j] = j < n ? w[tid + j * kThreads] : 0.f;
+    bk::pdl_launch_dependents();   // the product after it stages its weights meanwhile
     bk::pdl_wait();
-    bk::pdl_launch_dependents();
     const int r = blockIdx.x;
     const float* yr = y + (size_t) r * width;
     float* xr = x + (size_t) r * width;
@@ -136,8 +136,8 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
         wv[j] = j < n ? w[tid + j * kPackThreads] : 0.f;
         nv[j] = j < n ? w_next[tid + j * kPackThreads] : 0.f;
     }
+    bk::pdl_launch_dependents();   // the product after it stages its weights meanwhile
     bk::pdl_wait();
-    bk::pdl_launch_dependents();
     const int r = blockIdx.x;
     const float* yr = y + (size_t) r * width;
     float* xr = x + (size_t) r * width;
@@ -198,8 +198,8 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
         pv[j] = j < n ? f.n_post[tid + j * kEndThreads] : 0.f;
         nw[j] = j < n && f.next_w ? f.next_w[tid + j * kEndThreads] : 0.f;
     }
+    bk::pdl_launch_dependents();   // the product after it stages its weights meanwhile
     bk::pdl_wait();
-    bk::pdl_launch_dependents();
     const int r = blockIdx.x;
     const float* mlp = f.mlp + (size_t) r * width;
     float* x = f.x + (size_t) r * width;

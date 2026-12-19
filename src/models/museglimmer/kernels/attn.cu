@@ -91,8 +91,8 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
 
 __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     if (p.warm_keys > 0) warm_keys(p, rows);
+    bk::pdl_launch_dependents();   // the attention after it reads nothing before its own wait
     bk::pdl_wait();
-    bk::pdl_launch_dependents();
     const int lane = threadIdx.x & 31;
     const int item = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
     const LayerShape& sh = p.sh;
@@ -171,8 +171,8 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
 // once; the output times sigmoid(gate), as the next product's bf16 rows.  Every value is read in one pass after the wait;
 // the max is exact in any order, the sums run in chunk order as a loop over the chunks would.
 __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) {
+    bk::pdl_launch_dependents();   // the product after it stages its weights while the attention ends
     bk::pdl_wait();
-    bk::pdl_launch_dependents();
     __shared__ float wt[kMaxChunks], ls[kMaxChunks], wmax[kHeadDim / 32];
     __shared__ float inv_l;
     const LayerShape& sh = a.sh;
