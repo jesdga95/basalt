@@ -115,7 +115,7 @@ size_t picked_at(int64_t n_rows) { return (px::scratch_bytes(n_rows) + 255) / 25
 
 }  // namespace
 
-bool mx_screen_supported(int n_in) noexcept { return n_in == 3072 || n_in == 2048 || n_in == 4096; }
+bool mx_screen_supported(int n_in) noexcept { return n_in == 3072 || n_in == 2048 || n_in == 4096 || n_in == 5632; }
 
 size_t mx_screen_bytes(int n_in, int64_t n_rows) { return px::bytes(n_rows, n_in); }
 
@@ -128,7 +128,8 @@ void pack(const void* head_mxfp8, int n_in, int64_t n_rows, int64_t row0, int64_
     uint16_t* sc = px::scales(screen, n_rows, n_in);
     if (n_in == 2048) mx_screen_pack_kernel<2048><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
     else if (n_in == 3072) mx_screen_pack_kernel<3072><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
-    else mx_screen_pack_kernel<4096><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
+    else if (n_in == 4096) mx_screen_pack_kernel<4096><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
+    else mx_screen_pack_kernel<5632><<<blocks, 128, 0, s>>>(h, n_rows, row0, n, (uint4*) screen, sc);
 }
 }  // namespace
 
@@ -176,11 +177,13 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
     if (map) {
         if (n_in == 2048) MX_TOP1(2048, true);
         else if (n_in == 3072) MX_TOP1(3072, true);
-        else MX_TOP1(4096, true);
+        else if (n_in == 4096) MX_TOP1(4096, true);
+        else MX_TOP1(5632, true);
     } else {
         if (n_in == 2048) MX_TOP1(2048, false);
         else if (n_in == 3072) MX_TOP1(3072, false);
-        else MX_TOP1(4096, false);
+        else if (n_in == 4096) MX_TOP1(4096, false);
+        else MX_TOP1(5632, false);
     }
 #undef MX_TOP1
     check("mx_screen_top1");

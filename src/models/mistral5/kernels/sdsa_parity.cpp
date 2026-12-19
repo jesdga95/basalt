@@ -100,8 +100,8 @@ std::vector<int32_t> cpu_topk_ref(const float* scores, int64_t n, int top_k) {
     return out;
 }
 
-void test_idx_scores_parity(cudaStream_t st) {
-    constexpr int kH = 4, kTop = 2048;
+void test_idx_scores_parity(cudaStream_t st, int kH = 4) {
+    constexpr int kTop = 2048;
     const int64_t n_keys = 4096;
     const int n_wide = 32;
     auto q_raw = rnd((size_t) n_wide * kH * kIdxDim, -2.f, 2.f, 101);
@@ -495,8 +495,8 @@ void bench_idx_topk_depth(cudaStream_t st) {
     for (void* p : {(void*) d_sc, (void*) d_sel, d_scr}) cudaFree(p);
 }
 
-void test_attend_and_q8_parity(cudaStream_t st) {
-    constexpr int kHeads = 16, kTop = 2048;
+void test_attend_and_q8_parity(cudaStream_t st, int kHeads = 16) {
+    constexpr int kTop = 2048;
     const int64_t n_keys = 4096;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
     const int64_t ld_q = (int64_t) kHeads * kSdsaHeadDim + 2 * kSdsaHeadDim;
@@ -777,11 +777,13 @@ int main(int argc, char** argv) {
 
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "cudaStreamCreate");
-    test_idx_scores_parity(st);
+    test_idx_scores_parity(st, 4);
+    test_idx_scores_parity(st, 8);
     test_idx_scores_depth(st, do_bench);
     test_idx_topk_parity(st);
     test_idx_topk_mixed_depth(st);
-    test_attend_and_q8_parity(st);
+    test_attend_and_q8_parity(st, 16);
+    test_attend_and_q8_parity(st, 32);
     if (do_bench) {
         run_microbenches(st);
         bench_idx_topk_depth(st);

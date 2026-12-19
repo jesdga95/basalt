@@ -56,13 +56,13 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         embed_rows(m_.embedding(), tok, rows, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
         mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
-        bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
+        if (mt.moe.norm) bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
         bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
         add(b.dr.x, w.upd, b.dr.res, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(b.dr.res, mt.ffn_norm, rows, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, rows, w.upd);
-        moe(w, mt.moe, w.xr, rows, false, w.routed);
+        moe(w, mt.moe, mt.moe.norm ? w.xr : w.xf, rows, false, w.routed);
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
@@ -161,22 +161,39 @@ void Session::draft_chain(int n, int64_t keys) {
         embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
-        bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
-        // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
-        // the shared expert (as a window's blocks)
-        cudaEventRecord(fork_ev_, stream_);
-        cudaStreamWaitEvent(side_, fork_ev_, 0);
-        std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
-        std::swap(stream_, side_);
-        cudaEventRecord(join_ev_, side_);
-        bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
-        sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
-        add(ds_.x, w.upd, ds_.res, E, stream_);
-        bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
-        shared_expert(w, mt.moe, w.xf, 1, w.upd);
-        cudaStreamWaitEvent(stream_, join_ev_, 0);
-        moe_finish(w, mt.moe, 1, false, w.routed);
+        if (mt.moe.norm) {
+            bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
+            // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
+            // the shared expert (as a window's blocks)
+            cudaEventRecord(fork_ev_, stream_);
+            cudaStreamWaitEvent(side_, fork_ev_, 0);
+            std::swap(stream_, side_);
+            moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+            std::swap(stream_, side_);
+            cudaEventRecord(join_ev_, side_);
+            bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
+            sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
+            add(ds_.x, w.upd, ds_.res, E, stream_);
+            bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
+            shared_expert(w, mt.moe, w.xf, 1, w.upd);
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            moe_finish(w, mt.moe, 1, false, w.routed);
+        } else {
+            // Post-attention MTP MoE (Mistral 5 Flash): routed and shared experts both read ffn_norm(res).
+            bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
+            sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
+            add(ds_.x, w.upd, ds_.res, E, stream_);
+            bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
+            cudaEventRecord(fork_ev_, stream_);
+            cudaStreamWaitEvent(side_, fork_ev_, 0);
+            std::swap(stream_, side_);
+            moe_start(w, mt.moe, w.xf, 1, false);
+            std::swap(stream_, side_);
+            cudaEventRecord(join_ev_, side_);
+            shared_expert(w, mt.moe, w.xf, 1, w.upd);
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            moe_finish(w, mt.moe, 1, false, w.routed);
+        }
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);

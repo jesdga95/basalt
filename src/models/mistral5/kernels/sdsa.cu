@@ -13,6 +13,7 @@
 #include <atomic>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -163,8 +164,7 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
 }
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------
-constexpr int kIdxHeads = 4;
-constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
+constexpr int kScoreKeys = 128, kScoreWarps = 8;
 constexpr int kScoreLd = kIdxDim + 16;
 
 // A tile's keys are read as 4-byte words (a key's codes, then its scale). Every word of a tile is loaded into registers
@@ -199,9 +199,12 @@ __device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[kKeyTileLoad
     }
 }
 
+template <int kIdxHeads>
 __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                       const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    static_assert(kIdxHeads == 4 || kIdxHeads == 8, "idx_scores supports 4 or 8 indexer heads");
+    constexpr int kScoreRows = kScoreWarps * 16 / kIdxHeads;
     const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys;
     __shared__ int64_t s_n;
@@ -248,10 +251,10 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
             mma_e4m3(acc[j], a, b0, b1);
         }
     }
-    const int h = g & 3;
+    const int h = kIdxHeads == 4 ? (g & 3) : g;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-        const int r = r0 + warp * (16 / kIdxHeads) + (g >> 2) + 2 * half;
+        const int r = kIdxHeads == 4 ? (r0 + warp * 4 + (g >> 2) + 2 * half) : (r0 + warp * 2 + half);
         const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
         const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
         const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
@@ -262,27 +265,32 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
                 float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
                 v += __shfl_xor_sync(0xffffffffu, v, 4);
                 v += __shfl_xor_sync(0xffffffffu, v, 8);
+                if constexpr (kIdxHeads == 8) v += __shfl_xor_sync(0xffffffffu, v, 16);
                 const int kk = j * 8 + 2 * t + e;
                 if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
             }
     }
 }
 
+template <int kIdxHeads>
 __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const float* __restrict__ qf,
                                                                       const float* __restrict__ qw,
                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                                                       const uint8_t* __restrict__ idx, int64_t cs,
                                                                       float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
-    idx_scores_wide_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_wide_stage<kIdxHeads>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
-// Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM occupancy.
-constexpr int kDecScoreWarps = 4, kDecScoreRows = 4, kDecScoreKeys = 64, kDecWarpKeys = kDecScoreKeys / kDecScoreWarps;
+// Narrow (decode) stage: (16/H) rows x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM occupancy.
+constexpr int kDecScoreWarps = 4, kDecScoreKeys = 64, kDecWarpKeys = kDecScoreKeys / kDecScoreWarps;
+template <int kIdxHeads>
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
                                         int64_t ld) {
+    static_assert(kIdxHeads == 4 || kIdxHeads == 8, "idx_scores supports 4 or 8 indexer heads");
+    constexpr int kDecScoreRows = 16 / kIdxHeads;
     const int r0 = blockIdx.y * kDecScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int64_t key0 = (int64_t) blockIdx.x * kDecScoreKeys;
     __shared__ int64_t s_n;
@@ -330,10 +338,10 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
             mma_e4m3(acc[j], a, b0, b1);
         }
     }
-    const int h = g & 3;
+    const int h = kIdxHeads == 4 ? (g & 3) : g;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-        const int r = r0 + (g >> 2) + 2 * half;
+        const int r = kIdxHeads == 4 ? (r0 + (g >> 2) + 2 * half) : (r0 + half);
         const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
         const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
         const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
@@ -344,17 +352,19 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
                 float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
                 v += __shfl_xor_sync(0xffffffffu, v, 4);
                 v += __shfl_xor_sync(0xffffffffu, v, 8);
+                if constexpr (kIdxHeads == 8) v += __shfl_xor_sync(0xffffffffu, v, 16);
                 const int kk = wbase + j * 8 + 2 * t + e;
                 if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
             }
     }
 }
 
+template <int kIdxHeads>
 __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kernel(
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
-    idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_decode_stage<kIdxHeads>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
@@ -576,9 +586,10 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
                                            (((size_t) slice * chunks * kSdsaMaxHeads * sizeof(Part) + 255) & ~(size_t) 255));
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
+    const int htiles = (heads + kAttnHeadTile - 1) / kAttnHeadTile;
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
-        const dim3 agrid((unsigned) chunks, (unsigned) n);
+        const dim3 agrid((unsigned) chunks, (unsigned) n, (unsigned) htiles);
         switch (c.fmt) {
             case KvFmt::Fp8:
                 bk::launch_pdl(attend_kernel<KvFmt::Fp8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
@@ -622,20 +633,27 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
-    if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
+    if (heads != 4 && heads != 8) throw std::runtime_error("mistral5 idx_scores: the indexer must have 4 or 8 heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
-    if (rows <= 8) {
-        const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys),
-                        (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
-        bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
-                       scores, ld);
-    } else {
-        const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
-                        (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
-        bk::launch_pdl(idx_scores_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores,
-                       ld);
-    }
+    auto dispatch = [&](auto tag) {
+        constexpr int H = decltype(tag)::value;
+        constexpr int kDecRows = 16 / H;
+        constexpr int kWideRows = kScoreWarps * 16 / H;
+        if (rows <= 8) {
+            const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys),
+                            (unsigned) ((rows + kDecRows - 1) / kDecRows));
+            bk::launch_pdl(idx_scores_decode_kernel<H>, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k,
+                           c.idx, cs, scores, ld);
+        } else {
+            const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
+                            (unsigned) ((rows + kWideRows - 1) / kWideRows));
+            bk::launch_pdl(idx_scores_kernel<H>, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
+                           scores, ld);
+        }
+    };
+    if (heads == 4) dispatch(std::integral_constant<int, 4>{});
+    else dispatch(std::integral_constant<int, 8>{});
     check("idx_scores");
 }
 
@@ -704,18 +722,20 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
+    const int htiles = (heads + kAttnHeadTile - 1) / kAttnHeadTile;
+    const dim3 rgrid((unsigned) rows, (unsigned) htiles);
     switch (c.fmt) {
         case KvFmt::Fp8:
-            attend_rows_kernel<KvFmt::Fp8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                     c.kv, cs, out, 0);
+            attend_rows_kernel<KvFmt::Fp8><<<rgrid, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+                                                                           c.kv, cs, out, 0);
             break;
         case KvFmt::Int8:
-            attend_rows_kernel<KvFmt::Int8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                      c.kv, cs, out, 0);
+            attend_rows_kernel<KvFmt::Int8><<<rgrid, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+                                                                            c.kv, cs, out, 0);
             break;
         case KvFmt::Bf16:
-            attend_rows_kernel<KvFmt::Bf16><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                      c.kv, cs, out, 0);
+            attend_rows_kernel<KvFmt::Bf16><<<rgrid, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+                                                                            c.kv, cs, out, 0);
             break;
     }
     check("sdsa_attend_rows");

@@ -18,7 +18,7 @@ constexpr int kRows = 16;            ///< rows of a decode window
 constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
-constexpr int kSdsaMaxHeads = 16;    ///< its query heads
+constexpr int kSdsaMaxHeads = 32;    ///< its query heads (16 Nano, 32 Flash)
 constexpr int kIdxDim = 128;         ///< the indexer's head width
 constexpr int kIdxMaxHeads = 8;      ///< its heads at most
 constexpr int kGdpK = 128;           ///< the DeltaProduct's key width
@@ -142,6 +142,7 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
 struct GdpShape {
     int heads = 24, n = 3;    ///< heads, Householder steps a token
     int conv = 4;             ///< the causal convolution's taps
+    float decay_lower_bound = -1e30f;   ///< lower clamp on log-decay exponent (-20.0 for Flash)
     int q_cols() const { return heads * kGdpK; }
     int k_cols() const { return heads * n * kGdpK; }
     int v_cols() const { return heads * n * kGdpV; }

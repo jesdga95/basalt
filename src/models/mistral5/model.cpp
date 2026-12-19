@@ -53,6 +53,13 @@ constexpr int kAdmitMargin = 2;
 constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f, 1.294f, 1.0f,   0.971f, 1.088f, 0.824f,
                                          0.882f, 0.824f, 0.912f, 0.853f, 1.0f,   0.735f, 0.971f, 0.794f, 1.059f, 1.0f,
                                          0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
+// Flash 422B (36 routed layers + optional MTP block at index 36): weighted by per-layer routing tail entropy,
+// with index 36 weighted high enough to keep all 512 MTP experts resident on the main card.
+constexpr float kLayerSlotWeightsFlash[37] = {
+    1.22f, 1.24f, 1.30f, 1.15f, 1.28f, 0.85f, 1.10f, 0.80f, 1.16f, 0.97f, 0.80f, 1.03f,
+    0.80f, 0.96f, 0.99f, 1.05f, 0.92f, 1.10f, 0.95f, 1.00f, 0.81f, 1.11f, 1.07f, 1.06f,
+    1.06f, 0.84f, 0.84f, 0.91f, 0.85f, 0.90f, 0.99f, 0.96f, 0.98f, 0.94f, 1.02f, 0.98f,
+    3.00f};
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
@@ -96,7 +103,14 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     std::string path = draft_vocab_file();
     const bool given = !path.empty();
     if (path == "none") return true;
-    if (!given) path = platform::install_root() + "/data/draft-vocab/mistral5-mtp.txt";
+    if (!given) {
+        const std::string dir = platform::install_root() + "/data/draft-vocab/";
+        uint64_t sz = 0;
+        if (pack_.geo.n_embd == 5632 && platform::file_size(dir + "mistral5-flash-mtp.txt", sz) && sz > 0)
+            path = dir + "mistral5-flash-mtp.txt";
+        else
+            path = dir + "mistral5-mtp.txt";
+    }
     const int V = (int) pack_.geo.n_vocab;
     std::vector<int32_t> ids;
     std::string note;
@@ -257,8 +271,16 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
     w.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
-    return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) &&
-           (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
+    const bool have_moe_norm = pack_.find(b + "moe_norm") != nullptr;
+    if (have_moe_norm) {
+        if (!(w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err))) return false;
+    } else if (b != "mtp.") {
+        err = b + "moe_norm is missing";
+        return false;
+    } else {
+        w.norm = nullptr;
+    }
+    return (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
            bf16(b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
            bf16(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) && bf16(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
@@ -443,6 +465,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.area = "basalt mistral5";
     s.name = "mistral5";
     s.n_layers = layers;
+    if (mtp_ && layers == g.n_moe + 1) s.peer_layers = g.n_moe;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
     s.n_embd = g.n_latent;
@@ -488,6 +511,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.admit_margin = kAdmitMargin;
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
+    else if (layers == (int) std::size(kLayerSlotWeightsFlash) || layers == (int) std::size(kLayerSlotWeightsFlash) - 1)
+        s.layer_weights.assign(std::begin(kLayerSlotWeightsFlash), std::begin(kLayerSlotWeightsFlash) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;

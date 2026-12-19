@@ -13,7 +13,8 @@ namespace basalt::kernels {
 
 /// Softmax: the top-k of the logits (plus bias) are chosen, their weights the softmax over the chosen logits (the same as
 /// the full softmax's top-k renormalised), times weight_scale.
-enum class RouterGate : int { SqrtSoftplus = 0, Sigmoid = 1, Softmax = 2 };
+/// SigmoidLogitBias: top-k chosen by logits + bias, weights are unbiased sigmoid(logits) normalised times weight_scale.
+enum class RouterGate : int { SqrtSoftplus = 0, Sigmoid = 1, Softmax = 2, SigmoidLogitBias = 3 };
 
 struct RouterArgs {
     int n_expert = 384;               ///< at most 512 (128 and 256 take the warp-register select, any other count the generic one)

@@ -265,14 +265,15 @@ void test_residual() {
 }
 
 // ---- 2. the DeltaProduct --------------------------------------------------------------------------------------------
-void test_gdp() {
+void test_gdp(float decay_lb = -INFINITY) {
     GdpShape s;
-    s.heads = 4;   // the release's 24 heads are 24 of these; fewer keep the host reference short
+    s.heads = 4;   // the release's 24/40 heads are copies of these; fewer keep the host reference short
+    s.decay_lower_bound = decay_lb;
     const int R = 37, C = s.conv_cols(), H = s.heads, N = s.n, ABW = H * (1 + N);
     const int64_t ld = C + 64;
     auto proj = rnd((size_t) R * ld, -1, 1, 21), w = rnd((size_t) C * s.conv, -0.5f, 0.5f, 22);
     auto st0 = rnd((size_t) (s.conv - 1) * C, -1, 1, 23);
-    auto ab = rnd((size_t) R * ABW, -2, 2, 24), alog = rnd(H, -1, 1, 25), dtb = rnd(H, -1, 1, 26);
+    auto ab = rnd((size_t) R * ABW, -2, 6, 24), alog = rnd(H, -1, 3, 25), dtb = rnd(H, -1, 2, 26);
     auto S0 = rnd((size_t) H * kGdpV * kGdpK, -0.2f, 0.2f, 27);
     float *d_proj = dev(proj), *d_w = dev(w), *d_st0 = dev(st0), *d_ab = dev(ab), *d_al = dev(alog), *d_dt = dev(dtb);
     float* d_conv = zeros<float>((size_t) R * C);
@@ -306,7 +307,8 @@ void test_gdp() {
         const float* cr = conv.data() + (size_t) r * C;
         for (int h = 0; h < H; ++h) {
             const double sp = std::log1p(std::exp((double) ab[(size_t) r * ABW + h] + dtb[h]));
-            const double decay = std::exp(-std::exp((double) alog[h]) * sp);
+            const double log_d = std::max(-std::exp((double) alog[h]) * sp, (double) s.decay_lower_bound);
+            const double decay = std::exp(log_d);
             double* Sh = S.data() + (size_t) h * kGdpV * kGdpK;
             for (int i = 0; i < kGdpV * kGdpK; ++i) Sh[i] *= decay;
             for (int j = 0; j < N; ++j) {
@@ -854,8 +856,8 @@ void test_vision() {
 
 
 // The head's 2-bit screen (mx_screen_top1) and its exact rows (native_mxfp8_mmvq_rows) against the full MXFP8 head.
-void test_head_screen() {
-    constexpr int K = 3072, N = 32768, kBlk = 132;
+void test_head_screen(int K) {
+    constexpr int N = 32768, kBlk = 132;
     std::mt19937 g(77);
     std::vector<uint8_t> head((size_t) N * (K / 128) * kBlk);
     std::vector<float> deq((size_t) N * K);
@@ -964,11 +966,13 @@ int main(int argc, char** argv) {
     try {
         test_residual();
         test_gdp();
+        test_gdp(-20.0f);
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_topk_split();
         test_vision();
-        test_head_screen();
+        test_head_screen(3072);
+        test_head_screen(5632);
         if (do_bench) {
             decode_bench_detail::run_decode_grouped_bench();
             mma_peak_detail::run_mma_peak_bench();
