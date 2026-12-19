@@ -89,8 +89,10 @@ Flow Request::read_prompt() {
     // ends where the question begins.
     media_at = -1;
     media_prefix_at = -1;
+    const auto is_pad = [&](int64_t id) {
+        return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id);
+    };
     if (runtime_.o.prompt_cache > 0 && !runtime_.req_imgs.empty()) {
-        auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id); };
         int64_t end = runtime_.req_imgs.back().start;
         while (end < n && is_pad(ids[(size_t) end])) ++end;
         const int64_t last = turn_at > 0 ? turn_at : n - 1;
@@ -125,7 +127,16 @@ Flow Request::read_prompt() {
             part_from = at;
             part_end = *std::find_if(stops.begin(), stops.end(), [&](int64_t s) { return s > at && !stride_checkpoint(s); });
         }
+        const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
+        const auto start = time_media ? Clock::now() : Clock::time_point{};
+        const int64_t begin = at;
         const Flow flow = read_to(to);
+        if (time_media && flow == Flow::proceed && at > begin) {
+            const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            const auto pads = std::count_if(ids.begin() + begin, ids.begin() + at, is_pad);
+            if (pads) basalt::log::info("basalt serve", "prompt part: %lld media rows in %lld tokens, read %.1f ms",
+                                       (long long) pads, (long long) (at - begin), ms);
+        }
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
         if (flow != Flow::proceed) return flow;
     }

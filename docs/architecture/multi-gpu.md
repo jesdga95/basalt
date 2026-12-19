@@ -179,8 +179,9 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Inkling 2 Mini | 2 cards: the experts that spilled from the main card, held on the peer | 2 cards | refused |
 | Gemma 4 (single card only) | refused | refused | refused |
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
+| Mistral 5 Nano | 6 cards: experts by layer block | refused | refused |
 
-`peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
+`peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM, Mistral 5) share `core::ExpertTier`,
 which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
 and Inkling's `InklingModel` derive both hooks.
 

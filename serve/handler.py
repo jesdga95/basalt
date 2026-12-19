@@ -22,6 +22,7 @@ from serve.security import (frame_ancestors, host_allowed, host_names_for, key_m
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
+from serve.prompt import ContextOverflow
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
@@ -831,6 +832,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             except ValueError as e:
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
+                elif path == "/v1/messages" and isinstance(e, ContextOverflow):
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": e.anthropic_text()}})
                 else:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ModelBusy as e:

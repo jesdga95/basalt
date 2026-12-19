@@ -191,10 +191,39 @@ void test_stride_room() {
 
 }  // namespace
 
+/// A trim while write_beside reads the checkpoints where they lie waits until the write is over.
+void test_trim_waits_for_read() {
+    basalt::program::CommonOptions opts{};
+    opts.prompt_cache = 2;
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    const auto state = [](ConvCheckpoint c) {
+        c.state_a.resize(100);
+        return c;
+    };
+    rt.bs.resize(1);
+    rt.check_pool = 2;
+    rt.check_bytes = 100;
+    rt.checks = {state(make_cp(ConvCheckpoint::kRoot, {1})), state(make_cp(ConvCheckpoint::kTurnEnd, {1, 2})),
+                 state(make_cp(ConvCheckpoint::kTurnEnd, {1, 2, 3}))};
+    for (size_t i = 0; i < rt.checks.size(); ++i) rt.checks[i].used = i + 1;
+    const ConvCheckpoint* first = rt.checks.data();
+    rt.checks_read = true;
+    rt.trim_check_pool();
+    CHECK(rt.checks.size() == 3 && rt.checks.data() == first);
+    rt.checks_read = false;
+    rt.trim_check_pool();
+    CHECK(rt.checks.size() == 2);
+}
+
 int main() {
     test_slot_meets_turn();
     test_slot_meets_stride();
     test_stride_room();
+    test_trim_waits_for_read();
     if (g_fail) return 1;
     std::printf("slot_meets_test: ok\n");
     return 0;

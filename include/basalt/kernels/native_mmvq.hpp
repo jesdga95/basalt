@@ -179,6 +179,11 @@ void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const vo
 /// y[c * n_groups * n_out + g * n_out .. + n_out). Bitwise equal to one native_mxfp8_mmvq call per (column, group).
 void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_groups,
                                int ncols, void* stream);
+/// The logits of listed MXFP8 rows, each the bits native_mxfp8_mmvq gives it: for column c (q8_1 columns of n_in values),
+/// y[c * cap + i] = row list[c * cap + i] for i < count[c] (device). Rows past count[c] up to the next multiple of 16 must
+/// be valid row indices (their logits are written too); cap a multiple of 16.
+void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, const int* list, const int* count, int cap,
+                            int ncols, float* y, void* stream);
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
 bool native_mmvq_supported(int ggml_type) noexcept;

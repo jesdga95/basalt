@@ -251,7 +251,10 @@ public:
     bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
+        drafter_before_ = drafter_after_;
+        drafter_after_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
+        if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
         // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
@@ -273,6 +276,7 @@ public:
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
+        drafter_after_ = dr.ok();
         if (!dr.ok()) {
             if (dr.status == basalt::model::Status::NotImplemented) return true;
             runtime_.err = dr.message;
@@ -360,6 +364,7 @@ private:
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
+    bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;

@@ -242,6 +242,10 @@ int run_prompt_parts_test() {
         std::vector<int32_t> ids(65, 1);
         std::fill(ids.begin() + 30, ids.begin() + 40, 8);
         check(media_end_boundary(imgs, ids, 8, -1) == 40, "after-media anchor is the exact final pad edge");
+        std::vector<int32_t> adj(65, 1);
+        std::fill(adj.begin() + 10, adj.begin() + 25, 8);
+        check(media_end_boundary(std::vector<Image>{{10}, {16}}, adj, 8, -1) == 25,
+              "adjacent images place the after-media anchor at the end of the final image");
         check(media_end_boundary(imgs, ids, 7, -1) == -1, "a missing pad run creates no after-media anchor");
         check(media_end_boundary(imgs, ids, 7, 8) == 40, "video pads use the same media edge");
         check(media_end_boundary(std::vector<Image>{}, ids, 8, -1) == -1, "text has no media edge");
