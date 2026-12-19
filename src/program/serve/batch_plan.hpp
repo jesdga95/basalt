@@ -204,37 +204,39 @@ public:
         if (probe_left_ > 0 && probe_key_ == key) {   // a probe of a number whose mean was old: it holds for a few rounds
             k = probe_k_;
             last_retry_ = --probe_left_ == 0;
-        } else if (n_[key][1] >= kMinSamples) {
+        } else {
             probe_left_ = 0;
             probe_stale_ = false;
-            // one window unless a split measured clearly faster: every window repeats its fixed costs (the drafter's
-            // screen, the plan, the commit, the launches), which a near tie leaves unmeasured
-            double best = value_[key][1] * (1.0 + kClear);
-            for (int a = 2; a <= kmax; ++a)
-                if (n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
-            int unmeasured = 0;
-            for (int a = 2; a <= kmax && unmeasured == 0; ++a)
-                if (n_[key][a] < 2) unmeasured = a;
-            if (unmeasured != 0 && round_ % 8 == 0) {
-                k = unmeasured;
-            } else if (r >= due_[key]) {   // the next number: its mean follows the state too
-                last_best_ = k;
-                // every other number in turn (the retry after the best's is not always the same one: a number the retries
-                // skipped keeps a mean from a past state, a transient one included, and is never measured again)
-                int a = probe_[key];
-                do { a = a % kmax + 1; } while (a == k);
-                probe_[key] = a;
-                k = a;
-                last_retry_ = true;
-                // a number last measured long ago is measured again over a few rounds, which replace its old mean (one
-                // round at a rate of kRate would take a dozen retries, each waiting longer, to move it)
-                if (rounds_[key] - seen_[key][a] > 3 * kRefreshEvery && n_[key][a] > 0) {
-                    probe_stale_ = true;
-                    probe_key_ = key;
-                    probe_k_ = a;
-                    probe_left_ = kProbeRounds - 1;
-                    probe_seen_ = 0;
-                    last_retry_ = probe_left_ == 0;
+            if (n_[key][1] >= kMinSamples) {
+                // one window unless a split measured clearly faster: every window repeats its fixed costs (the drafter's
+                // screen, the plan, the commit, the launches), which a near tie leaves unmeasured
+                double best = value_[key][1] * (1.0 + kClear);
+                for (int a = 2; a <= kmax; ++a)
+                    if (n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
+                int unmeasured = 0;
+                for (int a = 2; a <= kmax && unmeasured == 0; ++a)
+                    if (n_[key][a] < 2) unmeasured = a;
+                if (unmeasured != 0 && round_ % 8 == 0) {
+                    k = unmeasured;
+                } else if (r >= due_[key]) {   // the next number: its mean follows the state too
+                    last_best_ = k;
+                    // every other number in turn (the retry after the best's is not always the same one: a number the retries
+                    // skipped keeps a mean from a past state, a transient one included, and is never measured again)
+                    int a = probe_[key];
+                    do { a = a % kmax + 1; } while (a == k);
+                    probe_[key] = a;
+                    k = a;
+                    last_retry_ = true;
+                    // a number last measured long ago is measured again over a few rounds, which replace its old mean (one
+                    // round at a rate of kRate would take a dozen retries, each waiting longer, to move it)
+                    if (rounds_[key] - seen_[key][a] > 3 * kRefreshEvery && n_[key][a] > 0) {
+                        probe_stale_ = true;
+                        probe_key_ = key;
+                        probe_k_ = a;
+                        probe_left_ = kProbeRounds - 1;
+                        probe_seen_ = 0;
+                        last_retry_ = probe_left_ == 0;
+                    }
                 }
             }
         }

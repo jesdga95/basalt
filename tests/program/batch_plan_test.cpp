@@ -500,6 +500,23 @@ int run_batch_plan_test() {
             any.observe_round(22, 3.0 * 22);
         }
         check(all_sound, "GroupPolicy: every window is in exactly one group within the cap");
+        // switching from a stale probe on class 0 to an uncalibrated class 1 clears stale probe state
+        basalt::program::serve::GroupPolicy stale_leak;
+        for (int i = 0; i < 168; ++i) {
+            const Groups g = stale_leak.groups({2, 2}, 64, 8);
+            stale_leak.observe_round(4, g.size() == 1 ? 4.0 : 2.0);
+        }
+        stale_leak.groups({4, 4}, 64, 8);
+        stale_leak.observe_round(8, 1.0);
+        check(stale_leak.describe().find("[1: 8.00 ") != std::string::npos,
+              "GroupPolicy: stale probe from another class does not corrupt uncalibrated class mean");
+        int single = 0;
+        for (int i = 0; i < 160; ++i) {
+            const Groups g = stale_leak.groups({4, 4}, 64, 8);
+            single += g.size() == 1;
+            stale_leak.observe_round(8, g.size() == 1 ? 1.0 : 8.0 / 7.0);
+        }
+        check(single > 120, "GroupPolicy: uncalibrated class keeps faster single group after stale probe switch");
     }
 
     {   // SpecPolicy: the slots draft while drafted rounds give more tokens a ms, and stop where one row a slot gives more
