@@ -25,6 +25,8 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu);
 // Supply the server's seed prompt and check the token input, PLE options and KV format.
 std::optional<int> prepare_input_options(Options& o);
 
+// The planner probes alternative formats without logging a CLI error for each one.
+const char* kv_streaming_error(const std::string& kv, int64_t resident);
 std::optional<int> validate_kv_streaming(const Options& o);
 
 // The verifier width when prompt lookup gives the MTP its own cap.

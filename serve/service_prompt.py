@@ -6,10 +6,30 @@ from pathlib import Path
 
 from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
-from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
+from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
+
+
+def continued_reply(messages, thinking: bool) -> tuple[list, str]:
+    """(the messages to render, the begun reply): a conversation that ends with the assistant's own text, no calls in it,
+    with thinking off, asks the model to go on writing that reply (llama.cpp's prefill), so the last message is no turn of
+    its own but the start of the reply after its header.  Anything else renders as it is, with no begun reply.  Thinking
+    on is left alone: the reply's header opens the thinking, and a begun answer has no place before it."""
+    if not messages or thinking:
+        return messages, ""
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get("role") != "assistant" or last.get("tool_calls"):
+        return messages, ""
+    content = last.get("content")
+    if isinstance(content, list):
+        if not all(isinstance(p, dict) and p.get("type") in ("text", "output_text", None) for p in content):
+            return messages, ""
+        content = "".join(str(p.get("text") or "") for p in content)
+    if not isinstance(content, str):
+        return messages, ""
+    return list(messages[:-1]), str(content)
 
 
 class ServicePrompt:
@@ -51,7 +71,12 @@ class ServicePrompt:
                 levels.setdefault(rendered, tier)
         kwargs, rendered = request(None)
         default = "none" if kwargs.get("enable_thinking") is False else levels.get(rendered)
-        result = ([*levels.values(), "none"], default)
+        # a template whose `none` still thinks (`none_effort`) and renders what a listed tier renders, as Mistral 5's does (it has no
+        # switch: `none` asks for `low`), has no thinking-off level to list
+        none_same = self.dialect.none_effort and request("none")[1] in levels
+        if none_same and default == "none":
+            default = levels[request("none")[1]]
+        result = ([*levels.values(), *([] if none_same else ["none"])], default)
         self._effort_probe = (key, result)
         return result
 
@@ -88,22 +113,32 @@ class ServicePrompt:
         text, and the offsets where tokenizing starts afresh. A template of segments (a model's own encoder) says both:
         its data segments are text, and each segment is tokenized on its own as the model's tokenizer does. Otherwise
         think tags and control-token text inside messages are text, only the template's own are special, and the
-        prompt is tokenized whole."""
+        prompt is tokenized whole.
+        A reply the request has begun (continued_reply) follows the reply's header as plain text, tokenized afresh from
+        its start as the model's own reply would be: the model goes on writing it."""
+        messages, lead = continued_reply(messages, self.thinking_on(kwargs))
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
-            return segmented(messages, tools=tools, **self.template_args(kwargs))
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
-        if not changed:
-            return prompt, [], []
-        return *unmark_think_literals(prompt, self.literals), []
+            prompt, plain, cuts = segmented(messages, tools=tools, **self.template_args(kwargs))
+        else:
+            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+            prompt = self.render_prompt(marked, marked_tools, kwargs)
+            prompt, plain = unmark_think_literals(prompt, self.literals) if changed else (prompt, [])
+            cuts = []
+        if not lead:
+            return prompt, plain, cuts
+        start = len(prompt)
+        return prompt + lead, list(plain) + [(start, start + len(lead))], list(cuts) + ([start] if start else [])
 
-    def thinking_on(self, kwargs: dict) -> bool:
+    def thinking_on(self, kwargs: dict, force=None) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
         its own `none` level (Inkling 2): there the level turns thinking down and the model still opens a short block,
-        so banning the block as well changes the reply (a call turn opens as text and ends, #980)."""
+        so banning the block as well changes the reply (a call turn opens as text and ends, #980). When a forced tool
+        call is already prefilled onto the prompt with thinking off, the reply starts inside that call, not thinking."""
         if kwargs.get("enable_thinking", True) is not False:
             return True
+        if force:
+            return False
         return self.dialect.none_effort
 
     def minimal_off(self, kwargs: dict) -> dict:
@@ -120,17 +155,22 @@ class ServicePrompt:
             return kwargs
         return {**kwargs, **effort_kwargs(self.reasoning_effort)}
 
-    def encode_prompt(self, messages, tools, kwargs, videos=None) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, videos=None, force=None) -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
-        text around them as the reference processor's are."""
+        text around them as the reference processor's are. `force` (frontend.forced_call): with thinking off, the
+        forced call's opening ends the prompt, as a generation reads it."""
         kwargs = self.thinking_kwargs(kwargs)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
         if not plain and not cuts:
-            return self.tok.encode(prompt, parse_special=True)
-        return self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
+            ids = self.tok.encode(prompt, parse_special=True)
+        else:
+            ids = self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
+        if force and kwargs.get("enable_thinking", True) is False:
+            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+        return ids
 
     def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
         """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
@@ -219,7 +259,9 @@ class ServicePrompt:
             max_new = ctx - CTX_SLACK
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
         prompt.max_new = max_new
-        return prompt, self.thinking_on(kwargs), max_new
+        if self.fit_max_tokens and not unset:
+            prompt.asked_max_new = max_new
+        return prompt, self.thinking_on(kwargs, force), max_new
 
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
@@ -230,27 +272,39 @@ class ServicePrompt:
         if not all(images):
             _refuse_images(IMAGE_USAGE)
 
+    def count_media_tokens(self, messages, tools, kwargs, force, image_access, media):
+        """Count even an over-context prompt. No generation will consume the embeddings."""
+        self.embeddings.path = None
+        try:
+            return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media))
+        finally:
+            if self.embeddings.path:
+                Path(self.embeddings.path).unlink(missing_ok=True)
+                self.embeddings.path = None
+
     def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
         media = media_of(messages)
+        if not media and getattr(self.engine, "takes_text", False):
+            return self._prepare_text(messages, tools, kwargs, max_new, force)
+        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
+        return self._fit(ids, kwargs, max_new, force=force)
+
+    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
         if images:
             self._check_images(messages, images)
         if videos:
             self._check_videos(videos)
-        if not media and getattr(self.engine, "takes_text", False):
-            return self._prepare_text(messages, tools, kwargs, max_new, force)
         results, spliced = [], None
         if media:
             results = self._encode_media(media, images, videos, image_access)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
-        ids = self.encode_prompt(messages, tools, kwargs, spliced)
-        if force and kwargs.get("enable_thinking", True) is False:
-            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+        ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
-        return self._fit(ids, kwargs, max_new)
+        return ids
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
@@ -262,7 +316,7 @@ class ServicePrompt:
             if t == pad and (start is None or (j > 0 and ids[j - 1] == start)):
                 if k == len(counts):                    # more markers than images
                     _refuse_images("the prompt and its images do not match")
-                out += [pad] * counts[k]
+                out += self.dialect.image_ids(self.tok, pad, counts[k])
                 k += 1
             elif t == pad:
                 out += literal
@@ -272,7 +326,7 @@ class ServicePrompt:
             _refuse_images("the prompt and its images do not match")
         return out
 
-    def _fit(self, ids, kwargs, max_new):
+    def _fit(self, ids, kwargs, max_new, force=None):
         """(ids, thinking, max_new) with the answer cap settled against the context."""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -290,8 +344,9 @@ class ServicePrompt:
         elif max_new > room:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)
+            log_shortening(max_new, room, len(ids), ctx)
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
-        return ids, self.thinking_on(kwargs), max_new
+        return ids, self.thinking_on(kwargs, force), max_new
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:

@@ -14,10 +14,12 @@ from serve.frontend import EFFORT_TIERS, ChatTemplate, anthropic_to_messages, ef
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
 from serve.models.ernie55 import Ernie55
+from serve.models.mistral5 import Mistral5
 from serve.models.gemma4 import Gemma4
 from serve.models.glm5next import Glm5Next
 from serve.models.hy4flash import Hy4Flash
 from serve.models.inkling2 import Inkling2
+from serve.models.museglimmer import MuseGlimmer
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
 from serve.models import Dialect
@@ -126,11 +128,12 @@ def tier_service(dialect, source="", effort=None):
 def dialect_services(effort=None):
     return [(name, tier_service(dialect, source, effort)) for name, dialect, source in (
         ("qwen", Qwen(), TEMPLATE.read_text(encoding="utf-8")), ("qwen4", Qwen4(), ""), ("deepseek41", DeepSeek41(), ""),
-        ("ernie55", Ernie55(), ""),
+        ("ernie55", Ernie55(), ""), ("mistral5", Mistral5(), ""),
         ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
-        ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")))]
+        ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")),
+        ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja")))]
 
 
 def concrete_dialects():
@@ -168,15 +171,17 @@ class EffortTiers(unittest.TestCase):
             if not svc.dialect.caps["supports_reasoning_effort"]:
                 continue
             tiers = svc.supported_efforts()
-            self.assertEqual(tiers[-1], "none", name)
-            self.assertEqual(len({rendered(svc, t) for t in tiers[:-1]}), len(tiers) - 1, name)
-            self.assertEqual([t for t in EFFORT_TIERS if t in tiers], tiers[:-1], name)    # highest first
+            if name != "mistral5":                                       # always thinks: no `none` level
+                self.assertEqual(tiers[-1], "none", name)
+            levels = [t for t in tiers if t != "none"]
+            self.assertEqual(len({rendered(svc, t) for t in levels}), len(levels), name)
+            self.assertEqual([t for t in EFFORT_TIERS if t in tiers], levels, name)    # highest first
 
     def test_every_client_tier_lands_in_a_listed_level_or_is_thinking_off(self):
         for name, svc in dialect_services():
             if not svc.dialect.caps["supports_reasoning_effort"]:
                 continue
-            levels = {rendered(svc, t) for t in svc.supported_efforts()[:-1]}
+            levels = {rendered(svc, t) for t in [e for e in svc.supported_efforts() if e != "none"]}
             for tier in EFFORT_TIERS:
                 if svc.thinking_kwargs(effort_kwargs(tier)).get("enable_thinking") is False:
                     continue
@@ -186,7 +191,7 @@ class EffortTiers(unittest.TestCase):
         for name, svc in dialect_services():
             if not svc.dialect.caps["supports_reasoning_effort"]:
                 continue
-            for tier in svc.supported_efforts()[:-1]:
+            for tier in [e for e in svc.supported_efforts() if e != "none"]:
                 above = EFFORT_TIERS[:EFFORT_TIERS.index(tier)]
                 self.assertNotIn(rendered(svc, tier), {rendered(svc, t) for t in above}, f"{name} {tier}")
 
@@ -220,12 +225,20 @@ class EffortTiers(unittest.TestCase):
         inkling = tier_service(Inkling2(), fixture("inkling2_chat_template.jinja"))
         self.assertEqual(inkling.supported_efforts(), ["max", "high", "medium", "low", "minimal", "none"])   # xhigh is max
 
+    def test_mistral5_cannot_turn_thinking_off_so_none_is_not_listed(self):
+        svc = tier_service(Mistral5())
+        self.assertEqual(svc.supported_efforts(), ["max", "high", "low"])
+        self.assertEqual(svc.default_effort(), "high")
+
     def test_the_servers_reasoning_effort_is_the_default(self):
         for name, svc in dialect_services("low"):
             if svc.dialect.caps["supports_reasoning_effort"]:
                 self.assertEqual(svc.default_effort(), "low" if name != "hy4flash" else "high", name)   # Hy4's low is high
         for name, svc in dialect_services("none"):
             if svc.dialect.caps["supports_reasoning_effort"]:
+                if name == "mistral5":                                  # always thinks: `none` asks for `low`
+                    self.assertEqual(svc.default_effort(), "low")
+                    continue
                 self.assertEqual(svc.default_effort(), "none", name)
                 self.assertIn("none", svc.supported_efforts(), name)
 

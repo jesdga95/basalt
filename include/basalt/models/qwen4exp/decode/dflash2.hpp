@@ -88,7 +88,11 @@ public:
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
               int window_rows, std::string& err, bool mapped_shared = false);
     /// One session's ring set, in bytes as it is allocated (one allocation).
-    uint64_t ring_set_bytes() const;
+    uint64_t ring_set_bytes() const { return ring_set_bytes(c_); }
+    /// The same from the drafter's config alone (--gpu-plan counts it).
+    static uint64_t ring_set_bytes(const Dflash2Config& c);
+    /// A ring's cells: a window and a block past it, so a block's own cells never cover a position the window still reads.
+    static int64_t ring_cells(const Dflash2Config& c) { return c.window + 64; }
     /// Session `sess` holds its ring set.
     bool has_rings(int sess) const { return sess >= 0 && (size_t) sess < rings_.size() && rings_[(size_t) sess][0].k != nullptr; }
     /// Allocates session `sess`'s ring set, zeroed before it returns, unless it holds one; on failure nothing is held. The
@@ -208,6 +212,11 @@ private:
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
     bool retire_scratch(std::string& err);
     void destroy_batch_graphs();
+    void pre_attn(int l, cudaStream_t s);    // layer l from its input up to q, k and v
+    void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output
+    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in);   // the head's candidates and the path through them
+    void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
+    void run_part(int k, cudaStream_t s);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -303,6 +312,8 @@ private:
         bool tried = false;
     };
     std::vector<BatchGraph> batch_graphs_;
+    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
+    bool graphs_ = true;
 };
 
 }  // namespace basalt::core

@@ -170,7 +170,7 @@ void synthetic() {
     // qwen35 pre-tokenizer edge cases: contractions, numbers, punctuation + CRLF, whitespace lookahead, Unicode, invalid UTF-8
     auto pieces = [](std::string_view s) {
         std::vector<size_t> ends;
-        kQwen35(s.data(), s.size(), ends);
+        basalt::program::tokenizer::pretok_qwen35(s.data(), s.size(), ends);
         std::vector<std::string> out;
         size_t start = 0;
         for (size_t e : ends) { out.emplace_back(s.substr(start, e - start)); start = e; }
@@ -554,7 +554,9 @@ int parity(const std::string& dir, const std::string& golden) {
         return 1;
     }
     t.set_pretokenize(pre);
-    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
+    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos
+                        || cfg.find("\"pre\": \"glm4\"") != std::string::npos
+                        || cfg.find("\"pre\": \"glm5\"") != std::string::npos);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;

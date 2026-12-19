@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, gbnf_group_depth
 from serve.config import PENALTY_WINDOW_MAX
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
@@ -252,6 +253,32 @@ class KoboldGenerate(RawApi):
         self.assertAlmostEqual(sampling["dynatemp_min"], 0.7 - 0.3)
         self.assertAlmostEqual(sampling["dynatemp_max"], 0.7 + 0.3)
 
+    def test_dynatemp_range_keeps_zero_temperature_and_rejects_bad_temperature(self):
+        status, _ = self.kobold(temperature=0, dynatemp_range=0.2)
+        self.assertEqual(status, 200)
+        sampling = self.asked()[1]
+        self.assertAlmostEqual(sampling["dynatemp_min"], 0.0)
+        self.assertAlmostEqual(sampling["dynatemp_max"], 0.2)
+        for bad_temp in ("hot", {}, [1], True):
+            with self.subTest(temperature=bad_temp):
+                status, _ = self.post("/api/v1/generate", {"prompt": "x", "temperature": bad_temp,
+                                                           "dynatemp_range": 0.2})
+                self.assertEqual(status, 400)
+        status, _ = self.post("/api/v1/generate", {"prompt": "x", "rep_pen": 1.1, "rep_pen_range": False})
+        self.assertEqual(status, 400)
+
+    def test_bad_max_length_or_stop_sequence_is_a_400_streamed_or_not(self):
+        bad = ({"max_length": {}}, {"max_length": [1]}, {"max_length": True}, {"max_length": 1.5},
+               {"max_length": "3"}, {"max_length": -5}, {"stop_sequence": ["a", 1]},
+               {"stop_sequence": ["a", "b", "c", "d", "e"]})
+        for body in bad:
+            for path in ("/api/v1/generate", "/api/extra/generate/stream"):
+                with self.subTest(path=path, body=body):
+                    del self.engine.reply.requests[:]
+                    status, _ = self.post(path, {"prompt": "x", **body})
+                    self.assertEqual(status, 400)
+                    self.assertEqual(self.engine.reply.requests, [])
+
     def test_sampler_order_as_koboldcpp_enums_or_as_names(self):
         for field in ("sampler_order", "samplers_order"):
             for order in (KCPP_DEFAULT_ORDER, NAMES_DEFAULT_ORDER):
@@ -336,6 +363,23 @@ class RequestGrammar(RawApi):
                 self.assertEqual(status, 200, text)
                 self.assertEqual((grammar["kind"], grammar["bnf"]), ("gbnf", self.GBNF))
 
+    def test_a_grammar_nested_too_deep_is_refused_before_the_engine_sees_it(self):
+        # the engine parses ( ... ) groups by recursion: a deep chain must stop here, not overflow its stack
+        deep = "root ::= " + "(" * 5000 + '"a"' + ")" * 5000
+        for path, body in self.ENDPOINTS:
+            with self.subTest(endpoint=path):
+                status, grammar, text = self.engine_grammar(path, {**body, "grammar": deep})
+                self.assertEqual(status, 400, text)
+                self.assertIn("nested", text)
+                self.assertIsNone(grammar)                     # nothing reached the engine
+
+    def test_parentheses_in_literals_classes_tokens_and_comments_are_not_groups(self):
+        text = 'root ::= "(((((" [(\\])] "\\"(" # ((((((\nx ::= <(a>' + ' "z"'
+        self.assertEqual(gbnf_group_depth(text), 0)
+        text = 'root ::= ' + "(" * GBNF_MAX_GROUP_DEPTH + '"a"' + ")" * GBNF_MAX_GROUP_DEPTH
+        status, grammar, body = self.engine_grammar("/v1/completions", {"prompt": "Hi", "max_tokens": 8, "grammar": text})
+        self.assertEqual((status, grammar["kind"]), (200, "gbnf"), body)    # the deepest allowed still goes through
+
     def test_a_json_schema_reaches_the_engine_from_every_endpoint(self):
         for path, body in self.ENDPOINTS:
             for schema in (self.SCHEMA, json.dumps(self.SCHEMA)):
@@ -363,6 +407,42 @@ class RequestGrammar(RawApi):
         status, text = self.post("/v1/chat/completions", {**self.CHAT, "tools": tools, "grammar": self.GBNF})
         self.assertEqual(status, 400)
         self.assertIn("both tools and a grammar", text)
+
+    def test_tools_with_response_format_and_a_grammar_are_refused(self):
+        tools = [{"type": "function", "function": {"name": "look", "description": "d",
+                                                     "parameters": {"type": "object", "properties": {}}}}]
+        for field in ({"grammar": self.GBNF}, {"grammar_schema": self.SCHEMA}):
+            with self.subTest(field=list(field)[0]):
+                status, text = self.post("/v1/chat/completions", {
+                    **self.CHAT, "tools": tools, "response_format": {"type": "json_object"}, **field})
+                self.assertEqual(status, 400, text)
+                self.assertIn("both tools and a grammar", text)
+
+    def test_tools_and_a_grammar_are_refused_with_no_grammar(self):
+        openai_tools = [{"type": "function", "function": {"name": "look", "description": "d",
+                                                          "parameters": {"type": "object", "properties": {}}}}]
+        responses_tools = [{"type": "function", "name": "look", "description": "d",
+                            "parameters": {"type": "object", "properties": {}}}]
+        anthropic_tools = [{"name": "look", "description": "d",
+                            "input_schema": {"type": "object", "properties": {}}}]
+        cases = (
+            ("/v1/chat/completions", {**self.CHAT, "tools": openai_tools}),
+            ("/v1/responses", {"input": "Hi", "max_output_tokens": 8, "tools": responses_tools}),
+            ("/v1/messages", {**self.CHAT, "tools": anthropic_tools}),
+        )
+        self.svc.grammar = False
+        for path, body in cases:
+            with self.subTest(endpoint=path):
+                status, text = self.post(path, {**body, "grammar": self.GBNF})
+                self.assertEqual(status, 400, text)
+                self.assertIn("both tools and a grammar", text)
+
+    def test_tool_choice_none_allows_an_explicit_grammar(self):
+        tools = [{"type": "function", "function": {"name": "look", "description": "d",
+                                                     "parameters": {"type": "object", "properties": {}}}}]
+        status, grammar, text = self.engine_grammar("/v1/chat/completions", {
+            **self.CHAT, "tools": tools, "tool_choice": "none", "grammar": self.GBNF})
+        self.assertEqual((status, grammar["kind"]), (200, "gbnf"), text)
 
     def test_without_tools_the_grammar_of_a_chat_request_needs_no_response_format(self):
         status, grammar, _ = self.engine_grammar("/v1/chat/completions", {**self.CHAT})

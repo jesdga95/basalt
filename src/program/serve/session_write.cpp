@@ -72,6 +72,24 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
     return true;
 }
 
+bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit) {
+    if (!conversations->enabled()) return true;
+    // Charge the checkpoints before moving them out of a still-live conversation. The solo prefix merge can
+    // retain at most all its checkpoints; reserve their metadata so capture cannot exceed this bound on append.
+    if (merge_solo) {
+        try {
+            cks.reserve(cks.size() + solo_checks().size());
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+    bytes += cks.capacity() * sizeof(ConvCheckpoint);
+    for (const auto& c : cks) bytes += c.bytes();
+    if (merge_solo)
+        for (const auto& c : solo_checks()) bytes += c.bytes();
+    return conversations->can_fit_slot(bytes, warm_credit);
+}
+
 /// The session's conversation written to the disk tier from where it is, a write buffer at a time: its running state
 /// copied out, its cells read from the session's buffers (ModelSession::cells_source), no image of it in RAM.  The
 /// request waits for the write, whose progress is its heartbeat.  With `failed` the batch slots decode beside it
@@ -96,6 +114,7 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
             return false;
         }
         if (failed != nullptr && writes_beside(src)) return write_beside(src, e, *failed);
+        // no window runs in this write, so nothing trims the checkpoints `src` points at: checks_read is write_beside's
         return disk.write(src, e, [] { basalt::core::progress_beat(); });
     } catch (const std::bad_alloc&) {
         e = "allocation failed";
@@ -152,10 +171,14 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
     for (auto& b : src.live) stop(b);
     for (auto& k : src.kv)
         for (auto& b : k.parts) stop(b);
+    checks_read = true;   // `src` points at the checkpoints: a turn end a window saves waits with its trim
+    const uint64_t bytes = src.bytes();
     const bool ok = disk.write(src, e, tick);
+    checks_read = false;
+    trim_check_pool();   // `src` is not read past this
     if (windows > 0)
         basalt::log::info("basalt batch", "%lld windows (%.0f ms) beside a disk-tier write of %.2f GB", (long long) windows,
-                          window_ms, (double) src.bytes() / 1e9);
+                          window_ms, (double) bytes / 1e9);
     if (failed) e = kBesideFailed;
     return ok && !failed;
 }
@@ -212,6 +235,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         if (dropped)
             basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                               "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
+        release_park_heap();
         if (cover) {
             if (dropped) report_conversations();
             return true;
@@ -229,7 +253,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     size_t cell_peak = session().cells_capture_bytes(positions, conversations->peek_reuse(&session()));
     if (cell_peak == SIZE_MAX) {
-        (void) conversations->take_reuse(&session());
+        conversations->limit_reuse(0);
         cell_peak = session().cells_bytes(positions);
     }
     size_t estimate = session().running_bytes() + cell_peak +
@@ -265,6 +289,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         return true;
     }
     const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit);
+    release_park_heap();
     if (!to_disk && !ram_room && disk_wants) to_disk = true;
     size_t disk_estimate = estimate + (o.conversation_cache_prefault_mib > 0
         ? conversations->segment_pool().bytes() - warm_credit : 0);
@@ -323,6 +348,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     report_conversations();
     for (auto& s : conversations->take_spilled())
         if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), disk_queue_cap());
+    release_park_heap();
     return true;
 }
 
@@ -342,8 +368,14 @@ bool SessionRuntime::park_untiered() {
     constexpr size_t segment = basalt::core::ConversationBuffer::segment_bytes;
     const size_t target = std::min(full_segments, est / segment);
     pool.trim(target, /*reclaim_heap=*/false);
+    const size_t before_pool = pool.bytes();
+    const size_t before_slot = conversations->slot_bytes();
     const bool dropped = conversations->drop_untiered_park(target * segment);
-    if (dropped && !pool.bytes()) basalt::platform::release_free_heap();
+    const size_t recycled = pool.bytes() - std::min(pool.bytes(), before_pool);
+    if (dropped && (!pool.bytes() || before_slot - std::min(before_slot, recycled) >= segment)) {
+        (void) conversations->take_freed();
+        basalt::platform::release_free_heap();
+    }
     if ((!pool.bytes() || !capture_admit(est - pool.bytes(), floor)) && !capture_admit_shedding(est, floor)) {
         basalt::platform::release_free_heap();
         if (dropped) report_conversations();
@@ -379,10 +411,18 @@ bool SessionRuntime::park_untiered() {
     return true;
 }
 
-// a checkpoint of slot `b`: its cells into this session, then its running state; a slot's own end is not copied
+// A checkpoint of slot `b`, or its committed live end if the source is idle.
 bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) {
-    if (at == nullptr) { e = "this model's slots copy only a checkpoint"; return false; }
     ckd_finish();
+    if (at == nullptr) {
+        const BSlot& src = bs[(size_t) b];
+        const int64_t pos = (int64_t) src.ids.size();
+        if (!src.cached || src.active || src.partial || src.swapped || !src.imgs.empty() || pos == 0 ||
+            !slot_copy_possible(b, pos)) { e = "the idle prefix is no longer available"; return false; }
+        auto r = session().copy_idle_end(*sessions_[(size_t) b], pos);
+        if (!r.ok()) { e = r.message; return false; }
+        return true;
+    }
     const int64_t pos = (int64_t) at->ids.size();
     basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
     if (r.ok()) r = restore_running_from(at->state_a, pos);

@@ -449,8 +449,13 @@ class ServiceLoad:
             except ValueError as e:
                 if idle_for is not None:
                     self.sleep_refused_at = self.last_request_at or self.started_at
-                print(f"[server] warning: the model stays awake ({e})", flush=True)
-                if isinstance(e, RamShort) or "RAM" in str(e):
+                no_ram = isinstance(e, RamShort) or "RAM" in str(e)
+                hint = ""
+                if idle_for is not None and no_ram:
+                    hint = (f". Idle unload is configured for {self.idle_unload_s:g} s of inactivity"
+                            if self.idle_unload_s else ". Set --idle-unload to release VRAM without keeping the model in RAM")
+                print(f"[server] warning: the model stays awake ({e}){hint}", flush=True)
+                if no_ram:
                     return Outcome("no ram", "the GPU state would not fit in RAM" if isinstance(e, RamShort) else str(e),
                                    **getattr(e, "fields", {}))
                 return Outcome("unsupported", str(e))

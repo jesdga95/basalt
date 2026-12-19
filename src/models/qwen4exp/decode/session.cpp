@@ -148,6 +148,15 @@ static uint64_t slot_state_bytes_with(const ModelGeometry& g, int64_t max_cells,
     return n + 4096;
 }
 
+uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+    if (g.n_qsa_layers() == 0) return 0;
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n = std::max<int64_t>(layer_hi / I - layer_lo / I, 1);
+    return (uint64_t) q_n * qsa_state_host_bytes(g, max_cells, 0);
+}
+
 uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi, bool elastic_kv) {
     return slot_state_bytes_with(g, max_cells, layer_lo, layer_hi, nullptr, elastic_kv);
 }

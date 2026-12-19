@@ -22,6 +22,8 @@ Each model has one page for what it computes in and what each rounding costs. Th
   its experts dequantized to BF16, not a true BF16 model).
 - [Gemma 4](gemma4.md): weights, stages, the attention caches, quality against its BF16 reference (the CPU experts included).
 - [ERNIE-5.5-Flash](ernie55.md): weights, stages, the HCA/MLA-DSA attention caches, drafting and the lossy routing flags.
+- [Mistral 5 Nano](mistral5.md): the pack's per-part formats (the release's MXFP4 experts bit for bit, MXFP8 projections), the prompt and
+  decode roundings, the image encoder against a float32 reference, and quality against the vLLM BF16 reference by kind.
 - [GLM-5.3-Flash](../models/glm-5-3-flash.md): what it computes in and what each rounding costs, in its guide rather than a page of
   its own - quality against the BF16 base, the engine measured against llama.cpp reading the same IQ1_S bytes, and the tensor audit of
   the pack beside both ([parity](../models/glm-5-3-flash.md#parity), [against the BF16

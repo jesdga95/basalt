@@ -33,6 +33,16 @@ void device(const TestFile& f) {
         std::printf("loader_test: no CUDA device, the device cases are not run\n");
         return;
     }
+    {   // the device cases stage through device buffers; on a card another process fills, they skip instead of failing
+        void* probe = nullptr;
+        if (cudaMalloc(&probe, 256u << 20) == cudaSuccess) {
+            cudaFree(probe);
+        } else if (cudaGetLastError() == cudaErrorMemoryAllocation) {
+            std::printf("loader_test: not enough device memory, the device cases are not run\n");
+            (void) cudaGetLastError();
+            return;
+        }
+    }
     {   // a valid device then the first invalid ordinal, starting on another card when available
         int count = 0, original = 0;
         void* d = nullptr;
@@ -499,5 +509,87 @@ void pinned_fallback(const TestFile& f) {
     check(embd_warns == 1, "pinned fallback: mapped helper logged one VRAM fallback warning");
     std::error_code ec;
     std::filesystem::remove(path, ec);
+}
+
+void preallocated_staging(const TestFile& f) {
+    const bool gpu = has_device();
+    constexpr size_t kBytes = 1u << 20;
+    constexpr uint64_t kOff = 8192;
+    std::string err;
+
+    // Pre-allocated pinned raw staging serves subsequent Conv::Copy loads without re-allocating.
+    {
+        Loader loader(2);
+        check(loader.preallocate_staging(err), "preallocated staging: initial alloc");
+        if (gpu) check(loader.staging_pinned(), "preallocated staging: buffers are pinned");
+        loader.set_fail_pinned_staging(true);
+        LoadPlan plan;
+        const int file = plan.file(f.path);
+        std::vector<uint8_t> host(kBytes, 0);
+        LoadItem hi;
+        hi.file = file;
+        hi.off = kOff;
+        hi.bytes = kBytes;
+        hi.host = host.data();
+        plan.add(hi);
+        void* dev = nullptr;
+        if (gpu) {
+            check(cudaMalloc(&dev, kBytes) == cudaSuccess, "preallocated staging: cudaMalloc");
+            LoadItem di;
+            di.file = file;
+            di.off = kOff + kBytes;
+            di.bytes = kBytes;
+            di.dev = dev;
+            plan.add(di);
+        }
+        check(loader.run(plan, err), "preallocated staging: run after pin exhaustion");
+        if (gpu) check(loader.staging_pinned(), "preallocated staging: remains pinned");
+        check(std::memcmp(host.data(), f.bytes.data() + kOff, kBytes) == 0, "preallocated staging: host bytes match");
+        if (dev != nullptr) {
+            std::vector<uint8_t> back(kBytes, 0);
+            check(cudaMemcpy(back.data(), dev, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      std::memcmp(back.data(), f.bytes.data() + kOff + kBytes, kBytes) == 0,
+                  "preallocated staging: device bytes match");
+            cudaFree(dev);
+        }
+    }
+
+    // Growing conversion output buffers preserves pre-allocated pinned raw staging.
+    {
+        Loader loader(2);
+        check(loader.preallocate_staging(err), "preallocated staging: alloc before conversion");
+        LoadPlan plan;
+        const int file = plan.file(f.path);
+        const size_t n_elems = kBytes / 4;
+        std::vector<uint8_t> out(n_elems * 2, 0);
+        void* dev_out = nullptr;
+        LoadItem it;
+        it.file = file;
+        it.off = kOff;
+        it.bytes = kBytes;
+        it.conv = Conv::Bf16High;
+        if (gpu) {
+            check(cudaMalloc(&dev_out, out.size()) == cudaSuccess, "preallocated staging: conv cudaMalloc");
+            it.dev = dev_out;
+        } else {
+            it.host = out.data();
+        }
+        plan.add(it);
+        check(loader.run(plan, err), "preallocated staging: conversion run");
+        if (gpu) {
+            check(loader.staging_pinned(), "preallocated staging: stays pinned across out_cap growth");
+            check(cudaMemcpy(out.data(), dev_out, out.size(), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "preallocated staging: conv readback");
+            cudaFree(dev_out);
+        }
+        bool match = true;
+        for (size_t i = 0; i < n_elems; ++i) {
+            if (std::memcmp(out.data() + i * 2, f.bytes.data() + kOff + i * 4 + 2, 2) != 0) {
+                match = false;
+                break;
+            }
+        }
+        check(match, "preallocated staging: Bf16High bytes match");
+    }
 }
 }  // namespace loader_test

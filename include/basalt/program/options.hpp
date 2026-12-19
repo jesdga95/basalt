@@ -53,6 +53,7 @@ struct CommonOptions {
     int expert_cache = model::flag_default::expert_cache;
     /// Multi-GPU: the VRAM a card after the main one leaves free
     int peer_reserve_mib = model::flag_default::peer_reserve_mib;
+    bool peer_reserve_given = false;  // honour an explicit reserve even when it equals the default
     std::vector<int> peer_reserves_mib; ///< --gpu order, excluding the main card
     int peer_reserve_for(size_t peer) const {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
@@ -187,6 +188,7 @@ struct CommonOptions {
     int64_t conversation_cache_min_free_mib = model::flag_default::conversation_cache_min_free_mib;
     /// --serve: park only conversations of at least N tokens (0 = park every one)
     int conversation_cache_min_tokens = model::flag_default::conversation_cache_min_tokens;
+    int conversation_idle_seconds = model::flag_default::conversation_idle_seconds;   // 0: an idle conversation never expires
     /// --serve: the disk tier stores only conversations of at least N tokens (-1 = the model's own floor)
     int conversation_cache_disk_min_tokens = model::flag_default::conversation_cache_disk_min_tokens;
     /// --serve: the folder of the disk tier (the server names one inside the model cache folder): a conversation

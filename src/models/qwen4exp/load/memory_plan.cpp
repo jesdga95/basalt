@@ -5,8 +5,12 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
@@ -19,6 +23,7 @@
 #include "basalt/program/flag_rules.hpp"
 #include "context.hpp"
 #include "late_bytes.hpp"
+#include "peer_keep.hpp"
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
 #include "window_rows.hpp"
@@ -26,6 +31,7 @@
 #include "models/qwen4exp/cli/options.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
+#include "models/qwen4exp/serve/runtime_figures.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp {
@@ -33,19 +39,21 @@ namespace {
 
 constexpr uint64_t kMiB = 1ull << 20;
 
-// the KV format's switches, as run_engine sets them for the session's sizes; cleared on the way out
+// The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
-    explicit KvSwitches(const std::string& kv) {
+    KvSwitches(const std::string& kv, int64_t resident) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
         basalt::core::qsa_set_kv_k8v5(kv == "k8v5");
+        basalt::core::qsa_set_kv_resident(resident);
     }
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
         basalt::core::qsa_set_kv_fp4(false);
         basalt::core::qsa_set_kv_hybrid(false);
         basalt::core::qsa_set_kv_k8v5(false);
+        basalt::core::qsa_set_kv_resident(0);
     }
 };
 
@@ -53,6 +61,20 @@ struct KvSwitches {
 int64_t elastic_base(const Options& o, int64_t want) {
     const int64_t base = o.batch > 0 ? core::kElasticKvBaseBatch : core::kElasticKvBase;
     return o.serve && o.kv_resident == 0 && !o.vram_elastic && want > base ? base : 0;
+}
+
+// As in sessions(), only the solo session owns scratch and the RoPE table. Extra slots share both.
+// An elastic slot maps its state on first use, so it costs nothing at startup.
+void size_sessions(model::CardMemory& c, const core::ModelGeometry& g, int64_t want, int64_t floor, int extra,
+                   int64_t lo = 0, int64_t hi = -1) {
+    const auto bytes = [&](int64_t cells) {
+        uint64_t n = core::session_bytes(g, cells, g.n_expert_used, lo, hi);
+        if (floor == 0 && extra > 0) n += (uint64_t) extra * core::slot_state_bytes(g, cells, lo, hi);
+        return n;
+    };
+    c.kv_full = bytes(want);
+    c.kv = floor > 0 ? bytes(floor) : c.kv_full;
+    c.kv_per_token = (bytes(want + 1024) - c.kv_full) / 1024;
 }
 
 // The KV floor (--kv-pool full|N) on the card of layers [lo, hi): a conversation's pages (the start's own count,
@@ -66,9 +88,12 @@ model::KvFloorAt floor_at(const Options& o, const core::ModelGeometry& g, const 
     const bool stores = draft != nullptr && o.batch > 0;
     const auto drafter = [&o, draft, stores, want, gran](bool own, int64_t cells) -> uint64_t {
         if (draft == nullptr) return 0;
-        const auto store = [&](int64_t slot) { return core::MtpDrafter::store_floor_bytes(*draft, want, slot, o.spec, o.mtp_window, gran, cells); };
+        const auto store = [&](int64_t slot) {
+            return core::MtpDrafter::store_floor_bytes(*draft, want, slot, o.spec, o.mtp_window, gran, cells,
+                slot >= 0 && core::MtpDrafter::view_stores_possible(want, o.mtp_window, o.batch));
+        };
         if (stores) return store(want) + (own ? store(-1) : 0);
-        return own ? core::qsa_kv_floor_bytes(*draft, want, 1, false, gran, cells, true) : 0;
+        return own ? core::MtpDrafter::working_floor_bytes(*draft, want, o.spec, o.mtp_window, gran, cells) : 0;
     };
     const auto conv = [&o, &g, drafter, elastic, want, lo, hi, gran](bool own) {
         return [&o, &g, drafter, elastic, want, lo, hi, gran, own](int64_t q) {
@@ -84,7 +109,7 @@ model::KvFloorAt floor_at(const Options& o, const core::ModelGeometry& g, const 
     const int64_t base = std::min(elastic, want);
     c.held = core::session_kv_floor_bytes(g, want, lo, hi, true, gran, base) +
              (draft == nullptr ? 0 : stores ? core::MtpDrafter::store_floor_bytes(*draft, want, -1, o.spec, o.mtp_window, gran, base)
-                                            : core::qsa_kv_floor_bytes(*draft, want, 1, false, gran, base, true));
+                                            : core::MtpDrafter::working_floor_bytes(*draft, want, o.spec, o.mtp_window, gran, base));
     return c;
 }
 
@@ -125,11 +150,50 @@ uint64_t tensor_bytes(const core::Json* tensors, const std::string& name) {
     return b ? b->u64() : 0;
 }
 
+// Bound the weights at BF16 width for the same key-head slice the start takes.
+uint64_t gdn_split_bound(const core::ModelGeometry& g, int nk0) {
+    const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, S = (int) g.ssm_state_size, HIST = (int) g.ssm_d_conv - 1;
+    const int64_t N = g.n_embd;
+    if (nk0 <= 0 || nk0 >= HK) return 0;
+    const core::GdnHeadSlice sl{HK, HV, S, nk0, HK - nk0};
+    const int64_t C1 = sl.c(), Z1 = sl.zv(), V1 = sl.nv();
+    int64_t b = 0, layers = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (core::is_qsa_layer(g, l)) continue;
+        b += 2 * (N * C1 + N * Z1 + Z1 * N + 48) + C1 * (HIST + 1) * 4 + V1 * N * 4 + V1 * 8 + (int64_t) S * 4 +
+             (int64_t) core::gdn_slice_state_floats(sl, HIST) * 4;
+        ++layers;
+    }
+    return (uint64_t) (b + layers * (2 << 20));   // the mixer's rows and per-allocation rounding
+}
+
+// The verify head's and the GDN mixer's rows the first peer loads after its tier fills (cache_fill's peer_split_bytes
+// at the start): the head's share from the pack's planned head form - the pack's int8 head has none, as at the start -
+// and the mixer's as an upper bound; 0 when the geometry takes no mixer split.
+uint64_t peer_split_bound(const Options& o, const core::ModelGeometry& g, const core::NativeHead::Form& head,
+                          int64_t n_vocab, int dev0, int dev1) {
+    if (dev1 < 0 || dev1 == dev0 || !core::verify_detail::gdn_peer_supported(dev1)) return 0;
+    const double bw0 = core::verify_detail::card_bandwidth(dev0), bw1 = core::verify_detail::card_bandwidth(dev1);
+    const int nk0 = core::verify_detail::gdn_keep_heads(g, bw0, bw1);
+    const int max_t = kernels::verify_window_rows(o.batch, o.spec);
+    // If streaming the mixer's weights cannot save time even without displaced experts, the start never takes this split.
+    if (nk0 == 0 || core::verify_detail::gdn_stream_saving(1.0, bw0, bw1, max_t) <= 0.0) return 0;
+    const uint64_t gs = gdn_split_bound(g, nk0);
+    if (gs == 0) return 0;
+    const int64_t hs = head.type >= 0
+                           ? core::Verifier::hs_peer_bytes(head.row_bytes(), head.type, n_vocab, g.n_embd, window_rows(o),
+                                                           dev0, dev1)
+                           : 0;
+    return (uint64_t) (hs + (int64_t) gs);
+}
+
 // gpu-mode peer (TierPeers): the experts the main card's `slots` leave out, then copies of its coldest unless
-// --peer-exclusive, dealt over the peers by model::deal_peers; each peer keeps its tier's buffers and the first one its
-// prompt buffers before the deal
-std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelGeometry& g, int64_t slots,
-                                          model::MemoryPlan& p) {
+// --peer-exclusive, dealt over the peers by model::deal_peers; each peer keeps what the deal's room leaves out of its
+// card - one sizing with the start's keep (peer_keep.hpp): the tier's own loads, which the plan's idle figure has not
+// paid, the mappings locked after the cache, and the first peer's split and prompt rows beside them
+std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelGeometry& g,
+                                          int64_t slots, uint64_t pinned, const core::NativeHead::Form& head,
+                                          int64_t n_vocab, uint64_t prompt_bytes, model::MemoryPlan& p) {
     const int64_t n_experts = g.n_layers * g.n_expert;
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
@@ -138,9 +202,14 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
     const int64_t units = (n_experts - std::min(slots, n_experts)) + (o.peer_exclusive ? 0 : std::min(slots, n_experts));
     for (int64_t k = 0; k < units; ++k) s.unit.push_back(core::PeerExperts::slot_bytes(k % g.n_layers));
     std::vector<uint64_t> keep(ask.cards.size(), 0);
-    for (size_t i = 1; i < ask.cards.size(); ++i)
-        keep[i] = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) +
-                  (i == 1 && o.prefill_chunk > 0 ? prefill::Prefill::peer_bytes(o.prefill_chunk, ask.cards[i].device) : 0);
+    for (size_t i = 1; i < ask.cards.size(); ++i) {
+        engine_local::PeerKeep t;
+        t.tier = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) + serve::kStartRuntimeBytes;
+        t.pin_map = core::pin_mapping_bytes(pinned);
+        t.split = i == 1 ? peer_split_bound(o, g, head, n_vocab, ask.cards[0].device, ask.cards[i].device) : 0;
+        t.prompt = i == 1 ? prompt_bytes : 0;
+        keep[i] = engine_local::peer_keep_bytes(t, i == 1);
+    }
     const size_t first = p.cards.size();
     model::plan_peers(o.gpus, ask.cards, s, keep, p);
     return {p.cards.begin() + (std::ptrdiff_t) first, p.cards.end()};
@@ -204,7 +273,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     // the KV floor (--kv-pool), held once everything else is placed: each card's layers' conversations beside the room its
     // cache leaves above the slots a token needs (the start's hold_pool_floor)
     std::vector<model::KvFloorLaid> laid(p.cards.size());
-    const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
+    const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident));
     if (o.kv_floor != 0 && floor > 0 && p.why.empty()) {
         std::vector<model::KvFloorAt> at;
         for (size_t i = 0; i < p.cards.size(); ++i) {
@@ -222,8 +291,14 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         m.reserve = keep;
         m.runtime = extra[i];
         const int end = i + 1 < cut.first.size() ? cut.first[i + 1] : (int) g.n_layers;
+        // The cut estimates a layer at a time. Size the whole stage now that its range is known.
+        // Slot 0 is each stage's own session, as on one card (sessions.cpp): the slots after it have state of their own.
+        if (floor == 0) size_sessions(m, g, want, floor, o.serve ? std::max(o.batch - 1, 0) : 0, cut.first[i], end);
+        // Each stage backs its own streamed layers in host RAM, including every extra slot.
+        const int copies = o.serve ? std::max(o.batch, 1) : 1;
+        p.host.pinned += (uint64_t) copies * core::session_host_bytes(g, want, cut.first[i], end);
         const int64_t mine = (int64_t) (end - cut.first[i]) * g.n_expert;
-        const int64_t room = (int64_t) spec.room[i] - (int64_t) cut.need[i] - (int64_t) laid[i].extra;
+        const int64_t room = (int64_t) spec.room[i] - (int64_t) (m.weights + m.kv);
         const int64_t slots = std::min<int64_t>(std::max<int64_t>(room, 0) / (int64_t) slot, mine);
         const uint64_t tail = m.kv_full > m.kv ? m.kv_full - m.kv : 0;
         const int64_t left = (std::max<int64_t>(room, 0) - (int64_t) tail) / (int64_t) slot;
@@ -343,26 +418,33 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
 }  // namespace
 
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
-    const Options& o = static_cast<const Options&>(*ask.o);
+    const Options& raw_o = static_cast<const Options&>(*ask.o);
     const size_t n_cards = ask.cards.size();
-    const bool peer = n_cards > 1 && o.gpus.mode == program::GpuMode::Peer;
-    const bool split = n_cards > 1 && o.gpus.mode == program::GpuMode::Split;
+    const bool peer = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Peer;
+    const bool split = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Split;
     if (n_cards > 1 && !peer && !split) {
-        p.reason = std::string("qwen4exp: gpu-mode ") + program::gpu_mode_name(o.gpus.mode) + " has no dry run";
+        p.reason = std::string("qwen4exp: gpu-mode ") + program::gpu_mode_name(raw_o.gpus.mode) + " has no dry run";
         return;
     }
-    if (o.gpus.diag_same || o.gpus.cards.size() != n_cards) {
+    if (raw_o.gpus.diag_same || raw_o.gpus.cards.size() != n_cards) {
         p.reason = "qwen4exp: the dry run covers the chosen cards, not --diag-gpu-same";
+        return;
+    }
+    if (const char* reason = cli::kv_streaming_error(ask.kv, raw_o.kv_resident)) {
+        p.reason = std::string("qwen4exp: ") + reason;
         return;
     }
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's
-    const KvSwitches kv_format(ask.kv);
-    const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, o, split, t); });
+    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident);
+    const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, raw_o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;
         return;
     }
+    Options o = raw_o;
+    if (o.batch != 0 && cli::batch_slots_off_reason(o.serve, o.batch, false, split, ask.kv, (int) o.kv_resident) != nullptr)
+        o.batch = 0;
     const core::ModelSources& srcs = k.srcs;
     const core::ModelGeometry& g = k.g;
     const auto& lay = kernels::cpu::expert_layout();
@@ -387,6 +469,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (r.expert_profile.empty()) r.expert_profile = k.profile;
     (void) cli::resolve_model_options(r, split);
     const int spec = o.plan_spec;
+    r.spec = spec;
+    const auto peer_prompt = o.serve && peer && r.prefill_chunk > 0
+        ? prefill::Prefill::peer_memory(g, r.prefill_chunk, ask.cards[1].device)
+        : prefill::Prefill::PeerMemory{};
     const core::Json* tensors = meta.get("tensors");
 
     model::CardMemory c;
@@ -421,27 +507,31 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // the MTP drafter where the block drafter does not run (run_engine): its K/V on CUDA0 counts toward the KV floor
     const core::ModelGeometry* draft_ptr = k.has_mtp ? &k.draft : nullptr;
     const bool mtp_on = draft_ptr != nullptr && spec >= 2;
+    const int64_t kv_floor_elastic = elastic_base(o, want);
     if (mtp_on && !split) {   // the draft layer, loaded before the cache (sessions): its weights, then its K/V and buffers
         c.weights += k.mtp_layer;
         c.workspace += core::MtpDrafter::working_bytes(k.draft, g.n_expert_used, want, spec, o.mtp_window, std::max(o.batch, 0));
+        // a draft K/V store per batch slot and the main sequence's, mapped whole at load unless the KV floor backs them
+        // with the slots' cells
+        if (kv_floor_elastic == 0)
+            c.workspace += core::MtpDrafter::stores_bytes(k.draft, want, want, std::max(o.batch, 0), spec, o.mtp_window);
     }
 
-    int64_t kv_floor_elastic = 0;   // the elastic KV's base cells, 0 when the whole context is backed
-    // the session: the elastic KV backs its first cells at start, the rest come out of the cache's last slots
-    {
-        const int64_t floor = elastic_base(o, want);
-        const uint64_t at = core::session_bytes(g, want, g.n_expert_used);
-        const uint64_t base = core::session_bytes(g, floor > 0 ? floor : want, g.n_expert_used);
-        const uint64_t more = core::session_bytes(g, want + 1024, g.n_expert_used);
-        c.kv = base;
-        c.kv_full = at;
-        c.kv_per_token = (more - at) / 1024;
-        kv_floor_elastic = floor;
+    // Without a layer split the solo session doubles as slot 0.
+    size_sessions(c, g, want, kv_floor_elastic, o.serve ? sessions - 1 : 0);
+    // Streamed target K/V and the MTP ring's backing are page-locked in RAM. What one card's start has
+    // registered by the time it sizes its cache (the n-gram table read from RAM, the embedding, the block drafter's
+    // codebooks, those K/V copies) costs that card the mapping's page tables out of the free memory the cache is sized from.
+    if (mtp_on) p.host.pinned += core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0));
+    if (!split) {
+        p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
+        const uint64_t ple = ask.req.ple_io == "ram" ? tensor_bytes(tensors, "per_layer_token_embd.weight") : 0;
+        c.workspace += core::pin_mapping_bytes(p.host.pinned + ple);
     }
 
     // what the start allocates after the cache, beside the reserve: cache_size's late terms, from the same functions
     // (late_bytes.hpp), at the window rows the start picks from the memory free when it sizes its cache
-    const bool slot_windows = o.batch > 0 && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    const bool slot_windows = o.batch > 0 && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
     const bool batch_windows = o.serve && o.batch >= 2 && !split;
     generate::LateAsk la;
     la.g = &g;
@@ -457,6 +547,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.window_slots = slot_windows ? sessions : 0;
     la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? g.n_layers : 0;
     la.draft_bind = k.draft_bind;
+    la.peer_prompt = peer_prompt.main;
     // the free memory the start sizes its cache from: after the prompt path's handle and the windows' kernel tables
     const int64_t sizing_free = (int64_t) c.free - (int64_t) (c.weights + c.workspace + c.kv + serve::kPromptHandleBytes);
     const auto window_b = [&la](int rows) -> int64_t { return (int64_t) generate::window_bytes(la, rows); };
@@ -464,8 +555,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
     const int rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
                                                 (int64_t) experts_bytes, window_b);
+    r.window_rows = rows;
     const uint64_t graph_budget =
         generate::batch_graph_budget(rows, sizing_free - fixed - window_b(rows) - (int64_t) experts_bytes, batch_windows);
+    // what the slots' first use takes that a cache without the elastic KV's tail leaves out for them (cache_size)
+    const uint64_t batch_first =
+        o.serve && kv_floor_elastic == 0
+            ? generate::batch_first_bytes(slot_windows, rows, graph_budget, o.batch,
+                                          batch_windows && k.dflash2 ? core::Dflash2Drafter::ring_set_bytes(k.dc) : 0,
+                                          core::vmm::granularity())
+            : 0;
     // the checkpoint pool: the conversations --prompt-cache keeps and one for a save, each a running state, up to its limit
     const uint64_t running = la.checkpoint_layers > 0 ? generate::late_bytes(la, 0, 0, false).checkpoint : 0;
     const uint64_t checkpoints = o.prompt_cache > 0 ? std::min<uint64_t>((uint64_t) o.checkpoint_pool_mib * kMiB,
@@ -477,12 +576,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         pf.pin = r.resident_pin;
         pf.expert_bytes = experts_bytes;
         const generate::LateBytes sized = generate::late_bytes(la, rows, graph_budget, false);
-        pf.cache_room = (uint64_t) std::max<int64_t>(0, sizing_free - (int64_t) c.reserve - (int64_t) (sized.held() + sized.first));
+        pf.cache_room = (uint64_t) std::max<int64_t>(0, sizing_free - (int64_t) c.reserve - (int64_t) (sized.held() + sized.first + batch_first));
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) pf.profile_blobs.push_back((int64_t) lay.blob_size((int32_t) l, (int32_t) e));
         pf.prompt_lends = r.prefill_chunk > 0;
         pf.lend_auto = r.prefill_auto;
         pf.kv_tail_bytes = (c.kv_full - c.kv) * (uint64_t) sessions;
+        pf.resident_budget = r.resident_budget;
         pf.ram_known = true;
         pf.pinnable = ask.host_available;
         pf.checkpoints = checkpoints;
@@ -490,7 +590,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     const generate::LateBytes sized = generate::late_bytes(la, rows, graph_budget, false);   // what the cache is sized beside
     const generate::LateBytes held = generate::late_bytes(la, rows, graph_budget, true);    // what is out when the floor is held
-    c.runtime = serve::kPromptHandleBytes + sized.held() + sized.first;
+    c.runtime = serve::kPromptHandleBytes + sized.held() + sized.first + batch_first;
 
     int64_t on_gpus_full = 0;
     if (split) {
@@ -501,7 +601,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // beside the room the cache leaves above the slots a token needs; the cells the start backs count toward it
         // (with the whole context backed at start, the floor is held already)
         const int64_t least = g.n_expert_used * g.n_layers;
-        const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
+        const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident));
         if (o.kv_floor != 0 && kv_floor_elastic > 0) {
             model::KvFloorAt fc = floor_at(o, g, draft_ptr, kv_floor_elastic, want, 0, -1, "");
             // the room the start's hold finds (pool_floor_room): its free memory above the reserve and the headroom, and the
@@ -532,7 +632,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         on_gpus_full = full;
         if (peer) {   // the peers hold the experts the main card lacks, then copies of its coldest (TierPeers)
             int64_t dealt = 0;
-            for (const model::CardMemory& q : peer_cards(ask, o, g, slots, p)) dealt += q.experts;
+            for (const model::CardMemory& q : peer_cards(ask, r, g, slots, la.pinned, head_form, n_vocab, peer_prompt.peer, p))
+                dealt += q.experts;
             on_gpus_full = std::min<int64_t>(n_experts, full + dealt);
         }
         // a token reads K experts in every layer: a cache that the full context's KV leaves fewer slots than that cannot run
@@ -551,14 +652,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // adaptive swaps' spares); the start refuses a machine whose RAM cannot hold every expert (weights)
     p.host.experts = n_experts - on_gpus_full;
     p.host.expert_bytes = experts_bytes;
-    p.host.pinned += checkpoints;
+    p.host.pinned += checkpoints + peer_prompt.host;
     if (const uint64_t ple = tensor_bytes(tensors, "per_layer_token_embd.weight"); ple > 0) {
         p.host.ple_mode = ask.req.ple_io;
         if (ask.req.ple_io == "ram") p.host.ple = ple;
     }
     p.host.available = ask.host_available;
 
-    if (p.why.empty() && !o.mmap_experts && experts_bytes > ask.host_available) {
+    if (p.why.empty() && !r.mmap_experts && experts_bytes > ask.host_available) {
         p.why = "the experts need " + std::to_string(experts_bytes >> 30) + " GiB of RAM, " +
                 std::to_string(ask.host_available >> 30) + " GiB is available";
     }

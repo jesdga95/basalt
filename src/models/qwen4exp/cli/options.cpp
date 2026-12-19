@@ -149,13 +149,15 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
     return std::nullopt;
 }
 
+const char* kv_streaming_error(const std::string& kv, int64_t resident) {
+    if (resident < 0) return "--kv-resident must be >= 0";
+    if (kv == "k8v4" && resident > 0) return "--kv k8v4 does not support --kv-resident streaming (yet)";
+    return nullptr;
+}
+
 std::optional<int> validate_kv_streaming(const Options& o) {
-    if (o.kv_resident < 0) {
-        basalt::log::error("basalt generate", "--kv-resident must be >= 0");
-        return 2;
-    }
-    if (o.kv == "k8v4" && o.kv_resident > 0) {
-        basalt::log::error("basalt generate", "--kv %s does not support --kv-resident streaming (yet)", o.kv.c_str());
+    if (const char* reason = kv_streaming_error(o.kv, o.kv_resident)) {
+        basalt::log::error("basalt generate", "%s", reason);
         return 2;
     }
     return std::nullopt;

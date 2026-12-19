@@ -246,6 +246,26 @@ class PoolRouting(Base):
         self.assertIs(followup.replica, primary)  # idle again: the session stays where its cache is
         self.router.leave(followup)
 
+    def test_serial_new_sessions_alternate_idle_replicas(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+
+        def visit(session, expected):
+            turn = self.router.join(primary, generation=True, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            self.assertIs(turn.replica, expected)
+            self.router.leave(turn)
+
+        for session, expected in (
+            ("s1", primary),
+            ("s2", replica),
+            ("s1", primary),   # sticky follow-up must not advance the cursor
+            ("s3", primary),
+            ("s2", replica),   # sticky follow-up must not advance the cursor
+            ("s4", replica),
+        ):
+            visit(session, expected)
+
     def test_anonymous_followup_uses_longest_prompt_prefix(self):
         primary = self.svcs["A"]
         replica = self.router.pools[primary][1]
@@ -276,6 +296,42 @@ class PoolRouting(Base):
             self.router.leave(turn)
         followup = join(shared + "Explain the rings of Saturn. How old are they? How do we know?")
         self.assertIs(followup.replica, primary)  # idle again: the prefix stays with the replica that grew it
+        self.router.leave(followup)
+
+    def test_pool_spread_balances_prefix_matches_and_keeps_session_routing(self):
+        self.router.pool_spread = True
+        primary, replica = self.router.pools[self.svcs["A"]]
+        primary.engine.batch = replica.engine.batch = 2
+
+        def join(prefix="", session=None):
+            turn = self.router.join(primary, generation=True, prefix=prefix, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        shared = "A long shared system prompt for several independent conversations. "
+        independent = "A different conversation with its own long prefix."
+        warm = join(shared + "original")
+        self.router.leave(warm)
+        turns = [join(shared + "followup") for _ in range(4)]
+        self.assertEqual([turn.replica for turn in turns], [primary, replica, primary, replica])
+        for turn in turns:
+            self.router.leave(turn)
+
+        busy = join(shared + "original, continued")
+        seed = join(independent)
+        self.assertIs(seed.replica, replica)
+        self.router.leave(busy)
+        self.router.leave(seed)
+
+        # Both replicas are idle; the longer prefix on the second card wins.
+        warm = join(independent + " Continued.")
+        self.assertIs(warm.replica, replica)
+        named = join(session="existing-session")
+        self.assertIs(named.replica, primary)
+        self.router.leave(warm)
+        followup = join(session="existing-session")
+        self.assertIs(followup.replica, primary)
+        self.router.leave(named)
         self.router.leave(followup)
 
     def test_replica_with_room_keeps_its_requests(self):

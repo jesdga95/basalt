@@ -1,11 +1,11 @@
-// src/models/inkling2/draft_vocab.hpp - the DFlash 2 drafter's draft vocabulary file (data/draft-vocab).
+// include/basalt/spec/draft_vocab.hpp - a drafter's draft vocabulary file (data/draft-vocab): the tokens its head scores.
 #pragma once
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace basalt::models::inkling2 {
+namespace basalt::spec {
 
 /// Reads a draft vocabulary: token ids, most used first, whitespace-separated; `#` lines are comments, and any
 /// `n_vocab=N` field in them names the vocabulary the list was made for. `given`: the path came from --draft-vocab (an
@@ -16,4 +16,4 @@ namespace basalt::models::inkling2 {
 std::string read_draft_vocab(const std::string& path, bool given, int n_vocab, int chunk, int min_ids,
                              std::vector<int32_t>& ids, std::string& note);
 
-}  // namespace basalt::models::inkling2
+}  // namespace basalt::spec

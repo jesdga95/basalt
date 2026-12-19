@@ -69,6 +69,7 @@ public:
     Result decode_window(const model::DecodeRequest& r) override;
 
     int batch_rows() const override { return m_.rows; }
+    Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     int round_rows(int slots) const override;
 
 protected:
@@ -103,7 +104,8 @@ public:
     Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
 
     void images_done() override { m_.vision_detach(); }
-    Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override;
+    Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
+                              const model::PrefillCallbacks&) override;
 
     // The running state for the shared checkpoint transfer: the head {rope_delta, pos, tail_cell, valid} on the host,
     // then the regions the engine moves itself: the GDN state, the drafter's waiting row, and the block drafter's
@@ -165,6 +167,7 @@ private:
     }
     bool join_commit();
     Result settle(int64_t pos, bool defer = false);
+    Result commit_rows(int n, int T);
     core::HeadRows head_rows() const { return {st_.logits, st_.stream, d_hist_, history_len_, output_row_}; }
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
@@ -195,6 +198,7 @@ private:
     bool wide_ = false;            // the last settled window kept most of a block (block - 2 rows or more)
     int64_t pend_pos_ = 0;
     int pend_T_ = 0;
+    int committed_ = -1;           // the last window's rows decode_kept committed (-1: none yet, settle does it)
     kernels::SamplerParams sampling_{};
     core::HeadDraws draws_;        // the request's bias and the requests on the last window's head rows
     int history_len_ = 0;
