@@ -1,8 +1,14 @@
 # Choosing an expert RAM budget
 
-For Hy4 Flash, ERNIE 5.5 and DeepSeek V4.1 on Windows, `basalt serve` defaults to
-`auto` in single-GPU and peer modes with pin calibration. Elsewhere, omit
-`resident-budget-gib` to let the engine use what fits.
+Omit `resident-budget-gib` to keep the default behavior. Basalt uses the expert
+RAM that fits within its memory limits. On Windows, `basalt serve` still measures
+pin capacity for Hy4 Flash, ERNIE 5.5 and DeepSeek V4.1 in single-GPU and peer
+modes. Set `"resident-budget-gib": "auto"` to use that measurement to size the tier.
+
+**`auto` is not optimal for every engine.** A smaller tier can improve pin coverage
+but put more experts on disk. If the engine frequently needs those experts,
+storage delays can outweigh the benefit. Compare the same workload with the
+setting omitted and with `auto` enabled.
 
 ## How automatic sizing works
 
