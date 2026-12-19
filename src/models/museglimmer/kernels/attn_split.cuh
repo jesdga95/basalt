@@ -1,6 +1,7 @@
 // src/models/museglimmer/kernels/attn_split.cuh - how the decode attention splits a row's keys (attn.cu, attn_mma.cu): in
 // chunks by the row's own key count, so a row's bits do not depend on the other rows of its call; each chunk's
-// (max, sum, unnormalized output) per query head goes to the scratch [row][head][chunk][hd + 2], merged by attn.cu.
+// unnormalized output per query head goes to the scratch [row][head][chunk][hd], its (max, sum) after those of every row of
+// the call ([row][head][chunk][2] at part_ml), merged by attn.cu. A warp's stores fill whole 32-byte sectors.
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -13,6 +14,9 @@ namespace basalt::models::museglimmer {
 
 constexpr int kMaxChunks = 64;     // chunks a row's keys split into at most
 constexpr int kMinChunk = 16;      // keys a chunk holds at least
+
+// Where a call of `rows` rows keeps its chunks' (max, sum) pairs in the scratch, in floats.
+__host__ __device__ __forceinline__ size_t part_ml(int rows, int n_head) { return (size_t) rows * n_head * kMaxChunks * kHeadDim; }
 
 // A row's split: its first key and key count, its chunk length and count, from its own position only.
 struct Split {

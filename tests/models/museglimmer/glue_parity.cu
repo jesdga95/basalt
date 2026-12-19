@@ -85,21 +85,24 @@ __global__ void ref_merge(const float* scratch, const int32_t* pos, const float*
     int64_t len = (n + kChunks - 1) / kChunks;
     len = len < 16 ? 16 : (len + 31) / 32 * 32;
     const int chunks = (int) ((n + len - 1) / len);
-    const float* part = scratch + ((size_t) r * n_head + head) * kChunks * (hd + 2);
+    // a chunk's output at [row][head][chunk][hd], its (max, sum) after every row's ([row][head][chunk][2])
+    const int rows = (int) gridDim.x / n_head;
+    const float* part = scratch + ((size_t) r * n_head + head) * kChunks * hd;
+    const float* ml = scratch + (size_t) rows * n_head * kChunks * hd + ((size_t) r * n_head + head) * kChunks * 2;
     if (threadIdx.x == 0) {
         float M = -INFINITY;
-        for (int c = 0; c < chunks; ++c) M = fmaxf(M, part[(size_t) c * (hd + 2)]);
+        for (int c = 0; c < chunks; ++c) M = fmaxf(M, ml[2 * c]);
         float L = 0.f;
         for (int c = 0; c < chunks; ++c) {
-            wt[c] = expf(part[(size_t) c * (hd + 2)] - M);
-            L += part[(size_t) c * (hd + 2) + 1] * wt[c];
+            wt[c] = expf(ml[2 * c] - M);
+            L += ml[2 * c + 1] * wt[c];
         }
         inv_l = 1.0f / L;
     }
     __syncthreads();
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
         float A = 0.f;
-        for (int c = 0; c < chunks; ++c) A += part[(size_t) c * (hd + 2) + 2 + d] * wt[c];
+        for (int c = 0; c < chunks; ++c) A += part[(size_t) c * hd + d] * wt[c];
         const float gt = gate[(size_t) r * ld_gate + (size_t) head * hd + d];
         act[((size_t) r * n_head + head) * hd + d] = basalt::kernels::bf16_from_f32(A * inv_l * (1.0f / (1.0f + expf(-gt))));
     }
