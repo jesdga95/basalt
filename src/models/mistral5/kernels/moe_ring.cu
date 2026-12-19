@@ -69,8 +69,13 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     __syncthreads();
     if (threadIdx.x == 0) {
         bk::doorbell_store_relaxed(&bell->ticket, ticket);
-        cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
-        bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
+        cuda::atomic_thread_fence(cuda::memory_order_seq_cst, cuda::thread_scope_system);
+        // A system-scope fence alone can leave earlier posted writes to ids_m/x_m behind ring on PCIe;
+        // read ticket back from host memory so the non-posted read completion flushes prior posted writes.
+        if (bk::doorbell_load_acquire(&bell->ticket) == ticket)
+            bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
+        else
+            bk::doorbell_store_release(&bell->abort, 1u);
     }
 }
 
