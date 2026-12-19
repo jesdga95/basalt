@@ -512,6 +512,62 @@ int test_scratch_file_safety(const std::string& dir) {
         std::printf("  scratch failed-init cleanup: init_failed=%d gone=%d\n", (int) !ok, (int) gone);
         if (ok || !gone) bad = 1;
     }
+
+    // 3. Replacement file survives release: on POSIX (where exclusive create unlinks on open), create a new
+    //    marker file at the vacated path while the backing store is still open and confirm release() leaves it
+    //    intact. On Windows (FILE_FLAG_DELETE_ON_CLOSE), confirm the open entry is removed on release().
+    {
+        k::KvDiskBacking d;
+        err.clear();
+        if (!d.init(dir, 1, 16, s, err, 8, 8)) {
+            std::fprintf(stderr, "replacement test init failed: %s\n", err.c_str());
+            return 1;
+        }
+        const std::string saved_path = d.file_path();
+        const size_t slash = saved_path.find_last_of("/\\");
+        const std::string saved_name = slash == std::string::npos ? saved_path : saved_path.substr(slash + 1);
+        auto in_dir = [&]() {
+            std::vector<basalt::platform::DirFile> files;
+            basalt::platform::list_files(dir, files);
+            for (const auto& f : files)
+                if (f.name == saved_name) return true;
+            return false;
+        };
+
+        if (!in_dir()) {
+            void* raw = basalt::platform::DirectFile::alloc_aligned(k::kKvDiskPageBytes);
+            std::memset(raw, 0xC3, k::kKvDiskPageBytes);
+            basalt::platform::DirectFile marker;
+            const bool created = marker.create_rw(saved_path, err, 1) &&
+                                 marker.write_all(0, raw, k::kKvDiskPageBytes, err);
+            marker.close();
+            d.release();
+
+            std::memset(raw, 0, k::kKvDiskPageBytes);
+            basalt::platform::DirectFile chk;
+            const bool survived = created && chk.open(saved_path, err, 1) &&
+                                  chk.read_all(0, raw, k::kKvDiskPageBytes, err);
+            bool intact = survived;
+            for (size_t i = 0; intact && i < k::kKvDiskPageBytes; ++i)
+                intact = static_cast<uint8_t*>(raw)[i] == 0xC3;
+            chk.close();
+            basalt::platform::DirectFile::free_aligned(raw);
+            basalt::platform::remove_file(saved_path);
+
+            std::printf("  scratch replacement survives release (unlinked on open): created=%d survived=%d intact=%d\n",
+                        (int) created, (int) survived, (int) intact);
+            if (!intact) bad = 1;
+        } else {
+            d.release();
+            bool gone = false;
+            for (int i = 0; i < 50 && !gone; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                gone = !in_dir();
+            }
+            std::printf("  scratch release removes delete-on-close file: gone=%d\n", (int) gone);
+            if (!gone) bad = 1;
+        }
+    }
     return bad;
 }
 
