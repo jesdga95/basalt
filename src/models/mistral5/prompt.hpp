@@ -34,9 +34,8 @@ struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
-    /// Their bytes (each buffer allocated on its own): moe_sort walks every choice, so its scratch is sized for all
-    /// `choices` (rows * n_used of the call) even when max_pairs is fewer.
-    static uint64_t bytes(const Geometry& g, int64_t max_pairs, int64_t choices);
+    /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
+    static size_t hidden_bytes(const Geometry& g, int rows);
 };
 
 /// The routed experts of `rows` rows' choices ids [rows][n_used] (a negative id: a pair another card computes, left out)
@@ -61,9 +60,18 @@ public:
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
-    bool begin(cudaStream_t st, int rows, std::string& err);
+    /// On a memory shortage, restore the tier and set windows for the rest of this read.
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
+    /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
+    /// block, so every chunk of the pass reads each layer's staged experts and those off the card are copied in once a
+    /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
+    int pass_cap() const { return (int) pass_streams_.size(); }
+    /// The work's streams and rows to chunk `s` of the pass.
+    void use(int s);
+    /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
+    void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
@@ -98,7 +106,8 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
-    bool alloc_all(std::string& err);
+    cudaError_t alloc_all();
+    bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
 
@@ -131,6 +140,7 @@ private:
         uint64_t bytes;
         const uint8_t* peer = nullptr;
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
+        bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
@@ -144,6 +154,18 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
+    static constexpr int kMaxPass = 64;
+    std::vector<float*> pass_streams_;
+    std::vector<int32_t*> pass_io_;
+    bool hold_ = false;
+    // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
+    std::vector<void*> batch_dst_;
+    std::vector<const void*> batch_src_;
+    std::vector<size_t> batch_len_;
+    bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
+    std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
+    void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
 };
 
 }  // namespace basalt::models::mistral5

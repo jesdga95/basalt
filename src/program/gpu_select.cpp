@@ -323,6 +323,8 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         const int takes[3] = {m.peer, m.split, m.tensor};
         for (int i = 0; i < 3; ++i)
             if (takes[i] > 0) runs += (runs.empty() ? "" : " or ") + std::string(names[i]);
+        // a model that takes no second card runs on one card only
+        if (runs.empty()) return head + " does not run it; it runs on one card";
         return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") + "; it runs " + runs;
     }
     if ((int) c.cards.size() > most)
