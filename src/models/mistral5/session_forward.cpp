@@ -4,6 +4,7 @@
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -321,8 +322,9 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
-// sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
-// for a product also leave their q8_1 codes in w.xq.
+// sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a block the
+// vector steers takes it on its update, before the write distributes it; a window's reads for a product also
+// leave their q8_1 codes in w.xq.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
@@ -330,10 +332,21 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     void* xq = prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !prompt_rows(rows);
     struct Write {
-        const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
+        float *u = nullptr, *u2 = nullptr;
+        const float *write = nullptr, *retain = nullptr;
+        int layer = -1;   // the 1-based block whose write is pending (-1: none); the pack numbers sublayers, the vector keys by block
     } pend;
     const auto step = [&](StreamRead a, StreamRead b, int n) {
         const StreamRead rd[2] = {a, b};
+        if (bk::cvec().covers(pend.layer)) {
+            // the card's weight ablation of a writer is exactly a runtime projection of the update before the
+            // write distributes it, so the vector goes there: the pending update - the sublayer's output, one
+            // residual a row - projected before stream_step folds and distributes it over the streams, the fold
+            // and the reads keeping their one fused launch.  The buffer holds one residual a row, so the launch
+            // is one grid row per token (streams = 1), not one per stream.
+            if (pend.u) bk::cvec_apply(pend.u, pend.layer, rows, (int64_t) E, nullptr, 0, nullptr, 0, false, 1, stream_);
+            if (pend.u2) bk::cvec_apply(pend.u2, pend.layer, rows, (int64_t) E, nullptr, 0, nullptr, 0, false, 1, stream_);
+        }
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
     };
@@ -351,7 +364,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 glu(w, w.ffh, (int64_t) rows * b.up.rows);
                 mx8(w, b.down, w.ffh, rows, w.upd, false);
             }
-            pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
+            pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain, (int) bi + 1};
             continue;
         }
         if (b.moe.layer >= 0) {
@@ -380,7 +393,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
-        pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
+        pend = {w.upd, nullptr, b.attn.write, b.attn.retain, (int) bi + 1};
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
@@ -388,7 +401,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b.moe, rows, true, w.routed, warm);
-        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain, (int) bi + 1};
     }
     if (only_block >= 0) {
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
