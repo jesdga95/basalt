@@ -124,8 +124,13 @@ int resident_plan(Context& context) {
         // the GDN mixer split loads the first peer's key heads after its tier is filled, beside its prompt buffers
         int d0 = 0;
         cudaGetDevice(&d0);
-        // the RAM copy, when it is registered after the start's pass, maps itself on each card then
-        const uint64_t pin_map = basalt::core::pin_mapping_bytes(context.src->pin_pending());
+        // the RAM copy, when it is registered after the start's pass, maps itself on each card then; when open_peer
+        // runs before resident_load (--peer-exclusive), pin_pending() is still 0, so fall back to the planned pin map
+        const uint64_t pending_pin_map = basalt::core::pin_mapping_bytes(context.src->pin_pending());
+        const uint64_t fallback_pin_map = context.pin_map_bytes > 0
+            ? context.pin_map_bytes
+            : (o.resident_cpu_experts && o.resident_pin ? basalt::core::pin_mapping_bytes(expert_total_bytes) : 0);
+        const uint64_t pin_map = pending_pin_map > 0 ? std::max(pending_pin_map, context.pin_map_bytes) : fallback_pin_map;
         // the keep each peer holds before its deal (peer_keep.hpp): the free figure is measured after the tier loads, so
         // the tier's term is 0; the first peer's split and prompt rows load after its tier fills
         const engine_local::PeerKeep keep{0, pin_map, (uint64_t) peer_split_bytes(d0), peer_prompt_bytes()};
