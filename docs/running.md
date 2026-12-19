@@ -262,9 +262,12 @@ RAM and disk space are available. The limit reserves no memory.
 Zero disables queueing. A supported session can still write directly under memory pressure as described below.
 To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
-Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
-time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
-for the whole conversation, only for the write buffer or the running states (a layer split copies whole images as before). Such a write
+Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
+budget could ever hold, to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
+its K/V going from the files straight into the session: neither needs RAM for the whole conversation, only for the write buffer or the
+running states (a layer split copies whole images as before). `--conversation-cache-park-mode` chooses the route: `auto` (the default)
+is those two cases, `stream` takes it for every park the disk tier will accept so the RAM tier keeps only what streaming cannot, and
+`image` keeps the whole-image route whatever RAM can hold. Such a write
 holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Batch slots decode between the
 pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a layer of it is
 read where their windows write (the draft layer's K/V of a server without batch drafting); every slot waits for one made for a slot's

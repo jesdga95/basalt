@@ -373,6 +373,7 @@ void same_name_again(const std::string& dir, uint64_t id);
 void interrupted_write(const std::string& dir, uint64_t id);
 void write_within_a_write(const std::string& dir, uint64_t id);
 void ram_tier_to_store(const std::string& dir, uint64_t id);
+void put_room_names_the_check(const std::string& dir, uint64_t id);
 void kv_left_in_files(const std::string& dir, uint64_t id);
 void read_without_buffers(const std::string& dir, uint64_t id);
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id);
