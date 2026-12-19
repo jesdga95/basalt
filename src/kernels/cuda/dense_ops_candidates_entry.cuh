@@ -44,14 +44,14 @@ size_t candidate_path_pair_floats(int n, int top) { return (size_t) n * top * to
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel, const CandidateDraw* draws) {
+                          const SelectorRows& sel, const CandidateDraw* draws, const float* u_scale, const float* c_scale) {
     if (n <= 0 || nslots <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path_slots: %d candidates of rank %d", top, rank);
         std::exit(1);
     }
     candidate_path_kernel<<<nslots, rank, 0, (cudaStream_t) stream>>>(
-        lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, nullptr, nullptr, lp_slot, h_slot,
+        lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, u_scale, c_scale, lp_slot, h_slot,
         anchor_slot, out_slot, sel, draws);
     check("candidate_path_slots");
 }

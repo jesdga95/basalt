@@ -127,6 +127,9 @@ void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float
 /// dyn_conv2's rows as bf16 rows [T][H] in `out` (bitwise dyn_conv2 then wgemm::pack).
 void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
                     int group, void* stream, const WindowSegs* segs = nullptr);
+/// dyn_conv2 added into BF16 rows `out` (bitwise dyn_conv2 then add_scaled on uint16_t without a scale).
+void dyn_conv2_add_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, uint16_t* out, int64_t T,
+                        int64_t H, int group, void* stream, const WindowSegs* segs = nullptr);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.
@@ -165,7 +168,8 @@ size_t candidate_path_pair_floats(int n, int top);
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr);
+                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr,
+                          const float* u_scale = nullptr, const float* c_scale = nullptr);
 
 /// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
 struct DraftTree {

@@ -191,6 +191,8 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
     if constexpr (Mode == 0) out[i] = acc;
     else if constexpr (Mode == 1) out[i] += acc;
+    else if constexpr (Mode == 3)
+        out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(__bfloat162float(__ushort_as_bfloat16(out16[i])) + acc));
     else out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
 }
 

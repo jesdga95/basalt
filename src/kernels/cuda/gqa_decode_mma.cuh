@@ -53,11 +53,12 @@ __device__ __forceinline__ int decode_smem_col(int row, int col) {
 
 template <int HD, int NTL, bool Dyn>
 struct DecodeStaticSmem {
+    static constexpr bool kReg = (NTL == 2) || (HD == 128 && NTL == 4);
     __half qs[16 * NTL][HD + 8];
     __half ks[CHUNK][HD + 8];
     __half vs[CHUNK][HD + 8];
-    float ss[NTL == 2 ? 1 : 16 * NTL][NTL == 2 ? 1 : CHUNK + 1];
-    float rm[NTL == 2 ? 1 : 16 * NTL], rl[NTL == 2 ? 1 : 16 * NTL], ra[NTL == 2 ? 1 : 16 * NTL];
+    float ss[kReg ? 1 : 16 * NTL][kReg ? 1 : CHUNK + 1];
+    float rm[kReg ? 1 : 16 * NTL], rl[kReg ? 1 : 16 * NTL], ra[kReg ? 1 : 16 * NTL];
     int64_t rlo[16 * NTL], rhi[16 * NTL];
 };
 template <int HD, int NTL>
@@ -70,9 +71,13 @@ template <int HD, bool I8, bool F4, int NTL, class SegView = DecSegs>
 // (launched through launch_pdl: q and the cache come from the kernels before, read after pdl_wait, so not __restrict__;
 // three blocks an SM at head width 128, two blocks an SM at head width 256 with NTL=2 swizzled dynamic shared memory)
 // F4 (with I8): the quantized cache is NVFP4 (KvInt8::fp4), each 8 values from 4 code bytes and their group's scale byte
-__global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
+__global__ void __launch_bounds__(128, HD == 128 ? (NTL == 4 ? 2 : 3) : (NTL == 2 ? 2 : 1))
     decode_mma_kernel(const float* q_all, int n_head, int n_kv, const SegView segs, int n_chunks, float scale, float* part_all) {
     constexpr bool kDyn = (HD == 256 && NTL == 2);
+    constexpr bool kReg = (NTL == 2) || (HD == 128 && NTL == 4);
+    constexpr int kTileWarps = kReg ? (4 / NTL) : 1;
+    constexpr int kOutN = kReg ? (HD / (8 * kTileWarps)) : 1;
+    constexpr int kDimStep = HD / kTileWarps;
     constexpr int LD = kDyn ? HD : (HD + 8);   // kDyn uses XOR bank-swizzle so two blocks fit in 100 KiB shared memory
     constexpr int NT = HD / 32;                // P V: a warp's 8-dim tiles
     constexpr int R = 16 * NTL;                // the block's rows
@@ -243,7 +248,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
         const int m = m0 + tid;
         rlo[tid] = m < M ? row_lo(r, m / G) : 0;
         rhi[tid] = m < M ? row_hi(r, m / G) : 0;
-        if constexpr (NTL != 2) {
+        if constexpr (!kReg) {
             st_smem.rm[tid] = kNeg;
             st_smem.rl[tid] = 0.0f;
         }
@@ -305,17 +310,17 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
             *reinterpret_cast<uint2*>(&qs[i][decode_smem_col<kDyn>(i, d)]) = u;   // the swizzle moves whole groups of 8
         }
     }
-    [[maybe_unused]] float acc[NTL == 2 ? 1 : NTL][NTL == 2 ? 1 : NT][4];
-    if constexpr (NTL != 2) {
+    [[maybe_unused]] float acc[!kReg ? NTL : 1][!kReg ? NT : 1][4];
+    if constexpr (!kReg) {
 #pragma unroll
         for (int j = 0; j < NTL; ++j)
 #pragma unroll
             for (int n = 0; n < NT; ++n) acc[j][n][0] = acc[j][n][1] = acc[j][n][2] = acc[j][n][3] = 0.0f;
     }
-    [[maybe_unused]] float acc2[NTL == 2 ? HD / 16 : 1][4], rmr[2] = {kNeg, kNeg}, rlr[2] = {0.0f, 0.0f};   // two tiles: a warp's rows g, g + 8 of its tile
-    if constexpr (NTL == 2) {
+    [[maybe_unused]] float acc2[kReg ? kOutN : 1][4], rmr[2] = {kNeg, kNeg}, rlr[2] = {0.0f, 0.0f};
+    if constexpr (kReg) {
 #pragma unroll
-        for (int n = 0; n < HD / 16; ++n) acc2[n][0] = acc2[n][1] = acc2[n][2] = acc2[n][3] = 0.0f;
+        for (int n = 0; n < kOutN; ++n) acc2[n][0] = acc2[n][1] = acc2[n][2] = acc2[n][3] = 0.0f;
     }
     for (int chunk = blockIdx.x; chunk < n_chunks; chunk += gx) {
         const int64_t c0 = (base + chunk) * CHUNK;
@@ -331,8 +336,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                 staged = true;
             }
         }
-        if constexpr (NTL == 2) {
-            const int j = warp >> 1, dh = warp & 1;
+        if constexpr (kReg) {
+            const int j = warp / kTileWarps, dh = warp % kTileWarps;
             if (c0 < tile_hi[j]) {
                 // S of the tile's 16 rows and the chunk's 32 cells: s[nc] the cells nc 8 .. nc 8 + 7
                 float s[CHUNK / 8][4];
@@ -395,13 +400,12 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                 rmr[0] = mna;
                 rmr[1] = mnb;
 #pragma unroll
-                for (int n = 0; n < HD / 16; ++n) {
+                for (int n = 0; n < kOutN; ++n) {
                     acc2[n][0] *= ala;
                     acc2[n][1] *= ala;
                     acc2[n][2] *= alb;
                     acc2[n][3] *= alb;
                 }
-                // O = O alpha + P V: P as the A fragments (k step kk the cells 16 kk ..), the warp's half of the dims
                 const auto h2 = [](float lo, float hi) {
                     const __half2 h = __floats2half2_rn(lo, hi);
                     return *reinterpret_cast<const unsigned*>(&h);
@@ -412,9 +416,9 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     const unsigned a2 = h2(s[2 * kk + 1][0], s[2 * kk + 1][1]), a3 = h2(s[2 * kk + 1][2], s[2 * kk + 1][3]);
                     const int rv = kk * 16 + (lane & 15);
 #pragma unroll
-                    for (int n = 0; n < HD / 16; ++n) {
+                    for (int n = 0; n < kOutN; ++n) {
                         unsigned b0, b1;
-                        ldsm_x2_t(b0, b1, &vs[rv][decode_smem_col<kDyn>(rv, dh * (HD / 2) + n * 8)]);
+                        ldsm_x2_t(b0, b1, &vs[rv][decode_smem_col<kDyn>(rv, dh * kDimStep + n * 8)]);
                         mma16816(acc2[n], a0, a1, a2, a3, b0, b1);
                     }
                 }
@@ -506,8 +510,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
         }
         __syncthreads();   // the shared tiles are free for the next chunk
     }
-    if constexpr (NTL == 2) {
-        const int j = warp >> 1, dh = warp & 1;
+    if constexpr (kReg) {
+        const int j = warp / kTileWarps, dh = warp % kTileWarps;
 #pragma unroll
         for (int hr = 0; hr < 2; ++hr) {
             const int m = m0 + 16 * j + g + 8 * hr;
@@ -518,8 +522,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                 out[1] = rlr[hr];
             }
 #pragma unroll
-            for (int n = 0; n < HD / 16; ++n) {
-                const int d = dh * (HD / 2) + n * 8 + 2 * c;
+            for (int n = 0; n < kOutN; ++n) {
+                const int d = dh * kDimStep + n * 8 + 2 * c;
                 out[2 + d] = acc2[n][2 * hr];
                 out[3 + d] = acc2[n][2 * hr + 1];
             }
@@ -595,7 +599,8 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
         tiles_max = std::max(tiles_max, ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16);
     const bool i8 = segs.q8[0].k != nullptr, f4 = i8 && segs.q8[0].fp4;
     const size_t smem2 = decode_mma_dyn_smem<HD, 2>();
-    bool want_ntl2 = (HD == 128 || HD == 256) && tiles_max > 1 && (wide || n_chunks >= 4 * gx);
+    const bool want_ntl4 = (HD == 128) && tiles_max >= 4 && n_chunks >= 8 * gx;
+    bool want_ntl2 = !want_ntl4 && (HD == 128 || HD == 256) && tiles_max > 1 && (wide || n_chunks >= 4 * gx);
     if constexpr (HD == 256) {
         if (want_ntl2 && smem2 > 0) {
             if (f4) want_ntl2 = ensure_decode_dyn_smem<HD, true, true>(smem2);
@@ -603,7 +608,7 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
             else want_ntl2 = ensure_decode_dyn_smem<HD, false, false>(smem2);
         }
     }
-    const int ntl = want_ntl2 ? 2 : 1;
+    const int ntl = want_ntl4 ? 4 : want_ntl2 ? 2 : 1;
     for (int k = 0; k < segs.n; ++k) {
         const int tiles = ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16;
         segs.tile0[k + 1] = segs.tile0[k] + (tiles + ntl - 1) / ntl;
@@ -613,6 +618,13 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     const auto run = [&](auto kernel) {
         launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     };
+    if constexpr (HD == 128) {
+        if (ntl == 4) {
+            if (f4) run(decode_mma_kernel<128, true, true, 4, DecSegs>);
+            else if (i8) run(decode_mma_kernel<128, true, false, 4, DecSegs>);
+            else run(decode_mma_kernel<128, false, false, 4, DecSegs>);
+        }
+    }
     if constexpr (HD == 128 || HD == 256) {
         if (ntl == 2) {
             if (f4) run(decode_mma_kernel<HD, true, true, 2, DecSegs>);

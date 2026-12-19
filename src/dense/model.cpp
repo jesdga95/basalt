@@ -716,6 +716,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         b.bsel = a.take<float>(W * bd.rank);
         b.bpairs = a.take<float>(kernels::candidate_path_pair_floats((int) W, bd.top_k));
         b.bpos = a.take<int32_t>(W * 3);
+        b.bdraw = a.take<kernels::CandidateDraw>(1);
         b.battn = a.take<float>(kernels::gqa_decode_scratch_floats(bd.window + 256, m->rows, bd.n_head, bd.head_dim));
     }
     b.y = a.take<float>(W * g.value_width());
