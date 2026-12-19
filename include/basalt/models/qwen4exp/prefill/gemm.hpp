@@ -110,7 +110,8 @@ public:
     /// takes: X rounded per 32 values to E4M3 codes and UE8M0 scales into the bound plane once (prefill/moe_mxfp8.hpp),
     /// then every output in one launch of prefill/mx8_dense.hpp's TMA product reading W's blocks in place. Each output
     /// value is one fixed-order FP32 chain over K (no split of K), stored as FP32 or (`bf16`) rounded once to BF16; no Add.
-    void mx8_multi(const uint16_t* X, int64_t T, int64_t K, const MX8Out* outs, int n, bool bf16);
+    /// `planes_ready`: a producer wrote the T x K planes into the bound plane already (X null).
+    void mx8_multi(const uint16_t* X, int64_t T, int64_t K, const MX8Out* outs, int n, bool bf16, bool planes_ready = false);
 
     /// Y = X . W^T on the int8 tensor cores (prefill/i8_gemm.hpp): X (`x_type` 1 FP16, 2 BF16) rounded to int8 per
     /// token, W int8 codes [N][K] with FP32 row scales (N, K multiples of 128). `beta` 0 or 1.

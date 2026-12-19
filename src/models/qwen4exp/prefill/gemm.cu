@@ -796,17 +796,17 @@ bool Gemm::mx8_fits(int64_t T, int64_t K, const MX8Out* outs, int n) const {
     return i8_act_ != nullptr && prefill::mxfp8::act_bytes(T, K) <= i8_act_bytes_;
 }
 
-void Gemm::mx8_multi(const uint16_t* X, int64_t T, int64_t K, const MX8Out* outs, int n, bool bf16) {
+void Gemm::mx8_multi(const uint16_t* X, int64_t T, int64_t K, const MX8Out* outs, int n, bool bf16, bool planes_ready) {
     if (T <= 0 || n <= 0) return;
     prefill::mxfp8::DenseOut d[prefill::mxfp8::kDenseMaxOut];
-    if (X == nullptr || !mx8_fits(T, K, outs, n)) {
+    if ((X == nullptr) != planes_ready || !mx8_fits(T, K, outs, n)) {
         basalt::log::error("basalt", "prefill mxfp8: %d outputs of %lld x %lld not a dense product the bound plane (%zu bytes) "
                            "takes", n, (long long) T, (long long) K, i8_act_bytes_);
         std::exit(1);
     }
     mx8_outs(outs, n, d);
     uint8_t* act = static_cast<uint8_t*>(i8_act_);
-    prefill::mxfp8::quantize_f16(X, T, K, K, act, stream_);   // once for every output
+    if (!planes_ready) prefill::mxfp8::quantize_f16(X, T, K, K, act, stream_);   // once for every output
     prefill::mxfp8::dense(d, n, K, act, T, bf16, stream_);
 }
 

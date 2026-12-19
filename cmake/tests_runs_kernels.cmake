@@ -156,6 +156,12 @@ add_executable(gdn_seg_split_parity tests/kernels/gdn_seg_split_parity.cpp)
 target_link_libraries(gdn_seg_split_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_seg_split_parity COMMAND gdn_seg_split_parity)
 set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the GDN norm's MXFP8 planes for the out projection: bitwise the BF16 rows' FP16 copy through quantize_f16, frozen
+# hashes, edge values, a CPU double reference of the norm; --bench us a call
+add_executable(gdn_mx8_out_test tests/kernels/gdn_mx8_out_test.cpp)
+target_link_libraries(gdn_mx8_out_test PRIVATE prefill_mxfp8 kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_mx8_out_test COMMAND gdn_mx8_out_test)
+set_tests_properties(gdn_mx8_out_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(moe_ffn_parity tests/kernels/moe_ffn_parity.cpp)
 target_link_libraries(moe_ffn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)

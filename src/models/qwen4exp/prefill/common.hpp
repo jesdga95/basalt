@@ -93,9 +93,15 @@ struct DenseOut {
 /// (`native`: ModelGeometry::native_dense, set at load from the pack's sections).  int8 copies (WeightRef::i8, the
 /// dense_i8 section): X rounded once and one launch (X null: the bound plane already holds it).  Native GGUF blocks
 /// (Q6_K, Q8_0): each weight dequantized to FP16 against X.  False (nothing run, err set) when a weight lacks that form.
+/// MXFP8 blocks (type 46) where mx8_takes holds: X rounded once into MXFP8 planes and the TMA product
+/// (`planes_ready`: X null, a producer wrote the planes into the bound plane; refused unless mx8_takes holds).
 bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t* X, int64_t T,
                 std::initializer_list<DenseOut> outs, std::string& err,
-                prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
+                prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store, bool planes_ready = false);
+/// Whether dense_proj runs these native outputs at T tokens as one MXFP8 tensor-core product: every weight MXFP8 blocks
+/// (type 46), no Add, and Gemm::mx8_fits (the shapes the TMA product takes, the planes inside the bound plane). A
+/// producer that writes the planes itself asks this first.
+bool mx8_takes(const Gemm& gm, std::initializer_list<DenseOut> outs, int64_t T, prefill::i8::Epilogue epi);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ld = 0);
 extern double g_pinned_share;

@@ -43,6 +43,14 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                             i8::plane_scales(plane, T, K));
         if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16))
             return false;
+    } else if (wo->ne0 == K && mx8_takes(m.gemm, {{"ssm_out.weight", wo, m.bo}}, T, i8::Epilogue::StoreBF16)) {
+        // MXFP8 blocks: the norm writes ssm_out's MXFP8 activation planes into the bound plane (the bytes the FP16 copy of
+        // its BF16 rows would round to)
+        gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
+                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr,
+                            /*ym=*/static_cast<uint8_t*>(m.gemm.i8_plane()));
+        if (!dense_proj(m.gemm, true, v, nullptr, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16, true))
+            return false;
     } else {
         // native GGUF blocks: the norm's BF16 rows as the FP16 rows of the dequantized product
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,

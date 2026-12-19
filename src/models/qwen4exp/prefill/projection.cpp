@@ -33,8 +33,30 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     if (!r) err = v.name(suffix) + " is missing";
     return r;
 }
+namespace {
+// the outputs as Gemm::mx8_multi takes them; false when one is not MXFP8 blocks, the epilogue adds, or there are more
+// than the product takes
+bool mx8_outs(std::initializer_list<DenseOut> outs, prefill::i8::Epilogue epi, Gemm::MX8Out* q, int& nq, int64_t& K) {
+    nq = 0;
+    K = outs.size() > 0 ? outs.begin()->w->ne0 : 0;
+    if (epi == prefill::i8::Epilogue::Add || outs.size() > (size_t) prefill::mxfp8::kDenseMaxOut) return false;
+    for (const DenseOut& p : outs) {
+        if (p.w->native_type != 46 || p.w->native_data == nullptr || p.w->ne0 != K) return false;
+        q[nq++] = {p.w->native_data, p.w->ne1, p.Y, p.ldy};
+    }
+    return nq > 0;
+}
+}  // namespace
+
+bool mx8_takes(const Gemm& gm, std::initializer_list<DenseOut> outs, int64_t T, prefill::i8::Epilogue epi) {
+    Gemm::MX8Out q[prefill::mxfp8::kDenseMaxOut];
+    int nq = 0;
+    int64_t K = 0;
+    return mx8_outs(outs, epi, q, nq, K) && gm.mx8_fits(T, K, q, nq);
+}
+
 bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t* X, int64_t T,
-                std::initializer_list<DenseOut> outs, std::string& err, prefill::i8::Epilogue epi) {
+                std::initializer_list<DenseOut> outs, std::string& err, prefill::i8::Epilogue epi, bool planes_ready) {
     Gemm::I8Out o[5];
     int n = 0;
     int64_t K = 0;
@@ -56,7 +78,17 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
         return true;
     }
     // native GGUF blocks: Q8_0 on the int8 tensor cores (the FP16 rows rounded per 32 values), Q6_K dequantized to FP16
-    // once, against the FP16 rows
+    // once, against the FP16 rows; MXFP8 as below
+    if (planes_ready) {
+        Gemm::MX8Out q[prefill::mxfp8::kDenseMaxOut];
+        int nq = 0;
+        if (X != nullptr || !mx8_takes(gm, outs, T, epi) || !mx8_outs(outs, epi, q, nq, K)) {
+            err = "prefill: " + v.name(outs.begin()->suffix) + ": MXFP8 planes written for a product that does not take them";
+            return false;
+        }
+        gm.mx8_multi(nullptr, T, K, q, nq, epi == prefill::i8::Epilogue::StoreBF16, true);
+        return true;
+    }
     if (X == nullptr) {
         err = "prefill: " + v.name(outs.begin()->suffix) + ": a native product needs its FP16 rows";
         return false;
@@ -78,12 +110,7 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
     // any other shape takes the dequantizing path below
     Gemm::MX8Out q[prefill::mxfp8::kDenseMaxOut];
     int nq = 0;
-    bool all_mx8 = epi != prefill::i8::Epilogue::Add;
-    for (const DenseOut& p : outs) {
-        all_mx8 = all_mx8 && p.w->native_type == 46 && nq < prefill::mxfp8::kDenseMaxOut;
-        if (nq < prefill::mxfp8::kDenseMaxOut) q[nq++] = {p.w->native_data, p.w->ne1, p.Y, p.ldy};
-    }
-    if (all_mx8 && gm.mx8_fits(T, K, q, nq)) {
+    if (mx8_takes(gm, outs, T, epi) && mx8_outs(outs, epi, q, nq, K)) {
         gm.mx8_multi(X, T, K, q, nq, epi == prefill::i8::Epilogue::StoreBF16);
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
