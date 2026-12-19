@@ -12,6 +12,10 @@
 
 namespace basalt::models::mistral5 {
 
+namespace {
+constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
+}
+
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
@@ -49,13 +53,31 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         prompt_->start(stream_);
         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
-        for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi)
+        bool stopped = false;
+        for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
+            // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
+            // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
+            // passes does: nothing continues from it.
+            if (stop_ && *stop_ && bi > 0 && bi % kStopEvery == 0) {
+                cudaStreamSynchronize(stream_);
+                if ((*stop_)()) {
+                    stopped = true;
+                    break;
+                }
+            }
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
             }
+        }
         prompt_->hold(false);
+        if (stopped) {
+            cudaStreamSynchronize(stream_);
+            prompt_->use(0);
+            rows = 0;
+            return true;
+        }
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
             const int n = n_of(s);
@@ -118,6 +140,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
+    struct StopScope {
+        const std::function<bool()>*& p;
+        ~StopScope() { p = nullptr; }
+    } stop_scope{stop_};
+    stop_ = r.stop ? &r.stop : nullptr;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
@@ -137,6 +164,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+        if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
