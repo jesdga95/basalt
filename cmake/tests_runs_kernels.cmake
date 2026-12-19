@@ -328,7 +328,8 @@ if(NOT _iq_python STREQUAL "")
   # the converter's own tests (the checkpoint repack, the pack sections, the requantizers): plain unittest, host only
   basalt_cpu_test(NAME convert_tests COMMAND ${_iq_python} -m unittest discover -s tools/convert -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(convert_tests PROPERTIES TIMEOUT 300)
+  # keep OpenBLAS single-threaded so concurrent CTest jobs do not oversubscribe CPU cores
+  set_tests_properties(convert_tests PROPERTIES ENVIRONMENT "OPENBLAS_NUM_THREADS=1" TIMEOUT 300)
   # the v1 -> v2 file migration on a tiny file
   basalt_cpu_test(NAME migration_tests COMMAND ${_iq_python} -m unittest discover -s tools/migrations -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
