@@ -215,6 +215,8 @@ class _Renderer:
                     name = (calls[n].get("function") or {}).get("name")
                     if name:
                         m = dict(m, name=name)
+                if not m.get("name"):
+                    m = dict(m, name="tool")
                 n += 1
             elif m.get("role") == "assistant" and m.get("tool_calls"):
                 calls, n = [], 0

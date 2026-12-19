@@ -50,6 +50,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
+    static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
 
     explicit PromptPath(Mistral5Model& m);
@@ -57,6 +58,10 @@ public:
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
+    /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
+    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
+    /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
+    static uint64_t reserve_bytes(const Geometry& g, int64_t context);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
@@ -77,6 +82,8 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
+    uint64_t held_bytes() const;
     Work& work() { return *w_; }
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
