@@ -133,13 +133,15 @@ struct ImageEncoder::Impl {
     // the global tensors' offsets in `globals`
     uint64_t g_patch = 0, g_ln_pre = 0, g_pre_proj = 0, g_merger = 0, g_ad_in = 0, g_ad_out = 0, g_bytes = 0;
     enum GlobalIndex { kGPatch = 0, kGLnPre, kGPreProj, kGMerger, kGAdIn, kGAdOut };
+    static constexpr int kGlobalSlots = 6;
+    static_assert(kGAdOut + 1 == kGlobalSlots, "global_spans needs one slot per global tensor");
     struct Span {
         uint64_t offset = 0, bytes = 0;
     };
     struct LayerSpans {
         Span qkv, out, gate_up, down, attn_norm, ffn_norm;
     };
-    Span global_spans[6];
+    Span global_spans[kGlobalSlots];
     std::vector<LayerSpans> layer_spans;
     int fd = -1;
     uint64_t weight_bytes = 0;
@@ -223,14 +225,15 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
         int type;
         uint64_t bytes;
         uint64_t* at;
+        Impl::GlobalIndex slot;
     };
     std::vector<Want> globals = {
-        {"v.patch_embd", kTypeBF16, (uint64_t) W * pp * 2, &m->g_patch},
-        {"v.ln_pre", kTypeF32, (uint64_t) W * 4, &m->g_ln_pre},
-        {"v.pre_proj_norm", kTypeF32, (uint64_t) W * 4, &m->g_pre_proj},
-        {"v.merger", kTypeBF16, (uint64_t) W * W * 4 * 2, &m->g_merger},
-        {"v.adapter_in", kTypeBF16, (uint64_t) E * W * 2, &m->g_ad_in},
-        {"v.adapter_out", kTypeBF16, (uint64_t) E * E * 2, &m->g_ad_out},
+        {"v.patch_embd", kTypeBF16, (uint64_t) W * pp * 2, &m->g_patch, Impl::kGPatch},
+        {"v.ln_pre", kTypeF32, (uint64_t) W * 4, &m->g_ln_pre, Impl::kGLnPre},
+        {"v.pre_proj_norm", kTypeF32, (uint64_t) W * 4, &m->g_pre_proj, Impl::kGPreProj},
+        {"v.merger", kTypeBF16, (uint64_t) W * W * 4 * 2, &m->g_merger, Impl::kGMerger},
+        {"v.adapter_in", kTypeBF16, (uint64_t) E * W * 2, &m->g_ad_in, Impl::kGAdIn},
+        {"v.adapter_out", kTypeBF16, (uint64_t) E * E * 2, &m->g_ad_out, Impl::kGAdOut},
     };
     // the patch embedding widened to fp32 (the pixels stay fp32), the rest as stored
     uint64_t o = 0;
@@ -269,8 +272,8 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
         span = Impl::Span{t->offset, t->bytes};
         return true;
     };
-    for (size_t i = 0; i < globals.size(); ++i)
-        if (!want(globals[i].name, globals[i].type, globals[i].bytes, m->global_spans[i])) return false;
+    for (const Want& w : globals)
+        if (!want(w.name, w.type, w.bytes, m->global_spans[w.slot])) return false;
     m->layer_spans.resize((size_t) m->layers);
     for (int l = 0; l < m->layers; ++l) {
         const std::string b = "v.blk." + std::to_string(l) + ".";
@@ -406,9 +409,10 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         const int b = l & 1;
         const bool copied_ok = cuda_ok(cudaMemcpyAsync(r.layer[b], hbuf[b], m.ls.bytes, cudaMemcpyHostToDevice, cs),
                                        "streaming a layer", err);
-        cudaEventRecord(copied[b], cs);
-        cudaEventRecord(ready[b], cs);
-        return copied_ok;
+        // record both events even if the copy or the first record failed, so neither wait can hang
+        const bool copied_event_ok = cuda_ok(cudaEventRecord(copied[b], cs), "recording an encoder event", err);
+        const bool ready_event_ok = cuda_ok(cudaEventRecord(ready[b], cs), "recording an encoder event", err);
+        return copied_ok && copied_event_ok && ready_event_ok;
     };
     try {
         if (ok) ok = read_globals(hbuf[0]);
@@ -471,7 +475,7 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 v_swiglu(gu, rc, F, act, s);
                 if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             }
-            cudaEventRecord(freed[b], s);
+            if (!cuda_ok(cudaEventRecord(freed[b], s), "recording an encoder event", err)) ok = false;
             if (ok && l + 2 < m.layers) {
                 const int nl = l + 2;
                 ok = cuda_ok(cudaEventSynchronize(copied[b]), "waiting for a layer copy", err);

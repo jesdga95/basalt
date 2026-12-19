@@ -45,7 +45,7 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Validates the pack's v.* tensors and records their file offsets in `fd`; allocates nothing and reads no bytes.
+    /// Validates the pack's v.* tensors and records `fd` and their file offsets; allocates nothing and reads no bytes.
     bool stage(const Pack& pack, int fd, std::string& err);
     bool staged() const { return impl_ != nullptr; }
     uint64_t weights_bytes() const;
