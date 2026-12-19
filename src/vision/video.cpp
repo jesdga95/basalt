@@ -501,6 +501,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
 }
 
 bool read_video(const std::string& path, const VideoOptions& o, Video& out, std::string& err) {
+    err.clear();   // an empty `err` is how the decode below knows that nothing failed
     if (read_video_once(path, o, out, err)) return true;
     // only a failure of the decode itself is tried again: a guard or an unreadable file fails the same way twice
     const bool decoding = err.rfind("FFmpeg cannot decode", 0) == 0 || err.rfind("copying a decoded frame", 0) == 0;

@@ -61,7 +61,7 @@ struct Video {
 
 /// Decodes the video file at `path` (UTF-8) and keeps the sampled frames resized to their canvas. Only a local file in
 /// a container that reads nothing but itself is opened. False with `err` for any other file, one FFmpeg cannot read, a
-/// video past a guard, or when this process has no FFmpeg.
+/// video past a guard, or when this process has no FFmpeg; `err` is this call's alone, whatever it held before.
 bool read_video(const std::string& path, const VideoOptions& o, Video& out, std::string& err);
 
 /// The sampled frames resized to `canvas` from decoded frames: the step `read_video` takes per frame, for callers that
