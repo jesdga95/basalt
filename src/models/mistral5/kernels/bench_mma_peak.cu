@@ -49,34 +49,34 @@ void run_mma_peak_bench() {
     if (cudaGetDevice(&dev) != cudaSuccess) throw std::runtime_error("cudaGetDevice failed");
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) throw std::runtime_error("cudaGetDeviceProperties failed");
-    const int sched = prop.multiProcessorCount * 8;
-    const int blocks = sched;
+    const int max_blocks = prop.multiProcessorCount * 8;
     float* d_out = nullptr;
-    if (cudaMalloc(&d_out, (size_t) blocks * kThreads * sizeof(float)) != cudaSuccess)
+    if (cudaMalloc(&d_out, (size_t) max_blocks * kThreads * sizeof(float)) != cudaSuccess)
         throw std::runtime_error("cudaMalloc failed");
     const unsigned long long iters = 1024;
-    for (int i = 0; i < 3; ++i) mma_peak_kernel<<<blocks, kThreads>>>(d_out, iters);
-    if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("mma peak warmup failed");
-
+    const int reps = 64;
     cudaEvent_t e0 = nullptr, e1 = nullptr;
     if (cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess)
         throw std::runtime_error("cudaEventCreate failed");
-    const int reps = 64;
-    if (cudaEventRecord(e0) != cudaSuccess) throw std::runtime_error("cudaEventRecord failed");
-    for (int i = 0; i < reps; ++i) mma_peak_kernel<<<blocks, kThreads>>>(d_out, iters);
-    if (cudaEventRecord(e1) != cudaSuccess) throw std::runtime_error("cudaEventRecord failed");
-    if (cudaEventSynchronize(e1) != cudaSuccess) throw std::runtime_error("mma peak synchronize failed");
-    float ms = 0.f;
-    if (cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) throw std::runtime_error("cudaEventElapsedTime failed");
+    for (int per_sm : {1, 2, 4, 8}) {
+        const int blocks = prop.multiProcessorCount * per_sm;
+        for (int i = 0; i < 3; ++i) mma_peak_kernel<<<blocks, kThreads>>>(d_out, iters);
+        if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("mma peak warmup failed");
+        if (cudaEventRecord(e0) != cudaSuccess) throw std::runtime_error("cudaEventRecord failed");
+        for (int i = 0; i < reps; ++i) mma_peak_kernel<<<blocks, kThreads>>>(d_out, iters);
+        if (cudaEventRecord(e1) != cudaSuccess) throw std::runtime_error("cudaEventRecord failed");
+        if (cudaEventSynchronize(e1) != cudaSuccess) throw std::runtime_error("mma peak synchronize failed");
+        float ms = 0.f;
+        if (cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) throw std::runtime_error("cudaEventElapsedTime failed");
+        const double mma_ops = (double) blocks * kWarps * kChains * (double) iters * reps;
+        const double tflops = mma_ops * kFlopPerMma / ((double) ms * 1e-3) / 1e12;
+        std::printf("MMA PEAK mxf8f6f4 e4m3xe2m1 m16n8k32 blocks/SM=%d: %.1f TFLOPS  (%.2f ms, %d SMs, %d blocks x "
+                    "%d warps, %d chains, %.2f G-mma)\n",
+                    per_sm, tflops, (double) ms, prop.multiProcessorCount, blocks, kWarps, kChains, mma_ops / 1e9);
+    }
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     cudaFree(d_out);
-
-    const double mma_ops = (double) blocks * kWarps * kChains * (double) iters * reps;
-    const double tflops = mma_ops * kFlopPerMma / ((double) ms * 1e-3) / 1e12;
-    std::printf("MMA PEAK mxf8f6f4 e4m3xe2m1 m16n8k32: %.1f TFLOPS  (%.2f ms, %d SMs, %d blocks x %d warps, "
-                "%d chains, %.2f G-mma)\n",
-                tflops, (double) ms, prop.multiProcessorCount, blocks, kWarps, kChains, mma_ops / 1e9);
 }
 
 }  // namespace basalt::models::mistral5::mma_peak_detail

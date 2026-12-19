@@ -47,6 +47,17 @@ void ck(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+
+uint64_t fnv1a64(const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
 struct Rng {
     uint64_t s;
     explicit Rng(uint64_t seed) : s(seed ? seed : 0x9e3779b97f4a7c15ull) {}
@@ -172,10 +183,12 @@ inline void run_prompt_prefill_bench() {
     float* d_out = (float*) alloc((size_t) max_pairs * kH * sizeof(float));
     float* d_comb = (float*) alloc((size_t) kMaxRows * kH * sizeof(float));
 
-    auto product = [&](int rows) {
-        const int64_t pairs = (int64_t) rows * kK;
+    auto product_sort = [&](int rows) {
         bk::moe_sort(d_ids, rows, kK, kNE, sort_scr, bounds, tok, dst, exp_sorted, st);
         mx::plan_blocks(bounds, kNE, blk, st);
+    };
+    auto product_up = [&](int rows) {
+        const int64_t pairs = (int64_t) rows * kK;
         mx::Product up;   // W4A8, the up product with the squared-ReLU epilogue writing H's MXFP8 planes
         up.blobs = d_up;
         up.w_rows = kF;
@@ -192,18 +205,29 @@ inline void run_prompt_prefill_bench() {
         up.relu2_rows = pairs;
         up.relu2_cap = kCap;
         mx::run(up, st);
-        mx::Product dn = up;   // the down product reads H's planes and scatters FP32 rows to pair = row * k + slot
-        dn.relu2_act = nullptr;
+    };
+    auto product_dn = [&](int rows) {
+        const int64_t pairs = (int64_t) rows * kK;
+        mx::Product dn;   // the down product reads H's planes and scatters FP32 rows to pair = row * k + slot
         dn.blobs = d_dn;
         dn.w_rows = kH;
         dn.w_cols = kF;
+        dn.n = kNE;
         dn.act = xq_h;
         dn.act_rows = pairs;
-        dn.ids = nullptr;
+        dn.bounds = bounds;
+        dn.blk_off = blk;
+        dn.blocks = mx::max_blocks(pairs, kNE);
         dn.dst_ids = dst;
         dn.dst = d_out;
         dn.ld_dst = kH;
+        dn.w_mxfp4 = true;
         mx::run(dn, st);
+    };
+    auto product = [&](int rows) {
+        product_sort(rows);
+        product_up(rows);
+        product_dn(rows);
     };
 
     auto full_sequence = [&](int rows) {
@@ -237,8 +261,15 @@ inline void run_prompt_prefill_bench() {
         mx::quantize_tokens(d_lat, rows, kH, kH, xq_lat, st);
         if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("quantize synchronize failed");
 
-        product_us[si] = time_us([&] { product(rows); }, kIters);
         const double pairs = (double) rows * kK;
+        const double sort_us = time_us([&] { product_sort(rows); }, kIters);
+        const double up_us = time_us([&] { product_up(rows); }, kIters);
+        const double dn_us = time_us([&] { product_dn(rows); }, kIters);
+        const double side_flops = 2.0 * kF * kH * pairs;
+        std::printf("PREFILL BENCH sort+plan rows=%d: %.1f us/call\n", rows, sort_us);
+        std::printf("PREFILL BENCH up rows=%d: %.1f us/call  tflops=%.1f\n", rows, up_us, side_flops / (up_us * 1e6));
+        std::printf("PREFILL BENCH down rows=%d: %.1f us/call  tflops=%.1f\n", rows, dn_us, side_flops / (dn_us * 1e6));
+        product_us[si] = time_us([&] { product(rows); }, kIters);
         const double weight_bytes = (double) covered[si] * kBlobBytes;
         // Logical activation traffic: xq_lat gathered per pair, H planes written and read, out written.
         const double act_bytes = pairs * ((double) kH * 33.0 / 32.0 + 2.0 * (double) kF * 33.0 / 32.0 +
@@ -252,6 +283,17 @@ inline void run_prompt_prefill_bench() {
                     rows, covered[si], pairs, product_us[si], weight_bw, total_bw, tflops);
         std::printf("PREFILL BENCH   weights=%.0f B act=%.0f B total=%.0f B  weight_floor@448GBps=%.1f us\n",
                     weight_bytes, act_bytes, total_bytes, weight_bytes / 448.0 / 1e3);
+        {
+            const size_t xh_bytes = mx::act_bytes((int64_t) pairs, kF);
+            std::vector<uint8_t> xh_h(xh_bytes);
+            std::vector<float> out_h((size_t) pairs * kH);
+            if (cudaMemcpy(xh_h.data(), xq_h, xh_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(out_h.data(), d_out, out_h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+                throw std::runtime_error("bitref copy failed");
+            std::printf("PREFILL BENCH bitref rows=%d xqh=%016llx out=%016llx\n", rows,
+                        (unsigned long long) fnv1a64(xh_h.data(), xh_h.size()),
+                        (unsigned long long) fnv1a64(out_h.data(), out_h.size() * sizeof(float)));
+        }
     }
 
     const double seq_us = time_us([&] { full_sequence(14856); }, kIters);
