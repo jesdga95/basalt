@@ -60,6 +60,7 @@ void note(cublasStatus_t s, const char* what) {
 // The sum order depends on nothing but K, so every card gives the same bits.
 constexpr int TH_BM = 64, TH_BN = 64, TH_BK = 64, TH_ST = 3;
 constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
+constexpr int TH_SMEM_EX = TH_SMEM + TH_ST * TH_BK * 2;
 __device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
 __device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
@@ -84,29 +85,49 @@ __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], ui
                      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-// up to three weight matrices over the same X in one launch: segment s covers x-tiles [tile0[s], tile0[s + 1])
+// up to three weight matrices over the same X in one launch: small adjacent segments (e.g. GDN alpha[32]+beta[32])
+// pack into one 64-col tile (2x fewer CTAs & X reads), and a trailing N==1 scalar gate (e.g. MoE router[256]+gate[1])
+// piggybacks onto tile 0's SMEM X with zero extra X reads (saves an entire 98%-idle tile!).
+constexpr int TH_MAX_TILES = 16;
 struct ThinSegs {
     const uint16_t* W[3];
     float* Y[3];
-    int N[3], tile0[4];
+    int N[3];
     int64_t ldy[3];
     int n;
+    // Resolved per-tile mapping (filled by thin_launch)
+    uint8_t t_s0[TH_MAX_TILES];
+    uint8_t t_s1[TH_MAX_TILES];     // 255 = none
+    uint16_t t_off0[TH_MAX_TILES];  // row offset in s0
+    uint8_t t_cut[TH_MAX_TILES];    // rows in this tile from s0 (even when s1 != 255)
+    // Optional piggybacked 1-row gate computed on tile 0 (e.g. MoE shared-expert scalar gate)
+    const uint16_t* extra_w;
+    float* extra_y;
+    int64_t extra_ldy;
 };
+__device__ __forceinline__ void th_stcs_f2(void* p, float a, float b) {
+    asm volatile("st.global.cs.v2.f32 [%0], {%1,%2};\n" :: "l"(p), "f"(a), "f"(b) : "memory");
+}
 template <bool F16>
-__global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg,
-                                                   int T, int K, float beta) {
-    int seg = 0;
-    while (seg + 1 < sg.n && (int) blockIdx.x >= sg.tile0[seg + 1]) ++seg;
-    const uint16_t* __restrict__ W = sg.W[seg];
-    float* __restrict__ Y = sg.Y[seg];
-    const int N = sg.N[seg];
-    const int64_t ldy = sg.ldy[seg];
+__global__ void __launch_bounds__(128, 2) thin_kernel(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg,
+                                                      int T, int K, float beta) {
+    const int tx = (int) blockIdx.x;
+    const int s0 = (int) sg.t_s0[tx];
+    const int s1 = (int) sg.t_s1[tx];
+    const int off0 = (int) sg.t_off0[tx];
+    const int cut = (int) sg.t_cut[tx];
+    const uint16_t* __restrict__ W0 = sg.W[s0];
+    const uint16_t* __restrict__ W1 = s1 != 255 ? sg.W[s1] : nullptr;
+    const int N0 = sg.N[s0];
+    const int N1 = s1 != 255 ? sg.N[s1] : 0;
+    const bool has_extra = (tx == 0 && sg.extra_w != nullptr);
     extern __shared__ __align__(16) uint16_t th_smem[];
     uint16_t* As = th_smem;
     uint16_t* Bs = th_smem + TH_ST * TH_BM * TH_BK;
+    uint16_t* ex_s = th_smem + TH_ST * (TH_BM + TH_BN) * TH_BK;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t t0 = (int64_t) blockIdx.y * TH_BM;
-    const int n0 = ((int) blockIdx.x - sg.tile0[seg]) * TH_BN, KT = K / TH_BK;
+    const int KT = K / TH_BK;
     auto load = [&](int st, int kt) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -117,13 +138,25 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int id = tid + i * 128, row = id >> 3, ch = id & 7;
-            const bool ok = n0 + row < N;
-            th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W + (ok ? (int64_t) (n0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
+            if (row < cut) {
+                const int wr = off0 + row;
+                const bool ok = wr < N0;
+                th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W0 + (ok ? (int64_t) wr * K : 0) + kt * TH_BK + ch * 8, ok);
+            } else {
+                const int wr = row - cut;
+                const bool ok = W1 != nullptr && wr < N1;
+                th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), (ok ? W1 + (int64_t) wr * K : W0) + kt * TH_BK + ch * 8, ok);
+            }
+        }
+        if (has_extra && tid < 8) {
+            th_cp16(ex_s + st * TH_BK + tid * 8, sg.extra_w + kt * TH_BK + tid * 8, true);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
     const int wm = warp >> 1, wn = warp & 1;   // the warp's 32 tokens and 32 rows of the block
+    const int g = lane >> 2, q = lane & 3;
     float acc[2][4][4] = {};
+    float ex_acc[2][4] = {};
 #pragma unroll
     for (int s = 0; s < TH_ST - 1; ++s) {
         if (s < KT) load(s, s);
@@ -135,8 +168,9 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
         __syncthreads();
         if (kt + TH_ST - 1 < KT) load((kt + TH_ST - 1) % TH_ST, kt + TH_ST - 1);
         else asm volatile("cp.async.commit_group;\n" ::);
-        const uint16_t* a_s = As + (kt % TH_ST) * TH_BM * TH_BK;
-        const uint16_t* b_s = Bs + (kt % TH_ST) * TH_BN * TH_BK;
+        const int cur = kt % TH_ST;
+        const uint16_t* a_s = As + cur * TH_BM * TH_BK;
+        const uint16_t* b_s = Bs + cur * TH_BN * TH_BK;
 #pragma unroll
         for (int kk = 0; kk < TH_BK / 16; ++kk) {
             uint32_t a[2][4], b[2][4];
@@ -150,46 +184,137 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt)
                     th_mma<F16>(acc[mt][nt], a[mt], b[nt >> 1][(nt & 1) * 2], b[nt >> 1][(nt & 1) * 2 + 1]);
+            if (has_extra && wn == 0) {
+                const uint32_t eb0 = g == 0 ? *reinterpret_cast<const uint32_t*>(ex_s + cur * TH_BK + kk * 16 + 2 * q) : 0u;
+                const uint32_t eb1 = g == 0 ? *reinterpret_cast<const uint32_t*>(ex_s + cur * TH_BK + kk * 16 + 8 + 2 * q) : 0u;
+                th_mma<F16>(ex_acc[0], a[0], eb0, eb1);
+                th_mma<F16>(ex_acc[1], a[1], eb0, eb1);
+            }
         }
     }
-    const int g = lane >> 2, q = lane & 3;
+    float* __restrict__ Y0 = sg.Y[s0];
+    float* __restrict__ Y1 = s1 != 255 ? sg.Y[s1] : nullptr;
+    const int64_t ldy0 = sg.ldy[s0], ldy1 = s1 != 255 ? sg.ldy[s1] : 0;
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
         for (int rh = 0; rh < 2; ++rh) {
             const int64_t t = t0 + wm * 32 + mt * 16 + rh * 8 + g;
             if (t >= T) continue;
+            if (has_extra && wn == 0 && q == 0) {
+                float* ey = sg.extra_y + t * sg.extra_ldy;
+                *ey = beta != 0.0f ? *ey + ex_acc[mt][rh * 2] : ex_acc[mt][rh * 2];
+            }
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt)
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const int n = n0 + wn * 32 + nt * 8 + 2 * q + e;
-                    if (n >= N) continue;
-                    float* y = Y + t * ldy + n;
-                    *y = beta != 0.0f ? *y + acc[mt][nt][rh * 2 + e] : acc[mt][nt][rh * 2 + e];
+            for (int nt = 0; nt < 4; ++nt) {
+                const int ln = wn * 32 + nt * 8 + 2 * q;
+                const float v0 = acc[mt][nt][rh * 2], v1 = acc[mt][nt][rh * 2 + 1];
+                if (ln < cut) {
+                    const int n = off0 + ln;
+                    if (beta == 0.0f && n + 1 < N0 && ln + 1 < cut && (ldy0 & 1) == 0 && (((uintptr_t) Y0) & 7) == 0) {
+                        th_stcs_f2(Y0 + t * ldy0 + n, v0, v1);
+                    } else {
+                        if (n < N0) {
+                            float* y = Y0 + t * ldy0 + n;
+                            *y = beta != 0.0f ? *y + v0 : v0;
+                        }
+                        if (ln + 1 < cut && n + 1 < N0) {
+                            float* y = Y0 + t * ldy0 + n + 1;
+                            *y = beta != 0.0f ? *y + v1 : v1;
+                        }
+                    }
+                } else if (Y1 != nullptr) {
+                    const int n = ln - cut;
+                    if (beta == 0.0f && n + 1 < N1 && (ldy1 & 1) == 0 && (((uintptr_t) Y1) & 7) == 0) {
+                        th_stcs_f2(Y1 + t * ldy1 + n, v0, v1);
+                    } else {
+                        if (n < N1) {
+                            float* y = Y1 + t * ldy1 + n;
+                            *y = beta != 0.0f ? *y + v0 : v0;
+                        }
+                        if (n + 1 < N1) {
+                            float* y = Y1 + t * ldy1 + n + 1;
+                            *y = beta != 0.0f ? *y + v1 : v1;
+                        }
+                    }
                 }
+            }
         }
 }
 constexpr int64_t kThinMaxN = 256;
+static_assert(3 * ((kThinMaxN + TH_BN - 1) / TH_BN) <= TH_MAX_TILES, "thin tile table");
 // the thin kernel's operands: K a whole number of steps, 16-byte aligned rows
 bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
-    return N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
+    return N > 0 && N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
            (beta == 0.0f || beta == 1.0f);
+}
+template <bool F16>
+void thin_optin() {
+    static std::atomic<bool> done[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return;
+    if (!done[dev].load(std::memory_order_acquire)) {
+        const cudaError_t se = cudaFuncSetAttribute(thin_kernel<F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, TH_SMEM_EX);
+        if (se == cudaSuccess) {
+            done[dev].store(true, std::memory_order_release);
+        } else {
+            basalt::log::warn("basalt", "prefill gemm: thin_kernel smem opt-in failed: %s", cudaGetErrorString(se));
+            (void) cudaGetLastError();
+        }
+    }
 }
 void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s);
 void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
           float beta, cudaStream_t s) {
     ThinSegs sg{};
-    sg.n = 1; sg.W[0] = W; sg.Y[0] = Y; sg.N[0] = (int) N; sg.ldy[0] = ldy; sg.tile0[0] = 0;
+    sg.n = 1; sg.W[0] = W; sg.Y[0] = Y; sg.N[0] = (int) N; sg.ldy[0] = ldy;
     thin_launch(f16, X, sg, T, K, beta, s);
 }
 void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s) {
+    sg.extra_w = nullptr;
+    sg.extra_y = nullptr;
+    sg.extra_ldy = 0;
     int tiles = 0;
-    for (int i = 0; i < sg.n; ++i) { sg.tile0[i] = tiles; tiles += (sg.N[i] + TH_BN - 1) / TH_BN; }
-    sg.tile0[sg.n] = tiles;
+    int i = 0;
+    while (i < sg.n) {
+        // Piggyback a trailing N==1 scalar gate onto tile 0 when there is already at least one full tile
+        if (sg.N[i] == 1 && tiles > 0 && sg.extra_w == nullptr) {
+            sg.extra_w = sg.W[i];
+            sg.extra_y = sg.Y[i];
+            sg.extra_ldy = sg.ldy[i];
+            ++i;
+            continue;
+        }
+        // Pack two adjacent small segments (e.g. GDN alpha[32]+beta[32]) into one 64-col tile when even-cut fits
+        if (i + 1 < sg.n && sg.N[i] < TH_BN && (sg.N[i] & 1) == 0 && sg.N[i] + sg.N[i + 1] <= TH_BN) {
+            sg.t_s0[tiles] = (uint8_t) i;
+            sg.t_s1[tiles] = (uint8_t) (i + 1);
+            sg.t_off0[tiles] = 0;
+            sg.t_cut[tiles] = (uint8_t) sg.N[i];
+            ++tiles;
+            i += 2;
+            continue;
+        }
+        for (int off = 0; off < sg.N[i]; off += TH_BN) {
+            sg.t_s0[tiles] = (uint8_t) i;
+            sg.t_s1[tiles] = 255;
+            sg.t_off0[tiles] = (uint16_t) off;
+            sg.t_cut[tiles] = (uint8_t) std::min(TH_BN, sg.N[i] - off);
+            ++tiles;
+        }
+        ++i;
+    }
+    if (T <= 0 || tiles == 0) return;
+    const size_t smem_bytes = sg.extra_w != nullptr ? (size_t) TH_SMEM_EX : (size_t) TH_SMEM;
     const dim3 grid((unsigned) tiles, (unsigned) ((T + TH_BM - 1) / TH_BM));
-    if (f16) thin_kernel<true><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
-    else thin_kernel<false><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
+    if (f16) {
+        if (sg.extra_w != nullptr) thin_optin<true>();
+        thin_kernel<true><<<grid, 128, smem_bytes, s>>>(X, sg, (int) T, (int) K, beta);
+    } else {
+        if (sg.extra_w != nullptr) thin_optin<false>();
+        thin_kernel<false><<<grid, 128, smem_bytes, s>>>(X, sg, (int) T, (int) K, beta);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "prefill gemm: thin product: %s", cudaGetErrorString(e));
@@ -622,6 +747,7 @@ void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int
 }
 
 void Gemm::bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, int64_t K) {
+    if (T <= 0 || n <= 0) return;
     bool one_launch = n >= 1 && n <= 3;
     for (int i = 0; one_launch && i < n; ++i) {
         basalt::kernels::Hc8View v;
