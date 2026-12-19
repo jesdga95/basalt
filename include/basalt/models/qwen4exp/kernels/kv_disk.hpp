@@ -23,13 +23,21 @@ namespace basalt::kernels {
 inline constexpr int64_t kKvDiskPageBytes = 4096;
 /// Default per-layer circular host ring capacity in blocks (512 blocks = 2048 tokens).
 inline constexpr int64_t kKvDiskDefaultRingBlocks = 512;
-/// Maximum distinct blocks a single verify window (kVerifySegMaxT = 8 queries x 514 blocks) can select.
+/// Maximum distinct blocks a single 8-row verify window (main's widest: 8 queries x 514 blocks) can select: the
+/// staging floor. Wider windows size their staging with kv_disk_staging_blocks.
 inline constexpr int64_t kKvDiskMaxWindowBlocks = 4112;
 /// Bounded wait timeout (30 s) for host disk read completion before aborting via wait_abort.
 inline constexpr uint64_t kKvDiskWaitTimeoutNs = 30000000000ull;
 /// Contiguous aligned DirectFile write batch (1 MiB) and the bounded async read queue depth (kv_disk.cpp).
 inline constexpr int64_t kKvDiskFlushBatchBlocks = 256;
 inline constexpr uint32_t kKvDiskMaxReadInFlight = 64;
+
+/// Staging a window of `rows` queries needs: every distinct block the window can select in one resolve
+/// (kv_stream.hpp's kv_stream_window_blocks), never less than the 8-row figure buffers were sized for.
+inline int64_t kv_disk_staging_blocks(const QsaShapes& s, int64_t rows) {
+    const int64_t need = kv_stream_window_blocks(s, rows);
+    return need > kKvDiskMaxWindowBlocks ? need : kKvDiskMaxWindowBlocks;
+}
 
 /// Pinned mapped host doorbell shared between the GPU disk-resolve kernels and the CPU I/O worker.
 /// Padded so req_seq and done_seq sit on separate 64-byte cache lines.

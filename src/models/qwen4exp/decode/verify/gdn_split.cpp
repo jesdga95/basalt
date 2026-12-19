@@ -156,9 +156,11 @@ void Verifier::gs_init() {
     constexpr int kBlockCols = 256;
     const int nk0 = gs_plan(g, device_, dm_->pdev);
     if (nk0 == 0) return;
-    if (dm_rows_ > basalt::kernels::kDmMixMaxT) {   // the peer's mixer kernel holds kDmMixMaxT rows of a window
-        basalt::log::warn("basalt verify", "the GDN mixer stays whole on CUDA0: windows of up to %d rows pass the split's %d",
-                          dm_rows_, (int) basalt::kernels::kDmMixMaxT);
+    // the bound is the solo window, not the batch's total: a slot run submits segments of at most kSegMaxT rows,
+    // always under the peer kernel's bound; only a wide --spec on one sequence passes it
+    if (solo_max_t() > basalt::kernels::kDmMixMaxT) {
+        basalt::log::warn("basalt verify", "the GDN mixer stays whole on CUDA0: solo windows of up to %d rows pass the split's %d",
+                          solo_max_t(), (int) basalt::kernels::kDmMixMaxT);
         return;
     }
     const GdnHeadSlice sl{HK, HV, S, nk0, HK - nk0};

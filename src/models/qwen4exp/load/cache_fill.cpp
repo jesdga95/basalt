@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -54,7 +55,8 @@ int cache_fill(Context& context) {
         if (gs == 0) return 0;
         const int64_t hs = native_head.weights() != nullptr
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd,
-                                                    basalt::models::qwen4exp::window_rows(o), dev0, o.peer_device) : 0;
+                                                    basalt::kernels::solo_window_rows(o.batch, o.spec), dev0,
+                                                    o.peer_device) : 0;
         return hs + gs;
     };
     // what one peer card can hold of experts: its free memory less its tier's buffers and reserve

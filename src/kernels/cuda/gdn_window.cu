@@ -847,6 +847,21 @@ static void by_width(int n_embd, int max_t, L launch) {
     else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
     else by_rows<K, 10>(max_t, launch);
 }
+// The over-48-KB dynamic smem opt-in of cudaFuncSetAttribute holds per (kernel, device): one process-wide flag
+// skips it on a second card, where the launch then fails, so remember it per device (as inkling2's attn.cu does).
+constexpr int kSmemOptInDevices = 64;   // device ordinals the remembered arrays cover
+template <class K>
+void opt_in_smem(K kernel, size_t smem, bool* seen) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kSmemOptInDevices) {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        return;
+    }
+    if (bool& set = seen[dev]; !set) {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        set = true;
+    }
+}
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
@@ -862,21 +877,18 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > 16 && a.n_embd == 2048) {
         constexpr size_t smem8 = sizeof(RecSmem<8, 32>);
-        static bool a8 = false;
-        if (!a8) { cudaFuncSetAttribute(rec_tree32_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem8); a8 = true; }
+        static bool seen8[kSmemOptInDevices] = {};
+        opt_in_smem(rec_tree32_kernel<8>, smem8, seen8);
         launch_pdl(rec_tree32_kernel<8>, grid, block, smem8, s, a, n_tok);
     } else if (n_tok > 16 && a.n_embd == 2560) {
         constexpr size_t smem10 = sizeof(RecSmem<10, 32>);
-        static bool a10 = false;
-        if (!a10) { cudaFuncSetAttribute(rec_tree32_kernel<10>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem10); a10 = true; }
+        static bool seen10[kSmemOptInDevices] = {};
+        opt_in_smem(rec_tree32_kernel<10>, smem10, seen10);
         launch_pdl(rec_tree32_kernel<10>, grid, block, smem10, s, a, n_tok);
     } else if (n_tok > 16 && a.n_embd == 5120) {
         constexpr size_t smem = sizeof(RecSmem<20, 32>);
-        static bool attr_set = false;
-        if (!attr_set) {
-            cudaFuncSetAttribute(rec_tree32_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-            attr_set = true;
-        }
+        static bool seen20[kSmemOptInDevices] = {};
+        opt_in_smem(rec_tree32_kernel<20>, smem, seen20);
         launch_pdl(rec_tree32_kernel<20>, grid, block, smem, s, a, n_tok);
     } else {
         by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });

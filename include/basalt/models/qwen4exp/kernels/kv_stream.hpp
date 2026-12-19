@@ -67,6 +67,15 @@ inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] o
 inline constexpr int64_t kKvStreamMinSlots = 1024;
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
+/// The blocks a window of `rows` queries can select at once: a query walks the whole selection budget -
+/// `idx_top_k + idx_block - 1` cells (qsa.hpp's qsa_selection_width) - which spans that budget's whole blocks plus
+/// the partial ones at its ends, `width / page_size + 2` = 514 blocks. One resolve must make all of
+/// `rows x this` resident: a block it cannot keeps page_table -1 and that query reads its attention without its
+/// KV (and --kv-disk's staging carries the same bound). This is `n_q x (cap / page_size + 2)` above, per shape.
+inline int64_t kv_stream_window_blocks(const QsaShapes& s, int64_t rows) {
+    const int64_t per_query = (s.idx_top_k + s.idx_block - 1) / s.page_size + 2;   // 514 for 2,048 cells in 4-cell blocks
+    return (rows > 1 ? rows : 1) * per_query;
+}
 
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);

@@ -86,7 +86,9 @@ int cache_size(Context& context) {
             (void) cudaSetDevice(d0);
         }
         (void) cudaGetLastError();
-        const int max_t = basalt::kernels::verify_window_rows(o.batch, o.spec);
+        // the peer's splits hold one window's rows, not the batch window's total: segments for a slot run, the
+        // whole width for a solo one - what hs_init and gs_init price against at the decode stage
+        const int max_t = basalt::kernels::solo_window_rows(o.batch, o.spec);
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
@@ -185,7 +187,11 @@ int cache_size(Context& context) {
         o.window_rows = rows;
         // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
         // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)
-        if (o.batch <= 1 && rows < want) o.spec = rows;
+        if (o.batch <= 1 && rows < want) {
+            o.spec = rows;
+            // the drafter loaded at the wider --spec: its draft row buffers follow the window, not the flag
+            if (context.mtp != nullptr) context.mtp->narrow_rows(rows);
+        }
         context.window_arena_planned =
             o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
         // the start's graphs of the batch windows' bucketed row counts: what is left beside every expert, never a slot of

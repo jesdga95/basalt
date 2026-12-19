@@ -34,6 +34,11 @@ std::optional<int> validate_kv_disk(const Options& o, bool split_mode);
 // The verifier width when prompt lookup gives the MTP its own cap.
 std::optional<int> lookup_window(const CommonOptions& o);
 
+// The rows of the widest window one resolve runs for: the normalized width (lookup's bonus included) - a slot
+// run's windows are segments, a solo run's the whole width (kernels::solo_window_rows). The streamed KV's
+// resident minimum and --kv-disk's staging are sized from it.
+int kv_stream_window_rows(const CommonOptions& o);
+
 // Normalize the draft window options; returns whether serving uses one-token windows.
 bool normalize_speculation_options(Options& o);
 
