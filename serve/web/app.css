@@ -178,7 +178,6 @@ body.locked .top { background: #090B0D; border-bottom-color: var(--line-soft); }
 
 main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; max-width: 1920px; margin: 0 auto; padding: 0 var(--gut); }
 
-
 /* ---------- the hero: decode | prefill | experts. Two focal points: the decode number and the expert map ---------- */
 /* the hero takes the height the panel leaves, and scales with the window: figures, gaps, charts and the expert map */
 .hero { --fs-hero: clamp(56px, min(calc(7.5 * var(--vh)), calc(5.2 * var(--vw))), 128px); --hgap: clamp(16px, calc(2.4 * var(--vh)), 34px);

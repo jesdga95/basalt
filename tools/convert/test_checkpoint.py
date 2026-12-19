@@ -434,6 +434,14 @@ class UnexpectedTensorTest(unittest.TestCase):
             C.Checkpoint(self.build(other={"lm_head.weight": ("BF16", (2,), bytes(4))}))
         ok = {"model.language_model.layers.0.ple.ple_embedding.layer_multipliers": ("I64", (1,), bytes(8))}
         C.Checkpoint(self.build(other=ok))
+        hc = {
+            "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight": ("BF16", (4,), bytes(8)),
+            "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": ("BF16", (2, 4), bytes(16)),
+            "model.language_model.hyper_connection_mixer.hc_norm.weight": ("BF16", (4,), bytes(8)),
+        }
+        ck = C.Checkpoint(self.build(other=hc))
+        for k in hc:
+            self.assertIn(k, ck.order)
 
 
 class CompleteSetTest(unittest.TestCase):
@@ -495,6 +503,27 @@ class CompleteSetTest(unittest.TestCase):
         t["model.language_model.layers.2.mlp.gate.weight"] = ("BF16", (64,), bytes(128))
         write_safetensors(p, t)
         with self.assertRaisesRegex(S.ConvertError, "2 layers"):
+            C.CheckpointDense(C.Checkpoint(d))
+
+    def test_hyper_connection_side_file_is_read_and_unknown_name_fails_closed(self):
+        all_t = self.tensors()
+        hc_keys = {k for k in all_t if "hyper_connection" in k}
+        self.assertTrue(hc_keys)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        small_checkpoint(d, {k: v for k, v in all_t.items() if k not in hc_keys}, self.CFG)
+        side = d / "model-00001-weights.safetensors"
+        write_safetensors(side, {k: all_t[k] for k in hc_keys})
+        ck = C.Checkpoint(d)
+        dn = C.CheckpointDense(ck)
+        self.assertIn("output_hc_norm.weight", dn.tensors)
+        self.assertIn("blk.0.hc_attn_norm.weight", dn.tensors)
+        self.assertIn("blk.0.hc_ffn_down.weight", dn.tensors)
+        self.assertEqual(ck.t[dn.tensors["blk.0.hc_attn_norm.weight"].src][0], side)
+        write_safetensors(side, {**{k: all_t[k] for k in hc_keys},
+                                 "model.language_model.layers.0.attn_hyper_connection.bogus": ("BF16", (64,), bytes(128))})
+        with self.assertRaisesRegex(S.ConvertError, "no GGUF counterpart.*attn_hyper_connection\\.bogus"):
             C.CheckpointDense(C.Checkpoint(d))
 
 

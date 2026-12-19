@@ -1,0 +1,35 @@
+{
+  "submitter": "endystrike",
+  "date": "2026-12-17",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 250,
+      "pcie": "3.0 x16"
+    }
+  ],
+  "ram_gib": 251,
+  "cpu": "Intel Xeon Gold 6138, 40 cores",
+  "ram_gbps": 91.5,
+  "os": "Linux",
+  "quant": "IQ3_XXS",
+  "kv": "int8",
+  "prefill_16k_tps": 3585.5,
+  "prefill_64k_tps": 4122.8,
+  "decode_tps": 132.3,
+  "decode_conv_tps": 90.9,
+  "decode_struct_tps": 151.8,
+  "decode_prose_tps": 95.1,
+  "accept_conv_pct": 65.1,
+  "accept_struct_pct": 97.4,
+  "accept_prose_pct": 62.5,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.6,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
