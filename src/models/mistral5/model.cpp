@@ -39,6 +39,9 @@ constexpr uint64_t kMiB = 1ull << 20;
 // What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
+// The positions of the first conversation whose cells the start keeps free beside the expert tier. The rest of a long
+// context's cells map as the conversation grows, out of the tier's slots when the card is short (Session::ensure).
+constexpr int64_t kFirstPositions = 65536;
 // The tier's admission and eviction policy (core::ExpertTierSpec), the set the other expert-cache models run.
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
@@ -407,6 +410,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     kv_pool_.pool.set_budget(cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
     const uint64_t need = cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen) +
                           batch_bytes(g, batch_rows_, want) + kModuleRoom;
+    // the start refuses a context the card could not hold with the whole tier given up (`need`), but the tier is sized
+    // beside the first positions' cells alone: a short conversation keeps the slots the rest of the cells would have held
+    const uint64_t first_cells =
+        cell_bytes(g, kv_, mtp_) * (uint64_t) std::min<int64_t>(want, kFirstPositions) + (uint64_t) slots_ * (4ull << 20);
+    const uint64_t tier_need = core::policy::need_with_lazy_cells(need, cells, first_cells);
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
@@ -416,7 +424,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
-    if (!open_tier(req, need, free_b, reads, err)) return fail(err);
+    if (!open_tier(req, need, tier_need, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
@@ -431,9 +439,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
 
 // The tier: copies of the experts on the card beside what the context needs (every expert in RAM where it holds them),
 // which a long prompt and SLEEP give back.
-bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads,
+bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t copy_need, core::LoadPlan& reads,
                               std::string& err) {
-    (void) free_b;
     const Geometry& g = pack_.geo;
     uint64_t slot = 0;
     for (const ExpertLayer& el : pack_.experts) slot = std::max(slot, (el.blob_bytes + 255) / 256 * 256);
@@ -503,7 +510,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
-    res.copies = need;
+    // Fixed homes cannot lend their slots as the context grows. A frozen tier cannot shrink either.
+    res.copies = req.diag_tier_frozen ? need : copy_need;
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
     const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_);
     res.homes = need + prompt_room;
@@ -515,6 +523,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
+}
+
+uint64_t Mistral5Model::caches_held() const {
+    const std::lock_guard<std::mutex> lk(kv_pool_.mu);
+    return kv_pool_.pool.budget() - kv_pool_.pool.free();
 }
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {

@@ -912,6 +912,22 @@ int main() {
         }
     }
 
+    // caches that map as the conversation grows: the start keeps free the cells of the first positions, nothing else of
+    // the whole-context cells, and never less than the rest of the need
+    CHECK(need_with_lazy_cells(10000, 6000, 1000) == 5000);
+    CHECK(need_with_lazy_cells(10000, 6000, 6000) == 10000);
+    CHECK(need_with_lazy_cells(10000, 6000, 9000) == 10000);
+    CHECK(need_with_lazy_cells(10000, 6000, 0) == 4000);
+    CHECK(need_with_lazy_cells(4000, 6000, 0) == 0);
+
+    // a take-back that fell short by no more than the caches hold is the caches' room; any other shortfall is not
+    CHECK(short_for_caches(9000, 8000, 1500));
+    CHECK(short_for_caches(9000, 8000, 1000));
+    CHECK(!short_for_caches(9000, 8000, 999));
+    CHECK(!short_for_caches(9000, 8000, 0));
+    CHECK(!short_for_caches(9000, 9000, 5000));
+    CHECK(!short_for_caches(9000, 9500, 5000));
+
     // the SSD share's rule: a file-only expert and one a read is filling now count as file lookups, a RAM-resident one
     // (including a place an earlier lookup's read filled) does not
     CHECK(file_lookup(false, false));

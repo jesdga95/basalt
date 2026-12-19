@@ -222,7 +222,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
     if (lend) {
         std::string rerr;
-        if (!tier->reclaim(rerr, true)) return {model::Status::Error, "mistral5: " + rerr};
+        if (!tier->reclaim(rerr, true, nullptr, m_.caches_held())) return {model::Status::Error, "mistral5: " + rerr};
         tier->grow();
         if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + rerr};

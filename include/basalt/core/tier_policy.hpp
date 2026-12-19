@@ -477,6 +477,20 @@ inline uint64_t kv_floor_credit(uint64_t floor_bytes, uint64_t one_conv, uint64_
     return std::min(std::min(floor_bytes, one_conv), std::min(caches, room));
 }
 
+/// The room a start leaves free beside the tier when a model's caches map as its conversation grows (and give the tier's
+/// slots up when the card is short): `need` less the caches' cells beyond the first `first_cells`. The part of `need`
+/// that is not cells stays whole.
+inline uint64_t need_with_lazy_cells(uint64_t need, uint64_t cells, uint64_t first_cells) {
+    const uint64_t lazy = cells > first_cells ? cells - first_cells : 0;
+    return need > lazy ? need - lazy : 0;
+}
+
+/// Whether a take-back that left part of a lend closed fell short for the caches' room: what it left (`lent` less `taken`)
+/// is no more than the bytes the caches hold (`held`). With `held` 0 nothing explains a shortfall.
+inline bool short_for_caches(uint64_t lent, uint64_t taken, uint64_t held) {
+    return held > 0 && lent > taken && lent - taken <= held;
+}
+
 /// Whether a tier of `base` + `ext` slots per layer honours an exact count of `asked` per layer (`asked` <= 0: auto,
 /// anything goes). The plan caps its slots at the count, so fewer than it means the card could not hold it.
 inline bool holds_exact(int64_t asked, int64_t base, int64_t ext) { return asked <= 0 || base + ext >= asked; }

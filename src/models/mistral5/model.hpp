@@ -143,6 +143,9 @@ public:
     bool shared_init(std::string& err);
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
+    /// The bytes the sessions' caches hold from the pool (cells and slot state): what a take-back that falls short may be
+    /// short by (ExpertTier::reclaim).
+    uint64_t caches_held() const;
     int reserve_mib() const { return reserve_mib_; }
     /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
     /// off the card, less what the open prompt path already holds; 0 when the card holds only copies, which a prompt
@@ -158,7 +161,7 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool draft_vocab(std::string& err);
-    bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
+    bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t copy_need, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;

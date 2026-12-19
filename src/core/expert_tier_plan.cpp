@@ -505,7 +505,7 @@ bool ExpertTier::lend(uint64_t bytes) {
 // The slots a prompt borrowed come back at the size planned at the start, or as many as the card holds above the tier's
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
-bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
+bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, uint64_t held_by_caches) {
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
@@ -529,10 +529,17 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         std::string e;
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
         count_live();
-        if (!ok || !all)
-            basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
-                              (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
-                              ok ? "" : ": ", e.c_str());
+        if (!ok || !all) {
+            const int64_t taken = cache_.mapped_bytes() - mapped;
+            const double took_gib = (double) taken / 1073741824.0, lent_gib = (double) lent / 1073741824.0;
+            const long long free_mib = (long long) (free_b >> 20);
+            if (ok && core::policy::short_for_caches((uint64_t) lent, (uint64_t) taken, held_by_caches))
+                basalt::log::info(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free): the caches hold the rest",
+                                  took_gib, lent_gib, free_mib);
+            else
+                basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s", took_gib,
+                                  lent_gib, free_mib, ok ? "" : ": ", e.c_str());
+        }
         if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;
     }
