@@ -3,3 +3,15 @@
 1 src/program/cli/flag_help.inc
 2 src/platform/system.cpp
 9 src/models/hy4flash/dfly_real.cpp
+1 src/models/qwen4exp/tp2/src/batch.cpp
+1 src/models/qwen4exp/tp2/src/df2_bridge.cpp
+1 src/models/qwen4exp/tp2/src/df2_kernels.cuh
+18 src/models/qwen4exp/tp2/src/engine.cu
+18 src/models/qwen4exp/tp2/src/engine_common.cu
+2 src/models/qwen4exp/tp2/src/gguf.cpp
+2 src/models/qwen4exp/tp2/src/kernels.cu
+10 src/models/qwen4exp/tp2/src/model.cpp
+17 src/models/qwen4exp/tp2/src/prefill.cu
+5 src/models/qwen4exp/tp2/src/session.cpp
+25 src/models/qwen4exp/tp2/tools/sfnx.cpp
+2 src/models/qwen4exp/tp2/tools/sfnx_input.hpp

@@ -12,8 +12,12 @@
 
 #include "engine.hpp"
 
-namespace basalt::program::grammar {
+namespace basalt {
+namespace program {
+namespace grammar {
 class Guard;
+}
+}
 }
 
 namespace fnx {
