@@ -419,7 +419,7 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | --- | --- | --- | --- |
 | `off` | none | none | |
 | GPU number | sidecar `bin/basalt-vision` on that card | a slice of its expert cache | GPU encode |
-| `dynamic` | inside the engine, on the main GPU | none at rest; by default the encoder weights are staged in page-locked RAM (3.1 GiB for Mistral 5), and `--vision-stream` streams them from the model file through ~0.2 GiB of host pinned RAM staging during an encode | GPU encode |
+| `dynamic` | inside the engine, on the main GPU | none at rest; by default the encoder weights are staged in page-locked RAM (3.1 GiB for Mistral 5, and the Qwen4-Exp projector for Qwen4-35B-A3B and Qwen3.8-Flash-Next), and `--vision-stream` streams them from the model file through small transient host pinned RAM staging (~0.2 GiB for Mistral 5) during an encode | GPU encode |
 | `cpu` | sidecar on the CPU | none | much slower |
 
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
@@ -431,7 +431,10 @@ then go through the split prompt path. Hy4-flash reads images with `dynamic` onl
 prompt. Gemma 4
 reads images with `dynamic` only, from the room it keeps free beside its caches. Mistral 5 Nano reads images with `dynamic` only, from
 the expert copies it lends while a picture is encoded; without `--vision-stream` its 3.1 GiB encoder is staged in page-locked RAM at
-startup, and `--vision-stream` streams it from the model file through ~0.2 GiB of transient host pinned RAM during an encode instead. Muse Glimmer 1.5 30B reads images and video with `dynamic` only: the tower's
+startup, and `--vision-stream` streams it from the model file through ~0.2 GiB of transient host pinned RAM during an encode instead.
+Qwen4-Exp models (Qwen4-35B-A3B and Qwen3.8-Flash-Next) also work with `--vision dynamic` (in-engine): by default their vision projector
+weights are staged in page-locked RAM at startup, and `--vision-stream` streams them from the pack's `vision/mmproj` section during each
+encode through small transient pinned staging instead. Muse Glimmer 1.5 30B reads images and video with `dynamic` only: the tower's
 weights stay in page-locked RAM, and a request's pictures take the prompt path's buffers and the room it keeps free beside its caches. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
 
