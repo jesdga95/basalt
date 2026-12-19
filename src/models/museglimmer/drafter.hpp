@@ -73,6 +73,10 @@ struct DraftScratch {
 
 /// A session's drafter: its rings, what they hold, and its last block's drafts.
 constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::DraftTree)
+/// The tree's edge scores are the selector's terms over this temperature: its stated chances run high (an edge stated 0.6
+/// is kept about a third of the time), so the softer scores spend the tree's nodes on alternatives near the root more and
+/// on long paths less, which keeps more tokens a window. Only which drafts are verified changes.
+constexpr float kTreeTemp = 1.0f / 0.6f;
 
 struct DraftState {
     std::vector<uint16_t*> dk, dv;   ///< [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
@@ -92,6 +96,7 @@ struct DraftState {
     /// solo window's drafts are its first nodes (draft_end), verified as a tree (tree_window). Device, then its pinned copy.
     kernels::DraftTree* tree = nullptr;
     kernels::DraftTree* tree_h = nullptr;
+    float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
     cudaStream_t tree_stream = nullptr;   ///< the tree's walk beside the path's
