@@ -355,3 +355,80 @@ class PassesRate(unittest.TestCase):
         self.assertLess(r["decode_tok_s"], 1000)
         t = svc.metrics()["totals"]
         self.assertEqual(t["decode_ms"], 200 + second)
+
+
+class BlockDialectThinkingPhase(unittest.TestCase):
+    """Once a block-structured dialect leaves a reasoning block back to 'between', may_think stays False even when
+    no thinking budget is active or the reasoning block was empty."""
+
+    def setUp(self):
+        from serve.models.inkling2 import END, END_TURN, HEADER, OWN_TOKENS, TEXT, THINK, Inkling2
+
+        self.END, self.END_TURN, self.HEADER, self.TEXT, self.THINK = END, END_TURN, HEADER, TEXT, THINK
+        tpl_src = (Path(__file__).resolve().parent / "fixtures/inkling2_chat_template.jinja").read_text(encoding="utf-8")
+
+        class InkTok(ByteTokenizer):
+            SPECIALS = list(OWN_TOKENS)
+
+        self.tok = InkTok()
+        self.dialect = Inkling2()
+        self.template = self.dialect.template(tpl_src)
+
+    def _run(self, script_text, req_extra):
+        tok = self.tok
+        calls = []
+        full = tok.encode(script_text, parse_special=True)
+        pos = [0]
+
+        class SoftEngine(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
+                calls.append((list(ids), max_new, dict(sampling or {})))
+                emitted = 0
+                while pos[0] < len(full) and emitted < max_new:
+                    if cancel.is_set() or (stop_soon is not None and stop_soon.is_set()):
+                        return
+                    yield full[pos[0]]
+                    pos[0] += 1
+                    emitted += 1
+
+        svc = Service(SoftEngine(tok, "x", max_context=32768), tok, self.template, dialect=self.dialect)
+        httpd = serve(svc, port=0)
+        try:
+            body = {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], **req_extra}
+            req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                         data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read()), calls
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_no_budget_switches_off_thinking_temperature_after_block_closes(self):
+        H, TH, TX, E, ET = self.HEADER, self.THINK, self.TEXT, self.END, self.END_TURN
+        script = f"{H}{TH}deep thought{E}{H}{TX}final answer{E}{ET}"
+        code, body, calls = self._run(
+            script, {"temperature": 0.2, "thinking_temperature": 0.9, "reasoning_budget_tokens": 0, "max_tokens": 128}
+        )
+        self.assertEqual(code, 200, body)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][2].get("temperature"), 0.9)
+        self.assertEqual(calls[1][2].get("temperature"), 0.2)
+        self.assertNotIn("thinking_temperature", calls[1][2])
+        msg = body["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], "deep thought")
+        self.assertEqual(msg["content"], "final answer")
+
+    def test_empty_thinking_block_does_not_rearm_thinking_phase_or_budget(self):
+        H, TH, TX, E, ET = self.HEADER, self.THINK, self.TEXT, self.END, self.END_TURN
+        script = f"{H}{TH}{E}{H}{TX}final answer{E}{ET}"
+        code, body, calls = self._run(
+            script, {"temperature": 0.2, "thinking_temperature": 0.9, "reasoning_budget_tokens": 8, "max_tokens": 64}
+        )
+        self.assertEqual(code, 200, body)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][2].get("temperature"), 0.9)
+        self.assertEqual(calls[1][2].get("temperature"), 0.2)
+        self.assertNotIn("thinking_temperature", calls[1][2])
+        self.assertGreater(calls[1][1], 8)
+        self.assertEqual(body["choices"][0]["message"]["content"], "final answer")
+

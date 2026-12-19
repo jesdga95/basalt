@@ -194,7 +194,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     last_print = time.time()
                     if live is not None:
                         live.state = "prompt"
-                    prompt, thought = ids, 0            # reasoning tokens so far
+                    prompt, thought, thought_seen = ids, 0, False   # reasoning tokens so far
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
                     soft_stops = "stop_soon" in inspect.signature(self.engine.generate).parameters
                     closed_early = False                # the thinking was already closed once
@@ -220,7 +220,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             budget_ready = True
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
-                            thinking and parser.state == "between" and thought == 0 and not answered)
+                            thinking and parser.state == "between" and not thought_seen and not answered)
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
@@ -314,6 +314,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 tail = (tail + piece)[-2:]
                                 state0 = parser.state
                                 evs = cut(parser.feed(piece))
+                                if state0 == "reasoning" or parser.state == "reasoning":
+                                    thought_seen = True
                                 if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                     answered = True
                                 if lp_channels is not None:
@@ -524,6 +526,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             thinking_n += parser.state == "reasoning"
                             state0 = parser.state
                             evs = cut(parser.feed(detok.push(t)))
+                            if state0 == "reasoning" or parser.state == "reasoning":
+                                thought_seen = True
                             if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                 answered = True
                             if lp_channels is not None:       # written by the server: no entry of its own
@@ -537,7 +541,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         if live is not None:
                             live.state = "thinking" if (
                                 parser.state == "reasoning"
-                                or (thinking and parser.state == "between" and not answered)) else "answering"
+                                or (thinking and parser.state == "between" and not thought_seen and not answered)) else "answering"
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
