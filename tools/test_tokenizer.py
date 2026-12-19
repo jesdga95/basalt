@@ -202,6 +202,22 @@ class PreTokenizer(unittest.TestCase):
         self.assertEqual(cfg["pre_patterns"], T.MISTRAL5_PATTERNS)
         self.assertIn("TEKKEN", cfg["pre_pattern_source"])
 
+    def test_gpt4o_matches_inkling2(self):
+        ink, g4o = self.make("inkling2"), self.make("gpt-4o")
+        self.assertTrue(g4o.ignore_merges)
+        for text in (*CORPUS, "100.86.208.53", "2026-12-19", "1234567890", "it's here", "  blank  "):
+            self.assertEqual(ink._split(text), g4o._split(text), text[:20])
+
+    def test_gpt4o_extract_metadata(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "gpt-4o"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "gpt-4o")
+        self.assertEqual(cfg["pre_patterns"], T.INKLING2_PATTERNS)
+        self.assertIn("GPT4O", cfg["pre_pattern_source"])
+
 
 class Qwen4PreTokenizer(unittest.TestCase):
     """`qwen4`: Qwen3.5's split with ignore_merges (the checkpoint is tiktoken-encoded). Compared with the `tokenizers` library, the
