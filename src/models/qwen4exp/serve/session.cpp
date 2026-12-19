@@ -23,7 +23,7 @@ void sort_small(int* v, int n, Less less) {
         v[j] = x;
     }
 }
-// A batch slot's draft threshold (host and device) is its own times this while some expert has no slot on the main
+// A batch slot's MTP threshold (host and device) is its own times this while some expert has no slot on the main
 // card: its windows then wait on host or peer expert work, so a row one slot adds delays every slot of the round. With
 // every expert resident, and in a lone slot's rounds, the threshold stays its own.
 constexpr float kPartialResidencyBatchScale = 1.4f;
@@ -308,9 +308,6 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         return ss[x1]->acc_ + 0.05 * (double) ss[x1]->since_draft_ > ss[x2]->acc_ + 0.05 * (double) ss[x2]->since_draft_;
     });
     const int nfull = std::min(count, MR - count);
-    const bool resident = experts_all_resident();
-    const float bscale = resident ? 1.0f : kPartialResidencyBatchScale;
-    for (int i = 0; i < count; ++i) ss[i]->batch_scale_ = bscale;
     if (rt.dm_on) {   // the MTP proposes T1 per slot, the DMTP block drafts T2..T7 behind it: proposals [T1, d1..d6]
         const cudaStream_t st = ch.v0->stream();
         const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
@@ -441,6 +438,10 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         }
         return {};
     }
+    // Only MTP uses the residency adjustment. Block drafters keep their own window rule.
+    const bool resident = experts_all_resident();
+    const float bscale = resident ? 1.0f : kPartialResidencyBatchScale;
+    for (int i = 0; i < count; ++i) ss[i]->batch_scale_ = bscale;
     const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
