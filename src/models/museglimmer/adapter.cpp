@@ -6,6 +6,7 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/options.hpp"
+#include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split.hpp"
