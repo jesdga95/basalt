@@ -27,6 +27,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
+    s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
     if (head && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
@@ -56,6 +57,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& 
     ds->anchor = (int32_t*) a(4);
     ds->ids = (int32_t*) a(kRows * 4);
     ds->conf = (float*) a(kRows * 4);
+    ds->tree = (bk::DraftTree*) a(sizeof(bk::DraftTree));
 }
 
 }  // namespace
@@ -186,7 +188,8 @@ bool Session::init(std::string& err) {
                 cudaMemset(ds_->dv[l], 0, (size_t) ds_->cells * g_.draft.n_kv * g_.draft.hd * 2) != cudaSuccess)
                 ok = false;
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
-                            {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12}}) {
+                            {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
+                            {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(*p);
         }
@@ -201,6 +204,8 @@ bool Session::init(std::string& err) {
     else if (ok) pinned_.push_back(pick_h_);
     if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);
+    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
+    else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {

@@ -39,6 +39,7 @@ struct MmaArgs {
     KvSegs kv;
     KvType kv_type = KvType::F16;
     float* out = nullptr;
+    const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
 };
 
 void check(const char* what) {
@@ -188,7 +189,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
 
     constexpr bool kDirect = KF == (int) KvType::F16;
-    const auto cell_of = [&](int key) { return (int64_t) (key % (int) cache.cap); };
+    const int32_t* tt = DEC && a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a decode block's one row
+    const auto cell_of = [&](int key) { return tree_cell(tt, key) % cache.cap; };
     const auto stage_tiles = [&](int tile, int buf) {   // fp16: the rows into the tiles
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
         __half* kt = reinterpret_cast<__half*>(sm + buf * C::kTile);
@@ -476,7 +478,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
 void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     check_shape(d.sh);
     MmaArgs a;
-    a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type;
+    a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) (rows * d.sh.n_kv));

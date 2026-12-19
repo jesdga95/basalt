@@ -35,19 +35,22 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
     return full_keys_of(last);
 }
 
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
-    const int64_t keys = stage(tokens, rows, pos0, nullptr);
-    const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
+                      bool tree) {
+    const int64_t keys = stage(tokens, rows, pos0, positions);
+    if (tree)
+        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+    const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
-        body(rows, head, keys, logits_);
+        body(rows, head, keys, logits_, tree);
         return check(err);
     }
     core::CapturedGraph gr;
     if (!gr.begin(stream_, err)) return false;
-    body(rows, head, keys, logits_);
+    body(rows, head, keys, logits_, tree);
     if (!gr.end(stream_, err)) return false;
     if (!gr.launch(stream_, err)) return false;
     graphs_.emplace(key, std::move(gr));
@@ -85,6 +88,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.pos = a.pos + r0;
         g.gate = a.gate + (size_t) r0 * a.ld_gate;
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
+        if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
             for (int k = 0; k < a.kv.at.n; ++k) {
@@ -111,7 +115,7 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16).
-void Session::body(int rows, int head, int64_t full_keys, float* logits) {
+void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
@@ -119,7 +123,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits) {
     const Mat& em = m_.embedding();
     embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-    layers(x, 0, g_.n_layers, rows, full_keys, stream_);
+    layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
@@ -127,7 +131,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits) {
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
-void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st) {
+void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
@@ -143,6 +147,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.kv_type = m_.kv_type();
         p.q_out = x.qp;
         p.kv = kv_segs(l);
+        p.tree = tree ? x.tree : nullptr;
         attn_prep(p, rows, st);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.kv_type();
@@ -150,6 +155,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
         a.act = x.act;
+        a.tree = p.tree;
         attn_rows(a, qd, rows, st);
         product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
@@ -183,7 +189,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     }
 }
 
-const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st) {
+const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
+                             const int32_t* offsets) {
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;
@@ -206,6 +213,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
     }
     sampling_ = sp;
+    sp.row_offsets = offsets;
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";

@@ -83,6 +83,21 @@ struct KvSegs {
     SegKv c[basalt::kernels::kWindowSegsMax];
 };
 
+/// A tree window's key table (decode only): row r's kTreeSlots entries at tree + r * kTreeSlots are [0] w0, the window's
+/// first position, then [1 + j] the cell position holding the row's ancestor at position w0 + j (its own at its own
+/// position). A row's keys before w0 sit at their positions as always; with the table a row writes its k and v at the cell
+/// position of its own entry and reads the window's keys from its ancestors' cells, at the same positions in the same
+/// tiles as a plain window whose rows are its path: a tree's row gets the bits of that window's row. Null: a row's keys
+/// sit at their own positions.
+constexpr int kTreeSlots = 1 + 64;
+/// The cell position of key `key` of a row whose table is `t` (null: the key's own position).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline int64_t tree_cell(const int32_t* t, int64_t key) {
+    return t && key >= t[0] ? (int64_t) t[1 + (key - t[0])] : key;
+}
+
 /// The attention's preparation: per row and head, q and k normed without a weight (q then times q_scale), both rotated
 /// at the row's position, v as projected; k and v written to the row's cache cell.
 struct Prep {
@@ -98,6 +113,7 @@ struct Prep {
     KvType kv_type = KvType::F16;
     float* q_out = nullptr;              ///< out: [rows][n_head][hd]
     KvSegs kv;
+    const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
 };
 void attn_prep(const Prep& p, int rows, void* stream);
 
@@ -117,7 +133,21 @@ struct Attn {
     int64_t max_keys = 0;
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
+    const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
 };
+/// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
+/// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
+/// before it is read).
+constexpr int kTreeLayers = 64;
+struct TreeCompact {
+    SegKv c[kTreeLayers];
+    int n = 0;
+    int64_t cell_bytes = 0;   ///< kv_cell_bytes
+    int64_t w0 = 0;
+    int32_t path[64];
+    int len = 0;
+};
+void tree_compact(const TreeCompact& t, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
 
