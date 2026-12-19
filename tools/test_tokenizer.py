@@ -124,6 +124,15 @@ class PieceMemo(unittest.TestCase):
             self.assertEqual(memo.encode(s), plain.encode(s))
         self.assertLessEqual(len(memo._piece_ids), 5)
 
+    def test_long_runs_do_not_stay_in_the_memo(self):
+        memo, plain = make(*self.data), make(*self.data, cap=0)
+        for n in range(4096, 4104):
+            text = "a" * n
+            self.assertEqual(memo.encode(text), plain.encode(text))
+        self.assertFalse(any(len(piece) >= 4096 for piece in memo._piece_ids))
+        memo.encode("short")
+        self.assertTrue(memo._piece_ids)
+
     def test_cached_lists_not_aliased(self):
         memo = make(*self.data)
         a = memo.encode("hello world")
@@ -174,6 +183,40 @@ class PreTokenizer(unittest.TestCase):
         self.assertEqual(cfg["pre"], "glm4")
         self.assertEqual(cfg["pre_patterns"], T.GLM4_PATTERNS)
         self.assertIn("CHATGLM4", cfg["pre_pattern_source"])
+
+    def test_tekken_matches_mistral5(self):
+        m5, tk = self.make("mistral5"), self.make("tekken")
+        self.assertTrue(tk.ignore_merges)
+        for text in (*CORPUS, "100.86.208.53", "2026-12-19", "1234567890", "it's here", "  blank  "):
+            self.assertEqual(m5._split(text), tk._split(text), text[:20])
+        self.assertEqual(tk._split("100.86.208.53"), ["100", ".", "86", ".", "208", ".", "53"])
+        self.assertEqual(tk._split("2026-12-19"), ["2", "026", "-", "12", "-", "19"])
+
+    def test_tekken_extract_metadata(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "tekken"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "tekken")
+        self.assertEqual(cfg["pre_patterns"], T.MISTRAL5_PATTERNS)
+        self.assertIn("TEKKEN", cfg["pre_pattern_source"])
+
+    def test_gpt4o_matches_inkling2(self):
+        ink, g4o = self.make("inkling2"), self.make("gpt-4o")
+        self.assertTrue(g4o.ignore_merges)
+        for text in (*CORPUS, "100.86.208.53", "2026-12-19", "1234567890", "it's here", "  blank  "):
+            self.assertEqual(ink._split(text), g4o._split(text), text[:20])
+
+    def test_gpt4o_extract_metadata(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "gpt-4o"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "gpt-4o")
+        self.assertEqual(cfg["pre_patterns"], T.INKLING2_PATTERNS)
+        self.assertIn("GPT4O", cfg["pre_pattern_source"])
 
 
 class Qwen4PreTokenizer(unittest.TestCase):

@@ -12,12 +12,15 @@ typed SSE events.
     Codex serves itself (its calls leave as dedicated `tool_search_call` items); `additional_tools` items,
     the tool declarations Codex replays from a session's history, are skipped.
   * Replayed agent messages retain explicit input text as assistant history. Encrypted parts are unavailable.
-  * Foreign compaction items are skipped. Visible history before and after them is retained.
+  * Foreign compaction items leave one unavailable-context notice. Visible history is retained.
     If no readable conversation remains, the request is refused.
-  * Thinking returns as `reasoning_text` and, unless the request sets `reasoning.summary` to `"none"`, also on the
-    summary channel (the `response.reasoning_summary_*` events and the item's `summary`): the raw thinking, not a
-    compression of it, so clients that render only summaries show it too. An opaque `encrypted_content` (base64,
-    not encrypted) rides along on request; whichever form is sent back is restored into the prompt.
+  * Thinking returns on exactly one channel. A request that asks for a summary (`reasoning.summary` `auto`,
+    `concise` or `detailed`, as Codex sends) gets it on the summary channel (the `response.reasoning_summary_*`
+    events and the item's `summary`), with no `content`: the raw thinking, not a compression of it (a local model
+    has no summarizer). Any other request (no summary, `null` or `"none"`) gets it as `reasoning_text` (the
+    `response.reasoning_text.*` events and the item's `content`) with an empty `summary`, as open-weight servers
+    send it. An opaque `encrypted_content` (base64, not encrypted) rides along on request; one form of a replayed
+    item is restored into the prompt (content, else our encrypted_content, else the summary), never two.
   * Event order: response.created, response.in_progress, output_item.added, deltas, done events,
     output_item.done, then response.completed / incomplete / failed.
 
@@ -36,6 +39,7 @@ from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
 COMPACTION_ITEMS = ("compaction", "context_compaction")
+SUMMARY_LEVELS = ("auto", "concise", "detailed")  # reasoning.summary values that put the thinking on the summary channel
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
 
@@ -344,6 +348,10 @@ def input_messages(req: dict) -> list[dict]:
     lead = 0
     while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
         lead += 1
+    if skipped_compaction:
+        # A single static notice cannot separate a tool call from its results or count as readable history.
+        messages.insert(lead, {"role": "system", "content": "[Compacted context unavailable]"})
+        lead += 1
     if lead > 1:
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
     return _late_system_to_user(messages)
@@ -399,6 +407,9 @@ def request_tools(req: dict):
             if params is not None and not isinstance(params, dict):
                 raise ResponsesError(f'tool "{name}": "parameters" must be an object (its JSON schema)',
                                      param + ".parameters")
+            if isinstance(params, dict) and params.get("properties") is not None and not isinstance(params["properties"], dict):
+                raise ResponsesError(f'tool "{name}": "parameters.properties" must be an object',
+                                     param + ".parameters.properties")
             params = params or {"type": "object", "properties": {}}
         else:                                        # custom: free-form text, maybe in a grammar the model reads
             fmt = tool.get("format") or {}
@@ -582,6 +593,9 @@ def check_request(req: dict) -> None:
     reasoning = req.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ResponsesError("reasoning must be an object", "reasoning")
+    summary = (reasoning or {}).get("summary")
+    if summary is not None and summary not in (*SUMMARY_LEVELS, "none"):
+        raise ResponsesError("reasoning.summary must be one of auto, concise, detailed or none", "reasoning.summary")
 
 
 def requested_logprobs(req: dict) -> int | None:
@@ -620,9 +634,9 @@ class Assembler:
         self.lps_tools: dict[int, list[dict]] = {}
         self.calls: list[dict] = []                  # the call items, in order: tool call i is calls[i]
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
-        # The thinking also rides the summary channel unless the request asks for no summary; the channel carries the
-        # raw thinking, not a compression of it (a local model has no summarizer).
-        self.summary_channel = reasoning.get("summary") != "none"
+        # The thinking rides one channel: the summary when the request asks for one (the raw thinking, not a
+        # compression of it: a local model has no summarizer), else reasoning_text.
+        self.summary_channel = reasoning.get("summary") in SUMMARY_LEVELS
         self.response = {
             "id": rid or new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
             "background": False, "error": None, "incomplete_details": None,
@@ -650,12 +664,21 @@ class Assembler:
         self._chunks.clear()
         kind = self.item["type"]
         if kind in ("message", "reasoning"):
-            part = self.item["content"][0]
+            part = self._thought(self.item) if kind == "reasoning" else self.item["content"][0]
             part["text"] = part["text"] + chunk if part["text"] else chunk
-            if kind == "reasoning" and self.summary_channel and self.item["summary"]:
-                self.item["summary"][0]["text"] = part["text"]
         elif kind == "function_call":
             self.item["arguments"] = self.item["arguments"] + chunk if self.item["arguments"] else chunk
+
+    def _thought(self, item) -> dict:
+        """The part of a reasoning item that carries its thinking: the summary part or the reasoning_text part."""
+        return item["summary"][0] if self.summary_channel else item["content"][0]
+
+    def _reasoning_delta(self, item_id, delta, **extra) -> dict:
+        if self.summary_channel:
+            return self.event("response.reasoning_summary_text.delta", item_id=item_id, output_index=self.index,
+                              summary_index=0, delta=delta, **extra)
+        return self.event("response.reasoning_text.delta", item_id=item_id, output_index=self.index,
+                          content_index=0, delta=delta, **extra)
 
     def snapshot(self) -> dict:
         self._flush_text()
@@ -674,7 +697,7 @@ class Assembler:
         self.item = item
         self._chunks.clear()
         self._call_idx = None
-        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call"):
+        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call", "tool_search_call"):
             item["logprobs"] = []
             if item["type"] != "reasoning":
                 self._call_idx = len(self.calls)
@@ -715,18 +738,17 @@ class Assembler:
         elif item["type"] == "reasoning":
             if self.want_lp and self.lps_reasoning:
                 item["logprobs"] += self.lps_reasoning
-                out.append(self.event("response.reasoning_text.delta", item_id=item["id"], output_index=at,
-                                      content_index=0, delta="", logprobs=self.lps_reasoning))
+                out.append(self._reasoning_delta(item["id"], "", logprobs=self.lps_reasoning))
                 self.lps_reasoning = []
-            text = item["content"][0]["text"]
-            out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
-                                  content_index=0, text=text))
-            if self.summary_channel and item["summary"]:
-                item["summary"][0]["text"] = text
+            text = self._thought(item)["text"]
+            if self.summary_channel:
                 out += [self.event("response.reasoning_summary_text.done", item_id=item["id"], output_index=at,
                                    summary_index=0, text=text),
                         self.event("response.reasoning_summary_part.done", item_id=item["id"], output_index=at,
                                    summary_index=0, part=copy.deepcopy(item["summary"][0]))]
+            else:
+                out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
+                                      content_index=0, text=text))
             if self.encrypted:
                 item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
                     json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")).decode("ascii")
@@ -757,9 +779,12 @@ class Assembler:
                 return out
             if self.item is None or self.item["type"] != "reasoning":
                 out += self.close()
-                summary = [{"type": "summary_text", "text": ""}] if self.summary_channel else []
-                out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": summary,
-                                   "content": [{"type": "reasoning_text", "text": ""}]})
+                item = {"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": []}
+                if self.summary_channel:
+                    item["summary"].append({"type": "summary_text", "text": ""})
+                else:
+                    item["content"] = [{"type": "reasoning_text", "text": ""}]
+                out += self._open(item)
                 if self.summary_channel:
                     out.append(self.event("response.reasoning_summary_part.added", item_id=self.item["id"],
                                           output_index=self.index, summary_index=0,
@@ -770,11 +795,7 @@ class Assembler:
                 if self.lps_reasoning:
                     self.item["logprobs"] += self.lps_reasoning
                 extra, self.lps_reasoning = {"logprobs": self.lps_reasoning}, []
-            out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
-                                  content_index=0, delta=ev.text, **extra))
-            if self.summary_channel:
-                out.append(self.event("response.reasoning_summary_text.delta", item_id=self.item["id"],
-                                      output_index=self.index, summary_index=0, delta=ev.text))
+            out.append(self._reasoning_delta(self.item["id"], ev.text, **extra))
         elif kind == "content":
             if not ev.text:
                 return out

@@ -99,6 +99,7 @@ struct WindowScratch {
     // the block drafter's: its rows' q, k, v, attention and convolution coefficients, the selector's projection
     float *bq = nullptr, *bk = nullptr, *bv = nullptr, *bqo = nullptr, *bao = nullptr, *dyn = nullptr, *bh = nullptr;
     float *battn = nullptr, *blp = nullptr, *bsel = nullptr;
+    float* bpairs = nullptr;                     // the draft tree's selector dots of every candidate pair
     int32_t* bpos = nullptr;
 };
 

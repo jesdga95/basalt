@@ -80,6 +80,20 @@ public:
 
     bool init(std::string& err) {
         namespace mmq = basalt::prefill::mmq;
+        // Unlike the norm and compressor tensors, these five projections go
+        // straight to MMQ. Check before quantize selects its activation layout.
+        for (int il = 0; il < g_.n_layers; ++il) {
+            const auto fits = [&](const char* name, int rows) {
+                const DevTensor* w = m_.tensor(il, name);
+                if (!w || mmq::fits(w->type, rows)) return true;  // missing weights are reported by dense_in/out
+                err = "deepseek41: batched attention cannot use blk." + std::to_string(il) + "." + name +
+                      " (ggml type " + std::to_string(w->type) + ", " + std::to_string(rows) + " MMQ rows)";
+                return false;
+            };
+            if (!fits("attn_kv.weight", kLatent) || !fits("attn_q_a.weight", kAttnQRank) ||
+                !fits("attn_q_b.weight", kAttnHeads * kAttnHeadDim) || !fits("attn_output_a.weight", kAttnOutRank) ||
+                !fits("attn_output_b.weight", kAttnEmbd)) return false;
+        }
         const size_t C = (size_t) cap_, S = kSub;
         const Sizes z = sizes(c_.format);
         bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&

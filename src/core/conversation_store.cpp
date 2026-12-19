@@ -14,8 +14,8 @@
 // one checkpoint's state.  Both are keyed by the token prefix they belong to and by their bytes, so a conversation
 // written again a few turns on, or another one that starts the same way with the same bytes, refers to the files that
 // are there and writes only the new ones.  Block and state files nobody refers to are removed between writes.
-// A conversation stores the state of its root checkpoint (the end of the system prompt) and of its last kTurnStates
-// turn ends; the checkpoints a stride inside a long prompt and older turn ends are not written.
+// A conversation stores every checkpoint in its image. Earlier images stay available until the disk budget evicts
+// them, including checkpoints that a later image no longer holds.
 #include "basalt/core/conversation_store.hpp"
 #include "conversation_store_format.hpp"
 
@@ -50,6 +50,14 @@ ConversationStore::~ConversationStore() {
     if (thread_.joinable()) thread_.join();
 }
 
+bool ConversationStore::another_writes_locked() {
+    if (writer_lock_.handle != -1) return false;
+    basalt::platform::FileLock probe;
+    if (!basalt::platform::try_lock_file(dir_ + "/" + kWriterName, probe)) return true;
+    basalt::platform::unlock_file(probe);
+    return false;
+}
+
 bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error) {
     if (open_) { error = "conversation store: already open"; return false; }
     if (dir.empty() || !basalt::platform::make_dirs(dir)) {
@@ -59,6 +67,9 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
     dir_ = dir;
     identity_ = identity;
     budget_ = budget;
+    basalt::platform::make_dirs(dir_ + "/" + kShared);
+    std::lock_guard<std::mutex> lk(mu_);
+    DirLock dl(*this);   // no conversation is placed while the directory is listed: each one listed has its files listed
     std::vector<basalt::platform::DirFile> files;
     if (!basalt::platform::list_files(dir_, files)) {
         error = "conversation store: cannot list " + dir;
@@ -82,76 +93,18 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
             p.mtime = f.mtime;
             continue;
         }
-        auto e = std::make_unique<Entry>();
-        e->id = ++next_id_;
-        e->name = f.name;
-        e->bytes = f.bytes;
-        e->used = ++clock_;
-        e->mine = nk == NameKind::kConversation;
-        if (e->mine) {
-            std::string why;
-            ReadFd rf(path);
-            std::vector<uint64_t> hashes;
-            bool ok = rf.fd >= 0 && read_index(rf.fd, f.bytes, e->head, e->table, hashes, why) &&
-                      e->head.identity == identity_ && e->head.file_kind == kConversationFile;
-            if (ok) {
-                const Section* ids = nullptr;
-                const Section* imgs = nullptr;
-                const Section* refs = nullptr;
-                for (const Section& s : e->table) {
-                    if (s.kind == kIds) ids = &s;
-                    if (s.kind == kImgs) imgs = &s;
-                    if (s.kind == kRefs) refs = &s;
-                    if (s.kind == kCheck) {
-                        e->checks.push_back(s.meta[0]);
-                        e->check_keys.push_back((uint64_t) s.meta[2]);
-                        e->sources.push_back(s.meta[3] == ConversationCheckpoint::kPeriodic ||
-                                                     s.meta[3] == ConversationCheckpoint::kRoot
-                                                 ? (uint8_t) s.meta[3] : (uint8_t) ConversationCheckpoint::kTurnEnd);
-                    }
-                }
-                ok = ids && imgs && refs && ids->bytes == (uint64_t) e->head.n_ids * 4 &&
-                     imgs->bytes == (uint64_t) e->head.n_imgs * sizeof(ConversationImageKey) &&
-                     refs->bytes == (uint64_t) e->head.n_blocks * 8 &&
-                     (int64_t) e->checks.size() == e->head.n_checks;
-                if (ok) {
-                    e->ids.resize((size_t) e->head.n_ids);
-                    e->imgs.resize((size_t) e->head.n_imgs);
-                    e->blocks.resize((size_t) e->head.n_blocks);
-                    std::vector<Part> parts(3);
-                    parts[0] = {0, ids, ids->bytes, [&](uint64_t at, const uint8_t* p, uint64_t n) {
-                                    std::memcpy(reinterpret_cast<uint8_t*>(e->ids.data()) + at, p, n);
-                                    return true; }};
-                    parts[1] = {0, imgs, imgs->bytes, [&](uint64_t at, const uint8_t* p, uint64_t n) {
-                                    std::memcpy(reinterpret_cast<uint8_t*>(e->imgs.data()) + at, p, n);
-                                    return true; }};
-                    parts[2] = {0, refs, refs->bytes, [&](uint64_t at, const uint8_t* p, uint64_t n) {
-                                    std::memcpy(reinterpret_cast<uint8_t*>(e->blocks.data()) + at, p, n);
-                                    return true; }};
-                    uint64_t read = 0;
-                    size_t bad = 0;
-                    const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, read_bufs_);
-                    if (end == Read::kStopped) {   // no read buffer: the files stay, for an open that has one
-                        error = "conversation store: cannot index " + dir + " (" + why + ")";
-                        return false;
-                    }
-                    ok = end == Read::kDone;
-                }
-                ok = ok && key_of(e->ids, e->imgs, e->head.cvec != 0) == e->head.key;
-                for (int64_t c : e->checks) ok = ok && c > 0 && c <= e->head.n_ids;
-            }
-            if (!ok) {   // fail closed: a file of this identity that does not check out is removed
-                basalt::log::warn("basalt serve", "conversation cache: %s dropped (%s)", f.name.c_str(),
-                                  why.empty() ? "its tokens do not match its key" : why.c_str());
-                rf.close();
-                basalt::platform::remove_file(path);
-                ++stats_.dropped;
-                continue;
-            }
-            e->key = e->head.key;
-            e->cvec = e->head.cvec != 0;
-            for (uint64_t k : e->blocks) e->refs.push_back(part_name(identity_, 'b', k));
-            for (uint64_t k : e->check_keys) e->refs.push_back(part_name(identity_, 's', k));
+        std::string why;
+        bool stopped = false;
+        auto e = index_file(f, why, stopped);
+        if (stopped) {   // no read buffer: the files stay, for an open that has one
+            error = "conversation store: cannot index " + dir + " (" + why + ")";
+            return false;
+        }
+        if (!e) {   // fail closed: a file of this identity that does not check out is removed
+            basalt::log::warn("basalt serve", "conversation cache: %s dropped (%s)", f.name.c_str(), why.c_str());
+            basalt::platform::remove_file(path);
+            ++stats_.dropped;
+            continue;
         }
         entries_.push_back(std::move(e));
     }
@@ -172,13 +125,146 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
         ++i;
     }
     open_ = true;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        gc_locked(kOrphanAge);
-        evict_locked();
-    }
+    refreshed_at_ = now;
+    gc_locked(kOrphanAge);
+    evict_locked();
     thread_ = std::thread([this] { writer(); });
     return true;
+}
+
+std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const basalt::platform::DirFile& f,
+                                                                      std::string& why, bool& stopped) {
+    stopped = false;
+    auto e = std::make_unique<Entry>();
+    e->id = ++next_id_;
+    e->name = f.name;
+    e->bytes = f.bytes;
+    e->used = ++clock_;
+    e->mtime = f.mtime;
+    e->mine = name_kind(f.name, hex16(identity_) + "-") == NameKind::kConversation;
+    if (!e->mine) return e;   // another identity's: counted for the budget only
+    ReadFd rf(dir_ + "/" + f.name);
+    std::vector<uint64_t> hashes;
+    bool ok = rf.fd >= 0 && read_index(rf.fd, f.bytes, e->head, e->table, hashes, why) &&
+              e->head.identity == identity_ && e->head.file_kind == kConversationFile;
+    if (ok) {
+        const Section* ids = nullptr;
+        const Section* imgs = nullptr;
+        const Section* refs = nullptr;
+        for (const Section& s : e->table) {
+            if (s.kind == kIds) ids = &s;
+            if (s.kind == kImgs) imgs = &s;
+            if (s.kind == kRefs) refs = &s;
+            if (s.kind == kCheck) {
+                e->checks.push_back(s.meta[0]);
+                e->check_keys.push_back((uint64_t) s.meta[2]);
+                e->sources.push_back(s.meta[3] == ConversationCheckpoint::kPeriodic ||
+                                             s.meta[3] == ConversationCheckpoint::kRoot
+                                         ? (uint8_t) s.meta[3] : (uint8_t) ConversationCheckpoint::kTurnEnd);
+            }
+        }
+        ok = ids && imgs && refs && ids->bytes == (uint64_t) e->head.n_ids * 4 &&
+             imgs->bytes == (uint64_t) e->head.n_imgs * sizeof(ConversationImageKey) &&
+             refs->bytes == (uint64_t) e->head.n_blocks * 8 &&
+             (int64_t) e->checks.size() == e->head.n_checks;
+        if (ok) {
+            e->ids.resize((size_t) e->head.n_ids);
+            e->imgs.resize((size_t) e->head.n_imgs);
+            e->blocks.resize((size_t) e->head.n_blocks);
+            std::vector<Part> parts(3);
+            parts[0] = {0, ids, ids->bytes, [&](uint64_t at, const uint8_t* p, uint64_t n) {
+                            std::memcpy(reinterpret_cast<uint8_t*>(e->ids.data()) + at, p, n);
+                            return true; }};
+            parts[1] = {0, imgs, imgs->bytes, [&](uint64_t at, const uint8_t* p, uint64_t n) {
+                            std::memcpy(reinterpret_cast<uint8_t*>(e->imgs.data()) + at, p, n);
+                            return true; }};
+            parts[2] = {0, refs, refs->bytes, [&](uint64_t at, const uint8_t* p, uint64_t n) {
+                            std::memcpy(reinterpret_cast<uint8_t*>(e->blocks.data()) + at, p, n);
+                            return true; }};
+            uint64_t read = 0;
+            size_t bad = 0;
+            const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, read_bufs_);
+            if (end == Read::kStopped) {
+                stopped = true;
+                return nullptr;
+            }
+            ok = end == Read::kDone;
+        }
+        ok = ok && key_of(e->ids, e->imgs, e->head.cvec != 0) == e->head.key;
+        for (int64_t c : e->checks) ok = ok && c > 0 && c <= e->head.n_ids;
+    }
+    if (!ok) {
+        if (why.empty()) why = "its tokens do not match its key";
+        return nullptr;
+    }
+    e->key = e->head.key;
+    e->cvec = e->head.cvec != 0;
+    for (uint64_t k : e->blocks) e->refs.push_back(part_name(identity_, 'b', k));
+    for (uint64_t k : e->check_keys) e->refs.push_back(part_name(identity_, 's', k));
+    return e;
+}
+
+void ConversationStore::refresh_locked() {
+    refreshed_at_ = basalt::platform::file_time_now();
+    std::vector<basalt::platform::DirFile> files;
+    if (!basalt::platform::list_files(dir_, files)) return;
+    const std::string prefix = hex16(identity_) + "-";
+    std::map<std::string, const basalt::platform::DirFile*> on_disk;
+    for (const auto& f : files) {
+        if (f.name.size() <= 4 || f.name.compare(f.name.size() - 4, 4, kExt) != 0) continue;
+        on_disk[f.name] = &f;
+        const NameKind nk = name_kind(f.name, prefix);
+        if (nk == NameKind::kBlock || nk == NameKind::kState) {
+            auto [it, fresh] = parts_.try_emplace(f.name);
+            if (fresh) {   // another process's
+                it->second.bytes = f.bytes;
+                it->second.mtime = f.mtime;
+            } else {
+                it->second.mtime = std::max(it->second.mtime, f.mtime);
+            }
+        }
+    }
+    // the entries whose files another process removed (evicted, superseded) leave the index; their files
+    // are not this process's to remove
+    for (size_t i = 0; i < entries_.size();) {
+        Entry& e = *entries_[i];
+        auto it = on_disk.find(e.name);
+        if (e.job || reading_.count(e.name)) { ++i; continue; }
+        if (it == on_disk.end()) {
+            release_locked(e.refs);
+            entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+            continue;
+        }
+        if (it->second->bytes != e.bytes) {   // written again by another process: indexed again below
+            release_locked(e.refs);
+            entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+            continue;
+        }
+        e.mtime = std::max(e.mtime, it->second->mtime);
+        ++i;
+    }
+    // the conversations another process placed: indexed as open() indexes them, a bad one skipped (open() removes it)
+    for (const auto& [name, f] : on_disk) {
+        const NameKind nk = name_kind(name, prefix);
+        if (nk == NameKind::kBlock || nk == NameKind::kState) continue;
+        const bool known = std::any_of(entries_.begin(), entries_.end(), [&](const auto& e) { return e->name == name; });
+        // one this process dropped while a read held it open stays on disk until the read closes: not indexed again
+        if (known || unlinked_.count(name)) continue;
+        std::string why;
+        bool stopped = false;
+        auto e = index_file(*f, why, stopped);
+        if (!e) continue;
+        bool whole = true;
+        for (const auto& r : e->refs) whole = whole && parts_.count(r) != 0;
+        if (!whole) continue;   // its parts are not all there (yet): the next look
+        for (const auto& r : e->refs) ++parts_[r].refs;
+        entries_.push_back(std::move(e));
+    }
+    // a part file gone from the directory that nothing here refers to is forgotten
+    for (auto it = parts_.begin(); it != parts_.end();) {
+        if (it->second.refs == 0 && !on_disk.count(it->first) && !reading_.count(it->first)) it = parts_.erase(it);
+        else ++it;
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ matching
@@ -191,10 +277,11 @@ void ConversationStore::each_live_ids(bool cvec, const std::function<void(const 
 }
 
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
-                                                 const std::vector<ConversationImageKey>& images, bool cvec) const {
+                                                 const std::vector<ConversationImageKey>& images, bool cvec) {
     Match best;
     if (!open_ || n < 2) return best;
     std::lock_guard<std::mutex> lk(mu_);
+    if (basalt::platform::file_time_now() - refreshed_at_ >= kRefreshEvery) refresh_locked();
     uint64_t best_used = 0;
     for (size_t i = 0; i < entries_.size(); ++i) {
         const Entry& e = *entries_[i];
@@ -237,6 +324,25 @@ bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector
     return false;
 }
 
+bool ConversationStore::holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const {
+    if (!open_) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& c : checks) {
+        const int64_t len = (int64_t) c.ids.size();
+        if (len <= 0) return false;
+        const auto covers = [&](const auto& e) {
+            if (!e->mine || e->cvec != cvec || e->ids.size() < c.ids.size()) return false;
+            if (e->ids.size() != c.ids.size() && std::find(e->checks.begin(), e->checks.end(), len) == e->checks.end())
+                return false;
+            return std::equal(c.ids.begin(), c.ids.end(), e->ids.begin()) &&
+                   count_imgs_below(e->imgs, len) == c.imgs.size() &&
+                   std::equal(c.imgs.begin(), c.imgs.end(), e->imgs.begin());
+        };
+        if (std::none_of(entries_.begin(), entries_.end(), covers)) return false;
+    }
+    return true;
+}
+
 
 // ------------------------------------------------------------------------------------------------ loading
 
@@ -250,7 +356,11 @@ ConversationStore::Entry* ConversationStore::find_entry_locked(const Match& m) c
 
 void ConversationStore::touch(const Match& m) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (Entry* e = find_entry_locked(m)) e->used = ++clock_;
+    if (Entry* e = find_entry_locked(m)) {
+        e->used = ++clock_;
+        // the other processes on the directory read its use from the file's write time
+        if (!e->job && basalt::platform::touch_file(dir_ + "/" + e->name)) e->mtime = basalt::platform::file_time_now();
+    }
 }
 
 uint64_t ConversationStore::load_bytes(const Match& m, bool kv) const {
@@ -337,7 +447,12 @@ void ConversationStore::unlink_unread_locked() {
 }
 
 void ConversationStore::gc_locked(int64_t min_age) {
-    const int64_t now = min_age > 0 ? basalt::platform::file_time_now() : 0;
+    // the references are every process's: what the directory holds is indexed first, under the lock that keeps
+    // another process from placing or removing files meanwhile
+    DirLock dl(*this);
+    refresh_locked();
+    if (another_writes_locked()) return;   // the files it takes up again are not told apart: that process's next pass
+    const int64_t now = basalt::platform::file_time_now();
     for (auto it = parts_.begin(); it != parts_.end();) {
         if (it->second.refs > 0 || reading_.count(it->first) || (min_age > 0 && now - it->second.mtime < min_age)) {
             ++it;
@@ -352,16 +467,26 @@ void ConversationStore::gc_locked(int64_t min_age) {
 
 void ConversationStore::evict_locked(uint64_t need) {
     if (need > budget_) return;
-    const auto over = [&]() { return counted_bytes_locked() > budget_ - need; };
-    if (over()) {   // what nobody uses goes first
-        unlink_unread_locked();
-        gc_locked(0);
-    }
+    if (counted_bytes_locked() <= budget_ - need) return;
+    DirLock dl(*this);
+    unlink_unread_locked();   // what nobody uses goes first
+    gc_locked(0);
+    // what of it has to wait for another process's write is not for an eviction to make up
+    const auto over = [&]() {
+        uint64_t unused = 0;
+        for (const auto& [n, p] : parts_) if (p.refs == 0 && !reading_.count(n)) unused += p.bytes;
+        return counted_bytes_locked() - unused > budget_ - need;
+    };
     while (over()) {
+        // the least recently used, by the files' times (every process's use) and then this process's own order
         size_t victim = SIZE_MAX;
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i]->job && !reading_.count(entries_[i]->name) &&
-                (victim == SIZE_MAX || entries_[i]->used < entries_[victim]->used)) victim = i;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const Entry& e = *entries_[i];
+            if (e.job || reading_.count(e.name)) continue;
+            if (victim == SIZE_MAX || e.mtime < entries_[victim]->mtime ||
+                (e.mtime == entries_[victim]->mtime && e.used < entries_[victim]->used))
+                victim = i;
+        }
         if (victim == SIZE_MAX) break;
         drop_locked(victim);
         gc_locked(0);
@@ -373,6 +498,7 @@ ConversationStore::Cleared ConversationStore::clear() {
     Cleared out;
     if (!open_) return out;
     std::lock_guard<std::mutex> lk(mu_);
+    DirLock dl(*this);
     const uint64_t before = counted_bytes_locked();
     for (size_t i = entries_.size(); i-- > 0;) {
         if (!entries_[i]->mine) continue;
@@ -411,6 +537,36 @@ ConversationStore::Stats ConversationStore::stats() const {
     s.refused_queue = refused_queue_.load();
     return s;
 }
+
+bool ConversationStore::within_volume(uint64_t bytes, uint64_t queued, uint64_t free_bytes) {
+    return free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
+           bytes <= free_bytes - kSpaceFloor - queued;
+}
+
+ConversationStore::PutRoom ConversationStore::put_room(uint64_t bytes, uint64_t queue_cap) const {
+    if (!open_) return PutRoom::Closed;
+    if (bytes > budget_) return PutRoom::Budget;
+    if (bytes > queue_cap) return PutRoom::QueueCap;
+    const uint64_t queued = queued_bytes();
+    if (!within_volume(bytes, queued, basalt::platform::disk_free_bytes(dir_))) return PutRoom::Volume;
+    if (!conversation_queue_takes(queued, bytes, queue_cap)) return PutRoom::QueueFull;
+    return PutRoom::Ok;
+}
+
+const char* ConversationStore::room_text(PutRoom room) {
+    switch (room) {
+        case PutRoom::Ok: return "room";
+        case PutRoom::Closed: return "the disk tier is not open";
+        case PutRoom::Budget: return "it is larger than the disk budget (--conversation-cache-disk-mib)";
+        case PutRoom::QueueCap: return "it is larger than the RAM one write may hold "
+                                       "(--conversation-cache-disk-queue-mib)";
+        case PutRoom::Volume: return "its files would leave less of the volume free than the floor keeps";
+        case PutRoom::QueueFull: return "the conversations waiting for the writer fill that RAM";
+    }
+    return "it is not written";
+}
+
+uint64_t ConversationStore::volume_free() const { return basalt::platform::disk_free_bytes(dir_); }
 
 uint64_t ConversationStore::counted_bytes_locked() const {
     uint64_t t = 0;
@@ -505,8 +661,7 @@ bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
         return false;
     }
     const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
-    const bool room = free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
-                      bytes <= free_bytes - kSpaceFloor - queued;
+    const bool room = within_volume(bytes, queued, free_bytes);
     if (!room) ++refused_volume_;
     if (!room && !full_said_.exchange(true))
         basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, so conversations are not written "

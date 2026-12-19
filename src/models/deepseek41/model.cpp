@@ -860,6 +860,12 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         std::vector<core::KvFloorCheck> floors;
         for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
         if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
+        for (int c = 0; r.ok() && req.kv_floor == 0 && c < cards(); ++c) {
+            core::OnDevice here(card_device(c));
+            const auto why = ctxp::pool_refusal(kv_pool_[(size_t) c].pool.budget(),
+                                                kv_floor_shape(c).plan.conv(1), card_device(c));
+            if (!why.empty()) r = {model::Status::Error, why};
+        }
     };
     // one slot: no slot's buffers come out of the budgets later, so the floors are checked before the tier opens
     if (r.ok() && req.sessions <= 1) check_floors();

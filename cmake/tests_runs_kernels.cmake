@@ -328,7 +328,8 @@ if(NOT _iq_python STREQUAL "")
   # the converter's own tests (the checkpoint repack, the pack sections, the requantizers): plain unittest, host only
   basalt_cpu_test(NAME convert_tests COMMAND ${_iq_python} -m unittest discover -s tools/convert -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(convert_tests PROPERTIES TIMEOUT 300)
+  # keep OpenBLAS single-threaded so concurrent CTest jobs do not oversubscribe CPU cores
+  set_tests_properties(convert_tests PROPERTIES ENVIRONMENT "OPENBLAS_NUM_THREADS=1" TIMEOUT 300)
   # the v1 -> v2 file migration on a tiny file
   basalt_cpu_test(NAME migration_tests COMMAND ${_iq_python} -m unittest discover -s tools/migrations -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -539,6 +540,13 @@ target_link_libraries(sampler_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME sampler_parity COMMAND sampler_parity --selftest)
 basalt_gpu_test(NAME sampler_split_parity COMMAND sampler_parity --split)
 basalt_gpu_test(NAME sampler_drawn_parity COMMAND sampler_parity --drawn)
+# the wide sampler with a seed and draw index of its own for every row against the one-row call of each row, the same
+# tokens (GPU, synthetic; --bench times N one-row calls against one batched call)
+add_executable(sampler_rows_wide_parity tests/kernels/sampler_rows_wide_parity.cpp)
+target_include_directories(sampler_rows_wide_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(sampler_rows_wide_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME sampler_rows_wide_parity COMMAND sampler_rows_wide_parity)
+set_tests_properties(sampler_rows_wide_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # a pick's log probability and the row's likeliest tokens (row_logprobs) against a double CPU reference
 add_executable(logprobs_parity tests/kernels/logprobs_parity.cpp)
 target_include_directories(logprobs_parity PRIVATE ${_gpu_include_directories})
@@ -751,6 +759,22 @@ target_include_directories(kv_stream_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_stream_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_stream_parity COMMAND kv_stream_parity)
 
+# Disk-backed INT8 KV streaming vs resident attention, full verify window and error abort (GPU, synthetic, no model).
+add_executable(kv_stream_disk_parity tests/models/qwen4exp/kernels/kv_stream_disk_parity.cpp)
+target_include_directories(kv_stream_disk_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_stream_disk_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_stream_disk_parity COMMAND kv_stream_disk_parity)
+add_executable(kv_disk_verifier_test tests/models/qwen4exp/kv_disk_verifier_test.cpp)
+target_include_directories(kv_disk_verifier_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_disk_verifier_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_disk_verifier_test COMMAND kv_disk_verifier_test)
+if(BASALT_BUILD_BENCH)
+  add_executable(kv_stream_disk_bench tests/models/qwen4exp/kernels/kv_stream_disk_bench.cu)
+  set_target_properties(kv_stream_disk_bench PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+  target_include_directories(kv_stream_disk_bench PRIVATE ${_gpu_include_directories})
+  target_link_libraries(kv_stream_disk_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+endif()
+
 # the hybrid K8V4 KV (INT8 K + rotated Q4_0 V) vs host references (GPU, synthetic, no model).
 add_executable(kv_hybrid_parity tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp)
 target_include_directories(kv_hybrid_parity PRIVATE ${_gpu_include_directories})
@@ -795,3 +819,11 @@ target_link_libraries(mtp_rows_parity PRIVATE model_qwen4exp_kernels ${_gpu_runt
 basalt_gpu_test(NAME mtp_rows_parity COMMAND mtp_rows_parity)
 set_tests_properties(mtp_rows_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+# Mistral 5 Nano's routed experts at decode, L2-cold: the time a layer and the outputs' hash (synthetic, GPU, no model)
+add_executable(m5_expert_bench tests/kernels/m5_expert_bench.cu)
+target_include_directories(m5_expert_bench PRIVATE ${_gpu_include_directories})
+target_link_libraries(m5_expert_bench PRIVATE kernels ${_gpu_runtime_target})
+# Mistral 5 Nano's dense MXFP8 GEMVs at decode, L2-cold: the time a call, GB/s and the outputs' hash (synthetic, GPU)
+add_executable(m5_mx_bench tests/kernels/m5_mx_bench.cu)
+target_include_directories(m5_mx_bench PRIVATE ${_gpu_include_directories})
+target_link_libraries(m5_mx_bench PRIVATE kernels ${_gpu_runtime_target})

@@ -628,7 +628,7 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     shape = ('{"type": "function", "function": {"name": ..., "parameters": {...}}}' if wrapper else
              '{"name": ..., "input_schema": {...}}')
     try:
-        tools = _object_list(value, "tools")
+        tools = _object_list(value, "tools").copy()
     except ValueError:
         raise ValueError(f"tools must be a list of tool objects, each {shape}") from None
     key = "parameters" if wrapper else "input_schema"
@@ -636,10 +636,20 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
         fn = t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
             raise ValueError(f"tools[{i}] has no name: each tool must be {shape}")
+        # MCP tools/list entries can arrive alongside native function definitions.
+        # Normalize before validation so the template and the grammar see the same schema.
+        if "inputSchema" in fn and key not in fn:
+            normalized = fn.copy()
+            normalized[key] = normalized.pop("inputSchema")
+            tools[i] = normalized if fn is t else {**t, wrapper: normalized}
+            fn = normalized
         schema = fn.get(key)
         if schema is not None and not isinstance(schema, dict):
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '
                              f"parameters), not {type(schema).__name__}")
+        if isinstance(schema, dict) and schema.get("properties") is not None and not isinstance(schema["properties"], dict):
+            raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}.properties" must be an object, '
+                             f'not {type(schema["properties"]).__name__}')
     return stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
 
 
