@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <exception>
@@ -20,6 +21,14 @@ using namespace detail;
 
 bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     const int64_t T = chunk_len(c0);
+    constexpr int64_t kPerThread = 2048;
+    const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
+    int64_t batch = T;
+    if (ss.ple.table->mode() == basalt::kernels::PleIo::Direct) {
+        uint64_t available = 0, floor = 0;
+        basalt::platform::ram_guard_level(&available, &floor);
+        batch = basalt::kernels::ple_gather_tokens(T, nt, available, floor);
+    }
     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
     // tokens [a, b): their rows' ids, then the rows.  A long chunk's share runs on several threads: the first chunk's
     // gather runs beside layer 0 alone, and one thread's random reads of the table outlast that layer several times
@@ -32,11 +41,12 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
             pv[0] = pv[1];
             pv[1] = tok;
         }
-        return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
-                                         m.ple_emb_host[buf] + a * N, pe);
+        // Split only the temporary host reads. The GPU sees the same rows and chunk boundaries.
+        for (int64_t i = a; i < b; i += batch)
+            if (!ss.ple.table->gather_rows(ids + i * basalt::kernels::PLE_N_HEADS, (size_t) std::min(batch, b - i),
+                                           m.ple_emb_host[buf] + i * N, pe)) return false;
+        return true;
     };
-    constexpr int64_t kPerThread = 2048;
-    const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
     if (nt == 1) return part(0, T, e);
     std::vector<std::string> errs((size_t) nt);
     std::vector<std::future<bool>> fut;
