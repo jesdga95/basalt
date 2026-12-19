@@ -179,8 +179,10 @@ class Gate(unittest.TestCase):
         self.assertEqual(run([good_row(notes="LOSSY run")]).status, "fail")
         self.assertEqual(run([good_row(engine_args="--gpu 0 --max-context 66661 --kv int8 --draft-off 1")]).status, "fail")
         self.assertEqual(run([good_row(engine_args="--gpu 0 --max-context 66661 --kv int8")]).status, "pass")
-        self.assertEqual(run([good_row(engine_args="--gpu 0,1 --gpu-mode peer --gpu-share 3,1 --max-context 66661 --kv int8")]).status, "pass")
-        self.assertEqual(run([good_row(engine_args="--gpu 0,1 --gpu-mode auto --max-context 66661 --kv int8")]).status, "fail")
+        cards = good_row(engine_args="--gpu 0,1 --gpu-mode peer --gpu-share 3,1 --max-context 66661 --kv int8")
+        cards["gpus"] *= 2
+        self.assertEqual(run([cards]).status, "pass")
+        self.assertEqual(run([dict(cards, engine_args="--gpu 0,1 --gpu-mode auto --max-context 66661 --kv int8")]).status, "fail")
         self.assertEqual(run([good_row(preset="mine")]).status, "fail")
 
     def test_a_second_file_of_one_setup_fails(self):
@@ -194,6 +196,27 @@ class Gate(unittest.TestCase):
         base_row = copy.deepcopy(next(x for x in BASE_ROWS.values() if "cpu" in x))
         del base_row["cpu"]
         self.assertEqual(run([base_row]).status, "fail")
+
+    def test_gpu_arguments_must_agree_with_the_recorded_cards(self):
+        single = good_row(engine_args="--gpu 0")
+        for n, args in ((1, "--gpu 0,1 --gpu-mode split --gpu-share 3,1"),
+                        (1, "--gpu-mode peer"), (1, "--gpu-mode split --gpu-share 3,1"),
+                        (1, "--gpu 0,1"), (2, "--gpu 0 --gpu-mode peer"),
+                        (2, "--gpu 0,00 --gpu-mode split"), (2, "--gpu-mode split --gpu-share 1,1,1"),
+                        (2, "--gpu 0,1 --gpu-mode peer --gpu-mode split"),
+                        (2, "--gpu 0,1 --gpu-mode split --gpu-share 1,2 --gpu-share 3,1")):
+            with self.subTest(cards=n, args=args):
+                other = dict(single, gpus=single["gpus"] * n, engine_args=args)
+                problems = []
+                cb.check_row(other, problems.append)
+                self.assertTrue(problems)
+                self.assertEqual(run([other]).status, "fail")
+        fake = dict(single, engine_args="--gpu 0,1 --gpu-mode split --gpu-share 3,1")
+        self.assertEqual(run([single, fake]).status, "fail")
+        two = dict(single, gpus=single["gpus"] * 2, engine_args="--gpu 3, 1 --gpu-mode split --gpu-share 3, 1")
+        self.assertEqual(run([two]).status, "pass")
+        for legacy in (dict(two, engine_args="--gpu 0,1"), {k: v for k, v in two.items() if k != "engine_args"}):
+            self.assertEqual(run([legacy]).status, "pass")
 
     def test_gpu_layouts_and_updates_to_a_hardware_only_id(self):
         cards = good_row(engine_args="--gpu 0,1", notes="two cards")
@@ -258,10 +281,12 @@ class Gate(unittest.TestCase):
         for shares in ("1", "0,1", "1,0.00", "0,0", "-1,2", "1,,2", "1,", ",2", ".,1", "1.2.3,4", "nan,1"):
             with self.subTest(shares=shares):
                 row = good_row(engine_args=f"--gpu 0,1 --gpu-mode split --gpu-share {shares}")
+                row["gpus"] *= 2
                 self.assertEqual(cb.gpu_layout(row), ("split", shares))
                 self.assertEqual(run([row]).status, "fail")
         for cards, shares in (("0,1", "1,2,3"), ("0,1,2", "3,1")):
             row = good_row(engine_args=f"--gpu-share {shares} --gpu {cards} --gpu-mode split")
+            row["gpus"] *= len(cards.split(","))
             result = run([row])
             self.assertEqual(result.status, "fail")
             self.assertIn("one positive number per card", result.reasons[0])

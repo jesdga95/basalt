@@ -26,8 +26,7 @@ PATH_RE = re.compile(re.escape(RUNS_PREFIX) + r"[^/]+/[0-9a-f]{%d}\.json" % cb.I
 MAX_NEW_ROWS = 12
 PRESET = "community-1"
 # The engine arguments the community preset passes (bench_main.cpp; the cards, their mode and shares are the submitter's): anything else is a lossy or off-preset run.
-ENGINE_FLAGS = {"--gpu": re.compile(r"\d+(,\d+)*").fullmatch, "--gpu-mode": re.compile("peer|split|tensor").fullmatch,
-                "--gpu-share": cb.share_ratio, "--max-context": re.compile(r"\d{4,7}").fullmatch,
+ENGINE_FLAGS = {**cb.GPU_FLAGS, "--max-context": re.compile(r"\d{4,7}").fullmatch,
                 "--kv": re.compile("|".join(re.escape(k) for k in cb.KV_FORMATS)).fullmatch}
 # Band: a new row's decode_tps and prefill_16k_tps must lie in [lowest/BAND, highest*BAND] of the earlier rows of the
 # same model, GPU name and GPU count (different quants of one card spread widely).
@@ -101,9 +100,6 @@ def check_engine_args(row, label, gate):
             gate.fail(f"{label}: engine_args has '{toks[i]}' outside the community preset's --gpu, --gpu-mode, --gpu-share, --max-context and --kv (a lossy or off-preset run)")
             return
         i += 2
-    flags = dict(zip(toks[::2], toks[1::2]))
-    if "--gpu" in flags and "--gpu-share" in flags and flags["--gpu"].count(",") != flags["--gpu-share"].count(","):
-        gate.fail(f"{label}: --gpu-share needs one positive number per card of --gpu")
 
 
 def plausible(row, earlier, label, gate):

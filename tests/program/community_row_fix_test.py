@@ -217,7 +217,8 @@ with tempfile.TemporaryDirectory() as d:
         ("cpu missing", drop("cpu", "ram_gbps"), True),
         ("submitter", edit(submitter="other"), False), ("model", edit(model="DeepSeek-V4.1-Flash"), False), ("quant", edit(quant="IQ4_XS"), False),
         ("gpu power", gpu(0, power_w=401), False), ("gpu vram", gpu(1, vram_gib=17), False), ("gpu name", gpu(1, name="RTX 5070"), False),
-        ("gpu order", lambda r: r["gpus"].reverse(), False), ("one gpu fewer", lambda r: r["gpus"].pop(), False),
+        ("gpu order", lambda r: r["gpus"].reverse(), False),
+        ("one gpu fewer", edit(gpus=row()["gpus"][:1], engine_args="--gpu 0 --max-context 8192 --kv int8"), False),
         ("cpu", edit(cpu="Other CPU"), False), ("ram_gib", edit(ram_gib=65), False), ("os", edit(os="WSL2"), False),
     ]
     for name, change, same in variants:

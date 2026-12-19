@@ -130,6 +130,8 @@ def check_row(r, err):
             err(f"{key} must be a number from 0 to 100")
     if "engine_args" in r and not (is_text(r["engine_args"]) and len(r["engine_args"]) <= MAX_ENGINE_ARGS and not CONTROL.search(r["engine_args"])):
         err(f"engine_args must be a non-empty string of at most {MAX_ENGINE_ARGS} characters, without control characters")
+    elif "engine_args" in r and isinstance(r.get("gpus"), list):
+        check_gpu_args(r["engine_args"], len(r["gpus"]), err)
     if "ram_gbps" in r and not is_pos(r["ram_gbps"]):
         err("ram_gbps must be a number > 0")
     if "cpu" in r and not (is_text(r["cpu"]) and len(r["cpu"]) <= 80 and not CONTROL.search(r["cpu"])):
@@ -212,6 +214,33 @@ def share_ratio(csv):
         return None
     divisor = math.gcd(*weights)
     return ",".join(str(w // divisor) for w in weights)
+
+
+GPU_FLAGS = {"--gpu": re.compile(r"[0-9]{1,4}(,[0-9]{1,4})*").fullmatch,
+             "--gpu-mode": re.compile("peer|split|tensor").fullmatch, "--gpu-share": share_ratio}
+
+
+def check_gpu_args(args, count, err):
+    """Older runs can omit GPU flags. Each flag present must describe the recorded list of cards."""
+    tokens = engine_tokens(args)
+    flags = {}
+    for i in range(0, len(tokens), 2):
+        key = tokens[i]
+        if key not in GPU_FLAGS:
+            continue
+        if key in flags:
+            return err(f"engine_args repeats {key}")
+        if i + 1 == len(tokens) or not GPU_FLAGS[key](tokens[i + 1]):
+            return err(f"engine_args has a missing or invalid value for {key}")
+        flags[key] = tokens[i + 1]
+    if "--gpu" in flags:
+        cards = flags["--gpu"].split(",")
+        if len(cards) != count or len(set(map(int, cards))) != count:
+            err("--gpu needs one distinct card number per entry in gpus")
+    if count < 2 and ("--gpu-mode" in flags or "--gpu-share" in flags):
+        err("--gpu-mode and --gpu-share need at least two cards in gpus")
+    if "--gpu-share" in flags and flags["--gpu-share"].count(",") + 1 != count:
+        err("--gpu-share needs one positive number per card in gpus")
 
 
 def raw_gpu_layout(row):
