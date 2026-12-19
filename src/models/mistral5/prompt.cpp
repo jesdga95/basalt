@@ -358,7 +358,13 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
     core::ExpertTier* tier = m_.tier();
-    if (!tier->reclaim(err, true)) return false;
+    // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
+    bool no_room = false;
+    if (!tier->reclaim(err, true, &no_room)) {
+        if (!no_room) return false;
+        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
+        err.clear();
+    }
     tier->grow();
     if (!m_.experts()->prompt_begin(st, err)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
