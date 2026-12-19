@@ -174,3 +174,22 @@ about 5% between two runs.
 
 The 5060 Ti alone (`--gpu 1`, same flags) decodes 65 / 67 / 65 tok/s without the drafter and 80 / 143 / 79 with it, and reads a
 16K prompt at 3,899 tok/s.
+
+### FP8 and NVFP4 with MTP
+
+One RTX 5090 at 475 W, `--spec 4`, 131,072 positions, 15 CPU workers and the same frozen expert placement
+(220 GPU copies per layer on average). Each row is a fresh engine in run order, with `basalt-bench --seed 1`,
+the three decode fixtures and `-p 16384` (14,856 actual prompt tokens with this tokenizer). Values are tokens/s.
+The single-slot pool, including 201 MiB of fixed state, used 1,023 MiB with FP8 and 691 MiB with NVFP4.
+
+| Run | Cache | Conversation | Structured output | Prose | Prompt read |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A1 | FP8 | 144.3 | 143.2 | 209.7 | 10,295 |
+| B1 | NVFP4 | 155.7 | 137.4 | 208.3 | 10,281 |
+| B2 | NVFP4 | 155.9 | 137.8 | 208.7 | 10,288 |
+| A2 | FP8 | 144.4 | 142.2 | 208.7 | 10,295 |
+
+NVFP4 gained 7.9% on conversation and lost 3.6% on structured output. The structured replies differed
+(7,447 tokens with FP8 and 7,680 with NVFP4), and draft acceptance fell from 92–93% to about 90%.
+Prose and prompt read changed by less than 1%. Frozen placement leaves the saved memory unused.
+See [cache quality](../precision/mistral5.md#nvfp4-cache-quality) for the precision cost.
