@@ -8,6 +8,7 @@
 // on a fixed grid of positions, the cache rows of the next tile loading while the current one is computed. The softmax
 // is online, in fp32, base 2. (The prompt attention is attn_prompt.cu.)
 #include "attn_split.cuh"
+#include "kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -68,7 +69,7 @@ struct Cfg {
 template <int RG, int KF, int kKeys>
 struct RawLayout {
     using C = Cfg<RG, kKeys>;
-    static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16;
+    static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16 && KF != (int) KvType::N4;
     static constexpr int kRow = kFrag ? C::kRowF : HD;   // a raw row's bytes
     static constexpr int kCodes = kFrag ? C::kRawCodesF : C::kRawCodes, kStage = kFrag ? C::kRawF : C::kRaw;
     static constexpr int kOff = kFrag ? 0 : 2 * C::kTile;   // the raw stages' offset
@@ -93,6 +94,9 @@ __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
 }
 __device__ __forceinline__ void cp4(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 4 : 0));
+}
+__device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 8 : 0));
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
@@ -189,6 +193,28 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     };
     // E4M3, int8: the codes (and scales) of a tile's key and value rows as stored
     const auto stage_raw = [&](int tile, int buf) {
+        if constexpr (KF == (int) KvType::N4) {   // NVFP4: a row's 64 code bytes of head h, then its 8 scale bytes, in a 128-byte raw row
+            constexpr int per_row = HD / 32, n = 2 * kKeys * per_row;
+            constexpr int64_t head_bytes = HD / 2;
+            uint8_t* raw = sm + R::kOff + buf * R::kStage;
+            for (int i = tid; i < n; i += C::kThreads) {
+                const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
+                const int key = tile * kKeys + j;
+                const bool ok = key >= kmin && key <= kmax;
+                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
+                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, h, (int) head_bytes, 1) + 16 * c;
+                cp16(raw + (isv * kKeys + j) * R::kRow + 16 * c, src, ok);
+            }
+            for (int i = tid; i < 2 * kKeys; i += C::kThreads) {
+                const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
+                const bool ok = key >= kmin && key <= kmax;
+                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
+                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, 0, (int) head_bytes, 1) +
+                                     (int64_t) sh.n_kv * head_bytes + h * (HD / kKvGroup4);
+                cp8(raw + i * R::kRow + (int) head_bytes, src, ok);
+            }
+            return;
+        }
         constexpr int per_row = HD / 16, n = 2 * kKeys * per_row, ng = HD / kKvGroup;
         uint8_t* raw = sm + R::kOff + buf * R::kStage;
         for (int i = tid; i < n; i += C::kThreads) {
@@ -218,6 +244,11 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         __half* kt = reinterpret_cast<__half*>(sm + to * C::kTile);
         for (int i = tid; i < n; i += C::kThreads) {
             const int r = i / per_row, c = i - r * per_row;   // r: key rows then value rows
+            if constexpr (KF == (int) KvType::N4) {
+                const uint4 o4 = kv4_decode8(*reinterpret_cast<const uint32_t*>(raw + r * HD + 4 * c), raw[r * HD + HD / 2 + c / 2]);
+                *reinterpret_cast<uint4*>(kt + r * C::kLd + 8 * c) = o4;
+                continue;
+            }
             const uint2 w2 = *reinterpret_cast<const uint2*>(raw + r * HD + 8 * c);
             const unsigned w[2] = {w2.x, w2.y};
             __half2 o2[4];
@@ -396,7 +427,8 @@ void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
 
 template <int RG>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
-    if (a.kv_type == KvType::F8) launch_kf<RG, (int) KvType::F8>(a, rows, grid, st);
+    if (a.kv_type == KvType::N4) launch_kf<RG, (int) KvType::N4>(a, rows, grid, st);
+    else if (a.kv_type == KvType::F8) launch_kf<RG, (int) KvType::F8>(a, rows, grid, st);
     else if (a.kv_type == KvType::I8) launch_kf<RG, (int) KvType::I8>(a, rows, grid, st);
     else launch_kf<RG, (int) KvType::F16>(a, rows, grid, st);
 }
