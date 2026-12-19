@@ -18,6 +18,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
 
 #include <cuda_runtime.h>
@@ -103,11 +104,110 @@ struct DraftState {
     }
 };
 
+
+inline spec::dflash2::Shape draft_shape(const Geometry& g) {
+    const DraftGeometry& d = g.draft;
+    spec::dflash2::Shape sh;
+    sh.H = g.n_embd;
+    sh.n_head = d.n_head;
+    sh.n_kv = d.n_kv;
+    sh.head_dim = d.hd;
+    sh.conv_group = d.conv_group;
+    sh.ld_dyn = 4 * (int64_t) g.n_embd / d.conv_group;
+    sh.window = d.window;
+    sh.eps = d.eps;
+    sh.rope = spec::dflash2::block_rope(d.hd, d.rope_base);
+    return sh;
+}
+
+// The drafter's products on the window gemm (spec/dflash2_block.hpp's Ops): the NVFP4 projections as released against
+// bf16 rows, the convolutions' BF16 kernel projections likewise.
+struct DraftOps {
+    const DraftWeights& w;
+    const Geometry& g;
+    void* abuf;                 // the products' bf16 rows
+    float* xn;                  // the normed fp32 rows (the convolutions read them)
+    const kernels::wgemm::Workspace& ws;
+    cudaStream_t s;
+
+    spec::dflash2::LayerVecs layer(int l) const {
+        const DraftLayer& L = w.layers[(size_t) l];
+        return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
+    }
+    int ff() const { return w.g.n_ff; }
+    const void* norm(spec::dflash2::Kind, int, const float* x, const float* nw, int R) {
+        kernels::wgemm::norm_pack(x, nw, w.g.eps, g.n_embd, R, abuf, xn, s);
+        return abuf;
+    }
+    const void* act_of(const float* x, int cols, int R) {
+        kernels::wgemm::pack(x, cols, cols, R, abuf, s);
+        return abuf;
+    }
+    const void* act(spec::dflash2::Kind, int, const float* x, int cols, int R) { return act_of(x, cols, R); }
+    static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
+    void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
+    void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        kernels::wgemm::Call c;
+        if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
+            const int64_t dyn = 4 * (int64_t) g.n_embd / w.g.conv_group;
+            c.fmt = kernels::wgemm::Format::Bf16;
+            c.K = g.n_embd;
+            c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
+        } else {
+            const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
+            c.fmt = kernels::wgemm::Format::Nvfp4;
+            c.K = m.K;
+            c.m[0] = mat(m, y, m.rows);
+        }
+        run(c, a, R);
+    }
+    void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        kernels::wgemm::Call c;
+        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.K = g.n_embd;
+        c.m[0] = mat(L.q, q, L.q.rows);
+        c.m[1] = mat(L.k, k, L.k.rows);
+        c.m[2] = mat(L.v, v, L.v.rows);
+        c.n = 3;
+        run(c, a, R);
+    }
+    void swiglu(int l, const float*, const void* a, float* h, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        kernels::wgemm::Call c;
+        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.K = g.n_embd;
+        c.m[0] = mat(L.gate, h, L.gate.rows);
+        c.m[1] = mat(L.up, nullptr, L.up.rows);
+        c.n = 2;
+        c.epi = kernels::wgemm::Epilogue::SwiGLU;
+        run(c, a, R);
+    }
+    void kv(int l, const void* a, float* k, float* v, int n) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        kernels::wgemm::Call c;
+        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.K = g.n_embd;
+        c.m[0] = mat(L.k, k, L.k.rows);
+        c.m[1] = mat(L.v, v, L.v.rows);
+        c.n = 2;
+        run(c, a, n);
+    }
+};
+
+// rows' positions pos .. pos + n - 1 as [n][3] (every axis the same) in pinned `h`, then on the device in `d`
+inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStream_t s) {
+    for (int t = 0; t < n; ++t) h[t * 3] = h[t * 3 + 1] = h[t * 3 + 2] = (int32_t) (pos + t);
+    cudaMemcpyAsync(d, h, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
+}
+
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
 template <class A>
 void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
     const DraftGeometry& d = g.draft;
-    const int64_t E = g.n_embd, B = kRows, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd;
+    // a pass's blocks side by side (batch_draft.cpp): R rows; a block's draft path at a time: kRows
+    const int64_t E = g.n_embd, B = R, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
     s.dacc = f(R * E), s.dtmp = f(R * E);
@@ -122,8 +222,8 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
     s.act_h = a((size_t) B * d.n_ff * 2);
     s.hraw = f(B * g.vocab_rows()), s.hl = f(B * g.n_vocab);
     s.sel = f(B * d.rank);
-    s.lp = f(B * kernels::kLogprobStride);
-    s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(B, g.n_vocab));
+    s.lp = f(kRows * kernels::kLogprobStride);
+    s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
     s.tok = i(B), s.bpos = i(B * 3);
 }
 
