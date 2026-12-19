@@ -47,6 +47,12 @@ public:
         for (const auto& segment : segments_) n += segment.capacity();
         return n;
     }
+    size_t full_segments() const {
+        size_t n = 0;
+        for (const auto& segment : segments_)
+            if (segment.size() == segment.capacity() && segment.capacity() == segment_bytes) ++n;
+        return n;
+    }
     // Includes the old directory while reserve allocates its replacement.
     // Saturation makes an overflowing estimate fail admission before resize.
     size_t allocation_peak(size_t n, bool compact_growth = false) const {

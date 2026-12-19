@@ -21,7 +21,6 @@ import numpy as np
 
 import checkpoint as C
 import checkpoint_qwen35 as Q
-import fp4q_cuda
 import model_sections as S
 
 ARCH = "qwen35moe"
@@ -56,8 +55,7 @@ def _expert_job(args):
             if not np.isfinite(x).all():
                 return f"expert {e}: a non-finite value"
             gs = Q.fp4q_global(float(np.abs(x).max()))
-            done = fp4q_cuda.rows_bf16(u, rows, cols, gs)
-            codes, sc = done if done is not None else Q.fp4q_rows(x, gs)
+            codes, sc = Q.fp4q_bf16(u, x, gs)
             out.append(C.nvfp4_rows(codes, sc).tobytes())
             tail.append(gs)
         out.append(np.array(tail + [0.0], dtype="<f4").tobytes())

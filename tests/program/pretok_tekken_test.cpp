@@ -1,6 +1,6 @@
 // tests/program/pretok_tekken_test.cpp - the tekken pre-tokenizer on strings whose pieces the expression fixes (the expected
 // piece ends come from Python's `regex` module running the expression of Nemotron 3's tokenizer.json).
-#include "basalt/program/cased_forms.hpp"
+#include "pretok_cased.hpp"
 
 #include <cstdio>
 #include <string>
@@ -37,7 +37,7 @@ int main() {
     for (const Case& c : cases) {
         std::vector<size_t> ends;
         const std::string s(c.text);
-        basalt::program::tokenizer::pretok_tekken(s.data(), s.size(), ends);
+        basalt::program::tokenizer::pretok_cased(s.data(), s.size(), ends, {false, false, true});
         if (ends != c.ends) {
             ++failures;
             std::printf("FAIL %s:", c.text);

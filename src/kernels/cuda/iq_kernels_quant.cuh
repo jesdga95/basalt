@@ -79,7 +79,7 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
 }
 
 // The ungated expert's activation, then the q8_1 blocks: h = relu(u)^2 of the up rows, which sit in `gate`.
-__global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __restrict__ gate,
+__global__ void __launch_bounds__(256) ungated_relu2_q8_1_entries_kernel(const float* __restrict__ gate,
                                                                  const int32_t* __restrict__ grp_start,
                                                                  const int32_t* __restrict__ n_groups, int n_ff,
                                                                  block_q8_1* __restrict__ hq) {

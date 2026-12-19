@@ -246,6 +246,17 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
+// E = the widest element the row size divides into (16, 4 or 1 bytes)
+template <typename E>
+__global__ void gather_rows_kernel(const E* __restrict__ src, long long row_e, const int32_t* __restrict__ ids, long long n,
+                                   E* __restrict__ dst) {
+    const long long total = n * row_e;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) {
+        const long long r = i / row_e, o = i - r * row_e;
+        dst[i] = src[(long long) ids[r] * row_e + o];
+    }
+}
+
 __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
                                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count) {
     const int row = blockIdx.x;
@@ -284,6 +295,16 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
     }
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4,
                                                                          count);
+}
+void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
+    if (n <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (row_bytes % 16 == 0)
+        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint4*) src, row_bytes / 16, ids, n, (uint4*) dst);
+    else if (row_bytes % 4 == 0)
+        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint32_t*) src, row_bytes / 4, ids, n, (uint32_t*) dst);
+    else
+        gather_rows_kernel<<<48 * 8, 256, 0, s>>>(src, row_bytes, ids, n, dst);
 }
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {
@@ -338,6 +359,33 @@ void accum_weighted_rows(float* acc, const float* rows, const int32_t* tok, cons
                                  (cudaStream_t) stream>>>(
         (float4*) acc, (const float4*) rows, tok, w, pair, rows_n, width4);
     check_launch("accum_weighted_rows");
+}
+
+__global__ void copy_2d_to_mapped_kernel(float4* __restrict__ dst, const float4* __restrict__ src,
+                                         int64_t dst_ld4, int64_t cols4, int64_t total_f4) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total_f4; i += stride) {
+        const int64_t r = i / cols4;
+        const int64_t c4 = i - r * cols4;
+        dst[r * dst_ld4 + c4] = src[i];
+    }
+}
+
+void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 3) != 0 || (dst_ld & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "copy_2d_to_mapped: cols and dst_ld must be multiples of 4 and both pointers 16-byte aligned");
+        std::exit(1);
+    }
+    const int64_t cols4 = cols / 4;
+    const int64_t dst_ld4 = dst_ld / 4;
+    const int64_t total_f4 = rows * cols4;
+    int64_t blocks = (total_f4 + 255) / 256;
+    if (blocks > 64) blocks = 64;
+    if (blocks < 1) blocks = 1;
+    copy_2d_to_mapped_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const float4*) src, dst_ld4, cols4, total_f4);
+    check_launch("copy_2d_to_mapped");
 }
 
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,

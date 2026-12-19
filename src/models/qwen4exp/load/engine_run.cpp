@@ -15,8 +15,10 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
+#include "pipe_batch_gate.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
@@ -44,15 +46,28 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
         {
             basalt::core::ModelGeometry gm;
+            int64_t n_vocab = 0;   // the vocabulary: the embedding's rows
             try {
                 const basalt::GgufFile pack_meta(o.native_shards.front());
                 if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
                     return fatal_start_error(o.model + ": " + refused);
+                const basalt::TensorInfo* embd = pack_meta.find("token_embd.weight");
+                if (embd != nullptr && embd->shape.size() == 2) n_vocab = (int64_t) embd->shape[1];
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
             dense_pack = gm.dense();
             a3b_pack = shape_of(gm) == kA3bShape;
+            // --draft-vocab FILE: read and checked once, whether or not a drafter runs; the drafters read these bytes
+            // where they would read the pack's mtp/draft_vocab section
+            if (!o.draft_vocab.empty()) {
+                std::string verr = n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
+                if (verr.empty() && !basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr))
+                    verr = verr.empty() ? "cannot be read" : verr;
+                if (!verr.empty()) return fatal_start_error("--draft-vocab " + o.draft_vocab + ": " + verr);
+                basalt::log::info("basalt generate", "draft vocabulary: %llu tokens from %s",
+                                  (unsigned long long) (srcs.mtp_draft_vocab.size() / 4), o.draft_vocab.c_str());
+            }
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
                 o.no_pool = true;
@@ -82,12 +97,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const bool whole_stack = o.gpus.mode == basalt::program::GpuMode::One || o.gpus.mode == basalt::program::GpuMode::Peer;
         const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
                              (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
-        // the pack's plain block drafter where one card runs the whole stack (one card, or beside a peer), the MTP with a
-        // layer split or when --drafter mtp asks for it
-        const bool block = !dmtp_on && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
-                           (o.drafter == "dflash2" || (o.drafter.empty() && (whole_stack || !has_mtp)));
+        // the pack's plain block drafter (one card, beside a peer, or across a layer split), or the MTP when --drafter mtp asks for it
+        const bool block = !dmtp_on && !srcs.dflash2.empty() &&
+                           (o.drafter == "dflash2" || o.drafter.empty());
         if (o.drafter == "dflash2" && !block)
-            return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
+            return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 is unavailable"));
         if (o.drafter == "dmtp") {
             if (!has_dmtp) return fatal_start_error(o.model + " has no dmtp section");
             if (!has_mtp) return fatal_start_error(o.model + " has no MTP drafter: the dmtp drafter needs it for its first token");
@@ -250,9 +264,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
     // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
     // and taken back by chain_b_off when the experts would not fit beside it.
-    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch > 1 &&
-                           o.dflash2.empty() && o.dmtp.empty() && !o.reproducible && !o.vision &&
-                           cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    const PipeBatchStart pipe_start{o.serve, multi_gpu, o.gpus.cards.size(), o.batch, !o.mtp.empty() || !o.dflash2.empty(), !o.dmtp.empty(),
+                                    o.reproducible, o.vision, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident)};
+    bool pipe_batch_want = pipe_batch_wanted(pipe_start);
+    if (const char* why = pipe_batch_off_reason(pipe_start)) basalt::log::info("basalt generate", "pipe batch: off: %s", why);
     if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
     if (multi_gpu) {
@@ -270,7 +285,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
+    if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
+    if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
+    basalt::core::qsa_set_kv_disk_dir(o.kv_disk);
+    struct KvDiskDirGuard {
+        ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
+    } kv_disk_dir_guard;
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {

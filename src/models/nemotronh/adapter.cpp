@@ -8,14 +8,14 @@
 //     </function>\n</tool_call>`, the form the Qwen family writes (program/qwen_forms.hpp);
 //   - its thinking is a `<think> .. </think>` block, the grammar guard's default;
 //   - the tokenizer.json split is o200k's case-aware expression without contractions and one digit a piece, which
-//     llama.cpp names `pixtral` (program/cased_forms.hpp, pretok_tekken); the BPE model ignores merges for a piece that
+//     llama.cpp names `pixtral` (program/tokenizer/pretok_cased.hpp, single_digit); the BPE model ignores merges for a piece that
 //     is a vocabulary entry.
 // The server renders the conversation from the pack's own chat template, so chat_format names the model to the server
 // and selects nothing in the engine.
 #include "models/nemotronh/adapter.hpp"
 
 #include "basalt/model/flags.hpp"
-#include "basalt/program/cased_forms.hpp"
+#include "pretok_cased.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/nemotronh/meta.hpp"
@@ -44,9 +44,12 @@ public:
     // The main card alone: the experts the card does not hold are computed by the CPU pool from pinned RAM.
     program::GpuModes gpu_modes() const override { return {0, 0, 0, false}; }
 
-    PreTokenizer pretokenizer() const override { return {"pixtral", program::tokenizer::pretok_tekken, true}; }
+    static void pretok_tekken(const char* text, size_t size, std::vector<size_t>& ends) {
+        program::tokenizer::pretok_cased(text, size, ends, {false, false, true});
+    }
+    PreTokenizer pretokenizer() const override { return {"pixtral", pretok_tekken, true}; }
     std::vector<PreTokenizer> pretokenizers() const override {
-        return {pretokenizer(), {"tekken", program::tokenizer::pretok_tekken, true}};
+        return {pretokenizer(), {"tekken", pretok_tekken, true}};
     }
 
     model::TokenNames token_names() const override { return {{"<|im_end|>"}, "<|im_start|>", "", "", "assistant", "system"}; }

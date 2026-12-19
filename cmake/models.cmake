@@ -3,7 +3,7 @@
 # `if(BASALT_MODEL_<ARCH>)`. A model left out is not compiled, not linked and not registered.
 
 # Every model that ships: the architecture ids, as `general.architecture` names them.
-set(BASALT_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next nemotronh)
+set(BASALT_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next nemotronh mistral5 museglimmer)
 
 # BASALT_MODELS defaults to "all", which follows BASALT_BUILTIN_MODELS, so a build folder picks up a model added later. The
 # cache keeps the word, not the list: a list would stay in the folder and leave every newer model out. A folder that

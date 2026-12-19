@@ -148,7 +148,7 @@ core::ExpertTierSpec NemotronModel::tier_spec() const {
         L.d_type = e.d_type;
         L.offset = e.offset;
         L.blob_bytes = e.blob_bytes;
-        L.relu2 = true;
+        L.ungated = true;
         s.layers.push_back(L);
     }
     s.path = path_;

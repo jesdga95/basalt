@@ -90,7 +90,7 @@ target_include_directories(trace_recorder PUBLIC include)
 target_link_libraries(trace_recorder PRIVATE warnings platform Threads::Threads)
 # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)
 add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/grammar_mask.cpp src/program/grammar/grammar_parse.cpp
-            src/program/grammar/schema.cpp src/program/grammar/json_schema.cpp
+            src/program/grammar/schema.cpp src/program/grammar/schema_free_text.cpp src/program/grammar/json_schema.cpp
             src/program/grammar/schema_convert.cpp src/program/grammar/schema_convert_rules.cpp
             src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_visit.cpp
             src/program/grammar/guard.cpp src/program/script_guard.cpp)
@@ -125,6 +125,7 @@ if(BUILD_TESTING)
   set_tests_properties(tokenizer_test PROPERTIES TIMEOUT 60)
   # the tekken split (Nemotron 3, Pixtral) against the pieces Python's regex gives for the checkpoint's own expression
   add_executable(pretok_tekken_test tests/program/pretok_tekken_test.cpp)
+  target_include_directories(pretok_tekken_test PRIVATE src/program/tokenizer)
   target_link_libraries(pretok_tekken_test PRIVATE tokenizer warnings)
   basalt_cpu_test(NAME pretok_tekken_test COMMAND pretok_tekken_test)
 endif()

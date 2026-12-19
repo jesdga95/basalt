@@ -99,7 +99,19 @@ class Channels:
                 return
         self.pending.clear()
 
-    def token(self, entry: dict | None, state0: str, state1: str, evs) -> list[tuple]:
+    def drop_tail(self, tail_chars: int) -> list[dict]:
+        """Pop and return trailing pending entries covering `tail_chars` characters (held back by ToolMarkupHold)."""
+        if tail_chars <= 0 or not self.pending:
+            return []
+        acc, cut_at = 0, len(self.pending)
+        while cut_at > 0 and acc < tail_chars:
+            cut_at -= 1
+            acc += len(self.pending[cut_at]["token"])
+        tail = self.pending[cut_at:]
+        del self.pending[cut_at:]
+        return tail
+
+    def token(self, entry: dict | None, state0: str, state1: str, evs, held_chars: int = 0) -> list[tuple]:
         """A token fed to the parser (`entry` None: one the server wrote itself), the parser's state before and after
         it and its events: the entries whose channel is now known, as (channel, entry, call index or None)."""
         shows = [ev for ev in evs if ev.text or ev.kind in ("tool_start", "tool_call")]
@@ -129,7 +141,9 @@ class Channels:
             self.pending.append(entry)
         if not shows:
             return []
+        held = self.drop_tail(held_chars) if held_chars else []
         out = self._flush(shows[0].kind)
+        self.pending = held
         self.calls += sum(ev.kind == "tool_call" for ev in evs)
         return out
 

@@ -70,6 +70,20 @@ __global__ void k_copy_rows(const float4* __restrict__ src, float4* __restrict__
     if (i < n) dst[i] = src[i];
 }
 
+__device__ __forceinline__ void broadcast_streams_block(const float4* __restrict__ src, float4* __restrict__ dst,
+                                                        int n4, int bx, int tx, int bdim, int t) {
+    const int i = bx * bdim + tx;
+    if (i >= n4) return;
+    const float4 v = src[(size_t) t * n4 + i];
+    float4* row = dst + (size_t) t * kHcMult * n4;
+#pragma unroll
+    for (int s = 0; s < kHcMult; ++s) row[(size_t) s * n4 + i] = v;
+}
+
+__global__ void k_broadcast_streams(const float4* __restrict__ src, float4* __restrict__ dst, int n4) {
+    broadcast_streams_block(src, dst, n4, blockIdx.x, threadIdx.x, blockDim.x, blockIdx.y);
+}
+
 constexpr int kArgmaxBlocks = 64;
 struct ArgmaxWs {
     float val[kArgmaxBlocks];
@@ -170,6 +184,13 @@ void copy_rows(const float* src, float* dst, int n, void* stream) {
     const int n4 = n / 4;
     k_copy_rows<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(src),
                                                                       reinterpret_cast<float4*>(dst), n4);
+}
+
+void broadcast_streams(const float* src, float* dst, int n_tokens, int n_embd, void* stream) {
+    if (n_tokens <= 0 || n_embd <= 0) return;
+    const int n4 = n_embd / 4;
+    k_broadcast_streams<<<dim3((n4 + 255) / 256, (unsigned) n_tokens), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float4*>(src), reinterpret_cast<float4*>(dst), n4);
 }
 
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,

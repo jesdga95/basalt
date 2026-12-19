@@ -651,7 +651,7 @@ class PleFp8:
     are): values are code x scale, re-blocked per 32 values.  A release that consolidates its weight files spreads the
     shards over several of them; they are gathered by their index."""
 
-    def __init__(self, paths, chunk_rows: int = 65536, quant: str = "q8_0", dim: int = PLE_DIM):
+    def __init__(self, paths, chunk_rows: int = 65536, quant: str = "q8_0", *, dim: int):
         if quant not in PLE_ROW_BLOCK_BYTES:
             raise ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
         if dim % 32:

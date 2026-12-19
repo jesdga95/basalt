@@ -9,6 +9,7 @@
 //     build/native_expert_parity --experts FILE [layer ...]   NVFP4 experts of a pack's experts.bin or a .basalt
 //     build/native_expert_parity --gemma4                     Gemma 4's NVFP4 and MXFP8 GELU experts, CPU and GPU
 //     build/native_expert_parity --nemotronh                  Nemotron-H's ungated relu2 experts (NVFP4, IQ4_XS/IQ4_NL)
+//     build/native_expert_parity --gateless                   a gateless squared-ReLU MXFP4 expert, CPU and GPU
 //
 // (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
 // (ggml-cpu vec_dot with its quantized activations), (c) the GPU path (`native_expert_grouped`, q8_1
@@ -50,6 +51,8 @@ int main(int argc, char** argv) {
         failures += check_gemma4(gpu());
     } else if (mode == "--nemotronh") {
         failures += check_nemotronh(gpu());
+    } else if (mode == "--gateless") {
+        failures += check_gateless(gpu());
     } else if (mode == "--mxfp4") {
         const int gu = argc > 2 ? type_of(argv[2]) : type_of("iq2_XXS");
         if (gu < 0) { std::printf("%s: not a gate type name\n", argc > 2 ? argv[2] : "?"); return 2; }
@@ -202,6 +205,12 @@ int main(int argc, char** argv) {
             std::string err;
             if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {
                 std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;
+            }
+            // Raw GGUF tensors have no packed scale tail. Including it in the stride shifts every later expert.
+            if (f.tail) {
+                std::printf("layer %d: use packed experts for layouts with scale tails\n", l);
+                ++failures;
+                continue;
             }
             std::vector<uint8_t> blob(f.bytes);
             std::memcpy(blob.data(), data[0] + (size_t) E * f.up_off, f.up_off);

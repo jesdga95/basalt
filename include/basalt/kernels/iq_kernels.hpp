@@ -69,7 +69,13 @@ struct NativeExpertLayout {
     bool gelu = false;
     /// Not gated: the blob is [up | down], the up rows in the gate rows' place, and h = relu(u)^2 (Nemotron-H's experts).
     bool relu2 = false;
+    /// > 0: no gate rows (native_expert_gateless): the blob is [up rows | down rows] and h = relu(c tanh(u / c))^2 with
+    /// c = relu2_cap (not with the other activations).
+    float relu2_cap = 0.0f;
 };
+/// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
+/// relu(cap tanh(u / cap))^2.
+void native_expert_gateless(NativeExpertLayout& L, float cap);
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.
 /// `up_type`: the up rows' type (-1: gu_type).
