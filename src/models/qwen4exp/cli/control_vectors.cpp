@@ -3,7 +3,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 

@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 4db7f3d3e6f9699a9dd1c9794d17776f815c23477191a3dd5580c66aa3bfd422
+// table sha256 f48edbf64bfaaa785bc1bf79e65605fbf62e44b590016fa919ac03e961cfcf43
 // models sha256 ddf978cf5d9b0b167416fe91f83a875e193b79a6912acdb76b4f195db56ed846
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -13,9 +13,9 @@ BASALT_FLAG(adapt_decay, "--adapt-decay", F64, false, false, 0x1, 0x0, 0, "", ""
 BASALT_FLAG(adapt_every, "--adapt-every", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_swaps, "--adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(checkpoint_pool_mib, "--checkpoint-pool-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(control_vector, "--control-vector", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(control_vector_layer_range, "--control-vector-layer-range", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(control_vector_scaled, "--control-vector-scaled", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(control_vector, "--control-vector", String, false, false, 0x3, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(control_vector_layer_range, "--control-vector-layer-range", Custom, false, false, 0x3, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(control_vector_scaled, "--control-vector-scaled", Custom, false, false, 0x3, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_dir, "--conversation-cache-dir", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_disk_mib, "--conversation-cache-disk-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_disk_min_tokens, "--conversation-cache-disk-min-tokens", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -27,8 +27,8 @@ BASALT_FLAG(conversation_cache_min_tokens, "--conversation-cache-min-tokens", Co
 BASALT_FLAG(conversation_cache_prefault_mib, "--conversation-cache-prefault-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_idle_seconds, "--conversation-idle-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(cvec_dir, "--cvec-dir", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(cvec_mode, "--cvec-mode", Choice, false, false, 0x1, 0x0, 0, "project|add", "--cvec-mode: add or project, got '{value}'", "basalt")
+BASALT_FLAG(cvec_dir, "--cvec-dir", Custom, false, false, 0x3, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(cvec_mode, "--cvec-mode", Choice, false, false, 0x3, 0x0, 0, "project|add", "--cvec-mode: add or project, got '{value}'", "basalt")
 BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_batch_check, "--diag-batch-check", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_drafter_gpu, "--diag-drafter-gpu", Int, false, false, 0x2, 0x0, 0, "", "", "basalt")

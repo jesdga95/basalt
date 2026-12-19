@@ -12,6 +12,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/deepseek41/prefill.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
@@ -869,6 +870,7 @@ private:
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
                 add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
                 hc_post(cd.sum, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
+                if (basalt::kernels::cvec().covers(il)) basalt::kernels::cvec_apply(cd.x + (size_t) r1 * 4 * n, il, Tf, (int64_t) 4 * (int64_t) n, nullptr, 0, nullptr, 0, false, st);
                 dump_rows("l_out", il, pos0 + r1, Tf, cd.x + (size_t) r1 * 4 * n, 4 * n, card);
                 pre_prev = coef_f;
             }
