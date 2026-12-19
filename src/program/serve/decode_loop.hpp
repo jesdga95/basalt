@@ -16,6 +16,7 @@ template <class B>
 Flow Request::decode_loop(B& b) {
     using Host = basalt::core::DecodeHostTiming;
     constexpr bool kSpec = B::kSpeculates;
+    mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = b.decode_begin(); flow != Flow::proceed) return flow;
     const bool ppl_forced = ppl != nullptr && req_ppl_force != 0;   // a fixed-text replay: draft as decode does, judge against the base
     p = fold_p0;
@@ -35,6 +36,7 @@ Flow Request::decode_loop(B& b) {
     finish = "length";
     b.decode_state_begin();
     d0 = Clock::now();
+    if (first_token_timing && !first_token_timing->emitted) first_token_timing->mark(FirstTokenTiming::Setup, d0);
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";
 
@@ -289,6 +291,7 @@ Flow Request::decode_loop(B& b) {
             }
             std::fflush(stdout);
             emitted = Clock::now();
+            if (first_token_timing && produced_n > 0) first_token_timing->first_token(emitted);
             Host::mark(Host::kEmit);
         };
         b.count_round();
@@ -353,12 +356,6 @@ Flow Request::decode_loop(B& b) {
         p += keep;
         b.stamp_loop_end();
     }
-    if (gguard != nullptr)
-        basalt::log::info("basalt grammar",
-                          "%lld windows checked, %lld masked resamples, %lld drafts pruned, %lld forced, %.3f ms in grammar code (%.2f us/window)",
-                          (long long) gguard->windows(), (long long) grammar_resamples,
-                          (long long) gguard->drafts_pruned(), (long long) gguard->drafts_proposed(), gguard->ms(),
-                          gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
     b.decode_end();
     if (ppl != nullptr && !ppl->finish(runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());

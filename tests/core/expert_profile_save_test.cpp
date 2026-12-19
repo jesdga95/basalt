@@ -73,8 +73,46 @@ int main() {
     check(basalt::core::write_expert_profile(path, L, E, r0, err), "written again");
     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0, "replaced");
     check(!basalt::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
+    check(!basalt::core::write_expert_profile(path, L, E, {{1, 2}, {1, 2}}, err), "a duplicate pair is refused");
     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
+    // Corrupt profiles: duplicate pairs, n_ranked > n_layers * n_expert, and invalid geometry are refused without clobbering `back`.
+    {
+        const std::vector<Pair> saved_back = back;
+        const int64_t saved_slots = slots;
+        auto write_raw = [&](const std::string& p, const std::vector<uint32_t>& hdr, const std::vector<Pair>& pairs) {
+            std::vector<uint8_t> bytes;
+            auto pu32 = [&](uint32_t v) { for (int b = 0; b < 4; ++b) bytes.push_back((uint8_t) (v >> (8 * b))); };
+            auto pu16 = [&](uint32_t v) { bytes.push_back((uint8_t) v); bytes.push_back((uint8_t) (v >> 8)); };
+            for (uint32_t v : hdr) pu32(v);
+            for (const Pair& pr : pairs) { pu16((uint32_t) pr.first); pu16((uint32_t) pr.second); }
+            if (std::FILE* f = std::fopen(p.c_str(), "wb")) {
+                std::fwrite(bytes.data(), 1, bytes.size(), f);
+                std::fclose(f);
+            }
+        };
+        const std::string dup_path = (dir / "dup.bin").string();
+        write_raw(dup_path, {1u, 3u, 4u, 2u, 2u}, {{1, 2}, {1, 2}});
+        check(!basalt::core::read_expert_profile(basalt::core::FileRange(dup_path), L, E, back, slots, err) &&
+                  back == saved_back && slots == saved_slots,
+              "duplicate pair in expert profile is refused without clobbering output");
+
+        const std::string over_path = (dir / "over.bin").string();
+        std::vector<Pair> thirteen(13, {0, 0});
+        write_raw(over_path, {1u, 3u, 4u, 13u, 13u}, thirteen);
+        check(!basalt::core::read_expert_profile(basalt::core::FileRange(over_path), L, E, back, slots, err) &&
+                  back == saved_back && slots == saved_slots,
+              "n_ranked > n_layers * n_expert is refused");
+
+        check(!basalt::core::read_expert_profile(basalt::core::FileRange(path), 0, E, back, slots, err) &&
+                  back == saved_back && slots == saved_slots,
+              "invalid model expert geometry is refused");
+        const std::string truncated_path = (dir / "truncated.bin").string();
+        write_raw(truncated_path, {1u, 3u, 4u, 12u, 12u}, {{1, 2}});
+        check(!basalt::core::read_expert_profile(basalt::core::FileRange(truncated_path), L, E, back, slots, err) &&
+                  back == saved_back && slots == saved_slots,
+              "a truncated ranked list is refused without clobbering output");
+    }
 
     // periodic interval check (short --expert-profile-save-every) and in-flight residency overlay
     {

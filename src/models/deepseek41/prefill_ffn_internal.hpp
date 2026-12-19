@@ -170,13 +170,14 @@ private:
     prefill::PeerShare::Layer share_layer(int il) const;
     bool start_peer(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     const std::vector<int>& peer, int64_t at, int64_t& end, int32_t* map_h, const float*& peer_acc,
-                    void* stream, std::string& err);
+                    void* stream, std::string& err, void* input_ready_event = nullptr);
     std::vector<int> peer_order(int tl) const;
     void prepare_peer(int il);
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                    int tokens = 0, bool use_lead = false) const;
     bool plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
-                    std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err);
+                    std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
+                    void* input_ready_event = nullptr);
     bool finish_share(Share& s, void* stream, std::string& err);
     void plan_peer();
     bool start_ahead();
@@ -184,7 +185,8 @@ private:
     bool wait_ready(int64_t seq, std::string& err);
     bool ahead_buffers();
     bool issue_next(std::string& err);
-    bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st, std::string& err);
+    bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
+                      std::string& err, cudaEvent_t input_ready);
     void stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp

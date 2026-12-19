@@ -53,7 +53,7 @@ prefill::PeerShare::Layer PrefillFfnImpl::share_layer(int il) const {
 // fill the layer's rows from `at` on (or reduce into `rows_ + at * n_embd`, setting `peer_acc`). Returns end in `end`.
 bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                                 const std::vector<int>& peer, int64_t at, int64_t& end, int32_t* map_h,
-                                const float*& peer_acc, void* stream, std::string& err) {
+                                const float*& peer_acc, void* stream, std::string& err, void* input_ready_event) {
     peer_acc = nullptr;
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
@@ -86,7 +86,7 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     red.w_main = w;
     red.w_count = (int64_t) T * K;
     red.acc_dst = dst;
-    if (!sh->run(share_layer(il), x, T, ex, dst, stream, err, w ? &red : nullptr)) return false;
+    if (!sh->run(share_layer(il), x, T, ex, dst, stream, err, w ? &red : nullptr, input_ready_event)) return false;
     if (red.active) {
         peer_acc = dst;
         for (size_t i = 0; i < peer.size(); ++i)
@@ -95,9 +95,9 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     return true;
 }
 
-// Orders layer `tl`'s peer experts identically for `prepare_peer` and `routed_ahead`: up to `kPreStage` RAM experts
-// lead so `prepare_peer` hides their host-to-device transfer during pre-route attention, and the remaining RAM experts
-// interleave evenly among zero-copy peer-resident experts so staging overlaps compute without stalling `s_prod`.
+// Orders layer `tl`'s peer experts identically for `prepare_peer` and `routed_ahead`: up to `stage_capacity()` RAM
+// experts lead so `prepare_peer` hides their host-to-device transfer during pre-route attention, and the remaining RAM
+// experts interleave evenly among zero-copy peer-resident experts so staging overlaps compute without stalling `s_prod`.
 std::vector<int> PrefillFfnImpl::peer_order(int tl) const {
     std::vector<int> ram, home;
     for (int e = g_.n_expert - 1; e >= 0; --e) {
@@ -105,10 +105,11 @@ std::vector<int> PrefillFfnImpl::peer_order(int tl) const {
         if (tier_->locate(tl, e).peer) home.push_back(e);
         else ram.push_back(e);
     }
-    constexpr size_t kPreStage = 12;   // 2 stage buffers x 6 launch_experts
+    const prefill::PeerShare* sh = active_share(tl);
+    const size_t pre_stage = sh && sh->stage_capacity() > 0 ? (size_t) sh->stage_capacity() : 12u;
     std::vector<int> out;
     out.reserve(ram.size() + home.size());
-    const size_t lead = std::min(ram.size(), kPreStage);
+    const size_t lead = std::min(ram.size(), pre_stage);
     for (size_t i = 0; i < lead; ++i) out.push_back(ram[i]);
     const size_t rem_ram = ram.size() - lead;
     const size_t nh = home.size();
@@ -163,8 +164,12 @@ int PrefillFfnImpl::peer_count(int layer, const std::vector<int64_t>& ram_rows, 
     const double out_row = 4.0 * (double) g_.n_embd;
     const double act_bytes = tokens > 0 ? (double) tokens * in_row : -1.0;
     const double out_cap = (tokens > 0 && split_share_->can_reduce(tokens)) ? (double) tokens * out_row : -1.0;
-    return prefill::peer_take(split_rates_, ram_rows, main_rows, main_bytes, peer_rows, (double) el.blob_bytes, in_row,
-                              out_row, lead, -1.0, act_bytes, out_cap);
+    const double blob = (double) el.blob_bytes;
+    const double cap_s =
+        split_rates_.link1 > 0 ? (double) split_share_->stage_capacity() * blob / split_rates_.link1 : 0.0;
+    const double peer_lead = (lead > 0.0 && cap_s > 0.0) ? std::min(lead, cap_s) : 0.0;
+    return prefill::peer_take(split_rates_, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead,
+                              -1.0, act_bytes, out_cap, peer_lead);
 }
 
 void prefill_ffn_detail::CpuRows::add(const Geometry& g, const PromptHost& host, const uint8_t* blob,
@@ -195,7 +200,7 @@ void prefill_ffn_detail::CpuRows::run(const PromptHost& host, const kernels::cpu
 
 // Takes out of `used` what the second card and the CPU compute, and starts them; the main card's bus carries the rest.
 bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
-                std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err) {
+                std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err, void* input_ready_event) {
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
@@ -254,7 +259,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     int64_t at = 0;
     for (int e : used) at += (int64_t) by[(size_t) e].size();
     if (!peer.empty()) {
-        if (!start_peer(il, T, x, w, by, peer, at, at, map_h, s.peer_acc, stream, err)) return false;
+        if (!start_peer(il, T, x, w, by, peer, at, at, map_h, s.peer_acc, stream, err, input_ready_event)) return false;
         s.peer = true;
         s.layer = tl;
         s.peer_share = active_share(tl);
@@ -489,7 +494,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
 // layer boundaries, so the bus copies overlap the attention and the products of the layers before. The second card
 // computes its share beside them.
 bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
-                                 std::string& err) {
+                                  std::string& err, cudaEvent_t input_ready) {
     namespace mmq = basalt::prefill::mmq;
     const int K = g_.n_used, NE = g_.n_expert;
     const int G = (NE + kStageExperts - 1) / kStageExperts;
@@ -528,7 +533,9 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     const std::vector<int> peer = peer_order(il - tier_lo_);
     int64_t end = 0;
     const float* peer_acc = nullptr;
-    if (!peer.empty() && !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err)) return false;
+    if (!peer.empty() &&
+        !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err, input_ready))
+        return false;
     if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
 
     // Precompute every group's sub-range bounds and upload tok_all_, map_ and bnd_all_ together before the loop so the

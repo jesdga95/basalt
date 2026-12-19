@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
@@ -184,6 +185,13 @@ int main() {
     check(core::session_host_bytes(g, 65536) == 0, "a context the resident cells hold pins nothing");
     check(core::session_host_bytes(g, 262144, 0, 22) == (uint64_t) (22 / I) * core::qsa_state_host_bytes(g, 262144),
           "a layer range pins its own QSA layers");
+    core::qsa_set_kv_resident(32768);
+    const int64_t million = 1048576;
+    const uint64_t first = core::session_host_bytes(g, million, 0, 22);
+    const uint64_t second = core::session_host_bytes(g, million, 22, g.n_layers);
+    check(first && second && 2 * (first + second) == 2 * core::session_host_bytes(g, million),
+          "two streamed slots on a layer split pin the same K/V as on one card");
+    core::qsa_set_kv_resident(65536);
     const uint64_t mg = core::KvArena::map_granularity();
     bool stores = true;
     for (const int64_t ctx : {(int64_t) 32768, (int64_t) 262144}) {
@@ -191,10 +199,21 @@ int main() {
             const core::MtpDrafter::StoreLayout l = core::MtpDrafter::store_layout(g, ctx, cells, 8, 32768);
             return (l.page_bytes * (uint64_t) l.pages + mg - 1) / mg * mg;
         };
-        if (core::MtpDrafter::stores_bytes(g, ctx, ctx, 4, 8, 32768) != 4 * whole(ctx) + whole(-1) || whole(ctx) == 0) stores = false;
+        const bool view = core::MtpDrafter::view_stores_possible(ctx, 32768, 4);
+        const uint64_t slot = view ? core::MtpDrafter::store_floor_bytes(g, ctx, ctx, 8, 32768, mg, ctx, true) : whole(ctx);
+        if (core::MtpDrafter::stores_bytes(g, ctx, ctx, 4, 8, 32768) != 4 * slot + whole(-1) || whole(ctx) == 0) stores = false;
         if (core::MtpDrafter::stores_bytes(g, ctx, ctx, 0, 8, 32768) != 0) stores = false;
     }
     check(stores, "the draft stores: every page of each slot's ring and the main sequence's");
+    const auto view_l = core::MtpDrafter::store_layout(g, 32768, 32768, 8, 0);
+    const uint64_t code = (uint64_t) g.n_head_kv * g.head_dim * view_l.page_cells;
+    const uint64_t scale = code / basalt::kernels::KV_Q8_GROUP * 2;
+    const auto arr = [&](uint64_t pb, int64_t cells) {
+        return core::KvArena::array_bytes(pb, 0, view_l.pages, view_l.page_cells, view_l.ahead, gran, cells);
+    };
+    for (const int64_t cells : {0, 1, 8192, 32768})
+        check(core::MtpDrafter::store_floor_bytes(g, 32768, 32768, 8, 0, gran, cells, true) ==
+                  2 * (arr(code, cells) + arr(scale, cells)), "in-place draft slot floor counts each lazy code and scale array");
     check(core::MtpDrafter::host_bytes(g, 262144, 8, 32768, 4) > 0 && core::MtpDrafter::host_bytes(g, 32768, 8, 32768, 4) == 0,
           "the drafter's K/V copy is pinned only when its window is a ring");
     core::qsa_set_kv_resident(0);

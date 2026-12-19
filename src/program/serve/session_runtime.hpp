@@ -117,11 +117,13 @@ public:
     static constexpr const char* kBesideFailed = "a batch window beside a disk-tier write failed";
     bool write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed);
     /// The least such a write puts on disk, for the disk tier's checks before anything makes room for it: the running
-    /// state and the cells, the checkpoints' states counted out (the store keeps only some of them).
+    /// state and the cells, before adding any checkpoint states.
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
+    /// `refused_before`, when asked for, says whether the write was refused before it began - nothing written, no
+    /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, bool cvec, uint64_t floor, const char* what, std::string& e,
-                        bool say = true, bool* failed = nullptr);
+                        bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
     bool park_current(size_t held, int64_t kept) override;
     bool park_untiered();
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
@@ -247,7 +249,10 @@ public:
     bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
+        drafter_before_ = drafter_after_;
+        drafter_after_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
+        if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
         // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
@@ -269,6 +274,7 @@ public:
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
+        drafter_after_ = dr.ok();
         if (!dr.ok()) {
             if (dr.status == basalt::model::Status::NotImplemented) return true;
             runtime_.err = dr.message;
@@ -355,6 +361,7 @@ private:
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
+    bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
