@@ -137,37 +137,51 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
 
 // ---- decode attention: the chunks on the tensor cores (attn_mma.cu), then their merge
 
-// grid (row * n_head): the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed once; the output
-// times sigmoid(gate), as the next product's bf16 rows.
-__global__ void __launch_bounds__(128) attn_merge_kernel(Attn a, int rows) {
+// grid (row * n_head), a thread per dim: the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed
+// once; the output times sigmoid(gate), as the next product's bf16 rows.  Every value is read in one pass after the wait;
+// the max is exact in any order, the sums run in chunk order as a loop over the chunks would.
+__global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
-    __shared__ float wt[kMaxChunks];
+    __shared__ float wt[kMaxChunks], ls[kMaxChunks], wmax[kHeadDim / 32];
     __shared__ float inv_l;
     const LayerShape& sh = a.sh;
     constexpr int hd = kHeadDim;
-    const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head;
+    const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
     const Split sp = split_of(a.pos[r], sh.window);
     const float* part = a.scratch + ((size_t) r * sh.n_head + head) * kMaxChunks * (hd + 2);
-    if (threadIdx.x == 0) {
-        float M = -INFINITY;
-        for (int c = 0; c < sp.chunks; ++c) M = fmaxf(M, part[(size_t) c * (hd + 2)]);
+    const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
+    float pv[kMaxChunks];
+#pragma unroll
+    for (int c = 0; c < kMaxChunks; ++c) pv[c] = c < sp.chunks ? part[(size_t) c * (hd + 2) + 2 + d] : 0.f;
+    float m = -INFINITY;
+    if (d < kMaxChunks && d < sp.chunks) {
+        m = part[(size_t) d * (hd + 2)];
+        ls[d] = part[(size_t) d * (hd + 2) + 1];
+    }
+    float M = m;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+    if (lane == 0) wmax[d >> 5] = M;
+    __syncthreads();
+    M = wmax[0];
+#pragma unroll
+    for (int w = 1; w < kHeadDim / 32; ++w) M = fmaxf(M, wmax[w]);
+    if (d < kMaxChunks && d < sp.chunks) wt[d] = expf(m - M);
+    __syncthreads();
+    if (d == 0) {
         float L = 0.f;
-        for (int c = 0; c < sp.chunks; ++c) {
-            wt[c] = expf(part[(size_t) c * (hd + 2)] - M);
-            L += part[(size_t) c * (hd + 2) + 1] * wt[c];
-        }
+        for (int c = 0; c < sp.chunks; ++c) L += ls[c] * wt[c];
         inv_l = 1.0f / L;
     }
     __syncthreads();
-    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
-        float A = 0.f;
-        for (int c = 0; c < sp.chunks; ++c) A += part[(size_t) c * (hd + 2) + 2 + d] * wt[c];
-        const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
-        const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
-        static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
-    }
+    float A = 0.f;
+#pragma unroll
+    for (int c = 0; c < kMaxChunks; ++c)
+        if (c < sp.chunks) A += pv[c] * wt[c];
+    const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
+    static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
 }
 
 void check_shape(const LayerShape& sh) {
@@ -208,7 +222,7 @@ void attn_decode(const Attn& a, int rows, void* stream) {
     check_shape(a.sh);
     cudaStream_t st = (cudaStream_t) stream;
     attn_chunks(a, rows, st);
-    bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(128), 0, st, a, rows);
+    bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(kHeadDim), 0, st, a, rows);
     check("attn_merge");
 }
 
