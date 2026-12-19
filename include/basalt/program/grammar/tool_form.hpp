@@ -17,6 +17,7 @@ struct ToolForm {
     std::string param_sep;                            ///< optional separator between parameters (e.g. "," for Gemma 4)
     std::string text_end;                             ///< what ends a parameter's free text
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
+    bool recipient_named_call = false;                ///< each call opens with NAME + call_open (matching fn_open NAME)
     std::string next_call_open, next_call_mid;
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the

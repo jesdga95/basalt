@@ -241,10 +241,17 @@ class DialectSurface(unittest.TestCase):
 
     def test_forced_opening_and_literal_tags(self):
         d = MuseGlimmer()
-        text = d.forced_opening("get_weather") + param("city", "Paris") + INVOKE_CLOSE + "\n" + CALLS_CLOSE + EOM
+        self.assertEqual(d.forced_opening(None), START + "assistant to=")
+        self.assertEqual(d.nothink_force(d.forced_opening(None)), " to=")
+        text = d.nothink_force(d.forced_opening("get_weather")) + param("city", "Paris") + INVOKE_CLOSE + "\n" + CALLS_CLOSE + EOM
         self.assertEqual(parse(text)[2], [("get_weather", {"city": "Paris"})])
-        text2 = d.forced_opening(None) + "get_weather" + MSG + "<atem:function_calls>\n" + invoke("get_weather", param("city", "Paris")) + EOM
+        text2 = d.nothink_force(d.forced_opening(None)) + "get_weather" + MSG + "<atem:function_calls>\n" + invoke("get_weather", param("city", "Paris")) + EOM
         self.assertEqual(parse(text2)[2], [("get_weather", {"city": "Paris"})])
+        after_think = " to=self" + MSG + "plan" + EOM + d.forced_opening("get_weather") + param("city", "Paris") + INVOKE_CLOSE + "\n" + CALLS_CLOSE + EOT
+        r3, c3, calls3, _ = parse(after_think)
+        self.assertEqual((r3, c3, calls3), ("plan", "", [("get_weather", {"city": "Paris"})]))
+        self.assertEqual(parse('{"a":1}')[1], '{"a":1}')
+        self.assertEqual(parse(" to=user")[1], "")
         tags = d.literal_tags(["<|start|>"])
         for tok, mark_char in OWN_MARKS.items():
             self.assertEqual(tags[tok], mark_char)
@@ -273,6 +280,7 @@ class AdapterParity(unittest.TestCase):
         ):
             cpp = value.replace('"', '\\"')
             self.assertIn(f'f.{name} = "{cpp}";', text, name)
+        self.assertIn("f.recipient_named_call = true;", text)
 
 
 class Render(unittest.TestCase):

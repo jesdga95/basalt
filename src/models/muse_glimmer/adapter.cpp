@@ -29,6 +29,7 @@ public:
         f.call_close = "</atem:function_calls>";
         f.next_call_open = "<|eom|><|start|>assistant to=";
         f.trigger = "<|message|><atem:function_calls>";
+        f.recipient_named_call = true;
         return f;
     }
     program::grammar::ReplyForm reply_form() const override {

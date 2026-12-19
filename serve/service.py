@@ -114,7 +114,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         one_call = self.dialect.forced_call_ends_reply and bool(force) and force.rstrip().endswith(">")     # a named choice: the reply is that one call
         opening = []                                    # without thinking the prompt ends with the forced opening:
         forced_now = bool(force and not thinking)
-        opening_text = (self.dialect.nothink_lead + force) if forced_now else ""
+        opening_text = self.dialect.nothink_force(force) if forced_now else ""
         if forced_now:                                  # the parser reads it as if the model had written it
             opening, force = parser.feed(self.as_written(opening_text)), None
         reopen_force = None                             # the opening that forces a call when thinking reopens (force_call_on_reopen)
@@ -533,7 +533,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             for ev in evs:
                                 yield "event", ev
                         if ended_thinking or wrap:
-                            sampling = self._ban_reasoning(sampling)
+                            sampling = self._ban_reasoning(sampling, tools)
                         if live is not None:
                             live.state = "thinking" if (
                                 parser.state == "reasoning"

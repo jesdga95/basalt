@@ -1,6 +1,7 @@
 """The thinking of a reply: the loop watch, a pass's sampling, the cap a text prompt settles and the close that ends it."""
 from __future__ import annotations
 
+from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
 
@@ -157,7 +158,7 @@ class ServiceThink:
                 return extra, close_n, force, "room"        # no room for the call: "length"
         return extra, close_n, force, None
 
-    def _ban_reasoning(self, sampling):
+    def _ban_reasoning(self, sampling, tools=None):
         """Keep the answer phase after a forced close by banning the thinking header for this turn."""
         if self.dialect.reasoning_ban:
             info = getattr(self.engine, "info", None)
@@ -172,4 +173,8 @@ class ServiceThink:
                     for token_id in ban_ids:
                         bias[token_id] = -100.0
                     sampling = {**sampling, BIAS_KEY: bias}
+        elif self.dialect.thinks_in_blocks and self.grammar_engine:
+            spec = (sampling or {}).get(GRAMMAR_KEY)
+            sampling = {**(sampling or {}), GRAMMAR_KEY: dict(
+                spec if isinstance(spec, dict) else {"kind": "text", "calls": bool(tools)}, think=False)}
         return sampling

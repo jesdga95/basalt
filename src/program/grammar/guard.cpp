@@ -145,10 +145,46 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
 bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err) {
     err.clear();
     on_ = false;
+    rec_blocks_ = false;
+    has_tools_ = false;
+    has_answer_schema_ = false;
+    answer_grammar_.reset();
+    tool_grammar_.reset();
     windows_ = misses_ = fallbacks_ = drafts_pruned_ = drafts_proposed_ = ns_ = 0;
     state_ = {};
     RequestGrammar rg = grammar_from_request(grammar_json, err);
     if (!err.empty()) return false;
+    if (pv_.recipient_blocks && !rg.is_gbnf) {
+        allow_think_ = rg.think;
+        call_names_ = rg.call_names;
+        must_call_ = rg.must_call;
+        has_tools_ = rg.is_tools;
+        has_answer_schema_ = rg.has_answer_schema;
+        text_only_ = !rg.calls;
+        answer_grammar_ = has_answer_schema_ ? rg.grammar : nullptr;
+        tool_grammar_ = has_tools_ ? (rg.tool_grammar ? rg.tool_grammar : rg.grammar) : nullptr;
+        has_grammar_ = (bool) answer_grammar_ || (bool) tool_grammar_;
+        ban_think_ = false;
+        first_mask_.clear();
+        if (!has_grammar_ && allow_think_) return true;
+        rec_blocks_ = true;
+        size_t start_idx = n_prompt;
+        for (size_t i = n_prompt; i-- > 0;) {
+            const int64_t t = prompt[i];
+            if (t == pv_.think_close || is_end((int32_t) t)) break;
+            if (t == pv_.block_header) { start_idx = i; break; }
+        }
+        if (start_idx < n_prompt) {
+            state_.rec_phase = RecPhase::header_pre;
+            state_.hdr_buf.clear();
+            for (size_t k = start_idx + 1; k < n_prompt; ++k)
+                if (!rec_feed(state_, (int32_t) prompt[k])) break;
+        } else {
+            state_.rec_phase = RecPhase::between;
+        }
+        on_ = true;
+        return true;
+    }
     // A reply that may not think, outside a grammar that holds the block structure: the guard only keeps the thinking
     // block from opening.
     ban_think_ = (pv_.block_header >= 0 || pv_.think_open >= 0) && !rg.think;
@@ -169,17 +205,6 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     // A reply of blocks under a grammar from the first answer token: thinking blocks, then the answer block. A lazy
     // grammar (tool calls) finds its own start.
     state_.blocks = pv_.block_header >= 0 && !pv_.recipient_blocks && !rg.triggers.lazy();
-    state_.in_header = false;
-    state_.suppress_lazy = false;
-    state_.hdr_buf.clear();
-    if (pv_.recipient_blocks && rg.triggers.lazy()) {
-        for (size_t i = n_prompt; i-- > 0;) {
-            const int64_t t = prompt[i];
-            if (t == pv_.think_close) break;
-            if (t == pv_.msg_open) { state_.suppress_lazy = true; break; }
-            if (t == pv_.block_header) { state_.in_header = true; break; }
-        }
-    }
     const bool has_header_text = pv_.block_header >= 0 && (size_t) pv_.block_header < pv_.vocab->size() &&
                                  !pv_.vocab->bytes(pv_.block_header).empty();
     if (state_.blocks && has_header_text && state_.st.allows(pv_.vocab->bytes(pv_.block_header), pv_.block_header)) {
@@ -237,7 +262,186 @@ bool Guard::opens_block(int32_t token) const {
     return false;
 }
 
+bool Guard::rec_prefix_ok(std::string_view p, bool made_call) const {
+    if (p.size() > 64) return false;
+    if (made_call) {
+        if (!has_tools_) return false;
+        for (const std::string& nm : call_names_)
+            if (p.size() <= nm.size() && nm.compare(0, p.size(), p) == 0) return true;
+        return false;
+    }
+    if (!has_tools_ && !has_answer_schema_ && !text_only_) {
+        for (unsigned char c : p)
+            if (c <= ' ' || c == '<') return false;
+        return p != "self";
+    }
+    auto pre = [&](std::string_view target) {
+        return p.size() <= target.size() && target.compare(0, p.size(), p) == 0;
+    };
+    if (allow_think_ && pre("self")) return true;
+    if (!must_call_ && pre("user")) return true;
+    if (!must_call_ && !has_answer_schema_ && pre("commentary")) return true;
+    if (has_tools_) {
+        for (const std::string& nm : call_names_)
+            if (pre(nm)) return true;
+    }
+    return false;
+}
+
+bool Guard::rec_complete_ok(std::string_view rec, bool made_call) const {
+    if (rec.empty()) return false;
+    const bool in_tools = has_tools_ && std::find(call_names_.begin(), call_names_.end(), rec) != call_names_.end();
+    if (made_call) return in_tools;
+    if (must_call_ && in_tools) return true;
+    if (rec == "self") return allow_think_;
+    if (rec == "user") return !must_call_;
+    if (rec == "commentary") return !must_call_ && !has_answer_schema_;
+    if (has_tools_) return in_tools;
+    return !has_answer_schema_ && !text_only_;
+}
+
+bool Guard::rec_complete_enter(State& s, std::string_view rec) const {
+    if (!rec_complete_ok(rec, s.made_call)) return false;
+    const bool in_tools = has_tools_ && std::find(call_names_.begin(), call_names_.end(), rec) != call_names_.end();
+    if (in_tools && (s.made_call || must_call_ || (rec != "self" && rec != "user" && rec != "commentary"))) {
+        GrammarState ts(tool_grammar_);
+        if (!ts.accept(rec, -1)) return false;
+        const std::string& mb = pv_.vocab->bytes(pv_.msg_open);
+        if (!mb.empty() && !ts.accept(mb, pv_.msg_open)) return false;
+        s.st = std::move(ts);
+        s.rec_phase = RecPhase::tool_body;
+        s.hdr_buf.clear();
+        return true;
+    }
+    if (rec == "self") {
+        s.rec_phase = RecPhase::thinking;
+        s.hdr_buf.clear();
+        return true;
+    }
+    if (rec == "user") {
+        s.hdr_buf.clear();
+        if (has_answer_schema_) {
+            s.st = GrammarState(answer_grammar_);
+            s.rec_phase = RecPhase::answer_body;
+        } else {
+            s.rec_phase = RecPhase::body_free;
+        }
+        return true;
+    }
+    if (rec == "commentary") {
+        s.rec_phase = RecPhase::body_free;
+        s.hdr_buf.clear();
+        return true;
+    }
+    s.rec_phase = RecPhase::body_free;
+    s.hdr_buf.clear();
+    return true;
+}
+
+bool Guard::rec_allows_in_header(const State& s, int32_t token) const {
+    if (s.rec_phase == RecPhase::header_pre) {
+        if (token == pv_.msg_open) return s.hdr_buf == "assistant" && rec_complete_ok("user", s.made_call);
+        if (token == pv_.block_header || token == pv_.think_close || is_end(token)) return false;
+        if (token < 0 || (size_t) token >= pv_.vocab->size()) return false;
+        const std::string& b = pv_.vocab->bytes(token);
+        if (b.empty() || s.hdr_buf.size() + b.size() > 77) return false;
+        const std::string next = s.hdr_buf + b;
+        const size_t p = next.find("to=");
+        if (p != std::string::npos)
+            return p == 10 && next.compare(0, 10, "assistant ") == 0 &&
+                   rec_prefix_ok(std::string_view(next).substr(13), s.made_call);
+        return next.size() <= 13 && std::string_view("assistant to=").compare(0, next.size(), next) == 0;
+    }
+    if (token == pv_.msg_open) return rec_complete_ok(s.hdr_buf, s.made_call);
+    if (token == pv_.block_header || token == pv_.think_close || is_end(token)) return false;
+    if (token < 0 || (size_t) token >= pv_.vocab->size()) return false;
+    const std::string& b = pv_.vocab->bytes(token);
+    if (b.empty() || s.hdr_buf.size() + b.size() > 64) return false;
+    return rec_prefix_ok(s.hdr_buf + b, s.made_call);
+}
+
+bool Guard::rec_feed(State& s, int32_t token) const {
+    switch (s.rec_phase) {
+        case RecPhase::between:
+            if (token == pv_.block_header) {
+                s.rec_phase = RecPhase::header_pre;
+                s.hdr_buf.clear();
+                return true;
+            }
+            if (is_end(token)) return s.made_call || (!must_call_ && !has_answer_schema_);
+            return false;
+        case RecPhase::header_pre: {
+            if (token == pv_.msg_open) return s.hdr_buf == "assistant" && rec_complete_enter(s, "user");
+            if (token == pv_.block_header || token == pv_.think_close || is_end(token)) return false;
+            if (token < 0 || (size_t) token >= pv_.vocab->size()) return false;
+            const std::string& b = pv_.vocab->bytes(token);
+            if (b.empty() || s.hdr_buf.size() + b.size() > 77) return false;
+            std::string next = s.hdr_buf + b;
+            const size_t p = next.find("to=");
+            if (p != std::string::npos) {
+                if (p != 10 || next.compare(0, 10, "assistant ") != 0) return false;
+                std::string rec = next.substr(13);
+                if (!rec_prefix_ok(rec, s.made_call)) return false;
+                s.rec_phase = RecPhase::header_rec;
+                s.hdr_buf = std::move(rec);
+                return true;
+            }
+            if (next.size() > 13 || std::string_view("assistant to=").compare(0, next.size(), next) != 0) return false;
+            s.hdr_buf = std::move(next);
+            return true;
+        }
+        case RecPhase::header_rec: {
+            if (token == pv_.msg_open) return rec_complete_enter(s, s.hdr_buf);
+            if (token == pv_.block_header || token == pv_.think_close || is_end(token)) return false;
+            if (token < 0 || (size_t) token >= pv_.vocab->size()) return false;
+            const std::string& b = pv_.vocab->bytes(token);
+            if (b.empty() || s.hdr_buf.size() + b.size() > 64) return false;
+            std::string next = s.hdr_buf + b;
+            if (!rec_prefix_ok(next, s.made_call)) return false;
+            s.hdr_buf = std::move(next);
+            return true;
+        }
+        case RecPhase::thinking:
+            if (token == pv_.think_close) { s.rec_phase = RecPhase::between; return true; }
+            if (token == pv_.block_header) { s.rec_phase = RecPhase::header_pre; s.hdr_buf.clear(); return true; }
+            if (is_end(token)) return !must_call_ && !has_answer_schema_;
+            return true;
+        case RecPhase::body_free:
+            if (token == pv_.think_close) { s.rec_phase = RecPhase::between; return true; }
+            if (token == pv_.block_header) { s.rec_phase = RecPhase::header_pre; s.hdr_buf.clear(); return true; }
+            return true;
+        case RecPhase::answer_body: {
+            if (token == pv_.think_close) {
+                if (!s.st.allows_end()) return false;
+                s.rec_phase = RecPhase::done;
+                return true;
+            }
+            if (is_end(token)) return s.st.allows_end();
+            if (token == pv_.block_header || token == pv_.msg_open) return false;
+            if (token < 0 || (size_t) token >= pv_.vocab->size()) return false;
+            const std::string& b = pv_.vocab->bytes(token);
+            return !b.empty() && s.st.accept(b, token);
+        }
+        case RecPhase::tool_body: {
+            if (token == pv_.think_close) {
+                if (!s.st.allows_end()) return false;
+                s.made_call = true;
+                s.rec_phase = RecPhase::between;
+                return true;
+            }
+            if (is_end(token)) return s.st.allows_end();
+            if (token < 0 || (size_t) token >= pv_.vocab->size()) return false;
+            const std::string& b = pv_.vocab->bytes(token);
+            return !b.empty() && s.st.accept(b, token);
+        }
+        case RecPhase::done:
+            return is_end(token);
+    }
+    return false;
+}
+
 bool Guard::feed_state(State& s, int32_t token) const {
+    if (rec_blocks_) return rec_feed(s, token);
     const bool next_after = token == pv_.block_header;
     if (ban_think_) {
         if (token == pv_.think_open) return false;
@@ -251,54 +455,6 @@ bool Guard::feed_state(State& s, int32_t token) const {
         if (ban_think_) s.after_header = next_after;
         return true;
     };
-    if (pv_.recipient_blocks && has_grammar_ && !s.st.active()) {
-        if (s.in_header) {
-            if (token == pv_.msg_open) {
-                std::string rec = "user";
-                const size_t p = s.hdr_buf.find("to=");
-                if (p != std::string::npos) {
-                    size_t e = p + 3;
-                    while (e < s.hdr_buf.size() && s.hdr_buf[e] != ' ' && s.hdr_buf[e] != '\t' && s.hdr_buf[e] != '\n' &&
-                           s.hdr_buf[e] != '\r')
-                        ++e;
-                    if (e > p + 3) rec = s.hdr_buf.substr(p + 3, e - (p + 3));
-                }
-                s.in_header = false;
-                s.hdr_buf.clear();
-                if (rec == "self" || rec == "user" || rec == "commentary") {
-                    s.suppress_lazy = true;
-                    s.st.reset();
-                    return accept_ok();
-                }
-                s.suppress_lazy = false;
-            } else if (token == pv_.think_close || token == pv_.block_header) {
-                s.hdr_buf.clear();
-                s.in_header = (token == pv_.block_header);
-                return accept_ok();
-            } else {
-                if (s.hdr_buf.size() < 64 && token >= 0 && (size_t) token < pv_.vocab->size())
-                    s.hdr_buf += pv_.vocab->bytes(token);
-                return accept_ok();
-            }
-        } else if (s.suppress_lazy) {
-            if (token == pv_.think_close) {
-                s.suppress_lazy = false;
-                return accept_ok();
-            }
-            if (token == pv_.block_header) {
-                s.suppress_lazy = false;
-                s.in_header = true;
-                s.hdr_buf.clear();
-                return accept_ok();
-            }
-            return accept_ok();
-        } else if (token == pv_.block_header) {
-            s.in_header = true;
-            s.hdr_buf.clear();
-            s.st.reset();
-            return accept_ok();
-        }
-    }
     if (s.thinking) {
         if (token == pv_.think_close) {
             s.thinking = false;
@@ -373,14 +529,18 @@ int Guard::propose_from(State& cur, int max_add, int32_t* out) const {
     if (!on_ || max_add <= 0 || out == nullptr || !pv_.vocab) return 0;
     int added = 0;
     while (added < max_add) {
-        if (cur.thinking || cur.can_open_think) break;
-        if (cur.blocks) {
-            if (cur.phase == Phase::between) {
-                if (pv_.block_header < 0 || !feed_state(cur, pv_.block_header)) break;
-                out[added++] = pv_.block_header;
-                continue;
+        if (rec_blocks_) {
+            if (cur.rec_phase != RecPhase::answer_body && cur.rec_phase != RecPhase::tool_body) break;
+        } else {
+            if (cur.thinking || cur.can_open_think) break;
+            if (cur.blocks) {
+                if (cur.phase == Phase::between) {
+                    if (pv_.block_header < 0 || !feed_state(cur, pv_.block_header)) break;
+                    out[added++] = pv_.block_header;
+                    continue;
+                }
+                if (cur.phase != Phase::answer) break;
             }
-            if (cur.phase != Phase::answer) break;
         }
         if (!has_grammar_ || !cur.st.active() || cur.st.dead() || cur.st.accepting()) break;
         int32_t tok = -1;
@@ -409,7 +569,14 @@ int Guard::propose_from(State& cur, int max_add, int32_t* out) const {
 }
 
 int Guard::propose_drafts(int max_k, int32_t* out) const {
-    if (!on_ || max_k <= 0 || out == nullptr || state_.thinking || state_.can_open_think) return 0;
+    if (!on_ || max_k <= 0 || out == nullptr) return 0;
+    if (rec_blocks_) {
+        if (state_.rec_phase != RecPhase::answer_body && state_.rec_phase != RecPhase::tool_body) return 0;
+        if (!state_.st.active() || state_.st.dead() || state_.st.accepting()) return 0;
+        State cur = state_;
+        return propose_from(cur, max_k, out);
+    }
+    if (state_.thinking || state_.can_open_think) return 0;
     const bool block_hdr = state_.blocks && state_.phase == Phase::between;
     if (!block_hdr && (!has_grammar_ || !state_.st.active() || state_.st.dead() || state_.st.accepting())) return 0;
     State cur = state_;
@@ -433,57 +600,60 @@ Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k
         }
         return kept;
     };
-    // Fast paths that avoid cloning GrammarState (whose inactive trigger tail/pieces can be large):
-    // 1. ban_think_-only (no grammar attached)
-    if (!has_grammar_) {
-        if (!ban_think_ || n_in == 0) return res;
-        const int kept = check_ban_only();
-        res.n = res.kept = kept;
-        res.pruned = kept < n_in;
-        if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
-        return res;
-    }
-    if (state_.suppress_lazy && !state_.st.active()) {
-        if (n_in == 0) return res;
-        bool need_full = false;
-        for (int i = 0; i < n_in; ++i) {
-            const int32_t tok = drafts[i];
-            if (tok == pv_.think_close || tok == pv_.block_header) {
-                need_full = true;
-                break;
-            }
-        }
-        if (!need_full) return res;
-    }
-    // 2. Inside a thinking block: unless a draft closes the block (or opens a new block / ends the reply), every
-    //    draft passes untouched and no grammar token can be forced.
-    if (state_.thinking) {
-        if (n_in == 0) return res;
-        bool need_full = false;
-        if (ban_think_) {
-            need_full = true;
-        } else {
+    if (rec_blocks_) {
+        if (state_.rec_phase == RecPhase::thinking || state_.rec_phase == RecPhase::body_free) {
+            if (n_in == 0) return res;
+            bool need_full = false;
             for (int i = 0; i < n_in; ++i) {
                 const int32_t tok = drafts[i];
-                if (tok == pv_.think_close || (state_.blocks && (tok == pv_.block_header || is_end(tok)))) {
+                if (tok == pv_.think_close || tok == pv_.block_header || is_end(tok)) {
                     need_full = true;
                     break;
                 }
             }
+            if (!need_full) return res;
         }
-        if (!need_full) return res;
-    }
-    // 3. Inactive lazy grammar: nothing can be proposed while inactive, and copying unbounded regex trigger tails
-    //    on every free-text window would scale with generated length.
-    if (!state_.st.active() && !state_.blocks) {
-        if (n_in == 0) return res;
-        if (state_.st.has_patterns() || state_.st.tail_size() > 64) {
-            if (!ban_think_) return res;
+    } else {
+        // Fast paths that avoid cloning GrammarState (whose inactive trigger tail/pieces can be large):
+        // 1. ban_think_-only (no grammar attached)
+        if (!has_grammar_) {
+            if (!ban_think_ || n_in == 0) return res;
             const int kept = check_ban_only();
             res.n = res.kept = kept;
             res.pruned = kept < n_in;
             if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
             return res;
+        }
+        // 2. Inside a thinking block: unless a draft closes the block (or opens a new block / ends the reply), every
+        //    draft passes untouched and no grammar token can be forced.
+        if (state_.thinking) {
+            if (n_in == 0) return res;
+            bool need_full = false;
+            if (ban_think_) {
+                need_full = true;
+            } else {
+                for (int i = 0; i < n_in; ++i) {
+                    const int32_t tok = drafts[i];
+                    if (tok == pv_.think_close || (state_.blocks && (tok == pv_.block_header || is_end(tok)))) {
+                        need_full = true;
+                        break;
+                    }
+                }
+            }
+            if (!need_full) return res;
+        }
+        // 3. Inactive lazy grammar: nothing can be proposed while inactive, and copying unbounded regex trigger tails
+        //    on every free-text window would scale with generated length.
+        if (!state_.st.active() && !state_.blocks) {
+            if (n_in == 0) return res;
+            if (state_.st.has_patterns() || state_.st.tail_size() > 64) {
+                if (!ban_think_) return res;
+                const int kept = check_ban_only();
+                res.n = res.kept = kept;
+                res.pruned = kept < n_in;
+                if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
+                return res;
+            }
         }
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -537,7 +707,57 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
         if (t >= 0 && (size_t) t < n) mask_bits_[(size_t) t >> 5] &= ~(1u << (unsigned) ((uint32_t) t & 31u));
     };
 
-    if (!ban_think_ && !state_.blocks) {
+    if (rec_blocks_) {
+        switch (state_.rec_phase) {
+            case RecPhase::between:
+                mask_bits_.assign(n_words, 0u);
+                allow(pv_.block_header);
+                if (state_.made_call || (!must_call_ && !has_answer_schema_))
+                    for (int32_t e : pv_.vocab->end_ids())
+                        if (is_end(e)) allow(e);
+                bits = mask_bits_.data();
+                break;
+            case RecPhase::header_pre:
+            case RecPhase::header_rec:
+                mask_bits_.assign(n_words, 0u);
+                for (size_t id = 0; id < n; ++id)
+                    if (rec_allows_in_header(state_, (int32_t) id))
+                        mask_bits_[id >> 5] |= 1u << (unsigned) (id & 31u);
+                bits = mask_bits_.data();
+                break;
+            case RecPhase::thinking:
+                fill_all();
+                if (must_call_ || has_answer_schema_)
+                    for (int32_t e : pv_.vocab->end_ids())
+                        if (is_end(e)) forbid(e);
+                bits = mask_bits_.data();
+                break;
+            case RecPhase::body_free:
+                fill_all();
+                bits = mask_bits_.data();
+                break;
+            case RecPhase::answer_body:
+                copy_st_bits();
+                forbid(pv_.block_header);
+                forbid(pv_.msg_open);
+                if (state_.st.allows_end()) allow(pv_.think_close);
+                else forbid(pv_.think_close);
+                bits = mask_bits_.data();
+                break;
+            case RecPhase::tool_body:
+                copy_st_bits();
+                if (state_.st.allows_end()) allow(pv_.think_close);
+                else forbid(pv_.think_close);
+                bits = mask_bits_.data();
+                break;
+            case RecPhase::done:
+                mask_bits_.assign(n_words, 0u);
+                for (int32_t e : pv_.vocab->end_ids())
+                    if (is_end(e)) allow(e);
+                bits = mask_bits_.data();
+                break;
+        }
+    } else if (!ban_think_ && !state_.blocks) {
         if (state_.can_open_think) {
             copy_st_bits();
             allow(pv_.think_open);
@@ -638,7 +858,8 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
     auto cap_forced_prefix = [&](const uint32_t*& bits_ptr, std::vector<uint32_t>& buf) {
         // Before a reply may open its own thinking, the grammar's forced prefix is only one legal continuation.
         if (!has_grammar_ || state_.thinking || state_.can_open_think ||
-            (state_.blocks && state_.phase != Phase::answer)) return;
+            (state_.blocks && state_.phase != Phase::answer) ||
+            (rec_blocks_ && state_.rec_phase != RecPhase::answer_body && state_.rec_phase != RecPhase::tool_body)) return;
         const std::string fp = state_.st.forced_prefix(64);
         if (fp.empty()) return;
         pv_.vocab->prefix_matches(fp, prefs);

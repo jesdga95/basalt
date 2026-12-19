@@ -165,8 +165,8 @@ class ServicePrompt:
             ids = self.tok.encode(prompt, parse_special=True)
         else:
             ids = self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
-        if force and kwargs.get("enable_thinking", True) is False:
-            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+        if force and not self.thinking_on(kwargs):
+            ids = ids + self.tok.encode(self.dialect.nothink_force(force), parse_special=True)
         return ids
 
     def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
@@ -243,7 +243,7 @@ class ServicePrompt:
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
         text, plain, cuts = self.render_text(messages, tools, kwargs)
-        tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
+        tail = self.dialect.nothink_force(force) if force and not self.thinking_on(kwargs) else ""
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):

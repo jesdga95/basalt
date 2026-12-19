@@ -404,8 +404,9 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
             "\"assistant\": 4, \"\xC4\xA0to=\": 5, \"self\": 6, \"user\": 7, \"commentary\": 8, \"hello\": 9, "
             "\"<atem:function_calls>\": 10, \"\xC4\x8A\": 11, \"<atem:invoke\xC4\xA0name=\\\"hello\\\">\": 12, "
             "\"<atem:parameter\xC4\xA0name=\\\"a\\\">\": 13, \"1\": 14, \"bad\": 15, "
-            "\"</atem:parameter>\": 16, \"</atem:invoke>\": 17, \"</atem:function_calls>\": 18}";
-        const char* mt = "[3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]";
+            "\"</atem:parameter>\": 16, \"</atem:invoke>\": 17, \"</atem:function_calls>\": 18, "
+            "\"other\": 19, \"<atem:invoke\xC4\xA0name=\\\"other\\\">\": 20, \"{\\\"a\\\":1}\": 21}";
+        const char* mt = "[3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]";
         ToolForm tf;
         tf.call_open = "<|message|><atem:function_calls>\n";
         tf.fn_open = "<atem:invoke name=\"";
@@ -420,6 +421,7 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         tf.call_close = "</atem:function_calls>";
         tf.next_call_open = "<|eom|><|start|>assistant to=";
         tf.trigger = "<|message|><atem:function_calls>";
+        tf.recipient_named_call = true;
         ReplyForm rf;
         rf.header = "<|start|>";
         rf.msg_open = "<|message|>";
@@ -428,30 +430,172 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         set_reply_form(rf);
         PackVocab mpv;
         std::string merr;
-        CHECK(vocab_from_pack(mv, mt, 19, {3}, mpv, merr));
+        CHECK(vocab_from_pack(mv, mt, 22, {3}, mpv, merr));
         CHECK(mpv.recipient_blocks && mpv.msg_open == 1 && mpv.think_close == 2);
         CHECK(mpv.vocab->end_ids().size() == 1 && mpv.vocab->end_ids()[0] == 3);
-        const char* tools =
-            R"({"kind":"tools","tools":[{"type":"function","function":{"name":"hello","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}}],"tool_choice":"auto"})";
+        const char* tools_auto =
+            R"({"kind":"tools","tools":[)"
+            R"({"type":"function","function":{"name":"hello","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}},)"
+            R"({"type":"function","function":{"name":"other","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}})"
+            R"(],"tool_choice":"auto"})";
+        const char* tools_auto_nt =
+            R"({"kind":"tools","tools":[)"
+            R"({"type":"function","function":{"name":"hello","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}},)"
+            R"({"type":"function","function":{"name":"other","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}})"
+            R"(],"tool_choice":"auto","think":false})";
+        const char* tools_req_nt =
+            R"({"kind":"tools","tools":[)"
+            R"({"type":"function","function":{"name":"hello","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}},)"
+            R"({"type":"function","function":{"name":"other","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}})"
+            R"(],"tool_choice":"required","think":false})";
+        const char* tools_req_t =
+            R"({"kind":"tools","tools":[)"
+            R"({"type":"function","function":{"name":"hello","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}},)"
+            R"({"type":"function","function":{"name":"other","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}})"
+            R"(],"tool_choice":"required","think":true})";
+        const char* tools_named_nt =
+            R"({"kind":"tools","tools":[)"
+            R"({"type":"function","function":{"name":"hello","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}},)"
+            R"({"type":"function","function":{"name":"other","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}})"
+            R"(],"tool_choice":{"type":"function","function":{"name":"other"}},"think":false})";
         const int64_t prompt[] = {0, 4};
+        const int64_t prompt_to[] = {0, 4, 5};
         {
             Guard g(mpv);
-            CHECK(g.begin(tools, prompt, 2, merr) && g.on());
+            CHECK(g.begin(tools_auto, prompt, 2, merr) && g.on());
             const int32_t seq[] = {
                 5, 6, 1, 10, 11, 12, 11, 15, 2,
                 0, 4, 5, 8, 1, 10, 11, 15, 2,
                 0, 4, 5, 7, 1, 10, 11, 15, 2,
                 0, 4, 5, 9, 1, 10, 11, 12, 11, 13, 14, 16, 11, 17, 11, 18,
-                2, 0, 4, 5, 9, 1, 10, 11, 12, 11, 13, 14, 16, 11, 17, 11, 18,
+                2, 0, 4, 5, 19, 1, 10, 11, 20, 11, 13, 14, 16, 11, 17, 11, 18,
                 3
             };
             CHECK(g.scan(seq, (int) (sizeof seq / sizeof seq[0]), 0) == -1 && g.misses() == 0);
         }
         {
             Guard g(mpv);
-            CHECK(g.begin(tools, prompt, 2, merr));
+            CHECK(g.begin(tools_auto, prompt, 2, merr));
             const int32_t bad_call[] = {5, 9, 1, 10, 11, 12, 11, 13, 15};
             CHECK(g.scan(bad_call, 9, 0) == 8);
+        }
+        {
+            Guard g(mpv);
+            CHECK(g.begin(tools_auto, prompt, 2, merr));
+            const int32_t mismatch[] = {5, 9, 1, 10, 11, 20};
+            CHECK(g.scan(mismatch, 6, 0) == 5);
+        }
+        {
+            Guard g(mpv);
+            CHECK(g.begin(tools_auto_nt, prompt, 2, merr) && g.on());
+            const int32_t think_try[] = {5, 6};
+            CHECK(g.scan(think_try, 2, 0) == 1);
+            int32_t picked = -1;
+            const auto r = g.redraw({}, [&](const uint32_t* bits, size_t, int32_t& tok) {
+                CHECK(((bits[0] >> 6) & 1u) == 0u);
+                CHECK(((bits[0] >> 7) & 1u) == 1u);
+                CHECK(((bits[0] >> 9) & 1u) == 1u);
+                tok = 7;
+                return true;
+            }, [&](std::vector<float>&) { return false; }, picked);
+            CHECK(r == Redraw::drawn && picked == 7);
+            const int32_t cont[] = {
+                1, 15, 2,
+                0, 4, 5, 9, 1, 10, 11, 12, 11, 13, 14, 16, 11, 17, 11, 18,
+                2, 0, 4, 5, 19, 1, 10, 11, 20, 11, 13, 14, 16, 11, 17, 11, 18,
+                3
+            };
+            CHECK(g.scan(cont, (int) (sizeof cont / sizeof cont[0]), 0) == -1);
+        }
+        {
+            Guard g(mpv);
+            CHECK(g.begin(R"({"kind":"text","calls":true,"think":false})", prompt, 2, merr) && g.on());
+            const int32_t bad_t[] = {5, 6};
+            CHECK(g.scan(bad_t, 2, 0) == 1);
+            Guard g2(mpv);
+            CHECK(g2.begin(R"({"kind":"text","calls":true,"think":false})", prompt, 2, merr) && g2.on());
+            const int32_t ok_seq[] = {5, 7, 1, 15, 2, 0, 4, 5, 9, 1, 15, 3};
+            CHECK(g2.scan(ok_seq, 12, 0) == -1);
+            Guard g3(mpv);
+            CHECK(g3.begin(R"({"kind":"text","calls":false,"think":false})", prompt, 2, merr) && g3.on());
+            const int32_t no_tool[] = {5, 9};
+            CHECK(g3.scan(no_tool, 2, 0) == 1);
+        }
+        {
+            const char* js = R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}})";
+            Guard g(mpv);
+            CHECK(g.begin(js, prompt, 2, merr) && g.on());
+            const int32_t seq[] = {5, 6, 1, 15, 2, 0, 4, 5, 7, 1, 21, 3};
+            CHECK(g.scan(seq, 12, 0) == -1);
+            Guard g_bad_end(mpv);
+            CHECK(g_bad_end.begin(js, prompt, 2, merr));
+            const int32_t end_think[] = {5, 6, 1, 15, 3};
+            CHECK(g_bad_end.scan(end_think, 5, 0) == 4);
+            Guard g_bad_json(mpv);
+            CHECK(g_bad_json.begin(js, prompt, 2, merr));
+            const int32_t bad_json[] = {5, 7, 1, 15};
+            CHECK(g_bad_json.scan(bad_json, 4, 0) == 3);
+            const char* js_nt = R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},"think":false})";
+            Guard g_nt(mpv);
+            CHECK(g_nt.begin(js_nt, prompt, 2, merr));
+            const int32_t nt_think[] = {5, 6};
+            CHECK(g_nt.scan(nt_think, 2, 0) == 1);
+            Guard g_nt_ok(mpv);
+            CHECK(g_nt_ok.begin(js_nt, prompt, 2, merr));
+            const int32_t nt_ok[] = {5, 7, 1, 21, 3};
+            CHECK(g_nt_ok.scan(nt_ok, 5, 0) == -1);
+            const char* js_tools =
+                R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},"tools":[{"type":"function","function":{"name":"hello","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}}]})";
+            Guard gt1(mpv);
+            CHECK(gt1.begin(js_tools, prompt, 2, merr));
+            const int32_t ans_ok[] = {5, 7, 1, 21, 3};
+            CHECK(gt1.scan(ans_ok, 5, 0) == -1);
+            Guard gt2(mpv);
+            CHECK(gt2.begin(js_tools, prompt, 2, merr));
+            const int32_t call_ok[] = {5, 9, 1, 10, 11, 12, 11, 13, 14, 16, 11, 17, 11, 18, 3};
+            CHECK(gt2.scan(call_ok, 15, 0) == -1);
+        }
+        {
+            for (int32_t bad_rec : {6, 7, 8, 3}) {
+                Guard g(mpv);
+                CHECK(g.begin(tools_req_nt, prompt_to, 3, merr));
+                CHECK(g.scan(&bad_rec, 1, 0) == 0);
+            }
+            Guard g_ok(mpv);
+            CHECK(g_ok.begin(tools_req_nt, prompt_to, 3, merr));
+            const int32_t req_seq[] = {
+                9, 1, 10, 11, 12, 11, 13, 14, 16, 11, 17, 11, 18,
+                2, 0, 4, 5, 19, 1, 10, 11, 20, 11, 13, 14, 16, 11, 17, 11, 18, 3
+            };
+            CHECK(g_ok.scan(req_seq, (int) (sizeof req_seq / sizeof req_seq[0]), 0) == -1);
+            Guard g_rt(mpv);
+            CHECK(g_rt.begin(tools_req_t, prompt, 2, merr));
+            const int32_t rt_user[] = {5, 7};
+            CHECK(g_rt.scan(rt_user, 2, 0) == 1);
+            Guard g_rt_ok(mpv);
+            CHECK(g_rt_ok.begin(tools_req_t, prompt, 2, merr));
+            const int32_t rt_seq[] = {5, 6, 1, 15, 2, 0, 4, 5, 19, 1, 10, 11, 20, 11, 13, 14, 16, 11, 17, 11, 18, 3};
+            CHECK(g_rt_ok.scan(rt_seq, (int) (sizeof rt_seq / sizeof rt_seq[0]), 0) == -1);
+            Guard g_named(mpv);
+            CHECK(g_named.begin(tools_named_nt, prompt_to, 3, merr));
+            const int32_t wrong_tool = 9;
+            CHECK(g_named.scan(&wrong_tool, 1, 0) == 0);
+            Guard g_named_ok(mpv);
+            CHECK(g_named_ok.begin(tools_named_nt, prompt_to, 3, merr));
+            const int32_t named_seq[] = {19, 1, 10, 11, 20, 11, 13, 14, 16, 11, 17, 11, 18, 2, 3};
+            CHECK(g_named_ok.scan(named_seq, 15, 0) == -1);
+            Guard g_after_call_bad(mpv);
+            CHECK(g_after_call_bad.begin(tools_req_nt, prompt_to, 3, merr));
+            const int32_t after_call_user[] = {9, 1, 10, 11, 12, 11, 13, 14, 16, 11, 17, 11, 18, 2, 0, 4, 5, 7};
+            CHECK(g_after_call_bad.scan(after_call_user, 18, 0) == 17);
+            Guard g_none_nt(mpv);
+            CHECK(g_none_nt.begin(R"({"kind":"tools","tools":[{"type":"function","function":{"name":"hello","parameters":{}}}],"tool_choice":"none","think":false})", prompt, 2, merr));
+            const int32_t none_try_tool[] = {5, 9};
+            CHECK(g_none_nt.scan(none_try_tool, 2, 0) == 1);
+            Guard g_tool_user(mpv);
+            CHECK(g_tool_user.begin(R"({"kind":"tools","tools":[{"type":"function","function":{"name":"user","parameters":{}}}],"tool_choice":"required","think":false})", prompt_to, 3, merr));
+            const int32_t tu[] = {7, 1};
+            CHECK(g_tool_user.scan(tu, 2, 0) == -1);
         }
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);

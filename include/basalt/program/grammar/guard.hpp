@@ -110,13 +110,14 @@ public:
 private:
     // a reply of blocks, outside a thinking block: where it is before (and after) the answer
     enum class Phase { answer, between, opened, done };   // in the answer; a block may open; after a header; answered
+    enum class RecPhase : uint8_t { between, header_pre, header_rec, thinking, body_free, answer_body, tool_body, done };
 
     // Mutable parse state of the request (small and cheap to copy for speculative lookahead, separate from mask buffer).
     struct State {
         GrammarState st;
         bool thinking = false;
-        bool in_header = false;
-        bool suppress_lazy = false;
+        RecPhase rec_phase = RecPhase::between;
+        bool made_call = false;
         std::string hdr_buf;
         bool can_open_think = false;      // non-block reply: think_open is allowed before the answer starts
         bool blocks = false;              // this request's reply is read as blocks
@@ -128,6 +129,11 @@ private:
     // 1: fed, 0: not allowed
     bool feed(int32_t token) { return feed_state(state_, token); }
     bool feed_state(State& s, int32_t token) const;
+    bool rec_prefix_ok(std::string_view p, bool made_call) const;
+    bool rec_complete_ok(std::string_view rec, bool made_call) const;
+    bool rec_complete_enter(State& s, std::string_view rec) const;
+    bool rec_allows_in_header(const State& s, int32_t token) const;
+    bool rec_feed(State& s, int32_t token) const;
     int propose_from(State& cur, int max_add, int32_t* out) const;
     void build_first_mask();
     bool opens_block(int32_t token) const;
@@ -139,8 +145,13 @@ private:
     State state_;
     std::vector<uint32_t> mask_bits_;
     bool on_ = false;
+    bool rec_blocks_ = false;
     bool ban_think_ = false;     // a reply of blocks that may not think, outside a grammar of blocks: no thinking block opens
     bool has_grammar_ = false;
+    bool has_tools_ = false;
+    bool has_answer_schema_ = false;
+    std::shared_ptr<const Grammar> answer_grammar_;
+    std::shared_ptr<const Grammar> tool_grammar_;
     std::vector<std::string> call_names_;   // the tools a reply may call, when known
     std::vector<uint8_t> first_mask_;       // the tokens that start one of their names
     bool must_call_ = false;                // every block that opens is a call

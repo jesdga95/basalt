@@ -175,6 +175,11 @@ class MuseGlimmerParser:
             self.raw_call = ""
         elif self.state in ("reasoning", "content") and self.buf:
             out.append(Event(self.state, _unmark_text(self.buf)))
+        elif self.state == "header" and self.buf:
+            s = self.buf.lstrip()
+            if (s and not any(m in s for m in self.delims)
+                    and not (s.startswith("to=") or s.startswith("assistant") or "to=".startswith(s) or "assistant".startswith(s))):
+                out.append(Event("content", _unmark_text(self.buf)))
         elif self.state == "between" and self.buf and not any(m.startswith(self.buf) for m in self.delims):
             out.append(Event("content", _unmark_text(self.buf)))
         self.buf = ""
@@ -212,6 +217,7 @@ class MuseGlimmer(Dialect):
     stop_texts = (EOT, EOS)
     reasoning_close = EOM
     answer_lead = f"{START}assistant to=user{MSG}"
+    block_prompt_open = f"{START}assistant"
     call_newlines = 0
     marked_controls = MARKED
     thinks_in_blocks = True
@@ -248,5 +254,5 @@ class MuseGlimmer(Dialect):
 
     def forced_opening(self, name):
         if name is None:
-            return " to="
-        return f" to={name}{MSG}<atem:function_calls>\n<atem:invoke name=\"{name}\">\n"
+            return f"{START}assistant to="
+        return f"{START}assistant to={name}{MSG}<atem:function_calls>\n<atem:invoke name=\"{name}\">\n"
