@@ -403,6 +403,9 @@ def request_tools(req: dict):
             if params is not None and not isinstance(params, dict):
                 raise ResponsesError(f'tool "{name}": "parameters" must be an object (its JSON schema)',
                                      param + ".parameters")
+            if isinstance(params, dict) and params.get("properties") is not None and not isinstance(params["properties"], dict):
+                raise ResponsesError(f'tool "{name}": "parameters.properties" must be an object',
+                                     param + ".parameters.properties")
             params = params or {"type": "object", "properties": {}}
         else:                                        # custom: free-form text, maybe in a grammar the model reads
             fmt = tool.get("format") or {}

@@ -57,6 +57,13 @@ class ParseToolCall(unittest.TestCase):
                 "<parameter=one>\n42\n</parameter>\n</function>")
         self.assertEqual(parse_tool_call(body, TOOL).arguments, {"path": "notes/x.txt", "one": "42"})
 
+    def test_non_dict_properties_does_not_crash(self):
+        from serve.tool_calls import _tool_properties
+        for bad in (["a"], "foo", 1, True):
+            with self.subTest(properties=bad):
+                self.assertEqual(_tool_properties({"name": "f", "parameters": {"type": "object", "properties": bad}}),
+                                 {})
+
 
 class StreamedCall(unittest.TestCase):
     def run_parser(self, text, step):
