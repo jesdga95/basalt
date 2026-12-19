@@ -1,0 +1,144 @@
+"use strict";
+/* Manage view (manage.js): the delete card renders before its plan arrives (it used to throw and the request never
+   went out), the two asks walk in order, the confirm deletes, and a pack's quant is shown on its row. */
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const web = f => fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8");
+
+function makeEl(id = "") {
+  const listeners = {};
+  return {
+    id, value: "", textContent: "", innerHTML: "", hidden: false, disabled: false,
+    scrollTop: 0, dataset: {}, style: {},
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    dispatch(type, e) { for (const fn of listeners[type] || []) fn(e); },
+    setAttribute(k, v) { this.dataset[k] = String(v); },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    focus() {},
+  };
+}
+
+function bootManage({ posts } = {}) {
+  const els = new Map();
+  const getEl = sel => {
+    if (!els.has(sel)) els.set(sel, makeEl(sel));
+    return els.get(sel);
+  };
+  const docListeners = {};
+  const enCtx = { window: {} };
+  vm.runInNewContext(web("i18n-en.js"), enCtx);
+  const en = enCtx.window.BASALT_LOCALES.en;
+  const sent = [];                                       // every POST's [path, body]
+  const ctx = {
+    console, Date, encodeURIComponent,
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+    fetch: async (_url, opts = {}) => {
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      if (opts.method !== "POST") {
+        if (_url === "api/manage/catalog")
+          return ok({ packs: [{ repo: "jesdga/Q-Basalt", file: "Q-NVFP4.basalt", files: [{ name: "Q-NVFP4.basalt", size: 5, sha256: "0" }],
+            bytes: 5, quant: "NVFP4", official: true, model: "Q", model_id: "Q", max_context: 4096, input: [], guide: "",
+            part_count: 1, installed: true, path: "/m/Q-NVFP4.basalt", alias: null }], read_at: 0, owners: ["jesdga"] });
+        if (_url === "api/manage/pull/status") return ok({ job: null });
+        if (_url === "api/manage/config")
+          return ok({ config: { version: 2, server: {}, engine: {}, models: [{ alias: "m1", model: "models/m1.basalt" }] },
+                      path: "/m/basalt_config.json" });
+      }
+      sent.push([_url, body]);
+      if (_url === "api/manage/delete" && !body.confirm) return ok({ file: body.file, files: [body.file], bytes: 5, alias: null, totals: null });
+      if (_url === "api/manage/delete") return ok({ status: "deleted", file: body.file, alias: null, files: [body.file], bytes: 5, changed: [] });
+      return ok({ status: "ok" });
+    },
+    BTLock: { key: () => "k", show() {}, hide() {} },
+    BTBar: { snapshot: () => ({ models: [{ id: "m1", status: { value: "loaded" }, basalt: {}, context_length: 8192 }] }),
+             control() {} },
+    BTI18N: {
+      onChange() {}, apply() {},
+      t: (key, params) => {
+        let s = en.strings[key] || key;
+        if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => (params[k] != null ? params[k] : m));
+        return s;
+      },
+      stateLabel: s => s, num: v => v.toLocaleString("en-US"), tag: "en-US", lang: "en",
+    },
+    document: {
+      body: { append() {} },
+      querySelector: getEl,
+      querySelectorAll: () => [],
+      createElement: () => makeEl(""),
+      addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+      removeEventListener() {},
+    },
+  };
+  const source = web("manage.js").replace("return { start, stop, unlocked, state };", `
+    globalThis.mgr = { drawCatalog, deleteCard, setDeleting: d => { deleting = d; }, deleting: () => deleting };
+    return { start, stop, unlocked, state };`);
+  vm.runInNewContext(source, ctx);
+  const view = ctx.BTViews.manage;
+  const click = dataset => {
+    const btn = { dataset, closest: sel => (sel === "[data-do],[data-t]" ? btn : null) };
+    for (const fn of [...(docListeners.click || [])]) fn({ target: btn });
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  return { ctx, view, getEl, click, settle, sent };
+}
+
+const ok = body => ({ ok: true, status: 200, json: async () => body });
+
+async function main() {
+  // ---- a card whose plan has not arrived yet renders without throwing (it used to, and the delete never went out)
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    t.ctx.mgr.setDeleting({ file: "Q-NVFP4.basalt", step: 1, plan: null });
+    t.ctx.mgr.drawCatalog();                               // the regression: this threw on the null plan
+    assert.ok(t.getEl("#mgr-catalog").innerHTML.includes("Q-NVFP4.basalt"), "the waiting card names the pack");
+    assert.ok(!t.getEl("#mgr-catalog").innerHTML.includes("data-do=\"del-yes\""), "no confirm while the plan is missing");
+  }
+
+  // ---- the whole walk over the real click handlers: ask, second ask, confirm
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    const row = t.getEl("#mgr-catalog").innerHTML;
+    assert.ok(row.includes('data-do="del"'), "an installed pack offers Delete");
+    assert.ok(row.includes(">NVFP4<"), "the pack's quant is shown on its row");
+    t.click({ do: "del", file: "Q-NVFP4.basalt" });
+    await t.settle(); await t.settle(); await t.settle();
+    const card = t.getEl("#mgr-catalog").innerHTML;
+    assert.ok(card.includes("data-do=\"del-yes\""), "the first ask offers the delete");
+    assert.ok(card.includes("1 file(s)"), "the first ask says what goes");
+    t.click({ do: "del-yes" });
+    assert.ok(t.getEl("#mgr-catalog").innerHTML.includes("data-do=\"del-yes\""), "the second ask offers it again");
+    assert.ok(t.getEl("#mgr-catalog").innerHTML.toLowerCase().includes("cannot be undone"), "the second ask warns");
+    t.click({ do: "del-yes" });
+    await t.settle(); await t.settle();
+    const del = t.sent.find(([p, b]) => p === "api/manage/delete" && b.confirm);
+    assert.ok(del, "the confirm went out");
+    assert.equal(del[1].file, "Q-NVFP4.basalt");
+    assert.ok(!t.ctx.mgr.deleting(), "the walk is done: the card is gone");
+  }
+
+  // ---- keeping at the first ask cancels without a request
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    t.click({ do: "del", file: "Q-NVFP4.basalt" });
+    await t.settle(); await t.settle(); await t.settle();
+    t.click({ do: "del-no" });
+    await t.settle();
+    assert.equal(t.ctx.mgr.deleting(), null, "keep clears the walk");
+    assert.ok(!t.sent.some(([p, b]) => p === "api/manage/delete" && b.confirm), "keep deletes nothing");
+  }
+
+  console.log("Web manage view: passed");
+}
+
+main().catch(e => { console.error(e); process.exit(1); });

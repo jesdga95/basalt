@@ -17,7 +17,7 @@ let cfg = null, cfgErr = null;         // the config as on disk, and what readin
 let dirty = false, savedNote = null;   // unsaved edits, and the last save's changed list
 let restarting = false;                // a restart was asked: the page waits for the server to come back
 let deleting = null;                   // a delete being confirmed: {file, step, plan}
-let timer = 0, round = 0;
+let timer = 0, catalogRound = 0, cfgRound = 0;   // one guard per refresher: they run side by side, not in each other's way
 
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const set = (el, h) => { if (el._h !== h) { el.innerHTML = h; el._h = h; } };
@@ -90,6 +90,9 @@ function restartCallout() {
 }
 function deleteCard() {
   if (!deleting) return "";
+  const ask = title => `<div class="mgr-callout danger"><b>${esc(title)}</b>
+    <div class="mgr-acts"><button type="button" class="btn q" data-do="del-no">${esc(BTI18N.t("manage.deleteKeep"))}</button></div></div>`;
+  if (!deleting.plan) return ask(BTI18N.t("manage.deleteTitle", { name: deleting.file }));   // the plan is still on its way
   const plan = deleting.plan, gb = gib(plan.bytes);
   const files = [plan.files.join(", "), plan.totals ? "totals" : ""].filter(Boolean).join(" · ");
   if (deleting.step === 1) {
@@ -222,12 +225,12 @@ function typeOf(input, was) {
 
 /* ---------- data ---------- */
 async function refreshCatalog() {
-  const mine = ++round;
+  const mine = ++catalogRound;
   try {
     const r = await get("api/manage/catalog");
-    if (!active || mine !== round) return;
+    if (!active || mine !== catalogRound) return;
     packs = r; packsErr = null;
-  } catch (err) { if (!active || mine !== round) return; packsErr = err.message; }
+  } catch (err) { if (!active || mine !== catalogRound) return; packsErr = err.message; }
   drawCatalog(); drawFoot();
 }
 async function refreshJob() {
@@ -239,13 +242,13 @@ async function refreshJob() {
   drawCatalog(); drawFoot();
 }
 async function refreshConfig() {
-  const mine = ++round;
+  const mine = ++cfgRound;
   try {
     const r = await get("api/manage/config");
-    if (!active || mine !== round) return;
+    if (!active || mine !== cfgRound) return;
     cfg = r; cfgErr = null;
     if (!dirty) { drawSettings(); }
-  } catch (err) { if (!active || mine !== round) return; cfgErr = err.message; if (!dirty) drawSettings(); }
+  } catch (err) { if (!active || mine !== cfgRound) return; cfgErr = err.message; if (!dirty) drawSettings(); }
 }
 
 /* a delete, asked twice: the first ask shows what goes (files, bytes, the config entry), the second does not come
@@ -395,7 +398,7 @@ function start() {
 }
 function stop() {
   active = false;
-  ++round;
+  ++catalogRound; ++cfgRound;                       // a poll that lands after its view was hidden drops its result
   clearTimeout(timer);
 }
 function unlocked() { packs = null; cfg = null; job = null; start(); }
