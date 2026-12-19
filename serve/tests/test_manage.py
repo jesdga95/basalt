@@ -380,6 +380,21 @@ class Routes_test(unittest.TestCase):
         self.assertEqual(body["path"], str((self.here / "basalt_config.json").resolve()))
         self.assertEqual(body["config"]["models"][0]["alias"], "first")
 
+    def test_a_pack_is_registered_planned_and_deleted_over_the_routes(self):
+        (self.here / "models" / "row.basalt").write_bytes(b"x" * 6)
+        with self.post("/api/manage/register", {"file": "row.basalt", "alias": "row"}) as r:
+            self.assertEqual(json.load(r)["status"], "registered")
+        with self.post("/api/manage/delete", {"file": "row.basalt"}) as r:
+            plan = json.load(r)
+        self.assertEqual(plan["files"], ["row.basalt"])
+        self.assertEqual(plan["alias"], "row")
+        with self.post("/api/manage/delete", {"file": "row.basalt", "confirm": True}) as r:
+            out = json.load(r)
+        self.assertEqual(out["status"], "deleted")
+        self.assertFalse((self.here / "models" / "row.basalt").exists())
+        aliases = [m["alias"] for m in json.loads((self.here / "basalt_config.json").read_text())["models"]]
+        self.assertNotIn("row", aliases)
+
     def test_a_restart_is_refused_when_this_start_cannot_be_repeated(self):
         # the test server was not started as `python -m serve.server`, so there is no argv to re-execute
         with self.assertRaises(urllib.error.HTTPError) as e:
