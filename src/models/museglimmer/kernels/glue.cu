@@ -59,6 +59,7 @@ __device__ __forceinline__ float e2m1(int c) {
 }
 
 // One row: its NVFP4 values (code x group scale x tensor scale) into shared memory, then the weightless norm.
+constexpr int kEmbHeld = 16;   // code bytes a thread holds: rows up to 2 * 16 * kThreads values
 __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restrict__ table, const float* __restrict__ scale,
                                                           int64_t n_rows, const int32_t* __restrict__ tokens, int width, float eps,
                                                           bool norm, float* __restrict__ out) {
@@ -70,10 +71,21 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restri
     const uint8_t* codes = table + tok * (width / 2);
     const uint8_t* scales = table + bk::nvfp4p::scale_offset(n_rows, width);
     const float s2 = *scale;
+    // the thread's codes and their scales all loaded first (the row is cold: one wait, not one a step), then the values
+    // and the sum in the loop's order
+    uint8_t cv[kEmbHeld], sv[kEmbHeld];
+#pragma unroll
+    for (int j = 0; j < kEmbHeld; ++j) {
+        const int b = threadIdx.x + j * kThreads;
+        if (b < width / 2) cv[j] = codes[b], sv[j] = scales[bk::nvfp4p::scale_index(tok, b / 8, width)];
+    }
     float ss = 0.f;
-    for (int b = threadIdx.x; b < width / 2; b += kThreads) {
-        const uint8_t c = codes[b];
-        const float gs = float(*reinterpret_cast<const __nv_fp8_e4m3*>(scales + bk::nvfp4p::scale_index(tok, b / 8, width))) * s2;
+#pragma unroll
+    for (int j = 0; j < kEmbHeld; ++j) {
+        const int b = threadIdx.x + j * kThreads;
+        if (b >= width / 2) break;
+        const uint8_t c = cv[j];
+        const float gs = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&sv[j])) * s2;
         const float lo = e2m1(c & 15) * gs, hi = e2m1(c >> 4) * gs;
         row[2 * b] = lo;
         row[2 * b + 1] = hi;
@@ -249,6 +261,7 @@ void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const 
                 float* out, void* stream, bool norm) {
     if (rows <= 0) return;
     if (width % 64) throw std::invalid_argument("museglimmer embed_rows: a width not a multiple of 64");
+    if (width > 2 * kEmbHeld * kThreads) throw std::invalid_argument("museglimmer embed_rows: a row wider than 8192");
     const size_t smem = (size_t) width * sizeof(float);
     cudaFuncSetAttribute(embed_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, scale, n_rows, tokens,
