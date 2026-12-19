@@ -16,6 +16,7 @@
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
 
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
