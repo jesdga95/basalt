@@ -247,6 +247,63 @@ std::string SchemaConverter::add_schema(const std::string& name, const SchemaNod
     return impl_->visit(schema, name == "root" ? "" : name);
 }
 
+// For an open upper bound, names already holds the unrestricted suffix at each delimiter state.
+template <class Transitions>
+static void add_length_blocks(SchemaConverter& converter, const std::string& name, const SchemaNode& schema,
+                              std::vector<std::string>& names, const Transitions& transitions) {
+    using Rules = std::vector<std::string>;
+    // Each block consumes exactly this many decoded characters. Carry the delimiter prefix
+    // across blocks, including when the last character needs a section close and reopen.
+    constexpr int block = 64;
+    const size_t n = names.size();
+    size_t count = 0;
+    auto rule = [&](const std::string& body) {
+        if (body.empty()) return std::string{};
+        if (++count > 65536) throw std::invalid_argument("text constraints too complex");
+        return converter.add_rule(name + "-block-" + std::to_string(count), body);
+    };
+    auto prepend = [&](Rules tail, int length, bool optional) {
+        while (length-- > 0) {
+            Rules next(n);
+            for (size_t i = 0; i < n; ++i) next[i] = rule(transitions(i, tail, optional));
+            tail = std::move(next);
+        }
+        return tail;
+    };
+    const int extra = schema.max_length < 0 ? -1 : schema.max_length - schema.min_length;
+    // paths[end][start] matches one full block between these delimiter states.
+    std::vector<Rules> paths;
+    if (schema.min_length >= block || extra >= block) {
+        for (size_t end = 0; end < n; ++end) {
+            Rules target(n);
+            target[end] = "\"\"";
+            paths.push_back(prepend(std::move(target), block, false));
+        }
+    }
+    // An optional block either ends early or consumes a full block and continues.
+    // Right recursion keeps the number of pending delimiter choices independent of length.
+    auto repeat_blocks = [&](int length, const Rules& shorter) {
+        for (int k = 0; k < length / block; ++k) {
+            Rules next(n);
+            for (size_t i = 0; i < n; ++i) {
+                Rules alts;
+                if (!shorter.empty()) alts.push_back(shorter[i]);
+                for (size_t end = 0; end < n; ++end)
+                    if (!paths[end][i].empty()) alts.push_back(paths[end][i] + " " + names[end]);
+                next[i] = rule(join(alts, " | "));
+            }
+            names = std::move(next);
+        }
+    };
+    if (extra >= 0) {
+        const Rules empty(n, "\"\"");
+        names = prepend(empty, extra % block, true);
+        if (extra >= block) repeat_blocks(extra, prepend(empty, block - 1, true));
+    }
+    names = prepend(std::move(names), schema.min_length % block, false);
+    repeat_blocks(schema.min_length, {});
+}
+
 std::string SchemaConverter::add_text_parameter(const std::string& name, const SchemaNode& schema,
                                                 const std::string& free_text) {
     if (schema.kind == SchemaNode::Ref && schema.target) return add_text_parameter(name, *schema.target, free_text);
@@ -297,6 +354,10 @@ std::string SchemaConverter::add_text_parameter(const std::string& name, const S
     }
     if (!bounded && constraints.empty()) return free_text;
 
+    if (schema.max_length >= 0 && schema.min_length > schema.max_length)
+        throw std::invalid_argument("incompatible text constraints");
+    // Without a pattern or format, count decoded characters in reusable blocks below.
+    const bool length_only = constraints.empty();
     // Intersect the decoded languages with a length counter and the matched prefix of the section end.
     // All characters between adjacent cuts have identical transitions in every input grammar.
     const auto& form = tool_form();
@@ -323,7 +384,7 @@ std::string SchemaConverter::add_text_parameter(const std::string& name, const S
         if (fresh) {
             // Bound expansion of the product for untrusted schemas.
             if (states.size() >= 65536) throw std::invalid_argument("text constraints too complex");
-            const bool accepts = length >= schema.min_length &&
+            const bool accepts = (length_only || length >= schema.min_length) &&
                 std::all_of(inputs.begin(), inputs.end(), [](const auto& input) { return input.accepting(); });
             if (accepts) live.push_back(states.size());
             states.push_back({std::move(inputs), length, prefix, wrapped, accepts, accepts, {}, {}, {}});
@@ -334,9 +395,10 @@ std::string SchemaConverter::add_text_parameter(const std::string& name, const S
     const auto section = intern(constraints, 0, 0, true);
     for (size_t i = 0; i < states.size(); ++i) {
         const int length = states[i].length;
-        if (length == schema.max_length) continue;
+        if (!length_only && length == schema.max_length) continue;
         const bool wrapped = states[i].wrapped;
-        const int next_length = schema.max_length < 0 && length >= schema.min_length ? length : length + 1;
+        const int next_length = length_only || (schema.max_length < 0 && length >= schema.min_length)
+                                    ? length : length + 1;
         for (auto it = cuts.begin(); std::next(it) != cuts.end(); ++it) {
             const auto lo = *it, hi = *std::next(it) - 1;
             if (lo >= 0xd800 && lo < 0xe000) continue;
@@ -359,29 +421,33 @@ std::string SchemaConverter::add_text_parameter(const std::string& name, const S
             states[next].parents.push_back(i);
         }
     }
-    // Discard prefixes that cannot finish within the bounds, including cycles with no exit.
-    for (size_t j = 0; j < live.size(); ++j) {
-        for (auto parent : states[live[j]].parents) {
-            if (states[parent].live) continue;
-            states[parent].live = true;
-            live.push_back(parent);
+    using Rules = std::vector<std::string>;
+    auto transitions = [&](size_t i, const Rules& suffix, bool accepts) {
+        Rules alts;
+        if (accepts) alts.push_back("\"\"");
+        for (const auto& [next, cls] : states[i].classes)
+            if (!suffix[next].empty()) alts.push_back("[" + cls + "] " + suffix[next]);
+        for (const auto& [next, literal] : states[i].escapes)
+            if (!suffix[next].empty()) alts.push_back(literal + " " + suffix[next]);
+        return join(alts, " | ");
+    };
+    Rules names(states.size());
+    if (!length_only || schema.max_length < 0) {
+        // Discard prefixes that cannot finish within the bounds, including cycles with no exit.
+        for (size_t j = 0; j < live.size(); ++j) {
+            for (auto parent : states[live[j]].parents) {
+                if (states[parent].live) continue;
+                states[parent].live = true;
+                live.push_back(parent);
+            }
         }
+        if (!states[section].live) throw std::invalid_argument("incompatible text constraints");
+        for (auto i : live) names[i] = add_rule(name + "-text-" + std::to_string(i), "# reserved");
+        for (auto i : live) impl_->rules[names[i]] = transitions(i, names, states[i].accepts);
     }
-    if (!states[section].live) throw std::invalid_argument("incompatible text constraints");
-    std::vector<std::string> names(states.size());
-    for (auto i : live) names[i] = add_rule(name + "-text-" + std::to_string(i), "# reserved");
-    for (auto i : live) {
-        std::vector<std::string> alts;
-        const auto& state = states[i];
-        if (state.accepts) alts.push_back("\"\"");
-        for (const auto& [next, cls] : state.classes)
-            if (states[next].live) alts.push_back("[" + cls + "] " + names[next]);
-        for (const auto& [next, literal] : state.escapes)
-            if (states[next].live) alts.push_back(literal + " " + names[next]);
-        impl_->rules[names[i]] = join(alts, " | ");
-    }
+    if (length_only) add_length_blocks(*this, name, schema, names, transitions);
     const auto wrapped = gbnf_format_literal(form.text_reopen) + " " + names[section] + " " + gbnf_format_literal(form.text_end);
-    return "(" + (states[plain].live ? names[plain] + " | " : "") + wrapped + ")";
+    return "(" + (!names[plain].empty() ? names[plain] + " | " : "") + wrapped + ")";
 }
 
 void SchemaConverter::set_excluded_string_tag(const std::string& tag) {
