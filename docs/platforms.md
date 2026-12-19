@@ -41,8 +41,10 @@ They hold no CUDA libraries and no Python environment. Needs:
   the programs still start; `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
   On a Windows-on-Arm machine the x64 archive cannot load the Arm64 cuBLAS (an x64 process cannot load Arm64 DLLs)
   and refuses the sm_121 GPU: use `windows-arm64` there.
-- On Windows, the [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-  for the archive's architecture. The executables need it at startup, before `doctor` can run.
+- For v0.9.0 Windows archives and builds using the dynamic MSVC runtime, install the
+  [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+  for the archive's architecture. Those executables need it before `doctor` can run. Current source builds
+  link the MSVC runtime statically by default.
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a

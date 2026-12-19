@@ -1,5 +1,5 @@
 // tests/models/museglimmer/kv_state_test.cpp - a session's KV through a conversation checkpoint after the prompt has
-// wrapped the window layers' rings, at --kv int8 and fp16: the drafter still offers its block on the wrapped cache, the
+// wrapped the window layers' rings, at --kv int8, fp16 and nvfp4: the drafter still offers its block on the wrapped cache, the
 // saved state is running_bytes() long, restored it saves to the same bytes and decodes the same greedy tokens; filled to
 // within 12 positions of the context end, fewer than a drafter block, the drafter offers nothing and the last positions
 // still decode. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either; the
@@ -7,6 +7,7 @@
 #include "models/museglimmer/adapter.hpp"
 
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -110,6 +111,16 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
     check(save(s, at) == state, "saved again it has the same bytes" + at_kv);
     check(greedy(s, lead.back(), at, 24) == first, "the same greedy tokens after restoring the wrapped rings" + at_kv);
+    // the 13 global layers' cells parked and put back: their bytes are the format's cells, and the tokens do not change
+    std::vector<core::ConversationKv> cells;
+    need(s.save_cells(cells, at), "save_cells");
+    const std::string name = kv;
+    const size_t cell = name == "nvfp4" ? 144 : name == "int8" ? 272 : 512;
+    check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
+          "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
+    need(s.restore_cells(cells, at), "restore_cells");
+    check(restore(s, state, at) && greedy(s, lead.back(), at, 24) == first,
+          "the same greedy tokens after parking and restoring the global cells" + at_kv);
     // within 12 positions of the context end: fewer than a drafter block remain
     const int64_t next = at + 24, end = kContext - 12;
     std::vector<int32_t> more((size_t) (end - next));
@@ -144,7 +155,7 @@ int main(int argc, char** argv) {
     o.model = pack;
     const bool drafter = models::museglimmer::make_adapter()->planned_spec(o) > 0;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
-    for (const char* kv : {"int8", "fp16"}) run(pack, kv, drafter);
+    for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

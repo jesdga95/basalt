@@ -57,7 +57,9 @@ Rounding the attention's projections too moves the rows after the prompt three t
 ## KV cache
 
 `--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64
-channels (272 bytes per position and layer against 512); `fp8` unit-scale E4M3. Eight prompts as above, against A16:
+channels (272 bytes per position and layer against 512); `fp8` unit-scale E4M3; `nvfp4` stores the 13 global layers as Meta
+publishes the cache (E2M1 codes, an E4M3 scale per 16 channels, 144 bytes) and keeps the window layers' rings fp16.
+Eight prompts as above, against A16:
 
 | `--kv` | mean KLD | top-1 |
 | --- | ---: | ---: |
@@ -81,5 +83,7 @@ each row scored through decode. Error bars are the conversation bootstrap's.
 | tools | 7,911 | 0.0106 | 97.62% |
 | all | 322,164 | 0.0493 +- 0.0012 | 93.09 +- 0.16% |
 
-PPL ratio 1.071 +- 0.002. The reference is in the
+PPL ratio 1.071 +- 0.002. With `--kv nvfp4` the same rows score mean KLD 0.0538 +- 0.0013, top-1 92.74 +- 0.16%, PPL ratio
+1.077 +- 0.002 (chat 0.0636 / 91.37%, code 0.0311 / 95.70%, long 0.0567 / 93.76%, multi 0.0648 / 91.64%, reason 0.0132 /
+97.45%, tools 0.0119 / 97.78%). The reference is in the
 [quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main).

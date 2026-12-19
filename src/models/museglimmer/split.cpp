@@ -39,9 +39,10 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
         const int l = std::atoi(name.c_str() + 4);
         if (l >= 0 && l < g.n_layers) s.layer[(size_t) l] += t.bytes;
     }
-    const uint64_t cell = (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd);
-    for (int l = 0; l < g.n_layers; ++l)
-        s.layer[(size_t) l] += 2 * cell * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
+    for (int l = 0; l < g.n_layers; ++l) {
+        const bool ring = g.swa[(size_t) l];
+        s.layer[(size_t) l] += 2 * (uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd) * (ring ? (uint64_t) ring_cells(g) : (uint64_t) context);
+    }
     for (size_t i = 0; i < cards.cards.size(); ++i) {
         s.fixed.push_back(card_fixed + (i == 0 ? main_fixed : 0));
         const uint64_t keep = kSplitMargin + (i == 0 ? reserve : 0);
@@ -173,9 +174,9 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, want, kv, n, ask.req.vision, ask.req.draft && g.draft.layers > 0),
                                                 card_fixed_bytes(g, want, n), reserve);
     model::SplitKv sk;
-    const uint64_t cell = (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
+        const uint64_t cell = (uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd);
         const uint64_t at = 2 * cell * (ring ? (uint64_t) ring_cells(g) : (uint64_t) want);
         sk.layer.push_back(at);
         sk.layer_full.push_back(at);
