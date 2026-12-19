@@ -67,6 +67,7 @@ struct DraftScratch {
     void *act = nullptr, *act_h = nullptr;   ///< bf16 rows of the products' inputs [kRows][max(E, qd, ff)]
     float* hraw = nullptr;                   ///< the head's rows [kRows][vocab rows]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
+    float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
     int64_t att_cells = 0;
 };
@@ -235,6 +236,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
     s.sel = f(B * d.rank);
     s.lp = f(kRows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
+    s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
     s.tok = i(B), s.bpos = i(B * 3);
 }
 

@@ -115,8 +115,9 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             DraftState& ds = *x.ds_;
             const int64_t row = h0[k];   // the block's first draft row among the head's rows
             if (count == 1) {
-                // spec::dflash2::draft_path's two steps, the candidates' best-first tree for a solo window (tree_window)
-                // walked beside the path on the tree's stream (a batch window takes the path)
+                // spec::dflash2::draft_path's two steps (the path's walk over the selector's dots of every candidate pair,
+                // all computed first), the candidates' best-first tree for a solo window (tree_window) walked beside the
+                // path on the tree's stream (a batch window takes the path)
                 bk::row_logprobs(d.hraw, B - 1, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
                 cudaEventRecord(ds.tree_go, s);
                 cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
@@ -125,14 +126,14 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, ds.tree_stream);
                 cudaEventRecord(ds.tree_done, ds.tree_stream);
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1, ds.ids,
-                                   ds.conf, bk::CandidateDraw{}, s);
+                                   ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
                 cudaStreamWaitEvent(s, ds.tree_done, 0);
             } else {
                 // spec::dflash2::draft_path's two steps, the logprobs over the head's rows in place
                 bk::row_logprobs(d.hraw + (size_t) row * m_.head().rows, kd[k], (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
                                  d.lp_scratch, s, m_.head().rows);
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
-                                   ds.anchor, kd[k], ds.ids, ds.conf, bk::CandidateDraw{}, s);
+                                   ds.anchor, kd[k], ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
             }
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
