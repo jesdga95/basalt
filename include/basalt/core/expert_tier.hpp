@@ -403,6 +403,8 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    /// True when RAM W_down is stored in sparse column-major MXFP4 layout (GPU copies un-permute W_down).
+    bool sparse_down() const { return sparse_down_; }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -703,6 +705,10 @@ private:
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    bool sparse_down_ = false;
+    uint8_t* sparse_down_copy_scratch_ = nullptr;
+    uint8_t* sparse_down_fetch_scratch_ = nullptr;
+    bool init_sparse_down(std::string& err);
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
@@ -740,5 +746,11 @@ inline int ExpertTier::bus_by_rows(const int* rows, const uint8_t* copyable, int
     }
     return used;
 }
+
+/// GPU inverse of mxfp4_permute_down_colmajor: restores row-major block_mxfp4 W_down on device.
+void unpermute_mxfp4_down_gpu(const uint8_t* src_colmajor, uint8_t* dst_rowmajor, int n_embd, int n_ff,
+                              cudaStream_t stream);
+void unpermute_mxfp4_down_inplace_gpu(uint8_t* down_dev, uint8_t* scratch_dev, int n_embd, int n_ff,
+                                      cudaStream_t stream);
 
 }  // namespace basalt::core

@@ -208,6 +208,9 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
+    unperm_scr_ = m_.tier()->sparse_down()
+                      ? (uint8_t*) a((size_t) g.n_latent * (size_t) (g.n_ff_exp / 32) * 17u)
+                      : nullptr;
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -542,6 +545,14 @@ void PromptPath::issue(int l, int rows) {
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
+    if (m_.tier()->sparse_down() && unperm_scr_) {
+        const size_t down_off = m_.tier()->fmt(l).down_off;
+        for (const Staged& x : ram_[(size_t) l]) {
+            if (!x.host) continue;
+            uint8_t* dst = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
+            core::unpermute_mxfp4_down_inplace_gpu(dst + down_off, unperm_scr_, m_.geo().n_latent, m_.geo().n_ff_exp, copy_);
+        }
+    }
     if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
         for (const Staged& x : ram_[(size_t) l]) {
             if (x.host) continue;

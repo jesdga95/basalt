@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 
@@ -541,8 +542,9 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
                 const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
                 if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-                    prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
-                                         (size_t) (r1 - r0) * jf.d_row);
+                    if (!jf.sparse_down)
+                        prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
+                                             (size_t) (r1 - r0) * jf.d_row);
                     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
                 }
                 native_down_range(e, r0, r1);
@@ -673,6 +675,12 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
+    if (jf.sparse_down) {
+        const float* ff[MAXT];
+        for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+        mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        return;
+    }
     if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
@@ -698,6 +706,7 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+    if (jf.sparse_down) return;
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
         const Exl3Isa isa = exl3_isa();
         float* gp[MAXT];
@@ -845,6 +854,12 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
     fused_gu_gran_ = 1;
     fused_d_gran_ = 1;
+    if (f.sparse_down) {
+        gu_share = 0.78;
+        fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
+        fused_d_gran_ = (f.n_embd % 128 == 0) ? 128 : 64;
+        fused_d_parts_ = (std::max)(1, (int) f.n_embd / fused_d_gran_);
+    }
     if (any_exl3) {
         fused_gu_gran_ = (any_stq && f.n_ff % 32 == 0) ? 32 : 16;
         fused_d_gran_ = kExl3Had;
@@ -899,7 +914,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     pend_t0_ = std::chrono::steady_clock::now();
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     idle_stop();
-    if (n_groups_ > 0) {
+    if (!f.sparse_down && n_groups_ > 0) {
         // each group's share of the rows in its own list, the same parts per expert in each
         const int G = n_groups_;
         group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));

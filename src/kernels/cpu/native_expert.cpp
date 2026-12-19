@@ -376,6 +376,11 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
+        static const bool avx512 = cpu_avx512_ok();
+        if (avx512 && f.up_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_ff, (int) f.n_embd)) {
+            mxfp4_512_up_relu2_rows(blob + f.up_off, f.up_row, (int) f.n_embd, f.relu2_cap, act, nt, ff, r0, r1);
+            return;
+        }
         NativeFmt u = f;
         u.relu2_cap = 0.f;
         u.d_type = f.up_type;
@@ -387,13 +392,14 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
-        for (int t = 0; t < nt; ++t)
+        for (int t = 0; t < nt; ++t) {
             for (int r = r0; r < r1; ++r) {
                 // The positive cap preserves the sign. A nonpositive row squares to +0 after ReLU.
                 const float x = ff[t][r];
                 const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
                 ff[t][r] = v * v;
             }
+        }
         return;
     }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {

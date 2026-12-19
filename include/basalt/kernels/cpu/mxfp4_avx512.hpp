@@ -20,4 +20,17 @@ void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1);
 
+/// ff[t][r] = relu(cap * tanh((w_r . a[t]) / cap))^2 for gateless MXFP4 up rows [r0, r1).
+void mxfp4_512_up_relu2_rows(const uint8_t* w, size_t row_bytes, int n, float cap, const void* const* act, int nt,
+                             float* const* ff, int r0, int r1);
+
+/// In-place bijective permutation of a row-major MXFP4 W_down [n_embd][n_ff] matrix into column-major group layout.
+/// Exact byte size is preserved (n_embd * (n_ff / 32) * 17 bytes); requires n_embd % 64 == 0 and n_ff % 32 == 0.
+void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff);
+
+/// Sparse AVX-512 FP32 W_down over column-major MXFP4 weights for rows [r0, r1) (multiples of 64).
+/// Skips columns where ff[t][c] == 0 across all tokens in the batch.
+void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
+                                float* const* out, int r0, int r1);
+
 }  // namespace basalt::kernels::cpu
