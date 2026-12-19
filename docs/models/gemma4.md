@@ -117,7 +117,9 @@ picture takes up to 280 tokens. Transparent pixels are laid over white. The enco
 (1.1 GiB) and keep no card memory at rest: the tower's 27 layers stream through two slots of a region (0.35 GiB) that a
 request's pictures borrow from the prompt path's buffers (idle while pictures are read: they are read before the chunk that
 holds them), and the buffers come back when the pictures are read. On an RTX 5090 a request with one fresh picture gives
-its first token in 70 to 120 ms (the region's copy, the encoder and the prompt).
+its first token in 70 to 120 ms (the region's copy, the encoder and the prompt). By default the encoder's 1.1 GiB of weights
+are staged in page-locked RAM; `--vision-stream` streams them from the pack's `vision/mmproj` section instead (the 27 layer
+slices through two transient pinned layer buffers as each encode runs).
 
 ## Speed
 

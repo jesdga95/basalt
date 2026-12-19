@@ -26,8 +26,9 @@ public:
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
     /// Stages the projector, makes the stream and product handle, and encodes one picture of the largest size in a temporary
-    /// region (the product library loads its kernels on first use): call before the caches are sized.
-    bool stage(const core::FileRange& section, int n_embd, std::string& err);
+    /// region (the product library loads its kernels on first use): call before the caches are sized. `stream=true` keeps no
+    /// host weight image and streams the projector's weights from its model file at attach instead.
+    bool stage(const core::FileRange& section, int n_embd, std::string& err, bool stream = false);
     bool staged() const { return enc_ != nullptr; }
     /// The model's lender, set once after `stage` (the warm-up's region takes free memory, before the caches are sized).
     void set_lender(vision::RegionLender lender) { region_.set_lender(std::move(lender)); }

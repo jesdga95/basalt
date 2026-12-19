@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 954f972963150c2232a9689f01fc19812f7eefcda55d4fea9ad0edd1a55969b8
+// table sha256 e3c02a6d6f97e9c4f7b9886fe16d87ed0e5d4824502c57df9d60d2e6067d1769
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -154,7 +154,7 @@ BASALT_FLAG(turn_token, "--turn-token", I64, true, false, 0x0, 0x0, 0, "", "", "
 BASALT_FLAG_COMMAND(version, "--version")
 BASALT_FLAG(vision, "--vision", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(vision_external, "--vision-external", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(vision_stream, "--vision-stream", Switch, false, false, 0x201, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(vision_stream, "--vision-stream", Switch, false, false, 0x2bd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(vram_elastic, "--vram-elastic", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(vram_reserve_mib, "--vram-reserve-mib", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(vram_segment_mib, "--vram-segment-mib", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")

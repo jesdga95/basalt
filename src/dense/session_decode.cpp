@@ -407,7 +407,7 @@ std::string Session::info_words() const {
     // a dense model has no routed experts, so none can sit on the SSD (the community check reads this)
     // host_weight_bytes: model weights held in host RAM, none for the dense stack (the community check refuses a row if
     // any). gpu_weight_bytes is what the load log calls "GiB on the GPU". The token embedding and the --vision dynamic encoder wait in host RAM by design and are told apart.
-    const uint64_t host_vision = m_.encoder ? m_.encoder->weights_bytes() : 0;
+    const uint64_t host_vision = m_.encoder && !m_.o.vision_stream ? m_.encoder->weights_bytes() : 0;
     return kv + " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) + " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
            " host_vision_bytes=" + std::to_string(host_vision) +
            " " + program::spill_words({}) + (block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "");

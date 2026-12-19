@@ -254,6 +254,8 @@ engine's own encoder reads a picture at its size, padded to multiples of 40 pixe
 picture takes 208 tokens. A picture of more than 10,609 cells
 (about 4,120 x 4,120) is scaled down to fit (bicubic). Transparent pixels are laid over the reference processor's grey
 checkerboard (8 x 8 squares of 204 and 153), as the model saw in training; the model tends to call such a background black.
+By default the encoder's weights are staged in page-locked RAM; `--vision-stream` streams them from the pack's
+`vision/mmproj` section into the borrowed region during an encode instead.
 
 ## Chat, thinking and tools
 
