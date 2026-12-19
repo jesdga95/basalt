@@ -22,8 +22,9 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
   scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations in
-  the shared CPU kernels. The card and the CPU sum the same product in a different order, so a greedy reply can depend on which
-  experts sit where.
+  the shared CPU kernels. A second card quantizes an expert's input with the main card's own instruction sequence, so an expert
+  gives the same rows on either card. The card and the CPU sum the same product in a different order, so a greedy reply can
+  depend on which experts sit where.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
   fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
