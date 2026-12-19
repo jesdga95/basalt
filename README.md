@@ -26,6 +26,9 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 - To build: CMake 3.30+ with Ninja and GCC 13+ on Linux, or Visual Studio 2022+ with its C++ workload on Windows.
 - Enough system RAM for the experts that do not fit in VRAM.
 - The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
+- For prebuilt Windows archives, install the
+  [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+  matching the archive (x64 or Arm64). Without it, even `basalt.exe doctor` can exit silently with `0xC0000135`.
 
 ## Quick start
 
@@ -35,7 +38,7 @@ Either unpack a prebuilt archive (Linux and Windows, x64 and Arm64) from a
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64
-uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12+ if the machine has none
+uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12-3.14 if the machine has none
 ```
 
 Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
@@ -58,8 +61,10 @@ some models only, the tests, or a generator of your own: [building](docs/buildin
 
 Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
 its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
-run time — `cublas64_13.dll` and `cublasLt64_13.dll` — beside `basalt.exe` or on `PATH`; `doctor` names the cuBLAS DLL
-it could not load:
+run time: download a CUDA 13 `libcublas` zip from NVIDIA's redist folder
+(`https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/`, or `windows-arm64/` on Arm64)
+and copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `basalt.exe` (or put
+that folder on `PATH`), or install the CUDA 13 toolkit; `doctor` names the cuBLAS DLL it could not load:
 
 ```sh
 bin/basalt doctor

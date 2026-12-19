@@ -3,7 +3,9 @@
 The server answers its own API's OpenAPI 3.1 document at `/openapi.json`, and renders it at `/docs` (Swagger UI)
 and `/redoc` (ReDoc). The pages ask a CDN for their UI and this process for the document, by a relative URL: a
 server behind a proxy prefix serves all three, and an offline server still serves `/openapi.json` (the two pages
-then have no UI to draw).
+then have no UI to draw). The browser checks the scripts and stylesheet against the SHA-384 hashes in
+`serve/api/openapi.py`. When updating a UI version, refresh its hashes from the matching npm package and
+check that both pages still render.
 
 - The document names the generation routes (`/v1/chat/completions`, `/v1/completions`, `/v1/messages` and
   `/v1/messages/count_tokens`, `/v1/responses`), the model list (`/v1/models`, `/v1/models/{model}`), the
