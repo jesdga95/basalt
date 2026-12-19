@@ -252,9 +252,10 @@ class BackgroundChecks(unittest.TestCase):
             with self.assertRaisesRegex(server.ModelError, "no card"):
                 server.check_model(self.a(), [], [], [], set(), plan)
 
-    def test_resident_budget_default_requires_pin_calibration(self):
+    def test_resident_budget_is_explicit(self):
         flag = "--resident-budget-gib"
-        for supported, words, expected in ((True, [], "auto"), (True, [flag, "70"], "70"), (False, [], None)):
+        for supported, words, expected in ((True, [], None), (False, [], None),
+                                           (True, [flag, "auto"], "auto"), (True, [flag, "70"], "70")):
             with self.subTest(supported=supported, words=words), mock.patch(
                     "serve.engine.pin_calibration.supported", return_value=supported), mock.patch(
                     "serve.engine.modelfile.model_config", return_value={"args": list(words)}):
