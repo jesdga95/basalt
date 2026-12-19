@@ -144,9 +144,10 @@ public:
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
-    /// Device bytes held free for a full-width prompt chunk's buffers and the staging of off-card experts; 0 when the
-    /// card holds only copies, which a prompt borrows instead.
-    uint64_t prompt_reserve_bytes() const { return prompt_reserve_bytes_; }
+    /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
+    /// off the card, less what the open prompt path already holds; 0 when the card holds only copies, which a prompt
+    /// borrows instead.
+    uint64_t prompt_room() const;
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);

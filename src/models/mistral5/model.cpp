@@ -507,7 +507,9 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
     // With homes on the card nothing can be lent, so the KV growth keeps the prompt's room free beside them. Copies-only,
-    // a prompt borrows the copies (PromptPath::begin) and the floor stays the tier's own.
+    // a prompt borrows the copies (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts
+    // the card holds no copy of now: copies beside the homes that a shrink drops free far more than their staging takes
+    // (every layer against two).
     prompt_reserve_bytes_ = 0;
     if (tier_->main_card_homes() > 0) {
         int max_off = 0;
@@ -540,6 +542,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
     return {};
+}
+
+uint64_t Mistral5Model::prompt_room() const {
+    const uint64_t held = prompt_->held_bytes();
+    return prompt_reserve_bytes_ > held ? prompt_reserve_bytes_ - held : 0;
 }
 
 }  // namespace basalt::models::mistral5

@@ -40,10 +40,10 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     // cells leave it takes back (a prompt's lend stays until the prompt ends)
     core::ExpertTier* const tier = m_.tier();
     bool lent = false;
-    const uint64_t prompt_room = m_.prompt_reserve_bytes();   // kept free beside the cells as well as the tier's floor
     for (int attempt = 0;; ++attempt) {
         bool short_pool = false;
         std::string e;
+        const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
         if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor() + prompt_room)) break;
         bool pool_short = false;
         {

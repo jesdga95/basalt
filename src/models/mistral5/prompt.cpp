@@ -361,6 +361,11 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     return restore_tier(st, err);
 }
 
+uint64_t PromptPath::held_bytes() const {
+    if (!began_) return 0;
+    return work_bytes(rows_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
+}
+
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
     core::ExpertTier* tier = m_.tier();
     if (!tier->reclaim(err, true)) return false;
