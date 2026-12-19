@@ -48,6 +48,10 @@ double pcie_frac_for_gbps(double gbps, double base);
 int adapt_swaps_for_gbps(double gbps, int base, int floor);
 int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap);
 double link_gbps(bool reproducible, std::string* how = nullptr);
+/// Whether the device-planned MoE tail covers every layer's formats beside a peer card (dec_moe_layer_ok): the GDN
+/// mixer's and the head's peer splits load with that tail, so an EXL3/STQ pack - which keeps the tail off - reserves
+/// no room for them on either card.
+bool peer_moe_tail_ok();
 
 // The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only
 // by that slot).  Before the slot is overwritten, `out`'s bytes are copied back from it into an exchange buffer, so

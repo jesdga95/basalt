@@ -188,7 +188,7 @@ __device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const
 __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
     for (int q = 0; q < a.n_x; ++q)
         *(volatile uint32_t*) a.xseq_m[q] = a.ring | (uint32_t) a.n_tok << 16 | (nx[q] > 0 ? 1u << 28 : 0u) |
-                                            (a.rows ? 1u << 29 : 0u);
+                                            (a.rows ? 1u << 29 : 0u) | (a.peer_f32 && nx[q] > 0 ? 1u << 27 : 0u);
 }
 
 // both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both)

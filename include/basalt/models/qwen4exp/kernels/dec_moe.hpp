@@ -61,6 +61,7 @@ struct DmRouteArgs {
     /// to xh_m as the pairs xt::xh_pos names, rounded to nearest from the FFN input `x`
     void* xh_m = nullptr;            ///< mapped: this ring's f16 rows
     bool xh = false;
+    bool peer_f32 = false;           ///< publish the ring's float FFN input rows (the peers' EXL3/STQ entries)
     uint32_t* host_seq_m = nullptr;  ///< mapped doorbells: the ring is stored once everything above has landed
     uint32_t* peer_seq_m = nullptr;
     uint32_t ring = 0;
@@ -137,9 +138,13 @@ struct DmPeerArgs {
     size_t xq_stride = 0;
     const uint8_t* xh_m = nullptr;               ///< mapped (the tile kernel): ring s's f16 rows at xh_m + s * xh_stride
     size_t xh_stride = 0;
+    const uint8_t* xf_m = nullptr;               ///< mapped (EXL3/STQ experts): ring s's float rows at xf_m + s * xf_stride
+    size_t xf_stride = 0;
     const volatile uint32_t* seq_m = nullptr;    ///< mapped: low 16 bits the last ring CUDA0 published, bits 16-23 its
-                                                 ///< tokens, bit 28 set when it has peer entries, bit 29 when its q8_1
-                                                 ///< rows were published anyway (the warm-up's input); UINT32_MAX: stop
+                                                 ///< tokens, bit 27 the peer's EXL3/STQ float rows were published (the
+                                                 ///< header alone crosses to the peer), bit 28 set when it has peer entries,
+                                                 ///< bit 29 when its q8_1 rows were published anyway (the warm-up's
+                                                 ///< input); UINT32_MAX: stop
     uint32_t* done_m = nullptr;                  ///< mapped: the last ring whose rows have landed
     float* rows_m = nullptr;                     ///< mapped: entry i's row at rows_m + i * n_embd
     const unsigned long long* ptr = nullptr;     ///< peer device: [n_layers * n_expert] blob address or 0
@@ -149,6 +154,7 @@ struct DmPeerArgs {
     unsigned int* arrive = nullptr;              ///< peer device: 16 words zeroed before the launch (arrivals, barrier,
                                                  ///< abort, the warm-up's words)
     unsigned long long* stamps_m = nullptr;      ///< tests: block 0's phase times per ring (8 each), then the mixer item's per ring, or null
+    unsigned long long* stage_stamps_m = nullptr;   ///< tests: block 0's EXL3 stage times per ring (16 each), or null
     int gu2 = 0;                                 ///< the grid formats' gate/up two rows a warp (DEC_GU2 sets it)
     uint32_t* diag_m = nullptr;                  ///< mapped, kDmDiagWords zeroed words: the abort record, or null
     /// The next ring's L2 warm-up: peer device, [n_layers][n_expert][n_embd] the router rows in int8 and one scale per
@@ -187,24 +193,26 @@ constexpr unsigned long long kDmWaitLimitNs = 200ull * 1000 * 1000;
 constexpr int kDmDiagWords = 16;
 /// The abort record in words (empty when diag[0] is 0).
 std::string dec_moe_peer_diag(const uint32_t* diag);
-size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff);
+size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff, bool exl = false);
 /// Bytes of a ring's f16 rows (kVerifyDmMaxRows rows of n_embd).
 size_t dec_moe_xh_bytes(int n_embd);
 /// Whether the peer window's tensor-core kernel (DmPeerArgs::xh_m) runs on the current device.
 bool dec_moe_peer_tile_ok();
 /// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.  q2: the
 /// kernel for a model with Q2_0 gate/up layers.
-int dec_moe_peer_blocks(bool q2 = false, bool tile = false);
+int dec_moe_peer_blocks(bool q2 = false, bool tile = false, bool exl = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
 /// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels
 /// take any width they support.
 bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1, bool peer = true);
 /// Whether a layer joins the tail: the persistent kernels cover its formats, or its activation is the float rows
-/// (`gu_act == kNativeActF32`, the EXL3 layers), which the grouped kernels read and need no peer kernel, so only
-/// without a peer. The route kernel needs whole 256-value rows.
+/// (`gu_act == kNativeActF32`, the EXL3/STQ layers), which the grouped kernels read on CUDA0 and the peer's EXL3
+/// product reads on the peer card (mixed-rate layers stay on the host-planned tail beside a peer).  The route kernel
+/// needs whole 256-value rows.
 bool dec_moe_layer_ok(const basalt::kernels::cpu::NativeFmt& f, bool has_peer);
 /// Launches the peer window (cooperative) on `stream` of the current device; false on a launch error.
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false, bool tile = false);
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false, bool tile = false,
+                         bool exl = false);
 /// Entries one dec_moe_table_put launch carries in its arguments.
 constexpr int kDmTablePutMax = 320;
 /// Changes to a device table of blob addresses: tab[idx[i]] = val[i] for i < n.
