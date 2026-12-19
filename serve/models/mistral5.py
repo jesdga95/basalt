@@ -11,7 +11,8 @@ the tools and the settings ahead of the first user turn. Consecutive user messag
 assistant messages one reply, their texts a blank line apart, as the release's request normalizer aggregates them. Each
 piece of text is tokenized on its own, as the instruct tokenizer encodes each, and control-token text inside it is
 text. A picture in a user turn is one `[IMG]` the server expands to the engine's rows (the engine hands back the whole
-block, its breaks and its end included).
+block, its breaks and its end included); a turn of text and then one picture renders the picture first, as the instruct
+tokenizer orders them.
 """
 from __future__ import annotations
 
@@ -129,6 +130,8 @@ class Mistral5Template:
                 pieces: list = []
                 for u in run:
                     _join(pieces, _text(u.get("content")))
+                if len(pieces) > 1 and pieces[-1] is None and all(isinstance(p, str) for p in pieces[:-1]):
+                    pieces = [None, *pieces[:-1]]       # text and then its one picture: the picture leads
                 ctl(INST)
                 for p in pieces:
                     if p is None:
@@ -167,7 +170,7 @@ class Mistral5Template:
                 ctl(RESULTS)
                 for p in _text(m.get("content")):
                     if p is None:
-                        ctl(IMAGE)               # a picture in a result keeps its place, like one in a user turn
+                        ctl(IMAGE)               # a picture in a result keeps its place
                     else:
                         data(p)
                 ctl(RESULTS_END)
