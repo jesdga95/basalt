@@ -798,6 +798,83 @@ int main() {
         cudaFree(dout);
         cudaFree(dscr);
     }
+    {
+        const int NH = 32, NKV = 2, HD = 128, W = 16384, CAP = W + 128, B = 16;
+        const int64_t pos = 100003;
+        std::mt19937 r4(4044u);
+        std::normal_distribution<float> n4(0.f, 1.f);
+        std::vector<uint16_t> kc((size_t) CAP * NKV * HD), vc(kc.size());
+        for (auto& v : kc) v = basalt::kernels::f16_from_f32(n4(r4));
+        for (auto& v : vc) v = basalt::kernels::f16_from_f32(n4(r4));
+        std::vector<float> q((size_t) B * NH * HD);
+        for (auto& v : q) v = 2.0f * n4(r4);
+        std::vector<int8_t> k8(kc.size()), v8(vc.size());
+        std::vector<uint16_t> ks(kc.size() / 64), vs(vc.size() / 64);
+        auto q8enc = [](const std::vector<uint16_t>& src, std::vector<int8_t>& c, std::vector<uint16_t>& sc) {
+            for (size_t g = 0; g < sc.size(); ++g) {
+                float amax = 0;
+                for (int i = 0; i < 64; ++i) amax = std::max(amax, std::fabs(basalt::kernels::f32_from_f16(src[g * 64 + i])));
+                sc[g] = basalt::kernels::f16_from_f32(amax / 127.0f);
+                const float s = basalt::kernels::f32_from_f16(sc[g]);
+                for (int i = 0; i < 64; ++i)
+                    c[g * 64 + i] = (int8_t) std::clamp(s > 0 ? std::rint(basalt::kernels::f32_from_f16(src[g * 64 + i]) / s) : 0.f, -127.f, 127.f);
+            }
+        };
+        q8enc(kc, k8, ks);
+        q8enc(vc, v8, vs);
+        float *dq = up(q), *dout = nullptr, *drow = nullptr, *dscr = nullptr;
+        uint16_t *dk = up(kc), *dv = up(vc);
+        basalt::kernels::KvInt8 q8{up(k8), up(v8), up(ks), up(vs)};
+        cudaMalloc(&dout, (size_t) B * NH * HD * 4);
+        cudaMalloc(&drow, (size_t) NH * HD * 4);
+        cudaMalloc(&dscr, basalt::kernels::gqa_decode_scratch_floats(CAP, B, NH, HD) * 4);
+        int bit_diff = 0;
+        for (const bool i8 : {false, true}) {
+            basalt::kernels::GqaWindowSeg seg{i8 ? nullptr : dk, i8 ? nullptr : dv, pos, B, pos + B, W, CAP, true, i8 ? q8 : basalt::kernels::KvInt8{}};
+            basalt::kernels::gqa_window_attn_segs(dq, NH, NKV, HD, &seg, 1, dscr, CAP, dout, S, false);
+            auto out = down(dout, (size_t) B * NH * HD);
+            for (int t = 0; t < B; ++t) {
+                basalt::kernels::GqaWindowSeg s1 = seg;
+                s1.T = 1;
+                basalt::kernels::gqa_window_attn_segs(dq + (size_t) t * NH * HD, NH, NKV, HD, &s1, 1, dscr, CAP, drow, S, false);
+                auto r1 = down(drow, (size_t) NH * HD);
+                if (std::memcmp(r1.data(), &out[(size_t) t * NH * HD], r1.size() * 4) != 0) ++bit_diff;
+            }
+            if (!i8) {
+                const int check_rows[] = {0, 5, 11, 15};
+                std::vector<float> got_sub;
+                std::vector<double> want_sub;
+                const int64_t lo = pos - W + 1, hi = pos + B;
+                for (int t : check_rows)
+                    for (int h = 0; h < NH; ++h) {
+                        const int kvh = h / (NH / NKV);
+                        std::vector<double> sc((size_t) (hi - lo));
+                        double mx = -1e300;
+                        for (int64_t p = lo; p < hi; ++p) {
+                            double d = 0;
+                            for (int i = 0; i < HD; ++i)
+                                d += (double) q[((size_t) t * NH + h) * HD + i] * basalt::kernels::f32_from_f16(kc[(((size_t) (p % CAP)) * NKV + kvh) * HD + i]);
+                            sc[(size_t) (p - lo)] = d / std::sqrt((double) HD);
+                            mx = std::max(mx, sc[(size_t) (p - lo)]);
+                        }
+                        double l = 0;
+                        for (auto& v : sc) { v = std::exp(v - mx); l += v; }
+                        for (int i = 0; i < HD; ++i) {
+                            double a = 0;
+                            for (size_t j = 0; j < sc.size(); ++j)
+                                a += sc[j] * basalt::kernels::f32_from_f16(vc[(((size_t) ((lo + (int64_t) j) % CAP)) * NKV + kvh) * HD + i]);
+                            got_sub.push_back(out[((size_t) t * NH + h) * HD + i]);
+                            want_sub.push_back(a / l);
+                        }
+                    }
+                report("gqa_window NTL=4", got_sub, want_sub, 2e-3);
+            }
+        }
+        std::printf("gqa_window NTL=4        bitwise T=1 (fp16+int8): %s (%d differ)\n", bit_diff ? "NO" : "yes", bit_diff);
+        if (bit_diff) ++fails;
+        cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout); cudaFree(drow); cudaFree(dscr);
+        cudaFree(q8.k); cudaFree(q8.v); cudaFree(q8.ks); cudaFree(q8.vs);
+    }
     {   // f32_rows_dot: K % 32 != 0 fallback (K = 48, K % 16 == 0) and T = 1023, 1024, 3072 dispatch boundaries
         for (const int TR : {65, 1024}) {
             const int NR = 67, KR = 48;
