@@ -148,14 +148,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.pos = pos;
         p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
         p.sh = s;
-        p.kv_type = m_.kv_type();
+        p.kv_type = m_.layer_kv_type(l);
         p.q_out = x.qp;
         p.kv = kv_segs(l);
         p.tree = tree ? x.tree : nullptr;
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
         Attn a;
-        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.kv_type();
+        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;

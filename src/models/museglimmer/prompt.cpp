@@ -212,12 +212,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
-        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.kv_type();
+        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
         AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.kv_type(), a.kv = caches[(size_t) l];
+        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
         attn_prompt(a, rows, st);
         fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);

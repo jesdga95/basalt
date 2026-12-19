@@ -39,16 +39,19 @@ constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
 constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMiB;   // the default reserve
 
-// --kv's word as the cache format (the adapter checked it: fp16, fp8 or int8)
-KvType kv_type_of(const std::string& kv) { return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : KvType::F16; }
+// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
+KvType kv_type_of(const std::string& kv) {
+    return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
+}
 
-uint64_t cell_bytes(const Geometry& g, KvType kv) { return (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd); }
+// A cell of a window layer (`window`) or a global one under --kv `kv`
+uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 
 // One conversation's caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
     uint64_t n = pool_fixed_bytes(g, drafter);
     for (int l = 0; l < g.n_layers; ++l)
-        n += 2 * cell_bytes(g, kv) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
+        n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
     return n;
 }
 
@@ -60,8 +63,8 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     ring_cap = ring_cells(g);
     for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
         std::vector<uint64_t>& to = g.swa[(size_t) l] ? ring : full;
-        to.push_back(cell_bytes(g, kv));
-        to.push_back(cell_bytes(g, kv));
+        to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
+        to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
     }
 }
 
@@ -529,7 +532,7 @@ uint64_t MuseGlimmerModel::position_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_);
+        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_, false);
     return n;
 }
 
@@ -624,7 +627,7 @@ static RamPlacement plan_card(const model::LoadRequest& req, const Pack& pack, i
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv);
+        if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0);
     RamPlacement ram;
     if (req.ple_io == "ram" && want >= 1024 && want <= g.context_length) {

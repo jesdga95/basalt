@@ -55,6 +55,15 @@ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with 
 | `fp16` (default) | 13 KiB | 512 bytes |
 | `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an fp16 scale per 64 channels |
 | `fp8` | 6.5 KiB | 256 bytes, unit-scale E4M3 |
+| `nvfp4` | 3.7 KiB | 144 bytes: 128 bytes of E2M1 codes (two channels a byte) and 16 E4M3 scale bytes, a scale per 16 channels |
+
+`nvfp4` is Meta's recipe for the release (its model card and GETTING_STARTED: global layers NVFP4 in 1x16 blocks without a
+tensor scale, sliding-window layers BF16): only the 13 global layers' cells are quantized, and the 39 rings stay fp16. A
+group's scale is its largest magnitude divided by 6 rounded to E4M3, and each channel takes the nearest E2M1 code
+(0, 0.5, 1, 1.5, 2, 3, 4 or 6, ties to the even code) against that scale; a decoded value is exact in fp16. `fp8` and `int8`
+quantize the rings too. Every reader decodes the cells to fp16 tiles for the same attention: a decode window, a prompt chunk
+(the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
+quantized) and a tree window's kept path.
 
 ### Streaming layers from RAM
 
@@ -125,7 +134,7 @@ is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 ## Quality
 
 Against Meta's BF16 model over [quality suite v2](../precision/quality-suite.md) (417 conversations, 322,164 assistant
-rows, `--kv int8`, decode): mean KLD 0.0493, top-1 agreement 93.09%; the prompt path's rows and the per-kind numbers are on
+rows, `--kv int8`, decode): mean KLD 0.0493, top-1 agreement 93.09% (`--kv nvfp4`: 0.0538, 92.74%); the prompt path's rows and the per-kind numbers are on
 the [precision](../precision/museglimmer.md) page.
 
 ## Speed
