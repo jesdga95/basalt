@@ -12,7 +12,7 @@ typed SSE events.
     Codex serves itself (its calls leave as dedicated `tool_search_call` items); `additional_tools` items,
     the tool declarations Codex replays from a session's history, are skipped.
   * Replayed agent messages retain explicit input text as assistant history. Encrypted parts are unavailable.
-  * Foreign compaction items are skipped. Visible history before and after them is retained.
+  * Foreign compaction items leave one unavailable-context notice. Visible history is retained.
     If no readable conversation remains, the request is refused.
   * Thinking returns on exactly one channel. A request that asks for a summary (`reasoning.summary` `auto`,
     `concise` or `detailed`, as Codex sends) gets it on the summary channel (the `response.reasoning_summary_*`
@@ -347,6 +347,10 @@ def input_messages(req: dict) -> list[dict]:
     # leading system/developer messages merge into one system message; later ones become user messages
     lead = 0
     while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
+        lead += 1
+    if skipped_compaction:
+        # A single static notice cannot separate a tool call from its results or count as readable history.
+        messages.insert(lead, {"role": "system", "content": "[Compacted context unavailable]"})
         lead += 1
     if lead > 1:
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
