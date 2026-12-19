@@ -65,6 +65,14 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(platform_exec_interrupt_test PROPERTIES TIMEOUT 30)
 endif()
 
+if(MSVC AND Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME windows_crt_imports_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/crt_imports_test.py
+                          $<TARGET_FILE:basalt> $<TARGET_FILE:basalt-bench>
+                          $<TARGET_FILE:basalt-device> $<TARGET_FILE:basalt-vision>)
+  set_tests_properties(windows_crt_imports_test PROPERTIES TIMEOUT 30)
+endif()
+
 # the engine's load lines condensed for basalt-bench: lines, throttling, terminal mode (CPU only)
 add_executable(load_summary_test tests/program/load_summary_test.cpp)
 target_link_libraries(load_summary_test PRIVATE engine_session warnings)
