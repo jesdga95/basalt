@@ -161,11 +161,11 @@ int resident_load(Context& context) {
         if (o.serve) basalt::platform::start_memory_watchdog(o.resident_budget > 0 ? 0 : (1ull << 30));
         if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
-            // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page
-            // cache that the refill passes through once, so two chunks' worth are funded; the read-time cap
-            // (kMaxAutoChunk) bounds the chunk, so the ceiling stops there too.
+            // Keep unbacked file-read refills within a single kPromptFileReadBytes page-cache budget (matching
+            // resident_plan's file_cache.prompt_file_bytes) so smaller prompt buffers do not inflate chunks past
+            // what the OS page cache can absorb and trigger cold SSD refill storms on tight RAM.
             const int64_t allow = std::max<int64_t>(0, src.resident_lent_slots() - kv_tail_slots) +
-                                  (int64_t) (2 * basalt::platform::kPromptFileReadBytes / std::max<uint64_t>(1, basalt::kernels::cpu::expert_layout().max_blob));
+                                  (int64_t) (basalt::platform::kPromptFileReadBytes / std::max<uint64_t>(1, basalt::kernels::cpu::expert_layout().max_blob));
             const auto funded = [&](int64_t t) { return serve_loans::lend_slots(xcache, g, ss, t) <= allow; };
             const int64_t cap = std::min<int64_t>(auto_ceiling, kMaxAutoChunk);
             int64_t chunk_cap = engine_local::biggest_chunk(cap, funded);
