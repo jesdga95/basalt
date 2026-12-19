@@ -63,6 +63,10 @@ basalt::kernels::native_q8p_chain_gemv_kernel p+0,p+16,p+24,p+28,p+44,p+56,p+112
 # combine_stream_down stages constant down and injection weights before wait_for_dependencies; producer activations and
 # outputs are accessed after the wait (present on the PR branch's FP8 mix path)
 basalt::kernels::combine_stream_down p+96
+
+# the Mistral 5 DeltaProduct's weights, read before the wait (the batch window's variant of the conv prep and the gate norm)
+basalt::models::mistral5::gdp_conv_prep_segs_kernel p+16,p+24                        # w and its column count: the block's channel's conv taps
+basalt::models::mistral5::gdp_gate_norm_kernel p+24                                   # w: the norm's weights for the lane's two values
 # Muse Glimmer's post-attention norm: its norm weights (w, and add_norm_pack's next norm w_next), loaded at start and
 # never written in the chain; the residual x and the attention output y are read after the wait
 basalt::models::museglimmer::add_norm_kernel p+16
