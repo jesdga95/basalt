@@ -325,18 +325,13 @@ public:
     /// Whether this round of `slots` running slots takes arm 0.
     bool first(int slots) {
         if (slots < 2) {
+            finish_retry();
             key_ = -1;
             return true;
         }
         const int key = GroupPolicy::klass(slots);
         if (key != key_ || ++run_ >= kRun) {
-            if (retry_) {   // the retried arm's run ended: clearly behind, the next retry waits longer
-                const double best = value_[key_][1 - arm_];
-                wait_[key_] = best > 0.0 && value_[key_][arm_] < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
-                                                                                       : kRefreshRuns;
-                due_[key_] = runs_[key_] + wait_[key_];
-                retry_ = false;
-            }
+            finish_retry();
             if (key != key_) key_ = key;
             run_ = 0;
             ++runs_[key];
@@ -366,6 +361,16 @@ public:
     }
 private:
     static constexpr double kRate = 0.15, kClear = 0.05;
+    void finish_retry() {
+        if (!retry_) return;
+        if (key_ >= 0) {   // the retried arm's run ended: clearly behind, the next retry waits longer
+            const double best = value_[key_][1 - arm_];
+            wait_[key_] = best > 0.0 && value_[key_][arm_] < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
+                                                                                   : kRefreshRuns;
+            due_[key_] = runs_[key_] + wait_[key_];
+        }
+        retry_ = false;
+    }
     int pick(int key) {
         if (n_[key][0] < kMinSamples) return 0;
         if (n_[key][1] < kMinSamples) return 1;
