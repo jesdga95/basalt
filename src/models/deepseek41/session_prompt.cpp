@@ -38,10 +38,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             open_prompt_path(plan_tokens);
-            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            const int work_tokens = prefillp::workspace_tokens(plan_tokens, batched, r.between, r.more,
+                                                              m_.cards() == 1, !prefill_);
+            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(work_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
-            if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
+            if (!prefill_ && !make_prefill_fit(work_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
                 if (r.n_tokens < step_tail) {
@@ -59,11 +61,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 }
                 err.clear();
                 short_prompt_ = false;
-                lend_tiers(prefill_lend_bytes(plan_tokens));
-                if (!make_prefill_fit(plan_tokens, err)) {
+                lend_tiers(prefill_lend_bytes(work_tokens));
+                if (!make_prefill_fit(work_tokens, err)) {
                     err.clear();
                     lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    if (!make_prefill_fit(work_tokens, err)) return prompt_no_room(err);
                 }
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);

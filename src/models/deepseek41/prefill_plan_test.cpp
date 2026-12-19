@@ -124,6 +124,19 @@ int main() {
         CHECK(plan_chunk_tokens(0, 0, 4096, true) == 4096);
         CHECK(plan_chunk_tokens(1000, 0, 4096, true) == 4096);
     }
+    {
+        const int plan = plan_chunk_tokens(0, 50000, kGridChunk, true);
+        const int work = workspace_tokens(plan, kGridChunk, true, true, true, true);
+        CHECK(work == kGridChunk);
+        CHECK(chunk_bytes(d, work, work) < chunk_bytes(d, kMaxChunk, plan));
+        CHECK(workspace_tokens(plan, 500, true, true, true, true) == kGridChunk);
+        CHECK(workspace_tokens(800, 500, true, true, true, true) == 800);
+        CHECK(workspace_tokens(plan, kGridChunk + 1, true, true, true, true) == plan);
+        CHECK(workspace_tokens(plan, kGridChunk, false, true, true, true) == plan);
+        CHECK(workspace_tokens(plan, kGridChunk, true, false, true, true) == plan);
+        CHECK(workspace_tokens(plan, kGridChunk, true, true, false, true) == plan);
+        CHECK(workspace_tokens(plan, kGridChunk, true, true, true, false) == plan);
+    }
 
     // STQ peer prefill load balancing: symmetric peer-heavy pulls largest-ne experts to main;
     // main-heavy hands smallest-ne RAM experts to peer; zero/invalid rates safely no-op.

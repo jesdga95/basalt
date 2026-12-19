@@ -143,6 +143,13 @@ inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bo
     return (more && reopen_plan > 0) ? std::max(reopen_plan, n_tokens) : n_tokens;
 }
 
+/// A fresh workspace closed for decode windows cannot serve the next grid chunk.
+/// Keep the full plan for the reopen and tail decisions.
+inline int workspace_tokens(int plan, int rows, bool between, bool more, bool single_card, bool unopened) {
+    if (!between || !more || !single_card || !unopened || rows < 1 || rows > kGridChunk) return plan;
+    return std::min(plan, kGridChunk);
+}
+
 /// Active STQ/EXL3 expert descriptor for peer-prefill load balancing (free of CUDA so unit tests drive it directly).
 struct StqPeerItem {
     int64_t rows = 0;
