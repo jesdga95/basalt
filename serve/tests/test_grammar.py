@@ -460,6 +460,15 @@ class GrammarSpec(unittest.TestCase):
             {"name": "flat_null_params", "parameters": None},
         ]
 
+    def test_parallel_false_is_in_the_spec_only_when_asked(self):
+        tools = self._nested_tools()
+        self.assertNotIn("parallel", grammar_spec(True, tools, "auto", tools, None))
+        self.assertNotIn("parallel", grammar_spec(True, tools, "auto", tools, None, True))
+        for tc in ("auto", "required", {"type": "function", "function": {"name": "flat_open"}}):
+            self.assertIs(grammar_spec(True, tools, tc, tools, None, False)["parallel"], False)
+        fmt = {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}
+        self.assertIs(grammar_spec(True, tools, "auto", tools, fmt, False)["parallel"], False)
+
     def test_input_tools_are_never_mutated(self):
         tools = self._nested_tools()
         before = json.dumps(tools, sort_keys=True)
