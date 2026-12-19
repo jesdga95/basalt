@@ -109,6 +109,10 @@ public:
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
 
+    /// Host-to-device copy rate in GB/s for pricing streamed KV history staging. When unset (or <= 0), `init` uses
+    /// the card's fixed driver link estimate (`device_rates`).
+    void set_link_gbps(double gbps);
+
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all); sizes the prompt path's
     /// lend cap.
     static void set_pinned_share(double share);
