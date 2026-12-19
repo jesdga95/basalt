@@ -44,7 +44,7 @@ bool in_tool_form(const ToolForm& tf, const std::string& key) {
     if (key.size() < 2) return false;
     for (const std::string* s : {&tf.call_open, &tf.call_close, &tf.fn_open, &tf.fn_mid, &tf.fn_close,
                                  &tf.fn_close_empty, &tf.param_open, &tf.param_mid_text, &tf.param_mid_value,
-                                 &tf.param_close, &tf.text_end, &tf.trigger}) {
+                                 &tf.param_close, &tf.text_end, &tf.next_call_open, &tf.next_call_mid, &tf.trigger}) {
         if (!s->empty() && s->find(key) != std::string::npos) return true;
     }
     return false;
@@ -77,7 +77,8 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
         if (e >= 0 && (size_t) e < n_vocab) is_end_id[(size_t) e] = 1;
     }
     bytes.assign(n_vocab, std::string());
-    out.think_open = out.think_close = out.block_header = out.answer_open = -1;
+    out.think_open = out.think_close = out.block_header = out.answer_open = out.msg_open = -1;
+    out.recipient_blocks = false;
     const ReplyForm& form = reply_form();
     const ToolForm& tform = tool_form();
     const bool blocks = !form.header.empty();
@@ -95,6 +96,7 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
             std::string& b = bytes[(size_t) id];
             if (ty == 3 || ty == 4) {   // thinking and block markers may be control or user-defined added tokens
                 if (blocks && key == form.header) out.block_header = (int32_t) id;
+                else if (blocks && !form.msg_open.empty() && key == form.msg_open) out.msg_open = (int32_t) id;
                 else if (key == form.think_open) out.think_open = (int32_t) id;
                 else if (key == form.think_close) out.think_close = (int32_t) id;
                 else if (blocks && key == form.answer_open) out.answer_open = (int32_t) id;
@@ -118,6 +120,7 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
         } while (sc.eat(','));
     }
     if (!sc.eat('}')) { err = "vocab.json: unterminated"; return false; }
+    out.recipient_blocks = out.block_header >= 0 && out.msg_open >= 0 && out.think_close >= 0;
     return true;
 }
 
@@ -132,7 +135,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
         out.think_open = out.think_close = out.block_header = out.answer_open = -1;
     // When the block end is also a literal tool-form delimiter, keep it out of Vocab::end_ids so tool grammars can
     // match it in the trie; Guard gates it directly during block-answer phases.
-    if (out.block_header >= 0 && bytes[(size_t) out.think_close].empty() &&
+    if (out.block_header >= 0 && !out.recipient_blocks && bytes[(size_t) out.think_close].empty() &&
         std::find(ends.begin(), ends.end(), out.think_close) == ends.end())
         ends.push_back(out.think_close);   // the answer block's end: allowed where the grammar can end
     out.vocab = std::make_shared<const Vocab>(std::move(bytes), std::move(ends));
@@ -165,7 +168,18 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     state_.st = GrammarState(rg.grammar, rg.triggers);
     // A reply of blocks under a grammar from the first answer token: thinking blocks, then the answer block. A lazy
     // grammar (tool calls) finds its own start.
-    state_.blocks = pv_.block_header >= 0 && !rg.triggers.lazy();
+    state_.blocks = pv_.block_header >= 0 && !pv_.recipient_blocks && !rg.triggers.lazy();
+    state_.in_header = false;
+    state_.suppress_lazy = false;
+    state_.hdr_buf.clear();
+    if (pv_.recipient_blocks && rg.triggers.lazy()) {
+        for (size_t i = n_prompt; i-- > 0;) {
+            const int64_t t = prompt[i];
+            if (t == pv_.think_close) break;
+            if (t == pv_.msg_open) { state_.suppress_lazy = true; break; }
+            if (t == pv_.block_header) { state_.in_header = true; break; }
+        }
+    }
     const bool has_header_text = pv_.block_header >= 0 && (size_t) pv_.block_header < pv_.vocab->size() &&
                                  !pv_.vocab->bytes(pv_.block_header).empty();
     if (state_.blocks && has_header_text && state_.st.allows(pv_.vocab->bytes(pv_.block_header), pv_.block_header)) {
@@ -237,6 +251,54 @@ bool Guard::feed_state(State& s, int32_t token) const {
         if (ban_think_) s.after_header = next_after;
         return true;
     };
+    if (pv_.recipient_blocks && has_grammar_ && !s.st.active()) {
+        if (s.in_header) {
+            if (token == pv_.msg_open) {
+                std::string rec = "user";
+                const size_t p = s.hdr_buf.find("to=");
+                if (p != std::string::npos) {
+                    size_t e = p + 3;
+                    while (e < s.hdr_buf.size() && s.hdr_buf[e] != ' ' && s.hdr_buf[e] != '\t' && s.hdr_buf[e] != '\n' &&
+                           s.hdr_buf[e] != '\r')
+                        ++e;
+                    if (e > p + 3) rec = s.hdr_buf.substr(p + 3, e - (p + 3));
+                }
+                s.in_header = false;
+                s.hdr_buf.clear();
+                if (rec == "self" || rec == "user" || rec == "commentary") {
+                    s.suppress_lazy = true;
+                    s.st.reset();
+                    return accept_ok();
+                }
+                s.suppress_lazy = false;
+            } else if (token == pv_.think_close || token == pv_.block_header) {
+                s.hdr_buf.clear();
+                s.in_header = (token == pv_.block_header);
+                return accept_ok();
+            } else {
+                if (s.hdr_buf.size() < 64 && token >= 0 && (size_t) token < pv_.vocab->size())
+                    s.hdr_buf += pv_.vocab->bytes(token);
+                return accept_ok();
+            }
+        } else if (s.suppress_lazy) {
+            if (token == pv_.think_close) {
+                s.suppress_lazy = false;
+                return accept_ok();
+            }
+            if (token == pv_.block_header) {
+                s.suppress_lazy = false;
+                s.in_header = true;
+                s.hdr_buf.clear();
+                return accept_ok();
+            }
+            return accept_ok();
+        } else if (token == pv_.block_header) {
+            s.in_header = true;
+            s.hdr_buf.clear();
+            s.st.reset();
+            return accept_ok();
+        }
+    }
     if (s.thinking) {
         if (token == pv_.think_close) {
             s.thinking = false;
@@ -380,6 +442,18 @@ Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k
         res.pruned = kept < n_in;
         if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
         return res;
+    }
+    if (state_.suppress_lazy && !state_.st.active()) {
+        if (n_in == 0) return res;
+        bool need_full = false;
+        for (int i = 0; i < n_in; ++i) {
+            const int32_t tok = drafts[i];
+            if (tok == pv_.think_close || tok == pv_.block_header) {
+                need_full = true;
+                break;
+            }
+        }
+        if (!need_full) return res;
     }
     // 2. Inside a thinking block: unless a draft closes the block (or opens a new block / ends the reply), every
     //    draft passes untouched and no grammar token can be forced.

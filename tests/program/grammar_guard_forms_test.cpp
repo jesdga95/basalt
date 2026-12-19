@@ -396,5 +396,65 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
             CHECK(r.pruned && r.added && r.kept == 3 && drafts[0] == 5 && drafts[1] == 9 && drafts[2] == 6 && drafts[3] == 0);
         }
     }
+    {
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        const char* mv =
+            "{\"<|start|>\": 0, \"<|message|>\": 1, \"<|eom|>\": 2, \"<|eot|>\": 3, "
+            "\"assistant\": 4, \"\xC4\xA0to=\": 5, \"self\": 6, \"user\": 7, \"commentary\": 8, \"hello\": 9, "
+            "\"<atem:function_calls>\": 10, \"\xC4\x8A\": 11, \"<atem:invoke\xC4\xA0name=\\\"hello\\\">\": 12, "
+            "\"<atem:parameter\xC4\xA0name=\\\"a\\\">\": 13, \"1\": 14, \"bad\": 15, "
+            "\"</atem:parameter>\": 16, \"</atem:invoke>\": 17, \"</atem:function_calls>\": 18}";
+        const char* mt = "[3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]";
+        ToolForm tf;
+        tf.call_open = "<|message|><atem:function_calls>\n";
+        tf.fn_open = "<atem:invoke name=\"";
+        tf.fn_mid = "\">\n";
+        tf.param_open = "<atem:parameter name=\"";
+        tf.param_mid_text = "\">";
+        tf.param_mid_value = "\">";
+        tf.param_close = "</atem:parameter>\n";
+        tf.text_end = "</atem:parameter>";
+        tf.fn_close = "</atem:invoke>\n";
+        tf.fn_close_empty = "</atem:invoke>\n";
+        tf.call_close = "</atem:function_calls>";
+        tf.next_call_open = "<|eom|><|start|>assistant to=";
+        tf.trigger = "<|message|><atem:function_calls>";
+        ReplyForm rf;
+        rf.header = "<|start|>";
+        rf.msg_open = "<|message|>";
+        rf.think_close = "<|eom|>";
+        set_tool_form(tf);
+        set_reply_form(rf);
+        PackVocab mpv;
+        std::string merr;
+        CHECK(vocab_from_pack(mv, mt, 19, {3}, mpv, merr));
+        CHECK(mpv.recipient_blocks && mpv.msg_open == 1 && mpv.think_close == 2);
+        CHECK(mpv.vocab->end_ids().size() == 1 && mpv.vocab->end_ids()[0] == 3);
+        const char* tools =
+            R"({"kind":"tools","tools":[{"type":"function","function":{"name":"hello","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}}],"tool_choice":"auto"})";
+        const int64_t prompt[] = {0, 4};
+        {
+            Guard g(mpv);
+            CHECK(g.begin(tools, prompt, 2, merr) && g.on());
+            const int32_t seq[] = {
+                5, 6, 1, 10, 11, 12, 11, 15, 2,
+                0, 4, 5, 8, 1, 10, 11, 15, 2,
+                0, 4, 5, 7, 1, 10, 11, 15, 2,
+                0, 4, 5, 9, 1, 10, 11, 12, 11, 13, 14, 16, 11, 17, 11, 18,
+                2, 0, 4, 5, 9, 1, 10, 11, 12, 11, 13, 14, 16, 11, 17, 11, 18,
+                3
+            };
+            CHECK(g.scan(seq, (int) (sizeof seq / sizeof seq[0]), 0) == -1 && g.misses() == 0);
+        }
+        {
+            Guard g(mpv);
+            CHECK(g.begin(tools, prompt, 2, merr));
+            const int32_t bad_call[] = {5, 9, 1, 10, 11, 12, 11, 13, 15};
+            CHECK(g.scan(bad_call, 9, 0) == 8);
+        }
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
 }
 }  // namespace grammar_guard_test

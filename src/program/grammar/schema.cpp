@@ -516,7 +516,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     SchemaConverter c;
     if (!form.json_args) c.set_excluded_string_tag(form.text_end);
     std::string text_rule, text_rule_strict, object_text_rule, object_text_rule_strict;
-    std::vector<std::string> fns;
+    std::vector<std::string> fns, next_fns;
     for (size_t ti = 0; ti < tools.items.size(); ++ti) {
         const JsonValue* tool = &tools.items[ti];
         if (const JsonValue* f = tool->is(Type::Object) ? tool->get("function") : nullptr) tool = f;
@@ -832,13 +832,28 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             std::none_of(all_items.begin(), all_items.end(), [](const ParamItem& it) { return it.req; });
         if (!form.fn_close_empty.empty() && none_required)
             tail = "(" + literal(form.fn_close_empty) + " | " + tail + ")";
-        fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + tail));
+        const std::string fn_rule = c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + tail);
+        fns.push_back(fn_rule);
+        if (opt.multiple_calls && !form.calls_share_block && !form.next_call_open.empty()) {
+            next_fns.push_back(c.add_rule(
+                fn_id + "-next",
+                literal(form.next_call_open + nm->s + form.next_call_mid) + " " + literal(form.call_open) + " " + fn_rule +
+                    " " + literal(form.call_close)));
+        }
     }
     const std::string one = "(" + join(fns, " | ") + ")";
     const bool shared_block = form.calls_share_block && opt.multiple_calls;
     const std::string call_rule =
         c.add_rule("call", literal(form.call_open) + " " + (shared_block ? one + " ([ \\t\\n]* " + one + ")*" : one) + " " + literal(form.call_close));
-    std::string root = opt.multiple_calls && !form.calls_share_block ? call_rule + " ([ \\t\\n]* " + call_rule + ")*" : call_rule;
+    std::string root = call_rule;
+    if (opt.multiple_calls && !form.calls_share_block) {
+        if (!next_fns.empty()) {
+            const std::string next_call = c.add_rule("next-call", join(next_fns, " | "));
+            root = call_rule + " (" + next_call + ")*";
+        } else {
+            root = call_rule + " ([ \\t\\n]* " + call_rule + ")*";
+        }
+    }
     if (!opt.answer_schema.empty()) {
         c.set_excluded_string_tag("");   // answer JSON is not wrapped in a tool parameter closing tag
         JsonValue answer;

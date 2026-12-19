@@ -13,7 +13,7 @@ namespace basalt::program::grammar {
 /// thinking, then header + text + the value + end).
 struct ReplyForm {
     std::string think_open = "<think>", think_close = "</think>";
-    std::string header, answer_open;
+    std::string header, answer_open, msg_open;
     bool reply_opens_think = false;   ///< true when the model itself emits think_open (not prefilled by the prompt)
 };
 
