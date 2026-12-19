@@ -395,7 +395,8 @@ void Session::images_done() {
     e_.vis_kv_holds.clear();
 }
 
-Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
+Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
+                                   const basalt::model::PrefillCallbacks&) {
     clear_drawn();
     reading_ = true;
     return e_.slot_embeddings(b_, rows, n_rows, pos, grid);
