@@ -264,7 +264,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
     // and taken back by chain_b_off when the experts would not fit beside it.
     bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && (!o.mtp.empty() || !o.dflash2.empty()) && o.serve && o.batch > 1 &&
-                           o.dmtp.empty() && !o.reproducible && !o.vision &&
+                           o.dmtp.empty() && !o.reproducible && !o.vision_in_engine &&
                            cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
     if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);

@@ -165,8 +165,14 @@ bool Engine::round_begin(int running, std::string& e) {
         // swaps start here, loans and reads are commands, which drain the pipeline first, and a window whose graphs are
         // held captures nothing)
         int why = 0, why_v = -1, why_r = 0;
+        bool has_vis_imgs = false;
+        if (!mrope_host.empty()) {
+            for (const auto& sv : vis_slot) {
+                if (!sv.imgs.empty()) { has_vis_imgs = true; break; }
+            }
+        }
         if (!pipe_batch_on || n_stages != 2) why = 1;
-        else if (!mrope_host.empty()) why = 2;
+        else if (has_vis_imgs) why = 2;
         else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
         else if (!pipe_experts_home()) why = 7;
         else {
