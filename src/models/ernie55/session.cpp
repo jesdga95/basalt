@@ -196,7 +196,9 @@ bool ErnieSession::init_card(int card, std::string& err) {
 
     // Grouped GPU expert dispatch buffers for Decode (sized for kMaxDecodeWindow * n_used)
     const int dec_entries = kMaxDecodeWindow * g_.n_used;
-    const size_t exp_scratch = kernels::native_expert_scratch_bytes(dec_entries, g_.n_ff_exp);
+    const size_t exp_scratch = std::max(
+        kernels::native_expert_scratch_bytes(dec_entries, g_.n_ff_exp),
+        m_.has_stq_layers() ? kernels::exl3_expert_scratch_bytes(dec_entries, g_.n_latent, g_.n_ff_exp) : (size_t) 0);
     if (!ck(cudaMalloc(&d_exp_scratch_, exp_scratch), "d_exp_scratch", err) ||
         !dalloc(d_grp_ptr_, dec_entries, "d_grp_ptr", err) ||
         !dalloc(d_grp_start_, dec_entries + 1, "d_grp_start", err) ||
@@ -204,6 +206,12 @@ bool ErnieSession::init_card(int card, std::string& err) {
         !dalloc(d_ent_dst_, dec_entries, "d_ent_dst", err) ||
         !dalloc(d_ent_tok_, dec_entries, "d_ent_tok", err))
         return false;
+    if (m_.has_stq_layers()) {
+        if (!ck(cudaMalloc(&d_v8_plan_, (size_t) kMaxV8Words * sizeof(uint32_t)), "d_v8_plan", err) ||
+            !ck(cudaMalloc(&d_v8_plan2_, (size_t) kMaxV8Words * sizeof(uint32_t)), "d_v8_plan2", err) ||
+            !ck(cudaMalloc(&d_rowptr_, (size_t) kLookupK * sizeof(unsigned long long)), "d_rowptr", err))
+            return false;
+    }
 
     // The split decode windows' hand-off: the router's ids and the two words in mapped memory (a layer's graph
     // rings word [0] with its ids, the host's join writes word [1] once the pool's and the second card's rows
@@ -299,7 +307,7 @@ void ErnieSession::set_card(int to) {
     CARRY(d_pos); CARRY(d_sel_idx); CARRY(d_exp_ids);
     CARRY(d_mmq_bounds); CARRY(d_mmq_iota);
     CARRY(d_grp_start); CARRY(d_n_groups); CARRY(d_ent_dst); CARRY(d_ent_tok); CARRY(d_grp_ptr);
-    CARRY(d_ex_plan); CARRY(d_ex_plan2);
+    CARRY(d_ex_plan); CARRY(d_ex_plan2); CARRY(d_v8_plan); CARRY(d_v8_plan2); CARRY(d_rowptr);
     CARRY(d_res_a); CARRY(d_res_b); CARRY(d_x_in); CARRY(d_x_norm); CARRY(d_sub_out);
     CARRY(d_mhc_ws); CARRY(d_mhc_coef); CARRY(d_mhc_cnt);
     CARRY(d_qr); CARRY(d_q); CARRY(d_kv); CARRY(d_ckv); CARRY(d_cscore);
@@ -461,6 +469,7 @@ void ErnieSession::release() {
         joiner_.join();
     }
     close_split_shares();
+    close_stq_peers();
     for (int c = 0; c < nc_; ++c) {
         set_card(c);   // the card's state stands in the members, its device is current
         ring_close();  // belt and braces: the ring and its threads die before the streams they use
@@ -487,6 +496,7 @@ void ErnieSession::release() {
         dfree(d_n_groups_);
         dfree(d_ent_dst_); dfree(d_ent_tok_); dfree(d_feat_);
         dfree(ra_mark_); dfree(d_ex_plan_); dfree(d_ex_plan2_);
+        dfree(d_v8_plan_); dfree(d_v8_plan2_); dfree(d_rowptr_);
         // the doorbell's mapped staging (d_words_ and d_ids_dec_ are its device mirrors, d_x_ and d_rows_ the
         // model's SharedTier staging as this card addresses them: the model frees those)
         if (h_words_) { cudaFreeHost(h_words_); h_words_ = nullptr; }

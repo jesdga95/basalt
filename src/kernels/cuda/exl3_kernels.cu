@@ -76,7 +76,7 @@ void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {
 void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                          int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                         int64_t grid_groups, float swiglu_limit) {
+                         int64_t grid_groups, float swiglu_limit, float gate_softcap, float up_softcap) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (!exl3_expert_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff)) {
         basalt::log::error("basalt", "exl3_expert_grouped: types %d / %d at %lld x %lld", L.gu_type, L.d_type,
@@ -118,7 +118,8 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     if (cpu::stq_pair_supported(L.gu_type)) launch_pair_rows(cpu::stq_pair_n(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit);
+               (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit,
+               gate_softcap, up_softcap);
     RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
     if (cpu::stq_pair_supported(L.d_type)) launch_pair_rows(cpu::stq_pair_n(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     else launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
@@ -133,7 +134,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             const int32_t* gu_grp_idx, const Exl3RateBucket* gu_buckets, int n_gu_buckets,
                             const int32_t* d_grp_idx, const Exl3RateBucket* d_buckets, int n_d_buckets,
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                            float swiglu_limit) {
+                            float swiglu_limit, float gate_softcap, float up_softcap) {
     if (cap_entries <= 0 || n_gu_buckets <= 0 || n_d_buckets <= 0) return;
     if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535) {
         basalt::log::error("basalt", "exl3_expert_grouped_v8: bad geometry %lld x %lld, entries %lld",
@@ -177,7 +178,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
         }
     }
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
+               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit,
+               gate_softcap, up_softcap);
     if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
                             (long long) cap_entries, 1, nf, ne, s)) {
         for (int bi = 0; bi < n_d_buckets; ++bi) {

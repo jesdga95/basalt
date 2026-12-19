@@ -632,6 +632,7 @@ int main() {
     test_dsa_preabsorbed_mma512();
     test_dsa_indexer_batched128();
     test_long_ctx_decode_kernels();
+    test_stq_prompt_helpers();
     std::printf("ernie55_kernels_parity: %d failure(s)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
