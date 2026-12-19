@@ -84,16 +84,29 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     xs[d] = y;
     __syncthreads();
     if (d < rope.rot) {
-        const int i = d < half ? d : d - half;
-        const float inv_freq = rope.inv_freq[i];
-        const float ang = (float) pos[t * 3 + rope.axis[i]] * inv_freq;
-        float sn, cs;
-        sincosf(ang, &sn, &cs);
-        if (rope.mscale != 1.0f) {
-            sn *= rope.mscale;
-            cs *= rope.mscale;
+        if (rope.interleaved) {
+            const int i = d >> 1;
+            const float inv_freq = rope.inv_freq[i];
+            const float ang = (float) pos[t * 3 + rope.axis[i]] * inv_freq;
+            float sn, cs;
+            sincosf(ang, &sn, &cs);
+            if (rope.mscale != 1.0f) {
+                sn *= rope.mscale;
+                cs *= rope.mscale;
+            }
+            y = (d & 1) == 0 ? y * cs - xs[d + 1] * sn : y * cs + xs[d - 1] * sn;
+        } else {
+            const int i = d < half ? d : d - half;
+            const float inv_freq = rope.inv_freq[i];
+            const float ang = (float) pos[t * 3 + rope.axis[i]] * inv_freq;
+            float sn, cs;
+            sincosf(ang, &sn, &cs);
+            if (rope.mscale != 1.0f) {
+                sn *= rope.mscale;
+                cs *= rope.mscale;
+            }
+            y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
         }
-        y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
     }
     // an NVFP4 cache holds the keys turned by the Hadamard transform, so the queries read against it are turned too (the
     // transform is orthonormal: every dot product is the same); K8V5 turns K, V and every query alike. The whole block

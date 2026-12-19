@@ -67,6 +67,46 @@ void to_f32(const uint16_t* x, float* y, int64_t n, void* stream) {
     to_f32_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), y, n);
     check("to_f32");
 }
+void rms_norm_to_bf16(const float* x, uint16_t* out, int64_t rows, int64_t cols, float eps, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(rms_norm_to_bf16_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, x,
+               reinterpret_cast<__nv_bfloat16*>(out), cols, eps);
+    check("rms_norm_to_bf16");
+}
+void add_rms_norm_bf16(uint16_t* x, const float* y, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {
+    if (rows <= 0) return;
+    if ((cols & 7) == 0 && cols <= 8192 && (((uintptr_t) x | (uintptr_t) y | (uintptr_t) w) & 15) == 0) {
+        launch_pdl(add_rms_norm_bf16_vec8_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream,
+                   reinterpret_cast<uint4*>(x), reinterpret_cast<const float4*>(y), reinterpret_cast<const float4*>(w),
+                   cols, eps);
+    } else {
+        launch_pdl(add_rms_norm_bf16_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream,
+                   reinterpret_cast<__nv_bfloat16*>(x), y, w, cols, eps);
+    }
+    check("add_rms_norm_bf16");
+}
+void add_rms_norm_pack_bf16(uint16_t* x, const float* y, const float* w_post, const float* w_pre, void* out, int64_t rows,
+                            int64_t cols, float post_eps, float pre_eps, void* stream) {
+    if (rows <= 0) return;
+    if ((cols & 7) == 0 && cols <= 8192 &&
+        (((uintptr_t) x | (uintptr_t) y | (uintptr_t) w_post | (uintptr_t) w_pre | (uintptr_t) out) & 15) == 0) {
+        launch_pdl(add_rms_norm_pack_bf16_vec8_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream,
+                   reinterpret_cast<uint4*>(x), reinterpret_cast<const float4*>(y), reinterpret_cast<const float4*>(w_post),
+                   reinterpret_cast<const float4*>(w_pre), reinterpret_cast<uint4*>(out), cols, post_eps, pre_eps);
+    } else {
+        launch_pdl(add_rms_norm_pack_bf16_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream,
+                   reinterpret_cast<__nv_bfloat16*>(x), y, w_post, w_pre, reinterpret_cast<__nv_bfloat16*>(out), cols,
+                   post_eps, pre_eps);
+    }
+    check("add_rms_norm_pack_bf16");
+}
+void scale_softcap_strided(const float* src, int64_t src_ld, float* dst, int64_t dst_ld, int64_t rows, int64_t cols,
+                           float scale, float cap, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    launch_pdl(scale_softcap_strided_kernel, dim3(1024), dim3(256), 0, (cudaStream_t) stream, src, src_ld, dst, dst_ld,
+               rows, cols, scale, cap);
+    check("scale_softcap_strided");
+}
 
 void scale_values(float* y, const float* scale, int64_t n, void* stream) {
     if (n <= 0 || scale == nullptr) return;
@@ -165,65 +205,65 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
 
 namespace basalt::kernels {
 
-void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream) {
-    const int64_t n = T * n_head * HD;
+template <class Q, class A, bool E4M3>
+static void dispatch_attn_gate_tok(const A* attn, const Q* q_full, int64_t T, int n_head, uint8_t* codes, float* scales,
+                                   __nv_bfloat16* out16, float* rowmax, cudaStream_t s, int hd, bool separate_gate) {
+    if (T <= 0) return;
+    if ((hd != 128 && hd != 256) || n_head * hd > 256 * 4 * 8) {
+        basalt::log::error("basalt", "attn_gate: %d heads x %d", n_head, hd);
+        std::abort();
+    }
+    if (hd == 256) {
+        if (separate_gate) attn_gate_token_kernel<Q, A, E4M3, 256, true><<<(unsigned) T, 256, 0, s>>>(attn, q_full, n_head, codes, scales, out16, rowmax);
+        else attn_gate_token_kernel<Q, A, E4M3, 256, false><<<(unsigned) T, 256, 0, s>>>(attn, q_full, n_head, codes, scales, out16, rowmax);
+    } else {
+        if (separate_gate) attn_gate_token_kernel<Q, A, E4M3, 128, true><<<(unsigned) T, 256, 0, s>>>(attn, q_full, n_head, codes, scales, out16, rowmax);
+        else attn_gate_token_kernel<Q, A, E4M3, 128, false><<<(unsigned) T, 256, 0, s>>>(attn, q_full, n_head, codes, scales, out16, rowmax);
+    }
+}
+
+void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream, int hd, bool separate_gate) {
+    const int64_t n = T * n_head * hd;
     if (n <= 0) return;
-    attn_gate_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out, n, n_head);
+    auto s = (cudaStream_t) stream;
+    if (hd == 256) {
+        if (separate_gate) attn_gate_kernel<256, true><<<blocks_for(n), 256, 0, s>>>(attn, q_full, out, n, n_head);
+        else attn_gate_kernel<256, false><<<blocks_for(n), 256, 0, s>>>(attn, q_full, out, n, n_head);
+    } else {
+        if (separate_gate) attn_gate_kernel<128, true><<<blocks_for(n), 256, 0, s>>>(attn, q_full, out, n, n_head);
+        else attn_gate_kernel<128, false><<<blocks_for(n), 256, 0, s>>>(attn, q_full, out, n, n_head);
+    }
     check("attn_gate");
 }
 
-void attn_gate_e4m3(const float* attn, const float* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream) {
-    if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        basalt::log::error("basalt", "attn_gate_e4m3: %d heads", n_head);
-        std::abort();
-    }
-    attn_gate_token_kernel<float><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(attn, q_full, n_head, codes, scales);
+void attn_gate_e4m3(const float* attn, const float* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream,
+                    int hd, bool separate_gate) {
+    dispatch_attn_gate_tok<float, float, true>(attn, q_full, T, n_head, codes, scales, nullptr, nullptr, (cudaStream_t) stream, hd, separate_gate);
     check("attn_gate_e4m3");
 }
 void attn_gate_e4m3(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales,
-                    void* stream) {
-    if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        basalt::log::error("basalt", "attn_gate_e4m3: %d heads", n_head);
-        std::abort();
-    }
-    attn_gate_token_kernel<__nv_bfloat16, __nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, codes, scales);
+                    void* stream, int hd, bool separate_gate) {
+    dispatch_attn_gate_tok<__nv_bfloat16, __nv_bfloat16, true>(reinterpret_cast<const __nv_bfloat16*>(attn),
+        reinterpret_cast<const __nv_bfloat16*>(q_full), T, n_head, codes, scales, nullptr, nullptr, (cudaStream_t) stream, hd, separate_gate);
     check("attn_gate_e4m3");
 }
-void attn_gate_e4m3(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream) {
-    if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        basalt::log::error("basalt", "attn_gate_e4m3: %d heads", n_head);
-        std::abort();
-    }
-    attn_gate_token_kernel<__nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, codes, scales);
+void attn_gate_e4m3(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream,
+                    int hd, bool separate_gate) {
+    dispatch_attn_gate_tok<__nv_bfloat16, float, true>(attn, reinterpret_cast<const __nv_bfloat16*>(q_full), T, n_head,
+        codes, scales, nullptr, nullptr, (cudaStream_t) stream, hd, separate_gate);
     check("attn_gate_e4m3");
 }
 void attn_gate_bf16(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
-                    void* stream) {
-    if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        basalt::log::error("basalt", "attn_gate_bf16: %d heads", n_head);
-        std::abort();
-    }
-    attn_gate_token_kernel<__nv_bfloat16, __nv_bfloat16, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr,
-        nullptr, reinterpret_cast<__nv_bfloat16*>(out), rowmax);
+                    void* stream, int hd, bool separate_gate) {
+    dispatch_attn_gate_tok<__nv_bfloat16, __nv_bfloat16, false>(reinterpret_cast<const __nv_bfloat16*>(attn),
+        reinterpret_cast<const __nv_bfloat16*>(q_full), T, n_head, nullptr, nullptr, reinterpret_cast<__nv_bfloat16*>(out),
+        rowmax, (cudaStream_t) stream, hd, separate_gate);
     check("attn_gate_bf16");
 }
 void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
-                    void* stream) {
-    if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        basalt::log::error("basalt", "attn_gate_bf16: %d heads", n_head);
-        std::abort();
-    }
-    attn_gate_token_kernel<__nv_bfloat16, float, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr, nullptr,
-        reinterpret_cast<__nv_bfloat16*>(out), rowmax);
+                    void* stream, int hd, bool separate_gate) {
+    dispatch_attn_gate_tok<__nv_bfloat16, float, false>(attn, reinterpret_cast<const __nv_bfloat16*>(q_full), T, n_head,
+        nullptr, nullptr, reinterpret_cast<__nv_bfloat16*>(out), rowmax, (cudaStream_t) stream, hd, separate_gate);
     check("attn_gate_bf16");
 }
 

@@ -16,34 +16,31 @@
 namespace basalt::kernels {
 namespace {
 
+template <int HDW, bool Separate>
 __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, float* __restrict__ out,
                                  int64_t n, int n_head) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t th = i / HD, d = i % HD;
-    const float g = q_full[th * 2 * HD + HD + d];
+    const float g = Separate ? q_full[i] : q_full[(i / HDW) * 2 * HDW + HDW + (i % HDW)];
     out[i] = attn[i] / (1.0f + expf(-g));
 }
 
-// attn_gate_kernel's values of one token's row (block per token) for the out projection.  E4M3: rounded with scale
-// amax / 448 as prefill::fp8::quantize rounds them (bitwise).  Else rounded to BF16 (out16) with the token's largest
-// |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).
-template <class Q, class A = float, bool E4M3 = true>
+template <class Q, class A = float, bool E4M3 = true, int HDW = 256, bool Separate = false>
 __global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restrict__ attn, const Q* __restrict__ q_full,
                                                               int n_head, uint8_t* __restrict__ codes, float* __restrict__ scales,
                                                               __nv_bfloat16* __restrict__ out16 = nullptr,
                                                               float* __restrict__ rowmax = nullptr) {
-    constexpr int kPer = 8;   // values a thread keeps: n_head * HD <= 256 * 4 * kPer
+    constexpr int kPer = 8;
     __shared__ float red[8];
     const int64_t t = blockIdx.x;
-    const int cols = n_head * HD;
+    const int cols = n_head * HDW;
     float4 v[kPer];
     float m = 0.0f;
 #pragma unroll
     for (int j = 0; j < kPer; ++j) {
         const int i = (j * 256 + (int) threadIdx.x) * 4;
         if (i >= cols) break;
-        const int h = i / HD, d = i % HD;
+        const int h = i / HDW, d = i % HDW;
         float4 a;
         if constexpr (sizeof(A) == 4) {
             a = *reinterpret_cast<const float4*>(attn + t * cols + i);
@@ -53,14 +50,15 @@ __global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restric
             const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
             a = make_float4(x0.x, x0.y, x1.x, x1.y);
         }
+        const int64_t goff = Separate ? (t * cols + i) : ((t * n_head + h) * 2 * HDW + HDW + d);
         float4 g;
         if constexpr (sizeof(Q) == 4) {
-            g = *reinterpret_cast<const float4*>(q_full + (t * n_head + h) * 2 * HD + HD + d);
+            g = *reinterpret_cast<const float4*>(q_full + goff);
         } else {
-            const uint2 u = *reinterpret_cast<const uint2*>(q_full + (t * n_head + h) * 2 * HD + HD + d);
-            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-            g = make_float4(a.x, a.y, b.x, b.y);
+            const uint2 u = *reinterpret_cast<const uint2*>(q_full + goff);
+            const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            const float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            g = make_float4(a0.x, a0.y, b0.x, b0.y);
         }
         const float4 val = make_float4(a.x / (1.0f + expf(-g.x)), a.y / (1.0f + expf(-g.y)),
                                        a.z / (1.0f + expf(-g.z)), a.w / (1.0f + expf(-g.w)));

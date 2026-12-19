@@ -46,19 +46,26 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
-                     const uint32_t* tree_mask) {
-    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells) {
+                     const uint32_t* tree_mask, int head_dim, int64_t window, bool separate_gate) {
+    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
+        (head_dim != 128 && head_dim != 256) || (window <= 0 && pos0 + T > max_cells)) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
     }
     Range r;
     r.pos0 = pos0;
+    r.window = window;
     r.cap = max_cells;
     r.pos_dev = pos_dev;
     r.tree_mask = tree_mask;
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
-    launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q, gated16,
-                       far_kv);
+    if (window > 0 && !pos_dev) r.base = (int) (std::max<int64_t>(0, pos0 - window + 1) / CHUNK);
+    const int n_chunks = decode_n_chunks(max_cells, window);
+    if (head_dim == 128)
+        launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
+                           gated16, far_kv, separate_gate, true);
+    else
+        launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
+                           gated16, far_kv, separate_gate, false);
 }
 
 void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* segs, int n_seg, float* scratch,
@@ -89,13 +96,12 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
 }
 
-int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4) {
-    // Two-tile CTAs pay extra per-CTA work, so only switch when NTL=2 cuts total batch tiles by more than a quarter
-    // (4 * tiles2 < 3 * tiles1: always true for a single wide segment, while keeping narrow-dominated mixed batches on NTL=1).
+int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4, int head_dim) {
     if (tiles1 < 1 || tiles2 < 1 || 4 * tiles2 >= 3 * tiles1 || max_cells < 1) return 1;
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
-    const int gx = decode_splits(n_chunks);
+    const int n_chunks = decode_n_chunks(max_cells, 0);
+    const int gx = decode_splits_for(n_chunks, head_dim, 0, false);
     if (n_chunks < 4 * gx) return 1;
+    if (head_dim == 128) return 2;
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
     bool ok = false;
     if (i8 && f4) ok = ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2);
@@ -104,28 +110,26 @@ int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, 
     return ok ? 2 : 1;
 }
 
-void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
+template <int HDW>
+static void dispatch_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
-                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl) {
-    if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
-        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (ntl != 1 && ntl != 2)) {
-        basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
-        std::exit(1);
-    }
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
-    const int gx = decode_splits(n_chunks);
-    const float scale = 1.4426950408889634f / sqrtf(256.0f);
-    const DevDecSegs segs{meta, kv, kv_stride, max_cells};
+                              float* out, cudaStream_t s, const float* gate_q, uint16_t* gated16, int ntl, int64_t window,
+                              bool separate_gate) {
+    const int n_chunks = decode_n_chunks(max_cells, window);
+    const int gx = decode_splits_for(n_chunks, HDW, window, false);
+    const float scale = 1.4426950408889634f / sqrtf((float) HDW);
+    const DevDecSegs segs{meta, kv, kv_stride, max_cells, window};
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
-    const cudaStream_t s = (cudaStream_t) stream;
-    constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
-    if (ntl == 2) {
-        const bool ok = (i8 && f4) ? ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2)
-                        : i8       ? ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2)
-                                   : ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
-        if (!ok) {
-            basalt::log::error("basalt", "gqa_decode_attn_segs_dev: NTL=2 dynamic shared-memory opt-in failed");
-            std::exit(1);
+    constexpr size_t smem2 = decode_mma_dyn_smem<HDW, 2>();
+    if constexpr (HDW == 256) {
+        if (ntl == 2) {
+            const bool ok = (i8 && f4) ? ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2)
+                            : i8       ? ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2)
+                                       : ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
+            if (!ok) {
+                basalt::log::error("basalt", "gqa_decode_attn_segs_dev: NTL=2 dynamic shared-memory opt-in failed");
+                std::exit(1);
+            }
         }
     }
     const size_t dyn_smem = ntl == 2 ? smem2 : 0;
@@ -133,18 +137,36 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
         launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     };
     if (ntl == 2) {
-        if (i8 && f4) run(decode_mma_kernel<256, true, true, 2, DevDecSegs>);
-        else if (i8) run(decode_mma_kernel<256, true, false, 2, DevDecSegs>);
-        else run(decode_mma_kernel<256, false, false, 2, DevDecSegs>);
+        if (i8 && f4) run(decode_mma_kernel<HDW, true, true, 2, DevDecSegs>);
+        else if (i8) run(decode_mma_kernel<HDW, true, false, 2, DevDecSegs>);
+        else run(decode_mma_kernel<HDW, false, false, 2, DevDecSegs>);
     } else {
-        if (i8 && f4) run(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
-        else if (i8) run(decode_mma_kernel<256, true, false, 1, DevDecSegs>);
-        else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);
+        if (i8 && f4) run(decode_mma_kernel<HDW, true, true, 1, DevDecSegs>);
+        else if (i8) run(decode_mma_kernel<HDW, true, false, 1, DevDecSegs>);
+        else run(decode_mma_kernel<HDW, false, false, 1, DevDecSegs>);
     }
     check("gqa decode attention dev");
-    launch_pdl(decode_merge_kernel<256, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(256), 0, s,
-               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+    launch_pdl(decode_merge_kernel<HDW, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(HDW), 0, s,
+               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs, separate_gate);
     check("gqa decode attention/merge dev");
+}
+
+void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
+                              const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
+                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl, int head_dim,
+                              int64_t window, bool separate_gate) {
+    if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
+        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (ntl != 1 && ntl != 2) ||
+        (head_dim != 128 && head_dim != 256)) {
+        basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
+        std::exit(1);
+    }
+    if (head_dim == 128)
+        dispatch_segs_dev<128>(q, n_head, n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, scratch, max_cells, out,
+                               (cudaStream_t) stream, gate_q, gated16, ntl, window, separate_gate);
+    else
+        dispatch_segs_dev<256>(q, n_head, n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, scratch, max_cells, out,
+                               (cudaStream_t) stream, gate_q, gated16, ntl, window, separate_gate);
 }
 
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
@@ -232,14 +254,48 @@ void gqa_warmup() {
     (void) ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2);
 }
 
-size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {
-    return (size_t) splits * T * n_head * (HD + 2);   // the splits' rows, then their (max, sum) pairs
+size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits, int head_dim) {
+    return (size_t) splits * T * n_head * (head_dim + 2);
+}
+
+template <class IO, int HDW>
+static void dispatch_prompt_i8(const IO* q, int n_head, int n_kv, int64_t pos0, int64_t T, IO* out, KvInt8 q8,
+                               float* split_scratch, size_t split_floats, cudaStream_t st, KvFar far_kv, int64_t window,
+                               int64_t cap) {
+    const int64_t eff_cells = window > 0 ? std::min(pos0 + T, window + T) : (pos0 + T);
+    const I8Plan p = plan_prompt_i8(n_head, T, eff_cells, split_scratch ? split_floats : 0, HDW);
+    if (p.warps == 4)
+        launch_prompt_i8<4, false, IO, HDW>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv, window, cap);
+    else if (p.splits == 1)
+        launch_prompt_i8<8, false, IO, HDW>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv, window, cap);
+    else
+        launch_prompt_i8<8, true, IO, HDW>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv, window, cap);
+}
+
+template <int HDW>
+static void dispatch_prompt_f16(const float* q, const __half* kc, const __half* vc, int n_head, int n_kv, int64_t pos0,
+                                int64_t T, float* out, KvFar far_kv, int64_t cs, int64_t window, int64_t cap, cudaStream_t st) {
+    static std::atomic<bool> raised[64];
+    const int dev = opt_in_device();
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(prompt_f16_kernel<HDW>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(PromptSmem16T<HDW>)) != cudaSuccess) {
+            basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
+            std::exit(1);
+        }
+        raised[dev].store(true, std::memory_order_release);
+    }
+    const int pb = PROWS / (n_head / n_kv);
+    const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
+    prompt_f16_kernel<HDW><<<grid, PNW * 32, sizeof(PromptSmem16T<HDW>), st>>>(q, kc, vc, n_head, n_kv, pos0, T, out, far_kv, cs,
+                                                                               window, cap);
 }
 
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
-                          KvInt8 q8, float* split_scratch, size_t split_floats, KvFar far_kv) {
+                          KvInt8 q8, float* split_scratch, size_t split_floats, KvFar far_kv, int head_dim, int64_t window,
+                          int64_t cap) {
     if (T <= 0) return;
-    if (!q8.k || q8.fp4 || n_kv < 1 || n_head % n_kv || pos0 + T > INT32_MAX) {
+    if (!q8.k || q8.fp4 || n_kv < 1 || n_head % n_kv || pos0 + T > INT32_MAX || (head_dim != 128 && head_dim != 256)) {
         basalt::log::error("basalt", "gqa_prompt_attn_bf16: an int8 cache and a supported head layout");
         std::exit(1);
     }
@@ -250,18 +306,17 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
         launch_prompt_k8v5(qb, q8, n_head, n_kv, pos0, T, ob, st);
         return;
     }
-    const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);
-    if (p.warps == 4) launch_prompt_i8<4, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
-    else if (p.splits == 1) launch_prompt_i8<8, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
-    else launch_prompt_i8<8, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
+    if (head_dim == 128) dispatch_prompt_i8<__nv_bfloat16, 128>(qb, n_head, n_kv, pos0, T, ob, q8, split_scratch, split_floats, st, far_kv, window, cap);
+    else dispatch_prompt_i8<__nv_bfloat16, 256>(qb, n_head, n_kv, pos0, T, ob, q8, split_scratch, split_floats, st, far_kv, window, cap);
     check("gqa_prompt_attn_bf16");
 }
 
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
-                     KvFar far_kv) {
+                     KvFar far_kv, int head_dim, int64_t window, int64_t cap) {
     if (T <= 0) return;
-    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4) {
+    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4 ||
+        (head_dim != 128 && head_dim != 256)) {
         basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count (an NVFP4 cache: kv4_to_int8 first)");
         std::exit(1);
     }
@@ -269,25 +324,15 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     if (q8.k8v5) {
         launch_prompt_k8v5(q, q8, n_head, n_kv, pos0, T, out, st);
     } else if (q8.k) {
-        const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);
-        if (p.warps == 4) launch_prompt_i8<4, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
-        else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
-        else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+        if (head_dim == 128) dispatch_prompt_i8<float, 128>(q, n_head, n_kv, pos0, T, out, q8, split_scratch, split_floats, st, far_kv, window, cap);
+        else dispatch_prompt_i8<float, 256>(q, n_head, n_kv, pos0, T, out, q8, split_scratch, split_floats, st, far_kv, window, cap);
     } else {
-        static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
-        const int dev = opt_in_device();
-        if (!raised[dev].load(std::memory_order_acquire)) {
-            if (cudaFuncSetAttribute(prompt_f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmem16)) !=
-                cudaSuccess) {
-                basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
-                std::exit(1);
-            }
-            raised[dev].store(true, std::memory_order_release);
-        }
-        const int pb = PROWS / (n_head / n_kv);
-        const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-        prompt_f16_kernel<<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
-                                                                         n_head, n_kv, pos0, T, out, far_kv, q8.cs);
+        if (head_dim == 128)
+            dispatch_prompt_f16<128>(q, (const __half*) k_cache, (const __half*) v_cache, n_head, n_kv, pos0, T, out, far_kv,
+                                     q8.cs, window, cap, st);
+        else
+            dispatch_prompt_f16<256>(q, (const __half*) k_cache, (const __half*) v_cache, n_head, n_kv, pos0, T, out, far_kv,
+                                     q8.cs, window, cap, st);
     }
     check("gqa_prompt_attn");
 }

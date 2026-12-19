@@ -43,11 +43,11 @@ namespace {
 //
 // A split launch (gridDim.z > 1) gives each block a contiguous run of its key tiles; the block writes its rows
 // normalized by its own sum with their (max, sum) and prompt_i8_merge_kernel combines the splits.
-constexpr int I8BC = 64;                                   // cells per key tile
-constexpr int I8_TILE = I8BC * HD;                         // bytes of one tile's K (or V) codes
-constexpr int I8_STAGE = 2 * I8_TILE + 2 * I8BC * 4 * 2;   // K, V codes and their fp16 scales
-
-template <int W> constexpr int i8_smem() { return W * 16 * HD + 2 * I8_STAGE; }
+constexpr int I8BC = 64;
+template <int W, int HDW = HD>
+constexpr int i8_smem() {
+    return W * 16 * HDW + 2 * (2 * I8BC * HDW + 2 * I8BC * (HDW / 64) * 2);
+}
 
 // IO: the queries and the output rows in FP32 or BF16 (the prompt chunk's)
 __device__ __forceinline__ float io_ld(const float* p) { return *p; }
@@ -237,43 +237,49 @@ __global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restr
 }
 
 
-template <int W, bool Split, class IO = float>
+template <int W, bool Split, class IO = float, int HDW = HD>
 __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restrict__ q, int n_head, int n_kv, int pos0,
                                                               int T, IO* __restrict__ out, KvInt8 q8,
                                                               float* __restrict__ part_rows, float2* __restrict__ part_stats,
-                                                              KvFar far_kv) {
+                                                              KvFar far_kv, int64_t window = 0, int64_t cap = 0) {
     constexpr int Threads = W * 32, Br = W * 16;
-    constexpr int G4 = HD / 64;           // scale groups per row
-    constexpr int NT = I8BC / 8;          // score n8 tiles per key tile
-    constexpr int KS = I8BC / 16;         // P V k-steps per key tile
-    constexpr int DB = HD / 16;           // 16-dim output blocks
-    static_assert(I8_TILE / 16 % Threads == 0 && 2 * I8BC <= Threads, "int8 prompt attention: tile copy split");
+    constexpr int G4 = HDW / 64;
+    constexpr int NT = I8BC / 8;
+    constexpr int KS = I8BC / 16;
+    constexpr int DB = HDW / 16;
+    constexpr int Tile = I8BC * HDW;
+    constexpr int Stage = 2 * Tile + 2 * I8BC * G4 * 2;
+    constexpr float scale_log2 = (HDW == 128 ? 0.08838834764831845f : 0.0625f) * 1.4426950408889634f;
+    static_assert(Tile / 16 % Threads == 0 && 2 * I8BC <= Threads, "int8 prompt attention: tile copy split");
     extern __shared__ __align__(16) unsigned char smem_raw[];
     int8_t* q_s = reinterpret_cast<int8_t*>(smem_raw);
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
-    const int linear = blockIdx.x + blockIdx.y * gridDim.x;   // the first n_head blocks take every head's last tile
+    const int linear = blockIdx.x + blockIdx.y * gridDim.x;
     const int head = linear % n_head;
     const int q0 = ((int) gridDim.x - 1 - linear / n_head) * Br;
     const int kvh = head / (n_head / n_kv);
     const int rows = min(Br, T - q0);
     const int max_qabs = pos0 + q0 + rows - 1;
-    const int key_tiles = max_qabs / I8BC + 1;
+    const int lo_block = window > 0 ? max(0, pos0 + q0 - (int) window + 1) : 0;
+    const int kb_first = lo_block / I8BC;
+    const int kb_last = max_qabs / I8BC + 1;
+    const int key_tiles = kb_last - kb_first;
     const int split = Split ? (int) blockIdx.z : 0;
     const int per_split = Split ? (key_tiles + (int) gridDim.z - 1) / (int) gridDim.z : 0;
-    const int kb_begin = Split ? min(key_tiles, split * per_split) : 0;
-    const int kb_end = Split ? min(key_tiles, kb_begin + per_split) : key_tiles;
+    const int kb_begin = kb_first + (Split ? min(key_tiles, split * per_split) : 0);
+    const int kb_end = kb_first + (Split ? min(key_tiles, (split + 1) * per_split) : key_tiles);
 
-    // each warp rounds its own 16 rows to int8 per 64 dims (amax / 127); a thread keeps the scales of its two C rows
     float qsr[2][G4];
 #pragma unroll
     for (int r = 0; r < 16; ++r) {
         const int row = warp * 16 + r;
         const bool valid = row < rows;
-        const IO* src = q + ((int64_t) (q0 + row) * n_head + head) * HD;
-        float x[8];
+        const IO* src = q + ((int64_t) (q0 + row) * n_head + head) * HDW;
+        constexpr int KQ = HDW / 32;
+        float x[KQ];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) x[k] = valid ? io_ld(src + lane + 32 * k) : 0.0f;
+        for (int k = 0; k < KQ; ++k) x[k] = valid ? io_ld(src + lane + 32 * k) : 0.0f;
 #pragma unroll
         for (int grp = 0; grp < G4; ++grp) {
             const float amax = warp_max(fmaxf(fabsf(x[2 * grp]), fabsf(x[2 * grp + 1])));
@@ -282,53 +288,64 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             for (int h = 0; h < 2; ++h) {
                 const int d = grp * 64 + h * 32 + lane;
                 const int c = max(-127, min(127, __float2int_rn(x[2 * grp + h] * inv)));
-                q_s[row * HD + (((d >> 4) ^ (row & 7)) << 4) + (d & 15)] = (int8_t) c;
+                q_s[row * HDW + (((d >> 4) ^ (row & 7)) << 4) + (d & 15)] = (int8_t) c;
             }
             if (g == (r & 7)) qsr[r >> 3][grp] = amax / 127.0f;
         }
     }
 
-    // a key tile: 256-byte K and V rows per cell (the cache interleaves the KV heads), cells past the block's last
-    // visible one zero-filled so masked columns stay finite
     const auto issue_tile = [&](int kb) {
-        unsigned char* base = smem_raw + Br * HD + (kb & 1) * I8_STAGE;
+        unsigned char* base = smem_raw + Br * HDW + (kb & 1) * Stage;
         int8_t* k_s = reinterpret_cast<int8_t*>(base);
-        int8_t* v_s = k_s + I8_TILE;
-        uint16_t* ks_s = reinterpret_cast<uint16_t*>(v_s + I8_TILE);
+        int8_t* v_s = k_s + Tile;
+        uint16_t* ks_s = reinterpret_cast<uint16_t*>(v_s + Tile);
         uint16_t* vs_s = ks_s + I8BC * G4;
         const int valid = min(I8BC, max_qabs + 1 - kb * I8BC);
 #pragma unroll
-        for (int i = 0; i < I8_TILE / 16 / Threads; ++i) {
+        for (int i = 0; i < Tile / 16 / Threads; ++i) {
             const int chunk = tid + i * Threads;
-            const int key = chunk >> 4, c = chunk & 15;
+            const int key = chunk / DB, c = chunk & (DB - 1);
             const bool ok = key < valid;
-            int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
+            const int64_t abs_c = (int64_t) kb * I8BC + (ok ? key : 0);
+            int64_t cell = cap > 0 ? abs_c % cap : abs_c;
             const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
-            const int dst = key * HD + ((c ^ (key & 7)) << 4);
-            cp16(k_s + dst, kv_head((const int8_t*) c8.k, c8.cs, cell, n_kv, kvh, HD) + c * 16, ok);
-            cp16(v_s + dst, kv_head((const int8_t*) c8.v, c8.cs, cell, n_kv, kvh, HD) + c * 16, ok);
+            const int dst = key * HDW + ((c ^ (key & 7)) << 4);
+            cp16(k_s + dst, kv_head((const int8_t*) c8.k, c8.cs, cell, n_kv, kvh, HDW) + c * 16, ok);
+            cp16(v_s + dst, kv_head((const int8_t*) c8.v, c8.cs, cell, n_kv, kvh, HDW) + c * 16, ok);
         }
         if (tid < 2 * I8BC) {
             const int key = tid & (I8BC - 1);
             const bool ok = key < valid;
-            int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
+            const int64_t abs_c = (int64_t) kb * I8BC + (ok ? key : 0);
+            int64_t cell = cap > 0 ? abs_c % cap : abs_c;
             const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
-            if (tid < I8BC) cp8(ks_s + key * G4, kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, G4), ok);
-            else cp8(vs_s + key * G4, kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, G4), ok);
+            if constexpr (G4 == 4) {
+                if (tid < I8BC) cp8(ks_s + key * G4, kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, G4), ok);
+                else cp8(vs_s + key * G4, kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, G4), ok);
+            } else {
+                if (tid < I8BC)
+                    reinterpret_cast<uint32_t*>(ks_s)[key] = ok ? *reinterpret_cast<const uint32_t*>(kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, G4)) : 0u;
+                else
+                    reinterpret_cast<uint32_t*>(vs_s)[key] = ok ? *reinterpret_cast<const uint32_t*>(kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, G4)) : 0u;
+            }
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
 
     const int a_mat = lane >> 3, a_rin = lane & 7;
     const int a_row = warp * 16 + a_rin + ((a_mat & 1) << 3);
-    const int a_chunk = a_mat >> 1;        // 16-byte piece within a 32-byte k step
+    const int a_chunk = a_mat >> 1;
     const int b_chunk = (lane >> 3) & 1;
     const int row0 = warp * 16 + g, row1 = row0 + 8;
     const bool warp_active = warp * 16 < rows;
     const int warp_min_qabs = pos0 + q0 + warp * 16;
     const int warp_max_qabs = pos0 + q0 + min(warp * 16 + 15, rows - 1);
+    const int warp_min_lo = window > 0 ? max(0, warp_min_qabs - (int) window + 1) : 0;
+    const int warp_max_lo = window > 0 ? max(0, warp_max_qabs - (int) window + 1) : 0;
     const int qabs0 = row0 < rows ? pos0 + q0 + row0 : -1;
     const int qabs1 = row1 < rows ? pos0 + q0 + row1 : -1;
+    const int lo0 = window > 0 && qabs0 >= 0 ? max(0, qabs0 - (int) window + 1) : 0;
+    const int lo1 = window > 0 && qabs1 >= 0 ? max(0, qabs1 - (int) window + 1) : 0;
 
     float acc[DB][2][4];
 #pragma unroll
@@ -341,17 +358,16 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
 #pragma unroll 1
     for (int kb = kb_begin; kb < kb_end; ++kb) {
         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-        __syncthreads();   // tile kb is in, and every warp is done with the other stage
+        __syncthreads();
         if (kb + 1 < kb_end) issue_tile(kb + 1);
         const int k0 = kb * I8BC;
-        if (!warp_active || k0 > warp_max_qabs) continue;
-        const unsigned char* base = smem_raw + Br * HD + (kb & 1) * I8_STAGE;
+        if (!warp_active || k0 > warp_max_qabs || k0 + I8BC <= warp_min_lo) continue;
+        const unsigned char* base = smem_raw + Br * HDW + (kb & 1) * Stage;
         const int8_t* k_s = reinterpret_cast<const int8_t*>(base);
-        const int8_t* v_s = k_s + I8_TILE;
-        const uint16_t* ks_s = reinterpret_cast<const uint16_t*>(v_s + I8_TILE);
+        const int8_t* v_s = k_s + Tile;
+        const uint16_t* ks_s = reinterpret_cast<const uint16_t*>(v_s + Tile);
         const uint16_t* vs_s = ks_s + I8BC * G4;
 
-        // S = Q K^T: 16 rows x 64 cells
         float s[NT][4];
 #pragma unroll
         for (int n = 0; n < NT; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
@@ -361,7 +377,7 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 const int ch = (grp * 2 + kk) * 2 + a_chunk;
-                ldsm_x4(af[kk][0], af[kk][1], af[kk][2], af[kk][3], q_s + a_row * HD + ((ch ^ (a_row & 7)) << 4));
+                ldsm_x4(af[kk][0], af[kk][1], af[kk][2], af[kk][3], q_s + a_row * HDW + ((ch ^ (a_row & 7)) << 4));
             }
 #pragma unroll
             for (int n = 0; n < NT; ++n) {
@@ -371,7 +387,7 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
                 for (int kk = 0; kk < 2; ++kk) {
                     const int ch = (grp * 2 + kk) * 2 + b_chunk;
                     unsigned b0, b1;
-                    ldsm_x2(b0, b1, k_s + key * HD + ((ch ^ (key & 7)) << 4));
+                    ldsm_x2(b0, b1, k_s + key * HDW + ((ch ^ (key & 7)) << 4));
                     mma16832_s8(c, af[kk][0], af[kk][1], af[kk][2], af[kk][3], b0, b1);
                 }
                 const int ka = n * 8 + 2 * tq;
@@ -383,47 +399,41 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             }
         }
 
-        // mask (only tiles crossing the warp's diagonal) and online softmax, scores kept unscaled
-        const bool full = k0 + I8BC - 1 <= warp_min_qabs;
+        const bool full = (k0 + I8BC - 1 <= warp_min_qabs) && (window <= 0 || k0 >= warp_max_lo);
         float bm0 = -INFINITY, bm1 = -INFINITY;
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
             if (!full) {
                 const int c0 = k0 + n * 8 + 2 * tq, c1 = c0 + 1;
-                s[n][0] = c0 <= qabs0 ? s[n][0] : -INFINITY;
-                s[n][1] = c1 <= qabs0 ? s[n][1] : -INFINITY;
-                s[n][2] = c0 <= qabs1 ? s[n][2] : -INFINITY;
-                s[n][3] = c1 <= qabs1 ? s[n][3] : -INFINITY;
+                s[n][0] = (c0 >= lo0 && c0 <= qabs0) ? s[n][0] : -INFINITY;
+                s[n][1] = (c1 >= lo0 && c1 <= qabs0) ? s[n][1] : -INFINITY;
+                s[n][2] = (c0 >= lo1 && c0 <= qabs1) ? s[n][2] : -INFINITY;
+                s[n][3] = (c1 >= lo1 && c1 <= qabs1) ? s[n][3] : -INFINITY;
             }
             bm0 = fmaxf(bm0, fmaxf(s[n][0], s[n][1]));
             bm1 = fmaxf(bm1, fmaxf(s[n][2], s[n][3]));
         }
         const float nm0 = fmaxf(m0, quad_max(bm0)), nm1 = fmaxf(m1, quad_max(bm1));
-        const float ns0 = nm0 == -INFINITY ? 0.0f : nm0 * kScaleLog2;
-        const float ns1 = nm1 == -INFINITY ? 0.0f : nm1 * kScaleLog2;
-        const float al0 = m0 == -INFINITY ? 0.0f : ex2(m0 * kScaleLog2 - ns0);
-        const float al1 = m1 == -INFINITY ? 0.0f : ex2(m1 * kScaleLog2 - ns1);
+        const float ns0 = nm0 == -INFINITY ? 0.0f : nm0 * scale_log2;
+        const float ns1 = nm1 == -INFINITY ? 0.0f : nm1 * scale_log2;
+        const float al0 = m0 == -INFINITY ? 0.0f : ex2(m0 * scale_log2 - ns0);
+        const float al1 = m1 == -INFINITY ? 0.0f : ex2(m1 * scale_log2 - ns1);
         m0 = nm0;
         m1 = nm1;
-        // the probabilities become the P V A fragments: k step j covers cells 16 j .. 16 j + 15 (score tiles 2 j, 2 j + 1)
         unsigned pa[KS][4];
         float bl0 = 0.0f, bl1 = 0.0f;
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
-            const float p00 = ex2(fmaf(s[n][0], kScaleLog2, -ns0)), p01 = ex2(fmaf(s[n][1], kScaleLog2, -ns0));
-            const float p10 = ex2(fmaf(s[n][2], kScaleLog2, -ns1)), p11 = ex2(fmaf(s[n][3], kScaleLog2, -ns1));
+            const float p00 = ex2(fmaf(s[n][0], scale_log2, -ns0)), p01 = ex2(fmaf(s[n][1], scale_log2, -ns0));
+            const float p10 = ex2(fmaf(s[n][2], scale_log2, -ns1)), p11 = ex2(fmaf(s[n][3], scale_log2, -ns1));
             bl0 += p00 + p01;
             bl1 += p10 + p11;
             pa[n >> 1][(n & 1) * 2] = pack_h2(p00, p01);
             pa[n >> 1][(n & 1) * 2 + 1] = pack_h2(p10, p11);
         }
-        l0 = fmaf(l0, al0, bl0);   // lane-partial; the quad is summed after the sweep
+        l0 = fmaf(l0, al0, bl0);
         l1 = fmaf(l1, al1, bl1);
 
-        // 8-bit P V (Infernix's prompt-pv8, fast_tiled_mma.cuh): per 64-dim V group, each probability times its
-        // cell's group scale, rounded to u8 against its row's largest product over the tile (255 = that maximum);
-        // u8 x s8 tensor cores sum the stored V codes exactly in int32, and the partial times the row's step joins the
-        // fp32 output.  A k32 step takes the lane's own cells {2t, 2t+1, 8+2t, 9+2t} (+16), as pa holds them.
         const __half2 origin = __float2half2_rn(1024.0f);
 #pragma unroll
         for (int grp = 0; grp < G4; ++grp) {
@@ -444,13 +454,12 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             }
             const float rm0 = quad_max(fmaxf(__low2float(mx0), __high2float(mx0)));
             const float rm1 = quad_max(fmaxf(__low2float(mx1), __high2float(mx1)));
-            // codes rint(product * inverse), the fp16 inverse rounded down so none passes 255; the step is its reciprocal
             const __half inv0 = __float2half_rd(rm0 > 0.0f ? 255.0f / rm0 : 0.0f);
             const __half inv1 = __float2half_rd(rm1 > 0.0f ? 255.0f / rm1 : 0.0f);
             const float step0 = __hgt(inv0, __float2half(0.0f)) ? 1.0f / __half2float(inv0) : 0.0f;
             const float step1 = __hgt(inv1, __float2half(0.0f)) ? 1.0f / __half2float(inv1) : 0.0f;
             const __half2 i02 = __half2half2(inv0), i12 = __half2half2(inv1);
-            unsigned a8[2][4];   // fp16 1024 + n holds n in its low byte
+            unsigned a8[2][4];
 #pragma unroll
             for (int st = 0; st < 2; ++st) {
                 unsigned qv[2][4];
@@ -475,11 +484,9 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
                 int ev[4] = {0, 0, 0, 0}, od[4] = {0, 0, 0, 0};
 #pragma unroll
                 for (int st = 0; st < 2; ++st) {
-                    // matrices: cells 32 st + 0..7, 8..15, 16..23, 24..31 of d block db; lane (g, t) gets cells
-                    // {2t, 2t+1} at dims {2g, 2g+1}
                     const int key = st * 32 + (a_mat << 3) + a_rin;
                     unsigned r[4];
-                    ldsm_x4_t(r[0], r[1], r[2], r[3], v_s + key * HD + ((db ^ (key & 7)) << 4));
+                    ldsm_x4_t(r[0], r[1], r[2], r[3], v_s + key * HDW + ((db ^ (key & 7)) << 4));
                     mma16832_u8s8(ev, a8[st][0], a8[st][1], a8[st][2], a8[st][3], __byte_perm(r[0], r[1], 0x6420),
                                   __byte_perm(r[2], r[3], 0x6420));
                     mma16832_u8s8(od, a8[st][0], a8[st][1], a8[st][2], a8[st][3], __byte_perm(r[0], r[1], 0x7531),
@@ -502,7 +509,6 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
     l0 = quad_sum(l0);
     l1 = quad_sum(l1);
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
-    // even n8 tiles hold dims 16 b + 2 n, odd ones 16 b + 2 n + 1: lane (g, tq) owns dims 16 b + 4 tq .. + 3 of its rows
     const auto store = [&](int row, int e, float m, float l, float inv) {
         if (row >= rows) return;
         const int64_t idx = Split ? ((int64_t) split * T + q0 + row) * n_head + head : (int64_t) (q0 + row) * n_head + head;
@@ -510,19 +516,19 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
 #pragma unroll
         for (int b = 0; b < DB; ++b) {
             const float4 v = make_float4(acc[b][0][e] * inv, acc[b][1][e] * inv, acc[b][0][e + 1] * inv, acc[b][1][e + 1] * inv);
-            if (Split) io_st4(part_rows + idx * HD + b * 16 + 4 * tq, v);   // the splits' rows stay FP32
-            else io_st4(out + idx * HD + b * 16 + 4 * tq, v);
+            if (Split) io_st4(part_rows + idx * HDW + b * 16 + 4 * tq, v);
+            else io_st4(out + idx * HDW + b * 16 + 4 * tq, v);
         }
     };
     store(row0, 0, m0, l0, i0);
     store(row1, 2, m1, l1, i1);
 }
 
-// Block (row, query head), one thread per dim: the splits' rows weighted by sum_s 2^((m_s - M) scale).
-template <class IO>
-__global__ void __launch_bounds__(HD) prompt_i8_merge_kernel(const float* __restrict__ part_rows,
-                                                             const float2* __restrict__ part_stats, int n_head, int T,
-                                                             int splits, IO* __restrict__ out) {
+template <class IO, int HDW = HD>
+__global__ void __launch_bounds__(HDW) prompt_i8_merge_kernel(const float* __restrict__ part_rows,
+                                                              const float2* __restrict__ part_stats, int n_head, int T,
+                                                              int splits, IO* __restrict__ out) {
+    constexpr float scale_log2 = (HDW == 128 ? 0.08838834764831845f : 0.0625f) * 1.4426950408889634f;
     const int t = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
     float mx = -INFINITY;
     for (int s = 0; s < splits; ++s) {
@@ -534,15 +540,14 @@ __global__ void __launch_bounds__(HD) prompt_i8_merge_kernel(const float* __rest
         const int64_t idx = ((int64_t) s * T + t) * n_head + head;
         const float2 st = part_stats[idx];
         if (st.y > 0.0f) {
-            const float w = st.y * exp2f((st.x - mx) * kScaleLog2);
-            num = fmaf(w, part_rows[idx * HD + d], num);
+            const float w = st.y * exp2f((st.x - mx) * scale_log2);
+            num = fmaf(w, part_rows[idx * HDW + d], num);
             den += w;
         }
     }
-    io_st1(out + ((int64_t) t * n_head + head) * HD + d, den > 0.0f ? num / den : 0.0f);
+    io_st1(out + ((int64_t) t * n_head + head) * HDW + d, den > 0.0f ? num / den : 0.0f);
 }
 
-// the current device, for a per-device shared-memory opt-in
 int opt_in_device() {
     int dev = 0;
     cudaGetDevice(&dev);
@@ -553,26 +558,27 @@ int opt_in_device() {
     return dev;
 }
 
-template <int W, bool Split, class IO = float>
+template <int W, bool Split, class IO = float, int HDW = HD>
 void launch_prompt_i8(const IO* q, int n_head, int n_kv, int pos0, int T, IO* out, KvInt8 q8, int splits,
-                      float* scratch, cudaStream_t st, KvFar far_kv) {
-    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
+                      float* scratch, cudaStream_t st, KvFar far_kv, int64_t window = 0, int64_t cap = 0) {
+    static std::atomic<bool> raised[64];
     const int dev = opt_in_device();
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_i8_kernel<W, Split, IO>, cudaFuncAttributeMaxDynamicSharedMemorySize, i8_smem<W>()) !=
-            cudaSuccess) {
+        if (cudaFuncSetAttribute(prompt_i8_kernel<W, Split, IO, HDW>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 i8_smem<W, HDW>()) != cudaSuccess) {
             basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
             std::exit(1);
         }
         raised[dev].store(true, std::memory_order_release);
     }
     float* rows = scratch;
-    float2* stats = reinterpret_cast<float2*>(scratch + (size_t) splits * T * n_head * HD);
+    float2* stats = reinterpret_cast<float2*>(scratch + (size_t) splits * T * n_head * HDW);
     const dim3 grid((unsigned) ((T + W * 16 - 1) / (W * 16)), (unsigned) n_head, (unsigned) splits);
-    prompt_i8_kernel<W, Split, IO><<<grid, W * 32, i8_smem<W>(), st>>>(q, n_head, n_kv, pos0, T, out, q8, rows, stats, far_kv);
+    prompt_i8_kernel<W, Split, IO, HDW><<<grid, W * 32, i8_smem<W, HDW>(), st>>>(q, n_head, n_kv, pos0, T, out, q8, rows, stats,
+                                                                                  far_kv, window, cap);
     if (Split) {
         check("gqa_prompt_attn");
-        prompt_i8_merge_kernel<IO><<<dim3((unsigned) T, (unsigned) n_head), HD, 0, st>>>(rows, stats, n_head, T, splits, out);
+        prompt_i8_merge_kernel<IO, HDW><<<dim3((unsigned) T, (unsigned) n_head), HDW, 0, st>>>(rows, stats, n_head, T, splits, out);
     }
 }
 
@@ -647,7 +653,7 @@ struct I8Plan {
     int warps = 8, splits = 1;
 };
 std::atomic<int> plan_device{-1};   // gqa_prompt_plan_device
-I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats) {
+I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats, int head_dim = HD) {
     constexpr int kMaxSplits = 8;
     int dev = plan_device.load(std::memory_order_relaxed), sms = 0;
     if (dev < 0) cudaGetDevice(&dev);
@@ -659,7 +665,7 @@ I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats)
     double best_cost = waves((T + 63) / 64 * n_head) * 0.8 * keys;
     const int64_t blocks = (T + 127) / 128 * n_head;
     for (int s = 1; s <= kMaxSplits; ++s) {
-        if (s > 1 && gqa_prompt_split_floats(T, n_head, s) > split_floats) break;
+        if (s > 1 && gqa_prompt_split_floats(T, n_head, s, head_dim) > split_floats) break;
         double cost = waves(blocks * s) * keys / s;
         if (s > 1) cost += 0.5 / 24.0 * (double) T * s * n_head;
         if (cost < best_cost) {

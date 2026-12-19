@@ -611,6 +611,145 @@ int main(int argc, char** argv) {
     }
     nvfp4_to_int8_checks(fails, argc, argv);
     decode_frozen_checks(fails);
+    {
+        constexpr int NH1 = 32, NKV1 = 2, HD1 = 128, W1 = 2048, CAP1 = 4096;
+        std::mt19937 r1(20261219u);
+        std::normal_distribution<float> n1(0.f, 1.f);
+        for (const int rot : {128, 0}) {
+            const int T1 = 4;
+            std::vector<float> q1((size_t) T1 * NH1 * HD1), k1((size_t) T1 * NKV1 * HD1), v1(k1.size()), qn1(HD1), kn1(HD1);
+            for (auto& x : q1) x = n1(r1);
+            for (auto& x : k1) x = n1(r1);
+            for (auto& x : v1) x = n1(r1);
+            for (auto& x : qn1) x = 1.0f + 0.1f * n1(r1);
+            for (auto& x : kn1) x = 1.0f + 0.1f * n1(r1);
+            const int64_t c0 = CAP1 - 2;
+            std::vector<int32_t> pos1(T1 * 3);
+            for (int t = 0; t < T1; ++t) pos1[t * 3] = pos1[t * 3 + 1] = pos1[t * 3 + 2] = (int32_t) (c0 + t);
+            basalt::kernels::RopeSpec rp;
+            rp.rot = rot;
+            rp.theta = 500000.0f;
+            rp.interleaved = rot > 0;
+            float *dq = dev<float>(q1.size()), *dk = dev<float>(k1.size()), *dv = dev<float>(v1.size()),
+                  *dqn = dev<float>(HD1), *dkn = dev<float>(HD1), *dqo = dev<float>(q1.size());
+            int32_t* dpos = dev<int32_t>(pos1.size());
+            uint16_t *dkc = dev<uint16_t>((size_t) CAP1 * NKV1 * HD1), *dvc = dev<uint16_t>((size_t) CAP1 * NKV1 * HD1);
+            ck(cudaMemcpy(dq, q1.data(), q1.size() * 4, cudaMemcpyHostToDevice), "cp");
+            ck(cudaMemcpy(dk, k1.data(), k1.size() * 4, cudaMemcpyHostToDevice), "cp");
+            ck(cudaMemcpy(dv, v1.data(), v1.size() * 4, cudaMemcpyHostToDevice), "cp");
+            ck(cudaMemcpy(dqn, qn1.data(), HD1 * 4, cudaMemcpyHostToDevice), "cp");
+            ck(cudaMemcpy(dkn, kn1.data(), HD1 * 4, cudaMemcpyHostToDevice), "cp");
+            ck(cudaMemcpy(dpos, pos1.data(), pos1.size() * 4, cudaMemcpyHostToDevice), "cp");
+            basalt::kernels::attn_qk_prepare(dq, dk, dv, dqn, dkn, 1e-6f, rp, dpos, T1, NH1, NKV1, dqo, dkc, dvc, c0,
+                                             nullptr, HD1, false, CAP1);
+            std::vector<float> qo1(q1.size());
+            std::vector<uint16_t> kc1((size_t) CAP1 * NKV1 * HD1);
+            ck(cudaMemcpy(qo1.data(), dqo, qo1.size() * 4, cudaMemcpyDeviceToHost), "cp");
+            ck(cudaMemcpy(kc1.data(), dkc, kc1.size() * 2, cudaMemcpyDeviceToHost), "cp");
+            Err eq1, ek1;
+            for (int t = 0; t < T1; ++t)
+                for (int j = 0; j < NH1 + NKV1; ++j) {
+                    const bool isq = j < NH1;
+                    const float* x = isq ? &q1[((size_t) t * NH1 + j) * HD1] : &k1[((size_t) t * NKV1 + (j - NH1)) * HD1];
+                    const float* w = isq ? qn1.data() : kn1.data();
+                    double ss = 0;
+                    for (int i = 0; i < HD1; ++i) ss += (double) x[i] * x[i];
+                    const double inv = 1.0 / std::sqrt(ss / HD1 + 1e-6);
+                    std::vector<double> y(HD1), rr(HD1);
+                    for (int i = 0; i < HD1; ++i) y[i] = x[i] * inv * w[i];
+                    rr = y;
+                    for (int i = 0; i < rot / 2; ++i) {
+                        const double f = std::pow(500000.0, -2.0 * i / rot) * pos1[t * 3];
+                        const double cs = std::cos(f), sn = std::sin(f);
+                        rr[2 * i] = y[2 * i] * cs - y[2 * i + 1] * sn;
+                        rr[2 * i + 1] = y[2 * i + 1] * cs + y[2 * i] * sn;
+                    }
+                    const int64_t cell = (c0 + t) % CAP1;
+                    for (int i = 0; i < HD1; ++i) {
+                        if (isq) eq1.add(qo1[((size_t) t * NH1 + j) * HD1 + i], rr[i]);
+                        else ek1.add(h2f(kc1[((size_t) cell * NKV1 + (j - NH1)) * HD1 + i]), rr[i]);
+                    }
+                }
+            std::printf("attn_qk_prepare HD=128 %s: q max abs %.3g; k ring max abs %.3g\n",
+                        rot ? "interleaved" : "NoPE", eq1.abs, ek1.abs);
+            if (eq1.abs > 1e-3 || ek1.abs > 2e-3) ++fails;
+            cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dqn); cudaFree(dkn); cudaFree(dqo);
+            cudaFree(dpos); cudaFree(dkc); cudaFree(dvc);
+        }
+        const int TD = 16;
+        const int64_t p_swa = 5000;
+        std::vector<uint16_t> kc1((size_t) CAP1 * NKV1 * HD1), vc1((size_t) CAP1 * NKV1 * HD1);
+        for (auto& x : kc1) x = basalt::kernels::f16_from_f32(n1(r1));
+        for (auto& x : vc1) x = basalt::kernels::f16_from_f32(n1(r1));
+        std::vector<float> qd((size_t) TD * NH1 * HD1), gd((size_t) TD * NH1 * HD1);
+        for (auto& x : qd) x = 1.5f * n1(r1);
+        for (auto& x : gd) x = n1(r1);
+        uint16_t *dkc = dev<uint16_t>(kc1.size()), *dvc = dev<uint16_t>(vc1.size()), *dg16 = dev<uint16_t>(qd.size());
+        float *dqd = dev<float>(qd.size()), *dgd = dev<float>(gd.size()), *dod = dev<float>(qd.size()),
+              *dscr1 = dev<float>(basalt::kernels::gqa_decode_scratch_floats(CAP1, TD, NH1, HD1));
+        ck(cudaMemcpy(dkc, kc1.data(), kc1.size() * 2, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(dvc, vc1.data(), vc1.size() * 2, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(dqd, qd.data(), qd.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(dgd, gd.data(), gd.size() * 4, cudaMemcpyHostToDevice), "cp");
+        basalt::kernels::gqa_decode_attn(dqd, dkc, dvc, NH1, NKV1, p_swa, TD, dscr1, CAP1, dod, nullptr, nullptr, {},
+                                         dgd, dg16, {}, nullptr, HD1, W1, true);
+        std::vector<float> od(qd.size()), op(qd.size());
+        std::vector<uint16_t> g16(qd.size());
+        ck(cudaMemcpy(od.data(), dod, od.size() * 4, cudaMemcpyDeviceToHost), "cp");
+        ck(cudaMemcpy(g16.data(), dg16, g16.size() * 2, cudaMemcpyDeviceToHost), "cp");
+        basalt::kernels::gqa_prompt_attn(dqd, dkc, dvc, NH1, NKV1, p_swa, TD, dod, nullptr, {}, nullptr, 0, {}, HD1, W1, CAP1);
+        ck(cudaMemcpy(op.data(), dod, op.size() * 4, cudaMemcpyDeviceToHost), "cp");
+        Err ed1, ep1, eg1;
+        for (int t = 0; t < TD; ++t) {
+            const int64_t lo = std::max<int64_t>(0, p_swa + t - W1 + 1), hi = p_swa + t + 1;
+            for (int h = 0; h < NH1; ++h) {
+                const int kvh = h / (NH1 / NKV1);
+                std::vector<double> sc((size_t) (hi - lo));
+                double mx = -1e300;
+                for (int64_t p = lo; p < hi; ++p) {
+                    const size_t ce = (size_t) (p % CAP1);
+                    double dot = 0;
+                    for (int d = 0; d < HD1; ++d) dot += (double) qd[((size_t) t * NH1 + h) * HD1 + d] * h2f(kc1[(ce * NKV1 + kvh) * HD1 + d]);
+                    sc[(size_t) (p - lo)] = dot / std::sqrt((double) HD1);
+                    mx = std::max(mx, sc[(size_t) (p - lo)]);
+                }
+                double sm = 0;
+                for (double& v : sc) { v = std::exp(v - mx); sm += v; }
+                for (int d = 0; d < HD1; ++d) {
+                    double acc = 0;
+                    for (int64_t p = lo; p < hi; ++p)
+                        acc += sc[(size_t) (p - lo)] * h2f(vc1[((size_t) (p % CAP1) * NKV1 + kvh) * HD1 + d]);
+                    const double want = acc / sm;
+                    const size_t idx = ((size_t) t * NH1 + h) * HD1 + d;
+                    ed1.add(od[idx], want);
+                    ep1.add(op[idx], want);
+                    const double wg = want / (1.0 + std::exp(-(double) gd[idx]));
+                    eg1.add(f32_from_bf16(g16[idx]), wg);
+                }
+            }
+        }
+        std::printf("gqa HD=128 SWA-2048 (32/2, sep gate): decode max abs %.3g; prompt max abs %.3g; gate_bf16 max abs %.3g\n",
+                    ed1.abs, ep1.abs, eg1.abs);
+        if (ed1.abs > 1e-3 || ep1.abs > 1e-3 || eg1.abs > 2e-2) ++fails;
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        for (int i = 0; i < 5; ++i)
+            basalt::kernels::gqa_decode_attn(dqd, dkc, dvc, NH1, NKV1, p_swa, TD, dscr1, CAP1, dod, nullptr, nullptr, {},
+                                             dgd, dg16, {}, nullptr, HD1, W1, true);
+        cudaEventRecord(e0);
+        for (int i = 0; i < 100; ++i)
+            basalt::kernels::gqa_decode_attn(dqd, dkc, dvc, NH1, NKV1, p_swa, TD, dscr1, CAP1, dod, nullptr, nullptr, {},
+                                             dgd, dg16, {}, nullptr, HD1, W1, true);
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        float ms1 = 0;
+        cudaEventElapsedTime(&ms1, e0, e1);
+        const double us1 = 1e3 * ms1 / 100.0;
+        const double kvb1 = (double) W1 * NKV1 * HD1 * 4.0;
+        std::printf("bench: decode HD=128 SWA-2048 T=%d (32/2 fp16): %.1f us (%.0f GB/s of K/V)\n", TD, us1, kvb1 / us1 / 1e3);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(dkc); cudaFree(dvc); cudaFree(dg16); cudaFree(dqd); cudaFree(dgd); cudaFree(dod); cudaFree(dscr1);
+    }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

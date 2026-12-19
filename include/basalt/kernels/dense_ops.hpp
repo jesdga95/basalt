@@ -24,6 +24,12 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
 /// rms_norm_rows of BF16 rows (FP32 math and output).
 void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream);
+void rms_norm_to_bf16(const float* x, uint16_t* out, int64_t rows, int64_t cols, float eps, void* stream);
+void add_rms_norm_bf16(uint16_t* x, const float* y, const float* w, int64_t rows, int64_t cols, float eps, void* stream);
+void add_rms_norm_pack_bf16(uint16_t* x, const float* y, const float* w_post, const float* w_pre, void* out, int64_t rows,
+                            int64_t cols, float post_eps, float pre_eps, void* stream);
+void scale_softcap_strided(const float* src, int64_t src_ld, float* dst, int64_t dst_ld, int64_t rows, int64_t cols,
+                           float scale, float cap, void* stream);
 /// y[i] *= scale  (n values).
 void scale_values(float* y, const float* scale, int64_t n, void* stream);
 /// h[i] = silu(g[i] * sg) * (u[i] * su)  (n values; g, u and h may each have their own row stride: rows x width).
@@ -65,6 +71,7 @@ struct RopeSpec {
     RopeScaling scaling;       // its freq_base is theta's
     float inv_freq[128] = {};  // filled by attn_qk_prepare from theta, rot and scaling (the kernels read the table)
     float mscale = 1.0f;       // likewise: the magnitude correction
+    bool interleaved = false;
 };
 
 /// One window's or chunk's query and key heads: q_full [T][n_head][2 hd] (query | gate per head; `gated` false:
@@ -80,7 +87,8 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
 /// cache addresses from device memory (`meta`, `kv[k * kv_stride]`); bitwise one call per segment.
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
-                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream);
+                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream,
+                              int hd = 256, bool gated = true, int64_t cap = 0);
 /// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256): rows row0[k] .. row0[k + 1] are segment k's,
 /// written to its caches (kc/vc or q8, far) from cell *cell0[k] on; the same bits as one call a segment.
 struct PrepSegs {
@@ -99,21 +107,20 @@ void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, c
 /// The prompt chunk's form: BF16 q_full (gated, hd 256), k and v; BF16 q_out; the cache at cells cell0 + t.
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
-                          int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv = {});
-/// out[t][h][d] = attn[t][h][d] * sigmoid(q_full[t][h][hd + d])  (hd = 256).
-void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream);
-/// attn_gate's rows rounded to E4M3 for the out projection: codes [T][n_head * 256], scales[T] = amax / 448 per token
-/// (prefill::fp8::quantize of attn_gate's output, bitwise).
-void attn_gate_e4m3(const float* attn, const float* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream);
-void attn_gate_e4m3(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream);
+                          int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv = {},
+                          int hd = 256, bool gated = true, int64_t cap = 0);
+void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream, int hd = 256,
+               bool separate_gate = false);
+void attn_gate_e4m3(const float* attn, const float* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream,
+                    int hd = 256, bool separate_gate = false);
+void attn_gate_e4m3(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream,
+                    int hd = 256, bool separate_gate = false);
 void attn_gate_e4m3(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales,
-                    void* stream);
-/// attn_gate's rows rounded to BF16 (out [T][n_head * 256]) and each token's largest |value| as stored (rowmax[T], for
-/// prefill::fp4_dense::quantize_amax).
+                    void* stream, int hd = 256, bool separate_gate = false);
 void attn_gate_bf16(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
-                    void* stream);
+                    void* stream, int hd = 256, bool separate_gate = false);
 void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
-                    void* stream);
+                    void* stream, int hd = 256, bool separate_gate = false);
 
 /// A block drafter's two-tap grouped dynamic convolution along a block's rows (DFlash 2):
 /// out[t][c] = sum over o in {0, 1} of (base[o][c] + dyn[t][o * groups + c / group]) * x[t - o][c], x[-1] = 0.

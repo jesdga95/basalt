@@ -67,7 +67,7 @@ enum class Epilogue {
     SwiGLU,   // two matrices of the same rows (gate, up): m[0].y = silu(s_g gate x) * (s_u up x)
 };
 
-constexpr int kMaxMatrices = 3;
+constexpr int kMaxMatrices = 4;
 
 /// One call: up to three matrices of the same K and format against the same activations, one launch.
 struct Call {

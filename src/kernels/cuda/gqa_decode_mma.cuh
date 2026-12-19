@@ -587,9 +587,11 @@ bool ensure_decode_dyn_smem(size_t smem) {
 // n_chunks a segment's rows are the same in a launch of any segments.
 template <int HD>
 void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
-                 const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
+                 const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false, bool separate_gate = false,
+                 bool compact_splits = false) {
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
-    const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
+    const int gx = compact_splits ? decode_splits_for(n_chunks, HD, segs.r[0].window, wide)
+                                  : decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
     int tiles_max = 0;
     for (int k = 0; k < segs.n; ++k)
         tiles_max = std::max(tiles_max, ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16);
@@ -627,14 +629,14 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     }
     check("gqa decode attention");
     launch_pdl(decode_merge_kernel<HD, DecSegs>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
-               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs, separate_gate);
     check("gqa decode attention/merge");
 }
 
 template <int HD>
 void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n_head, int n_kv, const Range& r, int T,
                    float* scratch, int n_chunks, float* out, cudaStream_t s, KvInt8 q8 = {}, const float* gate_q = nullptr,
-                   uint16_t* gated16 = nullptr, KvFar far_kv = {}) {
+                   uint16_t* gated16 = nullptr, KvFar far_kv = {}, bool separate_gate = false, bool compact_splits = false) {
     DecSegs segs;
     segs.row0[1] = T;
     segs.kc[0] = (const __half*) kc;
@@ -642,7 +644,7 @@ void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n
     segs.q8[0] = q8;
     segs.far_kv[0] = far_kv;
     segs.r[0] = r;
-    launch_segs<HD>(q, n_head, n_kv, segs, scratch, n_chunks, out, s, gate_q, gated16);
+    launch_segs<HD>(q, n_head, n_kv, segs, scratch, n_chunks, out, s, gate_q, gated16, false, separate_gate, compact_splits);
 }
 
 }  // namespace

@@ -112,6 +112,24 @@ int run_width(int n_vocab) {
     CHECK(max_abs < 2e-6);
     std::printf("row_logprobs n_vocab=%d: vs the double reference max abs %.3g, max rel %.3g; ids exact; width-independent\n",
                 n_vocab, max_abs, max_rel);
+    {
+        const int64_t ld = ((int64_t) n_vocab + 127) / 128 * 128 + 64;
+        std::vector<float> padded((size_t) R * (size_t) ld, 1234.0f);
+        for (int r = 0; r < R; ++r)
+            std::memcpy(&padded[(size_t) r * (size_t) ld], &h[(size_t) r * n_vocab], (size_t) n_vocab * sizeof(float));
+        float *dp = nullptr, *do2 = nullptr;
+        CU(cudaMalloc(&dp, padded.size() * sizeof(float)));
+        CU(cudaMalloc(&do2, (size_t) R * kLogprobStride * sizeof(float)));
+        CU(cudaMemcpy(dp, padded.data(), padded.size() * sizeof(float), cudaMemcpyHostToDevice));
+        row_logprobs(dp, R, n_vocab, d_picks, top, do2, d_scratch, nullptr, ld);
+        std::vector<float> out2((size_t) R * kLogprobStride);
+        CU(cudaMemcpy(out2.data(), do2, out2.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int r = 0; r < R; ++r)
+            CHECK(std::memcmp(&out[(size_t) r * kLogprobStride], &out2[(size_t) r * kLogprobStride],
+                              (size_t) (2 + 2 * top) * sizeof(float)) == 0);
+        cudaFree(dp);
+        cudaFree(do2);
+    }
 
     // microbench: one decode window's rows
     for (int rows : {1, 3, 8})

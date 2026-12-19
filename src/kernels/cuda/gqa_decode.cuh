@@ -63,6 +63,7 @@ struct DevDecSegs {
     const AttnSegKv* kv = nullptr;
     int kv_stride = 1;
     int64_t cap = 0;
+    int64_t window = 0;
 };
 __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     int k = 0;
@@ -79,6 +80,7 @@ __device__ __forceinline__ Range seg_range(const DecSegs& s, int k) { return s.r
 __device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
     Range r;
     r.cap = s.cap;
+    r.window = s.window;
     r.pos_dev = s.meta->pos0 + k;
     r.tree_mask = s.meta->tree_mask[k];
     return r;
@@ -109,7 +111,7 @@ __device__ __forceinline__ int64_t row_base_from(const Range& r, int64_t p0) {
 // split that holds one of its cells; the sums and their order are those of the full loop.
 template <int HD, class SegView = DecSegs>
 __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int n_head, int gx, float* out, const float* gate_q,
-                                                          uint16_t* gated16, const SegView segs) {
+                                                          uint16_t* gated16, const SegView segs, bool separate_gate = false) {
     pdl_launch_dependents();
     pdl_wait();
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;   // row: of the launch, t: of its segment
@@ -132,14 +134,25 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const float o = a / l;
     const int64_t i = ((int64_t) row * n_head + h) * HD + d;
     if (out) out[i] = o;
-    if (gated16) {   // gated by gate_q's row, or (no gate_q) the attention output alone, rounded to bf16 once
-        const float v = gate_q ? o / (1.0f + expf(-gate_q[((int64_t) row * n_head + h) * 2 * HD + HD + d])) : o;
+    if (gated16) {
+        const int64_t gi = separate_gate ? i : (((int64_t) row * n_head + h) * 2 * HD + HD + d);
+        const float v = gate_q ? o / (1.0f + expf(-gate_q[gi])) : o;
         gated16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
     }
 }
 
 // the splits a row's chunks go to: from the capacity's chunks alone
 int decode_splits(int64_t n_chunks) { return (int) std::max<int64_t>(1, std::min<int64_t>(kDecSplits, n_chunks)); }
+int decode_n_chunks(int64_t max_cells, int64_t window) {
+    const int64_t eff = window > 0 ? std::min<int64_t>(max_cells, window + kGqaMaxWindow + CHUNK) : max_cells;
+    return (int) ((eff + CHUNK - 1) / CHUNK) + (window > 0 ? 1 : 0);
+}
+int decode_splits_for(int n_chunks, int head_dim, int64_t window, bool wide) {
+    if (wide) return decode_splits(std::max(1, n_chunks / 4));
+    if (window > 0) return std::min(16, decode_splits(std::max(1, n_chunks / 4)));
+    if (head_dim == 128) return std::min(16, decode_splits(n_chunks));
+    return decode_splits(n_chunks);
+}
 
 }  // namespace
 }  // namespace basalt::kernels

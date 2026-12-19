@@ -787,6 +787,118 @@ int main() {
             cudaFree(dy_3072);
         }
     }
+    {
+        const int Hm = 6656, Tm = 16;
+        std::mt19937 rm(7011u);
+        std::normal_distribution<float> nm(0.f, 1.f);
+        std::vector<float> xm((size_t) Tm * Hm), ym((size_t) Tm * Hm), wp(Hm), wn(Hm);
+        for (auto& v : xm) v = nm(rm);
+        for (auto& v : ym) v = nm(rm);
+        for (auto& v : wp) v = 1.0f + 0.1f * nm(rm);
+        for (auto& v : wn) v = 1.0f + 0.1f * nm(rm);
+        float *dx = up(xm), *dy = up(ym), *dwp = up(wp), *dwn = up(wn);
+        uint16_t *db0 = nullptr, *db1 = nullptr, *dpk = nullptr;
+        cudaMalloc(&db0, (size_t) Tm * Hm * 2);
+        cudaMalloc(&db1, (size_t) Tm * Hm * 2);
+        cudaMalloc(&dpk, (size_t) Tm * Hm * 2);
+        basalt::kernels::rms_norm_to_bf16(dx, db0, Tm, Hm, 1e-6f, S);
+        auto b0 = down(db0, (size_t) Tm * Hm);
+        std::vector<float> got_e(b0.size());
+        std::vector<double> want_e(b0.size());
+        for (int t = 0; t < Tm; ++t) {
+            double ss = 0;
+            for (int c = 0; c < Hm; ++c) ss += (double) xm[(size_t) t * Hm + c] * xm[(size_t) t * Hm + c];
+            const double inv = 1.0 / std::sqrt(ss / Hm + 1e-6);
+            for (int c = 0; c < Hm; ++c) {
+                got_e[(size_t) t * Hm + c] = fb(b0[(size_t) t * Hm + c]);
+                want_e[(size_t) t * Hm + c] = xm[(size_t) t * Hm + c] * inv;
+            }
+        }
+        report("rms_norm_to_bf16", got_e, want_e, 2e-2);
+
+        cudaMemcpyAsync(db1, db0, (size_t) Tm * Hm * 2, cudaMemcpyDeviceToDevice, S);
+        basalt::kernels::add_rms_norm_bf16(db0, dy, dwp, Tm, Hm, 1e-8f, S);
+        basalt::kernels::add_rms_norm_pack_bf16(db1, dy, dwp, dwn, dpk, Tm, Hm, 1e-8f, 1e-6f, S);
+        auto res0 = down(db0, (size_t) Tm * Hm);
+        auto res1 = down(db1, (size_t) Tm * Hm);
+        auto pk = down(dpk, (size_t) Tm * Hm);
+        std::vector<float> got_a(res0.size()), got_p(pk.size());
+        std::vector<double> want_a(res0.size()), want_p(pk.size());
+        for (int t = 0; t < Tm; ++t) {
+            double ss = 0;
+            for (int c = 0; c < Hm; ++c) ss += (double) ym[(size_t) t * Hm + c] * ym[(size_t) t * Hm + c];
+            const double inv = 1.0 / std::sqrt(ss / Hm + 1e-8);
+            double ss2 = 0;
+            for (int c = 0; c < Hm; ++c) {
+                const size_t idx = (size_t) t * Hm + c;
+                const double rv = (double) fb(b0[idx]) + ym[idx] * inv * wp[c];
+                want_a[idx] = rv;
+                got_a[idx] = fb(res0[idx]);
+                const double rb = (double) fb(res1[idx]);
+                ss2 += rb * rb;
+            }
+            const double inv2 = 1.0 / std::sqrt(ss2 / Hm + 1e-6);
+            for (int c = 0; c < Hm; ++c) {
+                const size_t idx = (size_t) t * Hm + c;
+                got_p[idx] = fb(pk[idx]);
+                want_p[idx] = (double) fb(res1[idx]) * inv2 * wn[c];
+            }
+        }
+        report("add_rms_norm_bf16", got_a, want_a, 2.5e-2);
+        report("add_rms_norm_pack", got_p, want_p, 2.5e-2);
+        const bool bit_res = res0 == res1;
+        std::printf("add_rms_norm_pack       residual bitwise add_rms_norm_bf16: %s\n", bit_res ? "yes" : "NO");
+        if (!bit_res) ++fails;
+        {
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0); cudaEventCreate(&e1);
+            const int iters = 500;
+            for (int i = 0; i < 10; ++i) basalt::kernels::add_rms_norm_pack_bf16(db1, dy, dwp, dwn, dpk, Tm, Hm, 1e-8f, 1e-6f, S);
+            cudaEventRecord(e0, S);
+            for (int i = 0; i < iters; ++i) basalt::kernels::add_rms_norm_pack_bf16(db1, dy, dwp, dwn, dpk, Tm, Hm, 1e-8f, 1e-6f, S);
+            cudaEventRecord(e1, S);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            const double us = 1e3 * ms / iters;
+            const double bytes = (double) Tm * Hm * (4.0 + 2.0 + 2.0 + 2.0) + (double) 2 * Hm * 4.0;
+            std::printf("  bench add_rms_norm_pack_bf16 T=%d H=%d: %.2f us (%.0f GB/s)\n", Tm, Hm, us, bytes / us / 1e3);
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+        }
+        cudaFree(dx); cudaFree(dy); cudaFree(dwp); cudaFree(dwn); cudaFree(db0); cudaFree(db1); cudaFree(dpk);
+    }
+    {
+        const int Ts = 8, Cs = 202048, LDs = 202112;
+        const float sc = 0.1961161345f, cap = 20.0f;
+        std::mt19937 rs(7012u);
+        std::normal_distribution<float> ns(0.f, 40.f);
+        std::vector<float> src((size_t) Ts * LDs);
+        for (auto& v : src) v = ns(rs);
+        float *dsrc = up(src), *ddst = nullptr;
+        cudaMalloc(&ddst, (size_t) Ts * Cs * 4);
+        basalt::kernels::scale_softcap_strided(dsrc, LDs, ddst, Cs, Ts, Cs, sc, cap, S);
+        auto dst = down(ddst, (size_t) Ts * Cs);
+        std::vector<double> want(dst.size());
+        for (int t = 0; t < Ts; ++t)
+            for (int c = 0; c < Cs; ++c)
+                want[(size_t) t * Cs + c] = std::tanh((double) src[(size_t) t * LDs + c] * sc / cap) * cap;
+        report("scale_softcap_strided", dst, want, 1e-5);
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        const int iters = 200;
+        for (int i = 0; i < 10; ++i) basalt::kernels::scale_softcap_strided(dsrc, LDs, ddst, Cs, Ts, Cs, sc, cap, S);
+        cudaEventRecord(e0, S);
+        for (int i = 0; i < iters; ++i) basalt::kernels::scale_softcap_strided(dsrc, LDs, ddst, Cs, Ts, Cs, sc, cap, S);
+        cudaEventRecord(e1, S);
+        cudaEventSynchronize(e1);
+        float ms = 0;
+        cudaEventElapsedTime(&ms, e0, e1);
+        const double us = 1e3 * ms / iters;
+        const double bytes = (double) Ts * Cs * 8.0;
+        std::printf("  bench scale_softcap_strided T=%d C=%d ld=%d: %.2f us (%.0f GB/s)\n", Ts, Cs, LDs, us, bytes / us / 1e3);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(dsrc); cudaFree(ddst);
+    }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

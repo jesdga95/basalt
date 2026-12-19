@@ -63,6 +63,236 @@ __global__ void to_f32_kernel(const __nv_bfloat16* __restrict__ x, float* __rest
     if (i < n) y[i] = __bfloat162float(x[i]);
 }
 
+__global__ void rms_norm_to_bf16_kernel(const float* __restrict__ x, __nv_bfloat16* __restrict__ out, int64_t cols, float eps) {
+    pdl_launch_dependents();
+    pdl_wait();
+    __shared__ float red[32];
+    const float* xr = x + (int64_t) blockIdx.x * cols;
+    __nv_bfloat16* yr = out + (int64_t) blockIdx.x * cols;
+    float ss = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) ss = fmaf(xr[c], xr[c], ss);
+    const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = __float2bfloat16_rn(xr[c] * inv);
+}
+
+__global__ void __launch_bounds__(512) add_rms_norm_bf16_vec8_kernel(uint4* __restrict__ x, const float4* __restrict__ y,
+                                                                     const float4* __restrict__ w, int64_t cols, float eps) {
+    __shared__ float red[16];
+    pdl_launch_dependents();
+    const int tid = threadIdx.x;
+    const int n8 = (int) (cols >> 3);
+    float4 w0[2], w1[2];
+    int n_held = 0;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int idx = tid + j * 512;
+        if (idx < n8) {
+            w0[j] = w[2 * idx];
+            w1[j] = w[2 * idx + 1];
+            ++n_held;
+        }
+    }
+    pdl_wait();
+    uint4* xr = x + (int64_t) blockIdx.x * n8;
+    const float4* yr = y + (int64_t) blockIdx.x * (2 * n8);
+    float4 y0[2], y1[2];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j < n_held) {
+            const int idx = tid + j * 512;
+            y0[j] = yr[2 * idx];
+            y1[j] = yr[2 * idx + 1];
+            ss = fmaf(y0[j].x, y0[j].x, ss);
+            ss = fmaf(y0[j].y, y0[j].y, ss);
+            ss = fmaf(y0[j].z, y0[j].z, ss);
+            ss = fmaf(y0[j].w, y0[j].w, ss);
+            ss = fmaf(y1[j].x, y1[j].x, ss);
+            ss = fmaf(y1[j].y, y1[j].y, ss);
+            ss = fmaf(y1[j].z, y1[j].z, ss);
+            ss = fmaf(y1[j].w, y1[j].w, ss);
+        }
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j < n_held) {
+            const int idx = tid + j * 512;
+            const uint4 raw = xr[idx];
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+            const __nv_bfloat162 c0 = __floats2bfloat162_rn(fmaf(y0[j].x * inv, w0[j].x, f0.x), fmaf(y0[j].y * inv, w0[j].y, f0.y));
+            const __nv_bfloat162 c1 = __floats2bfloat162_rn(fmaf(y0[j].z * inv, w0[j].z, f1.x), fmaf(y0[j].w * inv, w0[j].w, f1.y));
+            const __nv_bfloat162 c2 = __floats2bfloat162_rn(fmaf(y1[j].x * inv, w1[j].x, f2.x), fmaf(y1[j].y * inv, w1[j].y, f2.y));
+            const __nv_bfloat162 c3 = __floats2bfloat162_rn(fmaf(y1[j].z * inv, w1[j].z, f3.x), fmaf(y1[j].w * inv, w1[j].w, f3.y));
+            uint4 r;
+            r.x = *reinterpret_cast<const unsigned*>(&c0);
+            r.y = *reinterpret_cast<const unsigned*>(&c1);
+            r.z = *reinterpret_cast<const unsigned*>(&c2);
+            r.w = *reinterpret_cast<const unsigned*>(&c3);
+            xr[idx] = r;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(512) add_rms_norm_pack_bf16_vec8_kernel(uint4* __restrict__ x, const float4* __restrict__ y,
+                                                                          const float4* __restrict__ w_post,
+                                                                          const float4* __restrict__ w_pre,
+                                                                          uint4* __restrict__ out, int64_t cols,
+                                                                          float post_eps, float pre_eps) {
+    __shared__ float red[16];
+    __shared__ uint16_t row[8192];
+    pdl_launch_dependents();
+    const int tid = threadIdx.x;
+    const int n8 = (int) (cols >> 3);
+    float4 wp0[2], wp1[2], wn0[2], wn1[2];
+    int n_held = 0;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int idx = tid + j * 512;
+        if (idx < n8) {
+            wp0[j] = w_post[2 * idx];
+            wp1[j] = w_post[2 * idx + 1];
+            wn0[j] = w_pre[2 * idx];
+            wn1[j] = w_pre[2 * idx + 1];
+            ++n_held;
+        }
+    }
+    pdl_wait();
+    uint4* xr = x + (int64_t) blockIdx.x * n8;
+    const float4* yr = y + (int64_t) blockIdx.x * (2 * n8);
+    uint4* o = out + (int64_t) blockIdx.x * n8;
+    float4 y0[2], y1[2];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j < n_held) {
+            const int idx = tid + j * 512;
+            y0[j] = yr[2 * idx];
+            y1[j] = yr[2 * idx + 1];
+            ss = fmaf(y0[j].x, y0[j].x, ss);
+            ss = fmaf(y0[j].y, y0[j].y, ss);
+            ss = fmaf(y0[j].z, y0[j].z, ss);
+            ss = fmaf(y0[j].w, y0[j].w, ss);
+            ss = fmaf(y1[j].x, y1[j].x, ss);
+            ss = fmaf(y1[j].y, y1[j].y, ss);
+            ss = fmaf(y1[j].z, y1[j].z, ss);
+            ss = fmaf(y1[j].w, y1[j].w, ss);
+        }
+    }
+    const float inv_y = rsqrtf(block_sum(ss, red) / (float) cols + post_eps);
+    float xv[2][8];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j < n_held) {
+            const int idx = tid + j * 512;
+            const uint4 raw = xr[idx];
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+            const __nv_bfloat162 c0 = __floats2bfloat162_rn(fmaf(y0[j].x * inv_y, wp0[j].x, f0.x), fmaf(y0[j].y * inv_y, wp0[j].y, f0.y));
+            const __nv_bfloat162 c1 = __floats2bfloat162_rn(fmaf(y0[j].z * inv_y, wp0[j].z, f1.x), fmaf(y0[j].w * inv_y, wp0[j].w, f1.y));
+            const __nv_bfloat162 c2 = __floats2bfloat162_rn(fmaf(y1[j].x * inv_y, wp1[j].x, f2.x), fmaf(y1[j].y * inv_y, wp1[j].y, f2.y));
+            const __nv_bfloat162 c3 = __floats2bfloat162_rn(fmaf(y1[j].z * inv_y, wp1[j].z, f3.x), fmaf(y1[j].w * inv_y, wp1[j].w, f3.y));
+            uint4 r;
+            r.x = *reinterpret_cast<const unsigned*>(&c0);
+            r.y = *reinterpret_cast<const unsigned*>(&c1);
+            r.z = *reinterpret_cast<const unsigned*>(&c2);
+            r.w = *reinterpret_cast<const unsigned*>(&c3);
+            xr[idx] = r;
+            reinterpret_cast<uint4*>(row)[idx] = r;
+            const float2 g0 = __bfloat1622float2(c0);
+            const float2 g1 = __bfloat1622float2(c1);
+            const float2 g2 = __bfloat1622float2(c2);
+            const float2 g3 = __bfloat1622float2(c3);
+            xv[j][0] = g0.x;
+            xv[j][1] = g0.y;
+            xv[j][2] = g1.x;
+            xv[j][3] = g1.y;
+            xv[j][4] = g2.x;
+            xv[j][5] = g2.y;
+            xv[j][6] = g3.x;
+            xv[j][7] = g3.y;
+        }
+    }
+    __syncthreads();
+    float ss2 = 0.0f;
+    for (int c = tid; c < cols; c += 512) {
+        const float v = __bfloat162float(__ushort_as_bfloat16(row[c]));
+        ss2 = fmaf(v, v, ss2);
+    }
+    const float inv_x = rsqrtf(block_sum(ss2, red) / (float) cols + pre_eps);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j < n_held) {
+            const int idx = tid + j * 512;
+            const __nv_bfloat162 d0 = __floats2bfloat162_rn(xv[j][0] * inv_x * wn0[j].x, xv[j][1] * inv_x * wn0[j].y);
+            const __nv_bfloat162 d1 = __floats2bfloat162_rn(xv[j][2] * inv_x * wn0[j].z, xv[j][3] * inv_x * wn0[j].w);
+            const __nv_bfloat162 d2 = __floats2bfloat162_rn(xv[j][4] * inv_x * wn1[j].x, xv[j][5] * inv_x * wn1[j].y);
+            const __nv_bfloat162 d3 = __floats2bfloat162_rn(xv[j][6] * inv_x * wn1[j].z, xv[j][7] * inv_x * wn1[j].w);
+            uint4 r;
+            r.x = *reinterpret_cast<const unsigned*>(&d0);
+            r.y = *reinterpret_cast<const unsigned*>(&d1);
+            r.z = *reinterpret_cast<const unsigned*>(&d2);
+            r.w = *reinterpret_cast<const unsigned*>(&d3);
+            o[idx] = r;
+        }
+    }
+}
+
+__global__ void add_rms_norm_pack_bf16_kernel(__nv_bfloat16* x, const float* y, const float* __restrict__ w_post,
+                                              const float* __restrict__ w_pre, __nv_bfloat16* out, int64_t cols,
+                                              float post_eps, float pre_eps) {
+    pdl_launch_dependents();
+    pdl_wait();
+    __shared__ float red[32];
+    __nv_bfloat16* xr = x + (int64_t) blockIdx.x * cols;
+    const float* yr = y + (int64_t) blockIdx.x * cols;
+    __nv_bfloat16* o = out + (int64_t) blockIdx.x * cols;
+    float ss = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) ss = fmaf(yr[c], yr[c], ss);
+    const float inv_y = rsqrtf(block_sum(ss, red) / (float) cols + post_eps);
+    float ss2 = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        const __nv_bfloat16 xn = __float2bfloat16_rn(fmaf(yr[c] * inv_y, w_post[c], __bfloat162float(xr[c])));
+        xr[c] = xn;
+        const float v = __bfloat162float(xn);
+        ss2 = fmaf(v, v, ss2);
+    }
+    const float inv_x = rsqrtf(block_sum(ss2, red) / (float) cols + pre_eps);
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+        o[c] = __float2bfloat16_rn(__bfloat162float(xr[c]) * inv_x * w_pre[c]);
+}
+
+__global__ void add_rms_norm_bf16_kernel(__nv_bfloat16* x, const float* y, const float* __restrict__ w, int64_t cols, float eps) {
+    pdl_launch_dependents();
+    pdl_wait();
+    __shared__ float red[32];
+    __nv_bfloat16* xr = x + (int64_t) blockIdx.x * cols;
+    const float* yr = y + (int64_t) blockIdx.x * cols;
+    float ss = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) ss = fmaf(yr[c], yr[c], ss);
+    const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+        xr[c] = __float2bfloat16_rn(fmaf(yr[c] * inv, w[c], __bfloat162float(xr[c])));
+}
+
+__global__ void scale_softcap_strided_kernel(const float* src, int64_t src_ld, float* dst, int64_t dst_ld, int64_t rows,
+                                             int64_t cols, float scale, float cap) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t n = rows * cols;
+    const float inv_cap = cap > 0.0f ? scale / cap : 0.0f;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t r = i / cols, c = i % cols;
+        const float v = src[r * src_ld + c];
+        dst[r * dst_ld + c] = cap > 0.0f ? cap * tanhf(v * inv_cap) : v * scale;
+    }
+}
+
 __global__ void scale_values_kernel(float* __restrict__ y, const float* __restrict__ scale, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] *= *scale;
