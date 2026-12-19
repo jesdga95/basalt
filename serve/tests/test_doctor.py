@@ -170,6 +170,32 @@ class Settings(unittest.TestCase):
         self.assertEqual(code, 0, lines)
         self.assertIn(f"basalt doctor: port {port} on 127.0.0.1: this server", lines)
 
+    def test_port_held_by_this_server_ignores_http_proxy(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        class Health(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"status": "ok", "service": "basalt"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Health) as srv:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            port = srv.server_address[1]
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1",
+                                              "http_proxy": "http://127.0.0.1:1"}):
+                self.assertTrue(doctor.serves_basalt("127.0.0.1", port))
+                code, lines = run(self.args("--model", str(self.model), "--port", str(port)))
+            srv.shutdown()
+        self.assertEqual(code, 0, lines)
+        self.assertIn(f"basalt doctor: port {port} on 127.0.0.1: this server", lines)
+
     def test_port_held_by_another_http_server_is_a_problem(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         import threading
