@@ -47,8 +47,9 @@ int draw(Lcg& r) {
     return (int) std::min(a, b);
 }
 
-// the rule on the host: per layer an LRU of kSlots experts seeded 0..kSlots-1 (0 the oldest), a miss counted per expert,
-// the k-th use admitting it in place of the least recently used, the counts halving at every 128-token boundary
+// the rule on the host: per layer an LRU of kSlots experts seeded 0..kSlots-1 (0 the newest, so the hottest is the last
+// to go), a miss counted per expert, the k-th use admitting it in place of the least recently used, the counts halving
+// at every 128-token boundary
 struct Model {
     int k;
     uint64_t token = 0, tick = 0;
@@ -57,7 +58,7 @@ struct Model {
     int64_t hits = 0, misses = 0;
     explicit Model(int k_) : k(k_), res(kLayers), uses((size_t) kLayers * kExperts, 0) {
         for (auto& l : res)
-            for (int e = 0; e < kSlots; ++e) l.push_back({e, (uint64_t) e});
+            for (int e = 0; e < kSlots; ++e) l.push_back({e, (uint64_t) (kSlots - e)});
         tick = (uint64_t) kLayers * kSlots;   // the seeding's own ticks: only their order matters
     }
     void begin() {

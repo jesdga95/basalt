@@ -26,7 +26,9 @@ void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
         if (o >= 0 && std::find(r.begin(), r.end(), o) == r.end()) r.push_back(o);
     }
     const size_t base = (size_t) layer * n_expert_;
-    std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) { return stamp_[base + a] > stamp_[base + b]; });
+    std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) {
+        return core::policy::copy_first(ram_homed(layer, a), stamp_[base + a], ram_homed(layer, b), stamp_[base + b]);
+    });
 }
 
 bool ExpertTier::recalled() const {
@@ -35,17 +37,17 @@ bool ExpertTier::recalled() const {
     return false;
 }
 
-bool ExpertTier::bulk_place(int layer, int e) {
+bool ExpertTier::bulk_place(int layer, int e, uint64_t stamp) {
     if (bulk_submit_failed_ || !pinned(layer, e)) return false;
     const uint64_t bytes = blob_bytes_at(layer, e);
-    ++tick_;
+    const uint64_t at = stamp ? stamp : ++tick_;
     uint64_t best = ~0ull;
     const int32_t slot = oldest_slot(layer, /*homes_too=*/false, best, bytes);
     if (slot < 0 || owner_[(size_t) slot] >= 0) return false;
     bulk_pending_.push_back({layer, e, slot});
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
-    stamp_[(size_t) layer * n_expert_ + e] = tick_;
+    stamp_[(size_t) layer * n_expert_ + e] = at;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     if (const cudaError_t ce = cudaMemcpyAsync(dst, blob_of(layer, e), bytes, cudaMemcpyHostToDevice, copy_stream_);
         ce != cudaSuccess) {
@@ -122,6 +124,11 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
         int64_t empty = 0;
         for (int64_t s = lo; s < lo + live_n(l); ++s) empty += owner_[(size_t) s] < 0;
         for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s) empty += owner_[(size_t) s] < 0;
+        // what is placed here comes in routing order, hottest first, and is stamped so the hottest is the newest: a lend
+        // or a partial take-back before any decode has restamped them keeps and brings back the hottest first
+        const uint64_t top = tick_ + (uint64_t) std::max<int64_t>(empty, 0);
+        tick_ = top;
+        int64_t put = 0;
         const auto held = [&](int e) {   // resident, or claimed and not landed yet
             if (res_[(size_t) l * n_expert_ + e] >= 0) return true;
             for (int64_t s = lo; s < lo + live_n(l); ++s)
@@ -132,7 +139,8 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
         };
         const auto place = [&](int e) {
             if (!pinned(l, e) || held(e)) return true;
-            if (!bulk_place(l, e)) return false;
+            if (!bulk_place(l, e, core::policy::seed_stamp(top, put))) return false;
+            ++put;
             --empty;
             return true;
         };
@@ -323,7 +331,10 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
         std::stable_sort(held.begin(), held.end(), [&](int32_t a, int32_t b) {
             const int ea = owner_[(size_t) a], eb = owner_[(size_t) b];
             const uint64_t sa = stamp_[base + ea], sb = stamp_[base + eb];
-            return sa != sb ? sa > sb : ea < eb;
+            const bool ha = ram_homed(l, ea), hb = ram_homed(l, eb);
+            if (core::policy::copy_first(ha, sa, hb, sb)) return true;
+            if (core::policy::copy_first(hb, sb, ha, sa)) return false;
+            return ea < eb;
         });
         if (base_cap_.empty()) {
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
@@ -589,7 +600,10 @@ bool ExpertTier::plan_ext(std::string& err) {
         return false;
     }
     const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
-    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
+    // a lead-copies tier holds every expert its copy slots can take in the base slots (its RAM holds no more), so extra slots
+    // beside the prompt workspaces could not be filled; an exact --expert-cache still opens them to honour the count
+    const bool no_ext_filler = lead_on_ && exact_per_layer_ <= 0;
+    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
         const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
@@ -632,7 +646,8 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
         }
     }
     const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
-    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
+    const bool no_ext_filler = lead_on_ && exact_per_layer_ <= 0;   // as in plan_ext
+    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
         const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
