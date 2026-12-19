@@ -90,25 +90,26 @@ __device__ __forceinline__ void stamp(const DecRecArgs& a, int i) {
 // the rows a kernel of MAXT rows keeps in shared memory: 8 up to 8 rows (one layout for every narrow window), else MAXT
 __host__ __device__ constexpr int rec_rows(int maxt) { return maxt <= 8 ? 8 : maxt; }
 
-template<int M>
+template<int M, bool SPLIT>
 struct RecSmemCore {
+    static constexpr int red_slots = !SPLIT && M > 8 ? 2 : 1;
     float qn[M][S], kn[M][S];
     float v[M][32];
-    float red_kv[RG][32], red_o[RG][32];
+    float red_kv[red_slots][RG][32], red_o[red_slots][RG][32];
     float part[2][M][RG];   // the q/k L2 partials
     float g[M], b[M];
 };
 
 // NJ: uint4 of bf16 per lane in an alpha/beta row (its width / 256); M: rows (rec_rows)
 template<int NJ, int M = 8, bool SPLIT = false>
-struct RecSmem : RecSmemCore<M> {
+struct RecSmem : RecSmemCore<M, SPLIT> {
     float oc[M][32];
     float wsum[M][4];       // every rank's sum of squares per token, pushed by the ranks
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
 };
 
 template<int NJ, int M>
-struct RecSmem<NJ, M, true> : RecSmemCore<M> {
+struct RecSmem<NJ, M, true> : RecSmemCore<M, true> {
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
 };
 
@@ -194,6 +195,46 @@ template<bool SUB>
 __device__ __forceinline__ void rec_sync() {
     if (SUB) asm volatile("bar.sync 1, %0;" ::"n"(S) : "memory");
     else __syncthreads();
+}
+
+// With two slots, row t's barrier publishes its KV partials and the previous row's output. Both reads
+// finish before the next barrier, so row t + 2 can reuse the slots. One slot publishes both separately.
+template<bool SUB, class Smem, class Store>
+__device__ __forceinline__ void rec_chain(Smem& sm, float (&s)[RPG], int T, int rg, int lane, Store store) {
+    const auto sum = [&](const float (&p)[RG][32]) {
+        return p[0][lane] + p[1][lane] + p[2][lane] + p[3][lane];
+    };
+    constexpr int mask = Smem::red_slots - 1;
+    const auto emit = [&](int t) { store(t, sum(sm.red_o[t & mask]) * rsqrtf((float) S)); };
+    for (int t = 0; t < T; ++t) {
+        const int slot = t & mask;
+        const float g = __expf(sm.g[t]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < RPG; ++i) kv = fmaf(s[i], sm.kn[t][rg * RPG + i], kv);
+        sm.red_kv[slot][rg][lane] = kv;
+        rec_sync<SUB>();
+        if constexpr (mask) {
+            if (rg == 0 && t > 0) emit(t - 1);
+        }
+        const float kv_col = sum(sm.red_kv[slot]);
+        const float delta = (sm.v[t][lane] - g * kv_col) * sm.b[t];
+        float o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < RPG; ++i) {
+            s[i] = fmaf(g, s[i], sm.kn[t][rg * RPG + i] * delta);
+            o = fmaf(s[i], sm.qn[t][rg * RPG + i], o);
+        }
+        sm.red_o[slot][rg][lane] = o;
+        if constexpr (!mask) {
+            rec_sync<SUB>();
+            if (rg == 0) emit(t);
+        }
+    }
+    if constexpr (mask) {
+        rec_sync<SUB>();
+        if (rg == 0) emit(T - 1);
+    }
 }
 
 // Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
@@ -360,8 +401,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 kv = fmaf(s[r], sm.kn[t][rg * RPG + r], kv);
                 o = fmaf(s[r], sm.qn[t][rg * RPG + r], o);
             }
-            sm.red_kv[rg][lane] = kv;
-            sm.red_o[rg][lane] = o;
+            sm.red_kv[0][rg][lane] = kv;
+            sm.red_o[0][rg][lane] = o;
             rec_sync<SUB>();
             if (rg == 0) {
                 const int p = a.tree_parent[t];
@@ -371,8 +412,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 if (lane == 0) sm.part[0][t][0] = gt;
                 const float exp_g = __expf(sm.g[t]);
                 const float exp_gp = p >= 0 ? __expf(gp) : 1.0f;
-                const float kv_base = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
-                const float o_base = sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane];
+                const float kv_base = sm.red_kv[0][0][lane] + sm.red_kv[0][1][lane] + sm.red_kv[0][2][lane] + sm.red_kv[0][3][lane];
+                const float o_base = sm.red_o[0][0][lane] + sm.red_o[0][1][lane] + sm.red_o[0][2][lane] + sm.red_o[0][3][lane];
                 float kv_col = exp_gp * kv_base;
                 float o_col = exp_gp * o_base;
                 for (int u = p; u >= 0; u = a.tree_parent[u]) {
@@ -399,26 +440,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             rec_sync<SUB>();
         }
     } else {
-    for (int t = 0; t < T; ++t) {
-        const float g = __expf(sm.g[t]);
-        float kv = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sm.kn[t][rg * RPG + r], kv);
-        sm.red_kv[rg][lane] = kv;
-        rec_sync<SUB>();
-        const float kv_col = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
-        const float delta = (sm.v[t][lane] - g * kv_col) * sm.b[t];
-        float o = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sm.kn[t][rg * RPG + r] * delta);
-            o = fmaf(s[r], sm.qn[t][rg * RPG + r], o);
-        }
-        sm.red_o[rg][lane] = o;
-        rec_sync<SUB>();
-        if (rg == 0) {
-            const float oc = (sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane]) *
-                             rsqrtf((float) S);
+        rec_chain<SUB>(sm, s, T, rg, lane, [&](int t, float oc) {
             if constexpr (SPLIT) {
                 a.o[(size_t) t * value_dim + head * S + col] = oc;
             } else {
@@ -426,8 +448,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 sm.oc[t][lane] = oc;
                 if (lane == t) wsum_t = sq_part;
             }
-        }
-    }
+        });
     }
     stamp(a, 6);
     if constexpr (SPLIT) {
@@ -665,6 +686,7 @@ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const 
 // state is loaded before the wait; one barrier a chain row (the reductions alternate between two buffers).
 template<int MAXT>
 struct SegRecSmem {
+    static constexpr int red_slots = 2;
     float qn[MAXT][S], kn[MAXT][S];
     float v[MAXT][32];
     float red_kv[2][RG][32], red_o[2][RG][32];
@@ -747,36 +769,7 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
         }
         return;
     }
-    // the chain: row t's kv partials in red_kv[t & 1], its output partials in red_o[t & 1]; the barrier of row t + 1
-    // (or the closing one) publishes row t's output partials, which warp 0 sums before it reaches the next barrier
-    for (int t = 0; t < T; ++t) {
-        const int u = t & 1;
-        const float g = __expf(sm.g[t]);
-        float kv = 0.0f;
-#pragma unroll
-        for (int i = 0; i < RPG; ++i) kv = fmaf(s[i], sm.kn[t][rg * RPG + i], kv);
-        sm.red_kv[u][rg][lane] = kv;
-        __syncthreads();
-        if (rg == 0 && t > 0) {
-            out[(size_t) (t - 1) * value_dim] = (sm.red_o[u ^ 1][0][lane] + sm.red_o[u ^ 1][1][lane] + sm.red_o[u ^ 1][2][lane] +
-                                                  sm.red_o[u ^ 1][3][lane]) * rsqrtf((float) S);
-        }
-        const float kv_col = sm.red_kv[u][0][lane] + sm.red_kv[u][1][lane] + sm.red_kv[u][2][lane] + sm.red_kv[u][3][lane];
-        const float delta = (sm.v[t][lane] - g * kv_col) * sm.b[t];
-        float o = 0.0f;
-#pragma unroll
-        for (int i = 0; i < RPG; ++i) {
-            s[i] = fmaf(g, s[i], sm.kn[t][rg * RPG + i] * delta);
-            o = fmaf(s[i], sm.qn[t][rg * RPG + i], o);
-        }
-        sm.red_o[u][rg][lane] = o;
-    }
-    __syncthreads();
-    if (rg == 0) {
-        const int u = (T - 1) & 1;
-        out[(size_t) (T - 1) * value_dim] = (sm.red_o[u][0][lane] + sm.red_o[u][1][lane] + sm.red_o[u][2][lane] + sm.red_o[u][3][lane]) *
-                                            rsqrtf((float) S);
-    }
+    rec_chain<false>(sm, s, T, rg, lane, [&](int t, float oc) { out[(size_t) t * value_dim] = oc; });
     if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
         float* sb = const_cast<float*>(base);
 #pragma unroll
