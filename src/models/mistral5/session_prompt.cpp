@@ -113,7 +113,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
-int Session::chunk_from() const { return 320; }
+int Session::chunk_from() const { return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320; }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
