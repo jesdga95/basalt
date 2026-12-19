@@ -137,6 +137,18 @@ __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
+// a thread's 32 bytes of an activation column (32-byte aligned) as two 16-byte halves: one 256-bit load where the
+// architecture has it
+__device__ __forceinline__ void ld_nc32(const void* p, uint4& lo, uint4& hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile("ld.global.nc.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w), "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(p));
+#else
+    lo = ld_nc16(p);
+    hi = ld_nc16((const uint8_t*) p + 16);
+#endif
+}
 
 // CS: warps a row tile's columns are split over (each warp NT tiles of the call's CS NT): more warps an item for wide
 // windows, every column's sums still made by one warp in the same order
@@ -160,7 +172,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     constexpr int kThreads = 32 * NM * kWarpsPerM * CS;
     extern __shared__ __align__(16) uint8_t smem_raw[];
     // TM: the tensor copies' 128-byte swizzle needs stages on 1024-byte boundaries (the allowance has room for the shift)
-    uint8_t* const smem = TM ? (uint8_t*) (((uintptr_t) smem_raw + 1023) & ~(uintptr_t) 1023) : smem_raw;
+    // (an offset from smem_raw, not a rounded integer cast back: the reads stay shared loads, not generic ones)
+    uint8_t* const smem = TM ? smem_raw + ((1024u - (smem_u32(smem_raw) & 1023u)) & 1023u) : smem_raw;
     __shared__ int last;
     __shared__ float xchg[NM == 2 ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
@@ -293,9 +306,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             for (int b = 0; b < kHoldB; ++b)
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
-                    const uint16_t* xp = xcol[t] + k0 + i * CH + b * 64;
-                    na[b][t] = live[t] ? ld_nc16(xp) : make_uint4(0, 0, 0, 0);
-                    nb[b][t] = live[t] ? ld_nc16(xp + 8) : make_uint4(0, 0, 0, 0);
+                    na[b][t] = nb[b][t] = make_uint4(0, 0, 0, 0);
+                    if (live[t]) ld_nc32(xcol[t] + k0 + i * CH + b * 64, na[b][t], nb[b][t]);
                 }
         };
         if constexpr (kAhead) load_x(0);
@@ -392,9 +404,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     if constexpr (NT > 4) {
 #pragma unroll
                         for (int t = 0; t < NT; ++t) {
-                            const uint16_t* xp = xcol[t] + k0 + i * CH + b * 64;
-                            xa[0][t] = live[t] ? ld_nc16(xp) : make_uint4(0, 0, 0, 0);
-                            xb[0][t] = live[t] ? ld_nc16(xp + 8) : make_uint4(0, 0, 0, 0);
+                            xa[0][t] = xb[0][t] = make_uint4(0, 0, 0, 0);
+                            if (live[t]) ld_nc32(xcol[t] + k0 + i * CH + b * 64, xa[0][t], xb[0][t]);
                         }
                     }
                     const int bi = NT <= 4 ? b : 0;
