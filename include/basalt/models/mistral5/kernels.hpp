@@ -221,17 +221,28 @@ constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) 
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
 
-/// One SDSA layer's caches: rows by position.
+inline constexpr int kKvPage = 2048;   // positions per mapped page, per layer
+struct KvRows {
+    uint8_t* kv;
+    uint8_t* const* pages;   // device table of mapped pages, null for a fully resident cache
+};
+
+/// One SDSA layer's caches, with separate index and K/V strides when streaming.
 struct SdsaCache {
-    uint8_t* kv = nullptr;       ///< position p's row at kv + p * kv_stride()
+    uint8_t* kv = nullptr;       ///< resident row p at kv + p * kv_stride()
     uint8_t* idx = nullptr;      ///< position p's indexer key at idx + p * idx_stride()
     KvFmt fmt = KvFmt::Fp8;
     /// The cell stride: a position's cells of every cache side by side in one range (core::PooledKv::add_cells), each
     /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
     int64_t cs = 0;
+    int64_t index_cs = 0;     ///< separate index range when streaming
+    int resident = 0;         ///< first mapped position
+    uint8_t** pages = nullptr;
+    uint8_t* staged = nullptr;   ///< optional packed prompt copy of rows from resident on
+    KvRows rows() const { return {kv, pages}; }
 };
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
-constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
+constexpr int64_t idx_stride(const SdsaCache& c) { return c.index_cs ? c.index_cs : c.cs ? c.cs : (int64_t) kIdxRowBytes; }
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
@@ -259,14 +270,14 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at
 /// `ld_q` floats a row, scores q . k * scale, softmax in fp32, into out [rows][heads][256]. The keys go in fixed chunks,
 /// each a block, merged in order by a second kernel. With `row_kv` (device [rows]) row r reads its keys and values at
-/// row_kv[r] (c's format and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
+/// row_kv[r] (c's format, split and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
-                 const uint8_t* const* row_kv = nullptr);
+                 const KvRows* row_kv = nullptr);
 /// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
-                      const uint8_t* const* row_kv = nullptr);
+                      const KvRows* row_kv = nullptr);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

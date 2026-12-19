@@ -71,7 +71,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Memory
 
-The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
+The projections, the head and, by default, the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
 tier can give some experts a permanent home on the card.
 
@@ -87,11 +87,14 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
-  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
-  of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
+- **Context:** the DeltaProduct state does not grow. Each of eight sparse layers stores 528 bytes of K/V per position
+  in either FP8 or int8. The optional MTP block stores 1,024 bytes in BF16. Each layer also stores a 132-byte index key
+  aligned to 144 bytes. With MTP that totals 6,544 bytes per position, besides about 201 MiB of state per slot.
+- **Streaming:** set `--kv-resident N` to keep the first N positions of each slot and all index keys on the card.
+  The remaining K/V rows grow and shrink in pinned RAM in pages of 2,048 positions (10.25 MiB each with MTP).
+  Decode reads selected rows across the bus, which can slow generation. Long prompts can temporarily stage one layer's
+  tail on the card. The shared pool budgets a prefix for each slot, so reducing VRAM needs N times the slot count
+  below the context limit. Zero (default) or N at least the context limit keeps everything resident.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -155,6 +158,7 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv-resident N`: positions per slot to keep on the card ([memory](#memory), default 0 keeps all).
 
 ## Speed
 
