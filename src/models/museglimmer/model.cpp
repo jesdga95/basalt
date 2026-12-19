@@ -514,7 +514,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
     for (const auto& [name, t] : pack.tensors) {
-        if (name.starts_with("dflash.")) continue;   // the drafter's, below
+        if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision stays in host RAM
         if (t.type == kTypeBF16) {   // a norm: its fp32 factors
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
