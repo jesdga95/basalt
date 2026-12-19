@@ -270,9 +270,12 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 
 ## Control vectors
 
-A GGUF control vector added to the residual stream, after each steered layer's output. Qwen3.8-Flash-Next,
-Qwen3.8-27B and Qwen4-35B-A3B take these flags: they are read by the `qwen4exp` and `qwen35` loaders, so every model
-of those two architectures takes them. Measured on Qwen3.8-Flash-Next and Qwen3.8-27B. A vector that was loaded
+A GGUF control vector added to the residual stream, after each steered layer's output - and, on Mistral 5 Nano,
+on its writers' updates: those writers distribute one update over three residual streams, so its vector goes on
+the update, before the write, the placement a weight ablation of the writer corresponds to. Qwen3.8-Flash-Next,
+Qwen3.8-27B, Qwen4-35B-A3B and Mistral 5 Nano take these flags: they are read by the `qwen4exp`, `qwen35` and
+`mistral5` loaders, so every model of those three architectures takes them. Measured on Qwen3.8-Flash-Next,
+Qwen3.8-27B and Mistral 5 Nano. A vector that was loaded
 applies to every request; a request turns it off with `experimental_speed_projection: false` (`cvec=0` to the
 engine) and then runs bit for bit as the stock model. One engine has one switch, which every running slot shares.
 A run without one is the stock model. A split or a peer's prompt stage keeps it on every card: each stage applies
