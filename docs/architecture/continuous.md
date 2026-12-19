@@ -22,7 +22,8 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   one slot over the pool. The engine makes them on one card or several alike while the pool still holds one conversation of
   the whole context: single-stream context never shrinks for slots. Requests past the slots, or past the pool, queue. A slot's own memory comes
   from the pool when it first holds a position, never at start, so a start's placement (the expert tiers, the RAM floor) is the
-  one-slot placement.
+  one-slot placement. A frozen expert tier (`--diag-tier-frozen`) cannot lend its slots to a slot that starts later, so Mistral 5 keeps
+  every slot's state free at the start of a frozen tier instead.
 - **Batch windows sized by the slots.** Every model sizes its batch windows, and the buffers that hold a window's rows (the
   layers' scratch, the expert staging and its pinned rows, the head's logits, a second card's hand-off), from one rule,
   `model::batch_window_rows(slots, window, cap)`: every slot's whole draft window side by side, at most the model's widest
