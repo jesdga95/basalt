@@ -51,7 +51,11 @@ public:
         if (queued_.empty() || (int64_t) queued_.size() < min) return out;
         out.swap(queued_);
         while ((int64_t) out.size() % align != 0) out.push_back(out[0]);
-        if (rows() + (int64_t) out.size() > cap_) out.resize((size_t) ((cap_ - rows()) / align * align));
+        if (rows() + (int64_t) out.size() > cap_) {
+            const size_t keep = (size_t) std::max<int64_t>(0, (cap_ - rows()) / align * align);
+            for (size_t i = keep; i < out.size(); ++i) in_[(size_t) out[i]] = 0;
+            out.resize(keep);
+        }
         for (int32_t t : out) in_[(size_t) t] = 3;
         used_.insert(used_.end(), out.begin(), out.end());
         return out;

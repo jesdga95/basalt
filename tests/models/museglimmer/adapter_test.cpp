@@ -40,9 +40,9 @@ int main(int argc, char** argv) {
     const program::GpuModes m = a->gpu_modes();
     check(m.peer == 0 && m.split == 8 && m.tensor == 0 && m.split_main_first, "a split over up to 8 cards, the main card first");
     const model::KvFormats kf = a->kv_formats();
-    check(kf.size() == 3 && std::strcmp(kf[0].name, "fp16") == 0 && std::strcmp(kf[1].name, "fp8") == 0 &&
-              std::strcmp(kf[2].name, "int8") == 0,
-          "fp16 by default, fp8 or int8 on --kv");
+    check(kf.size() == 4 && std::strcmp(kf[0].name, "fp16") == 0 && std::strcmp(kf[1].name, "fp8") == 0 &&
+              std::strcmp(kf[2].name, "int8") == 0 && std::strcmp(kf[3].name, "nvfp4") == 0,
+          "fp16 by default, fp8, int8 or nvfp4 on --kv");
     const model::TokenNames n = a->token_names();
     check(n.eos.size() == 2 && n.eos[0] == "<|eot|>" && n.eos[1] == "<|end_of_text|>", "a reply ends on <|eot|>, not <|eom|>");
     check(n.turn == "<|start|>" && n.reply_role == "assistant" && n.system_role == "system", "the Atem turn and roles");
@@ -56,6 +56,8 @@ int main(int argc, char** argv) {
         o.spec = 16, o.spec_given = true;
         check(!a->finish_flags(o).has_value() && o.spec == 0, "--spec 16 without a drafter turns off");
         o.kv = "nvfp4";
+        check(!a->finish_flags(o).has_value() && o.kv == "nvfp4", "--kv nvfp4 is taken");
+        o.kv = "k8v5";
         check(a->finish_flags(o).has_value(), "an unknown --kv is refused");
         o.kv = "int8", o.spec = 99;
         check(a->finish_flags(o).has_value(), "--spec past the widest window is refused");
