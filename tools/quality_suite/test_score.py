@@ -9,6 +9,7 @@ from unittest.mock import Mock
 from pathlib import Path
 
 import numpy as np
+from safetensors import safe_open
 from safetensors.numpy import load_file, save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -65,6 +66,26 @@ class ScorerTest(unittest.TestCase):
         pr = score.per_row(d)
         out, info = score.summarize(d, pr, d["role"] == 1, boot)
         return pr, out, info
+
+    def test_slim_uses_target_roles_and_includes_the_cutoff(self):
+        ref = load_file(self.ref)
+        ref["roles"][[2, 5]] = 2
+        ref["topk_lp"][4:6] = np.log([0.5, 0.4])
+        save_file(ref, self.ref, metadata={"model": "test"})
+        path = self.ref.with_name("slim.safetensors")
+        tau = 1 - np.exp(np.float64(ref["topk_lp"][0]))
+        for cap, lens, indices in [(2, [1, 0, 2, 0, 0, 1, 0], [0, 4, 5, 8]), (1, [1, 0, 1, 0, 0, 1, 0], [0, 4, 8])]:
+            subprocess.run([sys.executable, Path(score.__file__).with_name("slim_ref.py"), self.ref, path,
+                            "--tau", str(tau), "--cap", str(cap)], check=True)
+            out = load_file(path)
+            np.testing.assert_array_equal(np.diff(out["row_off"]), lens)
+            for key in ("topk_ids", "topk_lp"):
+                np.testing.assert_array_equal(out[key], ref[key][indices])
+            left = 1 - np.exp(ref["topk_lp"][4:4 + cap].astype(np.float64)).sum()
+            np.testing.assert_array_equal(out["leftover"], np.array([tau, 0, left, 0, 0, tau, 0], np.float32))
+            with safe_open(path, "np") as f:
+                self.assertEqual(f.metadata()["model"], "test")
+                self.assertEqual(json.loads(f.metadata()["slimmed"]), {"roles": [1], "tau": tau, "cap": cap})
 
     def test_basalt_refuses_a_later_target_mismatch_for_text_and_binary(self):
         for binary in (0, 16):
@@ -248,6 +269,27 @@ class ScorerTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("rows=2 conversations=1", r.stdout)
         self.assertIn("note: scoring the 1 of 2 conversations the files name", r.stderr)
+
+    def test_request_positions_are_local_and_skip_empty_rows(self):
+        ref = load_file(self.ref)
+        ref["row_off"][:] = [0, 2, 2, 3, 3, 3, 5, 5]
+        ref["topk_ids"] = np.array([10, 11, 12, 13, 10], np.int32)
+        ref["topk_lp"] = np.log([0.6, 0.3, 0.9, 0.6, 0.3]).astype(np.float32)
+        ref["leftover"][[1, 4]] = 0
+        save_file(ref, self.ref)
+        path = self.ref.with_suffix(".bin")
+        first = [4, 2, 10, 11, 12, 2, 0, 2, 10, 11, 2, 1, 12]
+        second = [3, 2, 10, 13, 1, 1, 2, 13, 10]
+        for flags, words in [([], [2] + first + second), (["--smoke"], [1] + first)]:
+            subprocess.run([sys.executable, Path(score.__file__).with_name("make_req.py"), self.ref, path, *flags], check=True)
+            self.assertEqual(path.read_bytes(), np.array(words, "<i4").tobytes())
+
+    def test_request_cannot_truncate_its_mapped_input(self):
+        original = self.ref.read_bytes()
+        r = subprocess.run([sys.executable, Path(score.__file__).with_name("make_req.py"), self.ref, self.ref],
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.ref.read_bytes(), original)
 
     def test_smoke_paired_reads_test2_on_the_slice(self):
         # the smoke slice of the toy reference is conversation 0 (rows 0, 1, 2); both files cover only those rows

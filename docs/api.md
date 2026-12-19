@@ -17,6 +17,9 @@ then have no UI to draw).
 - `POST /pause` refuses new inference and load requests with 503 and `Retry-After`. Existing requests continue, and health
   and status remain available. Send `{"unload": true}` to release loaded models too. If the response says `"unload": "busy"`,
   retry after requests drain. A successful server-wide `POST /wake` resumes admission.
+- To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
+  a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
+  generation. Give independent workers distinct identifiers to let them run concurrently.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.

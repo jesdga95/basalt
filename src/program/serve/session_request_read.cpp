@@ -18,7 +18,10 @@ Flow SessionRequest::admit_room() {
     else r = rt_.pool_back(b, want, b != 0);
     if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
     mark_first_phase(FirstTokenTiming::Kv);
-    if (r.ok()) return Flow::proceed;
+    if (r.ok()) {
+        runtime_.admit_backed = want;
+        return Flow::proceed;
+    }
     if (r.status != basalt::model::Status::Refused) {
         std::printf("ERR %s\n", r.message.c_str());
         return Flow::error;
@@ -36,7 +39,8 @@ Flow SessionRequest::admit_room() {
     return Flow::next;
 }
 
-// Each run of pad tokens takes the next picture's rows from the request's embeddings file.
+// Each picture's (or video group's) rows from the request's embeddings file take `hdr[1]` pad tokens in the prompt;
+// models without an image-start marker may place adjacent pictures in one contiguous pad run.
 Flow SessionRequest::prepare_image() {
     if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed) return flow;
     if (!geni) return Flow::proceed;
@@ -59,20 +63,25 @@ Flow SessionRequest::prepare_image() {
         int32_t hdr[5] = {};
         if (manifest) {
             std::string handle;
-            for (int c; (c = std::fgetc(ef)) != EOF && c != '\n';) {
+            int c = EOF;
+            while ((c = std::fgetc(ef)) != EOF && c != '\n') {
                 if (handle.size() >= 256) { bad = "bad media manifest"; break; }
                 handle.push_back((char) c);
             }
             if (!bad.empty()) break;
+            if (c == EOF && handle.empty()) { bad = "the prompt and its images do not match"; break; }
             if (!rt_.media_cache.get(handle, b)) { bad = "media cache miss"; break; }
+            if (b.n_rows < 1) { bad = "bad media manifest"; break; }
             hdr[1] = b.n_rows;
         } else {
-            if (std::fread(hdr, sizeof(int32_t), 5, ef) != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
+            const size_t got = std::fread(hdr, sizeof(int32_t), 5, ef);
+            if (got == 0 && std::feof(ef)) { bad = "the prompt and its images do not match"; break; }
+            if (got != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
                 (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) { bad = "bad embeddings file"; break; }
         }
         int64_t run = 0;
         while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
-        if (hdr[1] != run || (i + run < n && ids[(size_t) (i + run)] == ids[(size_t) i])) { bad = "the prompt and its images do not match"; break; }
+        if (hdr[1] != run) { bad = "the prompt and its images do not match"; break; }
         b.at = i;
         if (!manifest) {
             if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
@@ -91,7 +100,7 @@ Flow SessionRequest::prepare_image() {
         blocks_.push_back(std::move(b));
         i += run;
     }
-    if (bad.empty() && manifest && std::fgetc(ef) != EOF) bad = "extra media manifest records";
+    if (bad.empty() && std::fgetc(ef) != EOF) bad = manifest ? "extra media manifest records" : "the prompt and its images do not match";
     if (ef != nullptr) std::fclose(ef);
     if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
     if (!bad.empty()) {

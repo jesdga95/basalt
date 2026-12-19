@@ -123,6 +123,8 @@ public:
     /// it sizes anything from the free memory, so what the streams take on a card is not the caches'.  -1: the calling
     /// thread's current device.
     bool prepare(const std::vector<int>& devices, std::string& err);
+    /// Pre-allocates the default pinned file-read staging buffers before model planning consumes pinned-memory headroom.
+    bool preallocate_staging(std::string& err);
     Loader(const Loader&) = delete;
     Loader& operator=(const Loader&) = delete;
 

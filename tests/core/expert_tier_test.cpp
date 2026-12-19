@@ -92,6 +92,16 @@ int main() {
         std::printf("expert_tier_test: no GPU, skipped\n");
         return 77;
     }
+    {
+        core::ExpertTierSpec spec;
+        spec.peer_reserve_mib = 450;
+        CHECK(core::ExpertTier(spec).peer_reserve_bytes(1) == (450ULL << 20));
+        spec.peer_reserves_mib = {450, 2600, 0};
+        core::ExpertTier tier(spec);
+        CHECK(tier.peer_reserve_bytes(0) == (450ULL << 20));
+        CHECK(tier.peer_reserve_bytes(1) == (2600ULL << 20));
+        CHECK(tier.peer_reserve_bytes(2) == 0);
+    }
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
     const uint64_t blob = L.bytes;
     const std::string path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_test.bin";
@@ -330,11 +340,14 @@ int main() {
             std::printf("expert_tier_test: bounded lend keeps %lld of %lld slots (by layer %d/%d, %d/%d, %d/%d)\n", (long long) kept,
                         (long long) full, held(0), before[0], held(1), before[1], held(2), before[2]);
             CHECK(kept < full && kept > 0);
+            // the arena's tail goes first, deepest slot of every layer in turn: the layers that lose slots end at a common
+            // level (within one), and a layer that loses none was no deeper than that level
+            int level = 0;
+            for (int l = 0; l < kLayers; ++l)
+                if (held(l) < before[l]) level = std::max(level, held(l));
             for (int l = 0; l < kLayers; ++l) {
-                CHECK(held(l) > 0 && held(l) < before[l]);
-                // a layer keeps about its share of what stays (the arena's tail holds every layer's last slots)
-                const double share = (double) held(l) / before[l], all = (double) kept / full;
-                CHECK(share > all - 0.2 && share < all + 0.2);
+                CHECK(held(l) > 0 && held(l) <= before[l]);
+                CHECK(held(l) < before[l] ? held(l) >= level - 1 : before[l] <= level + 1);
                 // its last expert stays (the most recently used)
                 CHECK(tier.locate(l, last[l][3]).dev != nullptr);
             }

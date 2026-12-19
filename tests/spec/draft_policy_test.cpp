@@ -17,6 +17,10 @@
 // A drafter with stated chances against a lookup proposal (choose_window):
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
+// Drafting against plain rounds (draft_next, observe_round):
+//  14. drafting that commits more tokens per ms than plain rounds keeps drafting (after a short plain probe);
+//  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
+//  16. an untimed policy always drafts.
 #include "basalt/spec/draft_policy.hpp"
 
 #include <cstdio>
@@ -247,6 +251,34 @@ int run_draft_policy_test() {
                   p.cost_ms(8) < p.cost_ms(1) * 1.25,
               "observe_cost: learns flat resident cost curve across early windows");
         check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
+    }
+    {
+        // rounds of a loop: plain 7 ms; drafted rounds commit `tok` tokens in `dms` ms (from round `cheap` on, `dms2`)
+        const auto loop = [](DraftPolicy& p, int rounds, double tok, double dms, int cheap, double dms2, int& drafted) {
+            bool before = false;
+            drafted = 0;
+            for (int i = 0; i < rounds; ++i) {
+                const bool now = p.draft_next();
+                const double ms = (i >= cheap ? dms2 : dms) * (now ? 1.0 : 0.0) + (now ? 0.0 : 7.0);
+                p.observe_round(before, now, before ? 3 : 1, before && now ? (int) tok : 1, ms);
+                if (now && i >= rounds / 2) ++drafted;
+                before = now;
+            }
+        };
+        DraftPolicy good(5);
+        int d = 0;
+        loop(good, 400, 2.0, 9.0, 1 << 30, 0.0, d);   // 0.22 tokens/ms against 0.14
+        check(d > 190, "drafting that pays: drafts nearly every round");
+        DraftPolicy bad(5);
+        loop(bad, 800, 1.2, 9.5, 1 << 30, 0.0, d);    // 0.126 tokens/ms against 0.143
+        check(d < 60, "drafting that loses: paused for most rounds");
+        check(bad.plain_rate() > bad.drafting_rate(), "drafting that loses: measured below plain rounds");
+        DraftPolicy turn(5);
+        loop(turn, 2000, 1.2, 9.5, 400, 5.0, d);      // drafting gets cheap: 0.24 tokens/ms
+        check(d > 900, "drafting that turns cheap: drafts again");
+        DraftPolicy fixed(5, 0.03, false);
+        loop(fixed, 100, 1.0, 50.0, 1 << 30, 0.0, d);
+        check(d == 50, "untimed: always drafts");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

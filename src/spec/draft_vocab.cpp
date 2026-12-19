@@ -1,5 +1,5 @@
-// src/models/inkling2/draft_vocab.cpp - the DFlash 2 drafter's draft vocabulary file (see draft_vocab.hpp).
-#include "models/inkling2/draft_vocab.hpp"
+// src/spec/draft_vocab.cpp - a drafter's draft vocabulary file (see draft_vocab.hpp).
+#include "basalt/spec/draft_vocab.hpp"
 
 #include "basalt/platform/file.hpp"
 
@@ -7,7 +7,7 @@
 #include <cctype>
 #include <cstdio>
 
-namespace basalt::models::inkling2 {
+namespace basalt::spec {
 
 namespace {
 
@@ -99,4 +99,4 @@ std::string read_draft_vocab(const std::string& path, bool given, int n_vocab, i
     return "";
 }
 
-}  // namespace basalt::models::inkling2
+}  // namespace basalt::spec
