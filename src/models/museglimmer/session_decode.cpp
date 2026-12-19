@@ -138,6 +138,11 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
     key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
+    if (ds_) {   // the drafter context's positions (batch_commit, in the window's graph)
+        int32_t* h = ds_->cpos_h;
+        for (int r = 0; r < v.w.rows; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];
+        cudaMemcpyAsync(sh_->draft.cpos, h, (size_t) v.w.rows * 3 * 4, cudaMemcpyHostToDevice, stream_);
+    }
     return true;
 }
 
@@ -146,6 +151,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     bool ok = true;
     if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
     else body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog);
+    if (ok && ds_) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
     return ok;
 }
@@ -157,7 +163,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
-    if (ds_ && i == 0) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
+    if (ds_) note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote the rows into its rings
     head_rows_ = h;
     if (h == 0) return;
     cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
