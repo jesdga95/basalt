@@ -93,6 +93,13 @@ struct DraftState {
     kernels::DraftTree* tree_h = nullptr;
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_drafts = 0;             ///< the drafts that draft_begin offered (ids_h)
+    cudaStream_t tree_stream = nullptr;   ///< the tree's walk beside the path's
+    cudaEvent_t tree_go = nullptr, tree_done = nullptr;
+    ~DraftState() {
+        if (tree_go) cudaEventDestroy(tree_go);
+        if (tree_done) cudaEventDestroy(tree_done);
+        if (tree_stream) cudaStreamDestroy(tree_stream);
+    }
 };
 
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
