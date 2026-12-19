@@ -5,6 +5,9 @@
 # is constant, or written before the chain's first plain launch.  Never list a buffer the kernel before writes.
 
 # weights (the first blocks / rows of w, its index from n_in and the segment's rows)
+basalt::kernels::mx_mmvq_kernel p+0,p+24
+basalt::kernels::mx_mmvq_pair_kernel p+0,p+8,p+40,p+48     # ncols (p+48) bleeds into UR5 before indexed LDCU.64 selects W0/W1; the loads are W0/W1 weight blocks
+basalt::kernels::mx_mmvq_grouped_kernel p+0,p+24,p+28
 basalt::kernels::native_small_q80_kernel p+0,p+24
 basalt::kernels::native_small_q80_heads_kernel p+0,p+24
 basalt::kernels::native_small_q80_seg_kernel p+0,p+8,p+12,p+28,p+40,p+88,p+96     # end[0] (p+8) and y[2] (p+88, nvcc 13.2) bleed through the merged seg_pick selects: the loads are the weight blocks' 16-bit words
