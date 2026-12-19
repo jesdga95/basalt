@@ -63,6 +63,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions.
+  A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
