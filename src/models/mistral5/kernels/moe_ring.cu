@@ -51,14 +51,21 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     }
     __syncthreads();
     if (stopped) return;
-    for (int i = threadIdx.x; i < n; i += kRingThreads) ids_m[i] = ids[i];
+    for (int i = threadIdx.x; i < n; i += kRingThreads)
+        cuda::atomic_ref<int32_t, cuda::thread_scope_system>(ids_m[i]).store(ids[i], cuda::memory_order_relaxed);
     for (int r = 0; r < rows; ++r)
         if (off_rows[r / 32] >> (r % 32) & 1)
-            for (int c = threadIdx.x; c < width; c += kRingThreads) x_m[(size_t) r * width + c] = x[(size_t) r * width + c];
-    if (threadIdx.x == 0) bk::doorbell_store_relaxed(&bell->ticket, ticket);
+            for (int c = threadIdx.x; c < width; c += kRingThreads) {
+                const size_t i = (size_t) r * width + c;
+                cuda::atomic_ref<float, cuda::thread_scope_system>(x_m[i]).store(x[i], cuda::memory_order_relaxed);
+            }
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
+    if (threadIdx.x == 0) {
+        bk::doorbell_store_relaxed(&bell->ticket, ticket);
+        cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
+        bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
+    }
 }
 
 // Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's pairs stay.

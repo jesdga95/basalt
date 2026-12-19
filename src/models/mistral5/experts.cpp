@@ -61,6 +61,7 @@ struct TierExperts::Impl {
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
+    std::vector<int32_t> ids;               // [pairs] a visit's snapshot of ids_m
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
@@ -103,18 +104,20 @@ struct TierExperts::Impl {
     // cpu::MAXT, into the mapped rows of their pairs.
     void run(int layer, int rows, bool peer_only) {
         const int n = rows * k;
+        for (int p = 0; p < n; ++p)
+            ids[(size_t) p] = std::atomic_ref<int32_t>(ids_m[p]).load(std::memory_order_relaxed);
         const size_t base = (size_t) layer * n_expert;
         // the second card's pairs first: it computes them from the same rows while the pool does the RAM ones
         core::PeerExperts* peer = tier->peer_for(layer);
         bool peer_on = false;
         if (peer) {
             for (int p = 0; p < n; ++p) {
-                const int e = ids_m[p];
-                kind[p] = e >= 0 && e < n_expert && on_peer[base + e] ? 2 : 0;
-                peer_on = peer_on || kind[p] == 2;
+                const int e = ids[(size_t) p];
+                kind[(size_t) p] = e >= 0 && e < n_expert && on_peer[base + e] ? 2 : 0;
+                peer_on = peer_on || kind[(size_t) p] == 2;
             }
             std::string err;
-            if (peer_on && !peer->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+            if (peer_on && !peer->launch_layout(layer, layout, x_m, ids.data(), rows, k, kind.data(), err, out_m)) {
                 fail("the second card: " + err);
                 return;
             }
@@ -123,7 +126,7 @@ struct TierExperts::Impl {
         std::fill(quant.begin(), quant.end(), 0);
         int nj = 0;
         for (int p = 0; p < n; ++p) {
-            const int e = ids_m[p], r = p / k;
+            const int e = ids[(size_t) p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
@@ -288,6 +291,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.quant.assign((size_t) rows_cap, 0);
     p.row_kept.assign((size_t) rows_cap, 0);
     p.before.assign((size_t) p.pairs, 0);
+    p.ids.assign((size_t) p.pairs, 0);
     p.kind.assign((size_t) p.pairs, 0);
     p.uniq.assign((size_t) p.pairs, 0);
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
