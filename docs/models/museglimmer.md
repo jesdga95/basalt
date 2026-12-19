@@ -44,8 +44,18 @@ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with 
 | `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an fp16 scale per 64 channels |
 | `fp8` | 6.5 KiB | 256 bytes, unit-scale E4M3 |
 
-The slots' caches come from the KV pool ([continuous batching](../architecture/continuous.md)); one request runs at a
-time unless `--max-running N` asks for up to 64.
+## Slots
+
+One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
+slot's caches, its logits and the drafter's rings come from the KV pool ([continuous batching](../architecture/continuous.md))
+while it holds a conversation, beside one conversation of the whole `--max-context`, so an idle slot costs only a few
+small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
+for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
+
+The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
+log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
+its share of the window's rows, and the slots' drafter blocks run together in passes of four; from 16 slots a round takes
+one row a slot without drafts, which is faster there.
 
 ## Drafter
 
