@@ -26,7 +26,7 @@
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
-#include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/prefill_internal.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "basalt/core/expert_tier.hpp"
 
@@ -591,39 +591,14 @@ private:
         return true;
     }
 
-    struct Tick {
-        const std::function<void(int)>* fn = nullptr;
-        int tokens = 0;
-    };
-    static void CUDART_CB tick(void* p) {
-        const Tick* t = (const Tick*) p;
-        if (t->fn && *t->fn) (*t->fn)(t->tokens);
-    }
-    std::vector<Tick> ticks_;
+    std::vector<prefill_detail::Tick> ticks_;
     EngramReads ahead_;
     PromptHost* host_ = nullptr;   ///< the tier's: embedding and Engram pieces, the two Engram read sets
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
     bool left_rows_ = false;
     static constexpr size_t kEngramThreads = 8;
 
-    // One card's part of the run: its ops' layer state stands there already, this is the chunk's working set.
-    struct Card {
-        std::unique_ptr<PrefillFfn> ffn;
-        std::vector<void*> allocs;
-        bool batch_open = false;   // this card's ops hold this read's batched attention
-        float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn = nullptr, *moe = nullptr,
-              *sh = nullptr, *sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
-              *rlogits = nullptr, *rw = nullptr, *kv_dev = nullptr, *rows_all = nullptr;
-        int32_t* ids = nullptr;
-        uint8_t* q8 = nullptr;
-        cudaStream_t stage_st = nullptr;          // the Engram H2D copies of the layer ahead, beside this card's stream
-        cudaEvent_t stage_host[2] = {nullptr, nullptr};   // a host piece's copy is done, so its slot may be refilled
-        uint8_t* stage_raw = nullptr;             // a chunk's raw Engram rows, expanded on the card
-        size_t stage_raw_bytes = 0;
-        cudaEvent_t stage_ready = nullptr;        // the staged layer's last copy is done
-        cudaEvent_t stage_free = nullptr;         // the last user of rows_all is done with it
-        std::vector<cudaEvent_t> wait_ev;         // [2 per Engram layer] the layer's stream around its wait
-    };
+    using Card = prefill_detail::Card;
 
     bool fail(const std::string& s) {
         err_ = s;
@@ -900,7 +875,7 @@ private:
             cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
             if (live && il + 1 < n_run) {   // the chunk's end is reported by `progress`
                 ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
-                DS_CUDA(cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]));
+                DS_CUDA(cudaLaunchHostFunc(st, &prefill_detail::tick, &ticks_[(size_t) il]));
             }
         }
         for (int c = 0; c < nc_; ++c) {
