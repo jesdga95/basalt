@@ -612,6 +612,10 @@ def checked_sampling(req: dict) -> None:
     if m is not None and _num(m) and m > 0:
         raise ValueError("mirostat: not supported (its state spans the reply, which the speculative windows "
                          "cannot follow); use top_k/top_p/min_p or the horde list filters")
+    for key in ("min_tokens", "ignore_eos"):                  # the engine has no minimum-length or EOS-suppression
+        if req.get(key) is not None:                          # knob: honoring them is impossible and silently
+            raise ValueError(f"{key}: not supported (the engine ends the reply at EOS or the cap); "
+                             "drop it or raise max_tokens")   # dropping them is the 400 this same file gives mirostat
     order = req.get("samplers_order")
     if order is not None:
         # koboldcpp's KCPP_SAMPLER_* enum (top_k=0, top_a=1, top_p=2, tfs=3, typ=4, temp=5, rep_pen=6) or names

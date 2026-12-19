@@ -48,6 +48,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.k0 = 0; ra.nk = v_.gs_nk0_; ra.qkv_out = qkv;
+        ra.o = v_.y_;   // the one-launch body's raw-y writer: a null a.o silently skips the epilogue (the goal-2 bug class -- dec_gdn_rec now refuses it)
         dec_gdn_rec(ra, n, cs);
         dense_proj(4, GL.to, GL.wo0, v_.xq_, v_.bo_, Z0, (int) N, n, cs);
         goto gdn_done;
@@ -89,9 +90,17 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
     const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kVerifySegMaxT))
                          ? dec_gdnf_mode() : 0;
-    auto rec = [&](const DecRecArgs& ra) {
-        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, kVerifySegMaxT), cs);
-        else dec_gdn_rec(ra, n, cs);
+    auto rec = [&](const DecRecArgs& ra_in) {
+        if (v_.batch_rec_) { dec_gdn_rec_seg(ra_in, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, kVerifySegMaxT), cs); return; }
+        // The sm_86 one-launch rec_kernel IS the split body: with a null a.o its
+        // `if (a.o)` guard skips every raw-y write and `if constexpr (!SPLIT)` skips
+        // the norm/q8_1 epilogue, leaving v_.xq_ = the stale q8_1 of mixed_ for
+        // out_proj (the goal-2 coherence bug: cross-tree cos +0.02, ratio 6.85).
+        // The two-launch pair is the only correct route on this branch -- no flag.
+        DecRecArgs ra = ra_in;
+        if (!ra.o) ra.o = v_.y_;                       // SPLIT writes a.o unconditionally when non-null
+        { PdlScope pr(pdl);        kernels::dec_gdn_rec_split(ra, n, cs); }
+        { PdlScope pn(pdl, true);  kernels::dec_gdn_rec_norm(ra, n, cs); }   // PLAIN: reads every rank's a.o
     };
     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
     auto gdnf_z_side = [&] {
@@ -121,6 +130,10 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
+        ra.o = v_.y_;   // the one-launch body's raw-y writer: a null a.o silently skips the epilogue (the goal-2 bug
+                        // class -- dec_gdn_rec/dec_gdn_rec_seg now refuse it). 'All call sites' rule of de11ced7:
+                        // the batch_rec_ graph-capture route forwards this ra to dec_gdn_rec_seg (stress-1215 S8:
+                        // two simultaneous requests -> capture -> 'invalid arguments' refusal without it).
         {
             PdlScope pr(pdl);
             rec(ra);
@@ -146,6 +159,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
+        ra.o = v_.y_;   // the one-launch body's raw-y writer: a null a.o silently skips the epilogue (the goal-2 bug class -- dec_gdn_rec now refuses it)
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         for (int i = 3; i <= 5; ++i) stamp(l, i);
         {
@@ -180,6 +194,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         } else {
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
             for (int i = 3; i <= 5; ++i) stamp(l, i);
+            ra.o = v_.y_;   // the one-launch body's raw-y writer: a null a.o silently skips the epilogue (the goal-2 bug class -- dec_gdn_rec now refuses it)
             dec_gdn_rec(ra, n, cs);
             stamp(l, 6);
             out_proj();

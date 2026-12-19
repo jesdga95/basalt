@@ -755,6 +755,13 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                          int8_t* yq, float* yq_scale) {
     const auto* qb = reinterpret_cast<const __nv_bfloat16*>(qkv);
     const auto* zb = reinterpret_cast<const __nv_bfloat16*>(z);
+    // The chunk pipeline always writes raw y (the norm epilogues dereference it):
+    // a null y is an invalid argument, not a silent no-op (the goal-2 a.o-null
+    // class -- refuse loudly like the decode-side launchers do).
+    if (T < 1 || !y) {
+        basalt::log::error("basalt", "gdn_recurrence_bf16: invalid arguments");
+        std::exit(1);
+    }
     if (v_heads == 32)
         recurrence_impl<__nv_bfloat16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
                                            nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);

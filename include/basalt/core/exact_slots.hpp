@@ -23,6 +23,20 @@ inline int64_t blobs_within(const std::vector<int64_t>& blob_bytes, uint64_t cap
     return n;
 }
 
+/// The slots an explicit `--expert-cache N` gets from the profiled sizing (RB10).
+/// `asked` is `min(N, profile.size())`, `n_sized` what `blobs_within` returned against
+/// `N * cache_slot_bytes` -- the padded uniform stride over variable blobs can size MORE
+/// slots than asked (the `--expert-cache 7500 -> 9596` live case: the echo promised 7500 and
+/// the cache got 9596). An exact count is honoured exactly: `n_sized > asked` clamps to the
+/// asked prefix (it fits -- `n_sized >= asked` came out of the same room), `n_sized < asked`
+/// keeps the existing refuse path (`-1`, the caller's `exact_slots_refusal`). `auto` sizing
+/// (no count asked) keeps the room's full expansion (`asked <= 0`).
+inline int64_t explicit_slots(int64_t asked, int64_t n_sized) {
+    if (asked <= 0) return n_sized;             // auto/expansion: the room decides
+    if (n_sized < asked) return -1;             // exact count does not fit: refuse the start
+    return asked;                               // honour exactly min(N, profile.size())
+}
+
 /// The one-line refusal of an exact count that does not fit: the flag's value, what fits (`per` is " per layer" where
 /// the count is per layer, else empty), the free VRAM and the reserve.
 inline std::string exact_slots_refusal(long long value, long long fit, const char* per, uint64_t free_bytes,

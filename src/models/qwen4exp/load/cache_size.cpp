@@ -371,11 +371,14 @@ int cache_size(Context& context) {
         std::vector<int64_t> blobs;
         blobs.reserve(profile.size());
         for (const auto& pr : profile) blobs.push_back((int64_t) lay.blob_size(pr.first, pr.second));
-        const int64_t n_sized = basalt::core::blobs_within(blobs, std::min<uint64_t>(budget, (uint64_t) free_room));
+        const int64_t n_within = basalt::core::blobs_within(blobs, std::min<uint64_t>(budget, (uint64_t) free_room));
         // An exact count is never trimmed to the room: it is honoured, or the start stops. (A count above the
-        // profile's size is clamped to it.)
+        // profile's size is clamped to it.) RB10: the reverse direction was open -- the padded uniform stride
+        // over variable blobs sized MORE slots than asked (the `--expert-cache 7500 -> 9596` live case), so the
+        // explicit path now honours exactly min(N, profile.size()); auto keeps the room's expansion.
         const int64_t asked = std::min<int64_t>(o.expert_cache, (int64_t) profile.size());
-        if (!auto_cache && n_sized < asked) {
+        const int64_t n_sized = basalt::core::explicit_slots(auto_cache ? 0 : asked, n_within);
+        if (n_sized < 0) {
             return fatal_start_error(basalt::core::exact_slots_refusal(
                 o.expert_cache, basalt::core::blobs_within(blobs, (uint64_t) free_room), "", free_b, o.vram_reserve_mib));
         }

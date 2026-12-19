@@ -2,6 +2,7 @@
 // (no GPU).
 #include "basalt/core/exact_slots.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -35,6 +36,19 @@ int main() {
           "a per-layer count says so");
     check(basalt::core::exact_slots_refusal(5, -2, "", 0, 0).find("only 0 fit") != std::string::npos,
           "a negative fit prints as 0");
+
+    // RB10 (12-17): the explicit path honours exactly min(N, profile.size()) -- it never sizes MORE than asked.
+    // The live defect: --expert-cache 7500 (echo confirms) sized 9596 slots, because the padded uniform stride
+    // (N * cache_slot_bytes) over variable blobs lets blobs_within return n_sized > asked and the old branch
+    // only guarded n_sized < asked.
+    check(basalt::core::explicit_slots(5, 5) == 5, "exact fit: asked 5, room sized 5: honoured 5");
+    check(basalt::core::explicit_slots(5, 8) == 5, "excess room: sized 8 > asked 5: clamped to the asked prefix (RB10)");
+    check(basalt::core::explicit_slots(5, 3) == -1, "refusal: sized 3 < asked 5: -1, the caller refuses the start");
+    check(basalt::core::explicit_slots(0, 8) == 8, "auto (no count asked): the room's full expansion stands");
+    // the min(N, profile.size()) clamp of an over-profile count composes: asked=profile.size() caps N above it
+    const int64_t profile_size = 6;
+    const int64_t asked = std::min<int64_t>(10, profile_size);   // N=10 above the profile: min() caps it at 6
+    check(basalt::core::explicit_slots(asked, 6) == 6, "N above the profile: min(N, profile.size()) honoured exactly");
 
     std::printf(g_fail == 0 ? "exact_slots_test: all ok\n" : "exact_slots_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
