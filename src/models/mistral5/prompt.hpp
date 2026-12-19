@@ -3,11 +3,13 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp, through MMQ's Product), the BF16 ones on cuBLAS with the rows rounded to BF16,
 // the routed experts' MXFP4 codes widened to E4M3 against MXFP8 rows on the same tensor cores (prefill/moe_mxfp8.hpp,
-// W4A8), grouped by expert and read in place: the card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The path's
+// W4A8), grouped by expert and read in place: the card's from the tier, the others copied into a staging two layers ahead,
+// from the RAM tier or, for those only the pack holds, read from the pack (core::FileStaging). The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
 #pragma once
 
+#include "basalt/core/file_staging.hpp"
 #include "models/mistral5/model.hpp"
 
 #include <cuda_runtime.h>
@@ -63,6 +65,7 @@ public:
 
 private:
     void issue(int l);
+    void from_file(int l);
     bool alloc_all(std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -99,7 +102,9 @@ private:
         const uint8_t* host;
         uint64_t bytes;
     };
-    std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in from host memory, by staging slot
+    std::vector<std::vector<core::FileStaging::Copy>> file_;   // [moe layer] the experts only the pack holds, to their staging slots
+    core::FileStaging pack_reads_;
 };
 
 }  // namespace basalt::models::mistral5

@@ -19,8 +19,8 @@ bool Session::chunk(const int32_t* tokens, const float* embeds, int& rows, int64
     Work& w = prompt_->work();
     const int E = g_.n_embd;
     prompt_->stage(tokens, rows, pos0, stream_);
-    prompt_->start(stream_);
     try {
+        prompt_->start(stream_);   // reads the first layers' experts from the pack, which can fail
         if (embeds) {
             cudaMemcpyAsync(w.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_);
             replicate_streams(w.hn, rows, E, w.streams, stream_);

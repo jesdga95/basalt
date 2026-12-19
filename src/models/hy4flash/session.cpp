@@ -49,7 +49,7 @@ Session::~Session() {
         sc_.reset();
     }
     set_card(0);
-    file_close();
+    file_.close();
     platform::free_aligned(cpu_act_);
     cpu_act_ = nullptr;
     for (void* p : bufs_) cudaFree(p);

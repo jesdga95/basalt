@@ -22,7 +22,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
-#include "basalt/core/file_reads.hpp"
+#include "basalt/core/file_staging.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -355,18 +355,12 @@ private:
     void ring_close();
     bool ring_copy(int tl);
 
-    // Experts only the pack holds (a pack larger than RAM): read through core::FileReads into two pinned buffers of kStageExperts
-    // blobs and copied to the card on `s`. One buffer fills while the other's copies run; a buffer is refilled once its copies
-    // landed. Ring threads and the main thread take the buffers one at a time.
-    core::FileReads file_reads_;
-    uint8_t* file_host_[2] = {};
-    cudaEvent_t file_copied_[2][2] = {};   // [card][buffer]: an event may only be recorded on a stream of its own card
-    int file_next_ = 0;
+    // Experts only the pack holds (a pack larger than RAM): read in batches of kStageExperts and copied to the card on `s`
+    // (core::FileStaging). Ring threads and the main thread take it one at a time.
+    core::FileStaging file_;
     std::mutex file_mu_;
     std::atomic<int64_t> n_stage_file_{0};
     std::atomic<double> t_file_ms_{0};
-    bool file_open(std::string& err);
-    void file_close();
     bool copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, std::string& err);
     void ring_start(int tl, int R);
     bool ring_ready(int tl, int R);

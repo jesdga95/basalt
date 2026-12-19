@@ -222,45 +222,10 @@ bool Session::ring_copy(int tl) {
     return true;
 }
 
-bool Session::file_open(std::string& err) {
-    if (file_host_[0] && file_host_[1]) return true;
-    for (int i = 0; i < 2; ++i) {
-        if (file_host_[i]) continue;
-        if (cudaMallocHost((void**) &file_host_[i], (size_t) kStageExperts * stride_) != cudaSuccess) {
-            cudaGetLastError();
-            file_close();
-            err = "cannot allocate the pinned buffers for experts read from the pack";
-            return false;
-        }
-    }
-    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err)) {
-        file_close();
-        return false;
-    }
-    return true;
-}
-
-void Session::file_close() {
-    for (int c = 0; c < 2; ++c) {
-        if (!file_copied_[c][0] && !file_copied_[c][1]) continue;
-        const core::OnDevice on_c(split_ ? m_.card_device(c) : m_.device());
-        for (int i = 0; i < 2; ++i) {
-            if (!file_copied_[c][i]) continue;
-            cudaEventSynchronize(file_copied_[c][i]);
-            cudaEventDestroy(file_copied_[c][i]);
-            file_copied_[c][i] = nullptr;
-        }
-    }
-    for (int i = 0; i < 2; ++i) {
-        if (file_host_[i]) cudaFreeHost(file_host_[i]);
-        file_host_[i] = nullptr;
-    }
-}
-
 // `to` holds (expert, device destination) pairs of tier layer tl.
 bool Session::copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, std::string& err) {
     std::lock_guard<std::mutex> g(file_mu_);
-    if (!file_open(err)) return false;
+    if (!file_.open(m_.path(), m_.fd(), stride_, kStageExperts, err)) return false;
     const double t0 = now_ms();
     int dev = m_.device();
     cudaGetDevice(&dev);
@@ -268,48 +233,12 @@ bool Session::copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>
     const int l = tl + tier_lo_c_;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     const uint64_t base = m_.pack().experts_range.offset + el.offset;
-    std::vector<core::FileReads::Blob> blobs;
-    for (size_t b0 = 0; b0 < to.size(); b0 += kStageExperts) {
-        const size_t n = std::min<size_t>(kStageExperts, to.size() - b0);
-        const int h = file_next_;
-        file_next_ ^= 1;
-        for (int c = 0; c < 2; ++c) {   // the buffer's prior copies have landed on either card
-            if (!file_copied_[c][h]) continue;
-            const cudaError_t se = cudaEventSynchronize(file_copied_[c][h]);
-            if (se != cudaSuccess) {
-                cudaGetLastError();
-                err = std::string("waiting for pack-read copy event failed: ") + cudaGetErrorString(se);
-                return false;
-            }
-        }
-        if (!file_copied_[card][h] &&
-            cudaEventCreateWithFlags(&file_copied_[card][h], cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            err = "cannot create the event for experts read from the pack";
-            return false;
-        }
-        blobs.clear();
-        for (size_t i = 0; i < n; ++i)
-            blobs.push_back({base + (uint64_t) to[b0 + i].first * el.blob_bytes, el.blob_bytes, file_host_[h] + stride_ * i});
-        file_reads_.start(blobs);
-        if (!file_reads_.wait(err)) {
-            err = "reading experts of layer " + std::to_string(l) + " from the pack failed: " + err;
-            return false;
-        }
-        for (size_t i = 0; i < n; ++i) {
-            const cudaError_t ce = cudaMemcpyAsync(to[b0 + i].second, file_host_[h] + stride_ * i, el.blob_bytes, cudaMemcpyHostToDevice, s);
-            if (ce != cudaSuccess) {
-                cudaGetLastError();
-                err = std::string("copying pack experts of layer ") + std::to_string(l) + " failed: " + cudaGetErrorString(ce);
-                return false;
-            }
-        }
-        const cudaError_t re = cudaEventRecord(file_copied_[card][h], s);
-        if (re != cudaSuccess) {
-            cudaGetLastError();
-            err = std::string("recording pack-read copy event failed: ") + cudaGetErrorString(re);
-            return false;
-        }
+    std::vector<core::FileStaging::Copy> copies;
+    copies.reserve(to.size());
+    for (const auto& [e, dst] : to) copies.push_back({base + (uint64_t) e * el.blob_bytes, el.blob_bytes, dst});
+    if (!file_.copy(copies, s, card, err)) {
+        err = "experts of layer " + std::to_string(l) + ": " + err;
+        return false;
     }
     n_stage_file_ += (int64_t) to.size();
     t_file_ms_ = t_file_ms_ + (now_ms() - t0);
