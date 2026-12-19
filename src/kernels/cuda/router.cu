@@ -39,6 +39,8 @@ constexpr int kMaxVec = 8;          // float4 per thread: n_embd <= 4 * kMaxVec 
 constexpr int kMaxExpert = 512;
 constexpr int kRowsMinTok = 64;     // tokens from which a launch takes several gate rows a block
 constexpr int kWideTok = 32;        // tokens from which a 2304-wide launch takes 8 gate rows a block (a batch window)
+constexpr int kXregWindowTok = 17;  // tokens from which a BF16 gate's batch window takes the register-cached path
+constexpr int kBatchRows = 128;     // the rows of the widest batch window
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -444,8 +446,33 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
     }
 }
 
+int sm_count() {
+    static int sms[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    dev &= 63;
+    if (sms[dev] == 0) {
+        int v = 0;
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev] = v > 0 ? v : 1;
+    }
+    return sms[dev];
+}
+
+// The gate rows' blocks of the register-cached path for `nt` tokens in groups of `group`: a prompt's table; a batch window's (at
+// most kBatchRows tokens) as many as keep the grid to about two blocks an SM, in powers of two from 8 to 64, and from 32 up to a
+// window of kRowsMinTok tokens (fewer, longer blocks measure slower there).
+int xreg_blocks(int nt, int group) {
+    if (nt > kBatchRows) return nt >= 1024 ? 1 : nt >= 512 ? 2 : nt >= 256 ? 4 : 8;
+    const int groups = (nt + group - 1) / group;
+    int blocks = 8;
+    while (blocks < 64 && groups * (blocks * 2) <= 2 * sm_count()) blocks *= 2;
+    if (nt <= kRowsMinTok && blocks < 32) blocks = 32;
+    return blocks;
+}
+
 template <typename W>
-void router_logits_impl(const float* x, const W* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream) {
+void router_logits_impl(const float* x, const W* gate, int n_tokens, const RouterArgs& a, float* logits, int blocks_force, void* stream) {
     if (n_tokens <= 0) return;
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.n_embd % 128 || a.n_embd > 4 * kMaxVec * kLogitThreads || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router: unsupported geometry");
@@ -456,10 +483,15 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
     const bool xreg3 = a.n_embd == 4 * 3 * kLogitThreads;
     const bool xreg5 = a.n_embd == 4 * 5 * kLogitThreads;
     const bool rows2_2304 = n_tokens >= 2 && a.n_embd == 2304 && a.n_expert % 2 == 0;
+    if (blocks_force > 0 && !(xreg3 || xreg5)) throw std::invalid_argument("router: the register-cached path needs n_embd 3072 or 5120");
     for (int t0 = 0; t0 < n_tokens; t0 += kLaunchTok) {
         const int nt = n_tokens - t0 < kLaunchTok ? n_tokens - t0 : kLaunchTok;
-        if (nt >= kRowsMinTok && (xreg3 || xreg5)) {
-            const int blocks_e = nt >= 1024 ? 1 : nt >= 512 ? 2 : nt >= 256 ? 4 : 8;
+        const bool xreg_ok = xreg3 || xreg5;
+        // the register-cached path from a prompt's 64 tokens, and for a BF16 gate from the first token past one decode window
+        const bool use_xreg = blocks_force > 0 ? true : blocks_force < 0 ? false
+                              : nt >= kRowsMinTok || (std::is_same_v<W, uint16_t> && nt >= kXregWindowTok);
+        if (xreg_ok && use_xreg) {
+            const int blocks_e = blocks_force > 0 ? blocks_force : xreg_blocks(nt, kXregTok);
             const int e_per_block = (a.n_expert + blocks_e - 1) / blocks_e;
             const int gx = (a.n_expert + e_per_block - 1) / e_per_block;
             const dim3 grid(gx, (nt + kXregTok - 1) / kXregTok);
@@ -493,7 +525,7 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
 }  // namespace
 
 void router_logits(const float* x, const float* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream) {
-    router_logits_impl(x, gate, n_tokens, a, logits, stream);
+    router_logits_impl(x, gate, n_tokens, a, logits, 0, stream);
 }
 
 void router(const float* x, const float* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
@@ -503,7 +535,12 @@ void router(const float* x, const float* gate, const float* bias, int n_tokens, 
 }
 
 void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream) {
-    router_logits_impl(x, gate, n_tokens, a, logits, stream);
+    router_logits_impl(x, gate, n_tokens, a, logits, 0, stream);
+}
+
+void router_logits_bf16_blocks(const float* x, const uint16_t* gate, int n_tokens, const RouterArgs& a, float* logits, int blocks,
+                               void* stream) {
+    router_logits_impl(x, gate, n_tokens, a, logits, blocks, stream);
 }
 
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,

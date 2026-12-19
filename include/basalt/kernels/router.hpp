@@ -37,6 +37,11 @@ void router(const float* x, const float* gate, const float* bias, int n_tokens, 
 /// Same as `router_logits` / `router` with BF16 gate weights (exact bit-for-bit match to fp32 weights whose low 16 bits
 /// are zero, at half the VRAM and half the memory traffic).
 void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream);
+/// router_logits_bf16 with the launch chosen: `blocks` 0 the plain call's pick; -1 the row-at-a-time kernel; above 0 the
+/// register-cached kernel (n_embd 3072 or 5120) with that many blocks along the experts. Every choice gives the same bits; a
+/// test and a microbench pick among them.
+void router_logits_bf16_blocks(const float* x, const uint16_t* gate, int n_tokens, const RouterArgs& a, float* logits, int blocks,
+                               void* stream);
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
                  int32_t* ids, float* weights, void* stream);
 
