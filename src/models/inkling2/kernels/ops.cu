@@ -502,7 +502,9 @@ __global__ void __launch_bounds__(32) expert_read_ahead_kernel(const unsigned lo
             const uint64_t i = o / bytes, ro = o - i * bytes;
             const uint64_t take = min(min(o1 - o, bytes - ro), (uint64_t) 32768);
             const char* src = (const char*) blobs[i] + ro;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+#endif
             last = src + take - 16;
             o += take;
         }

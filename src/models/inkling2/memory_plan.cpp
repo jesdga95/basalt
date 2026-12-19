@@ -293,7 +293,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
         model::PeerSpec s;
         s.deal = model::PeerDeal::Experts;
-        for (const auto& [l, e] : spill.ram) s.unit.push_back((stride[(size_t) l] + 255) / 256 * 256);
+        const size_t n_ram = spill.ram.size();
+        for (size_t i = 0; i < n_ram; ++i) {
+            const int l = spill.ram[peer_ram_index(n_ram, i)].first;
+            s.unit.push_back((stride[(size_t) l] + 255) / 256 * 256);
+        }
         s.reserve = prompt_bytes(g) + kPeerSpare;
         std::vector<uint64_t> keep_b(ask.cards.size(), 0);
         for (size_t i = 1; i < ask.cards.size(); ++i) keep_b[i] = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff_exp);

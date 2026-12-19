@@ -149,11 +149,14 @@ bool Prompt::experts(const LayerWeights& w, int l, int rows) {
         take = n_held;
         peer_table.n_blobs = n_held;   // peer_map numbers the held run: the count is the map's own
     }
+    const bool peer_needs_arena = !peer_sm120_ && (w.gu_type == kTypeMxfp8 || w.d_type == kTypeMxfp8);
     if (take > 0) {   // the whole-model rule -- the lane exists when some layer keeps a non-zero take -- asked of this layer's own take
-        if (run_from_arena_ || !open_peer_lane()) {
-            // the lane could not open: the arena-filled layers run on the peer prefill arena; a layer the arena does not cover cannot run
+        if (run_from_arena_ || peer_needs_arena || !open_peer_lane()) {
+            // the lane could not open (or the peer lacks MXFP8 prefill kernels): arena-filled layers run on the main card
             if (!arena) {   // fail the read cleanly, never compute garbage -- the request fails, the load never fails
-                fail_why_ = lane_open_why_.empty() ? "the second card's lane could not be opened" : lane_open_why_;
+                fail_why_ = peer_needs_arena
+                                ? "the second card does not support MXFP8 prefill and this layer has no peer prefill arena"
+                                : (lane_open_why_.empty() ? "the second card's lane could not be opened" : lane_open_why_);
                 return false;
             }
             take = 0;   // the lane could not open: the peer prefill arena holds the whole run, so the full window runs
@@ -248,10 +251,10 @@ void Prompt::peer_join(int n) {
 bool Prompt::local_experts(const LayerWeights& w, int n, int rows) {
     const int E = g_.n_embd, F = g_.n_ff_exp, k = g_.n_used, pairs = rows * k;
     bk::moe_sort(b().ids, rows, k, n, b().sort_scr, b().bounds, b().tok, b().dst, b().exp, strm());
-    if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape()) {
+    if (lane().cc_major >= 12 && w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape()) {
         return experts_fp4(w, n, rows);
     }
-    if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) {
+    if (lane().cc_major >= 12 && w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) {
         return experts_mxfp8(w, n, rows);
     }
     mmq::quantize(b().nrm, b().tok, b().xq, w.gu_type, E, E, pairs, strm());
