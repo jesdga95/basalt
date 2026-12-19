@@ -1,0 +1,165 @@
+// src/kernels/cpu/pool_native.cpp - ExpertPool's native expert parts: the gate/up and down rows of one expert of a
+// batch and the quantization of its intermediate between them.  The batch and its tasks are in pool.cpp.
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/cpu/pool_balance.hpp"
+#include "basalt/kernels/cpu/swiglu.hpp"
+#include "pool_bufs.hpp"
+
+#include <algorithm>
+
+namespace basalt::kernels::cpu {
+
+void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const {
+    // into L2 (a part is tens of KB, more than L1 holds) by a load a cache line, checking every 4 KB whether the wait is
+    // already over: a software prefetch is a hint the core drops when its miss queue is full (on Zen 5 most of these were)
+    uint64_t acc = 0;
+    for (size_t o = 0; o < bytes; o += 64) {
+        acc += *(const volatile uint8_t*) (p + o);
+        if ((o & 4095) == 4032 && fused_[(size_t) e].ready.load(std::memory_order_relaxed) != 0) break;
+    }
+    warm_sink_.fetch_add(acc, std::memory_order_relaxed);
+}
+
+void ExpertPool::native_gu_range(int e, int r0, int r1) {
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    const ExpertJobMulti& j = mjobs_[e];
+    const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
+    bool have_act = q2_native_kernels(jf.gu_type) && jf.n_embd <= kActMaxWidth && j.nt > 0;
+    for (int t = 0; have_act && t < j.nt; ++t) have_act = j.act[t] != nullptr;
+    if (have_act) {
+        // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then the layer's SwiGLU
+        thread_local float gbuf[MAXT][kNativeMaxFF], ubuf[MAXT][kNativeMaxFF];
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < j.nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
+        const int nbk = (int) (jf.n_embd / 64);
+        q2_rows_any(j.blob, jf.gu_row, nbk, j.act, j.nt, gp, r0, r1);
+        q2_rows_any(j.blob + jf.up_off, jf.gu_row, nbk, j.act, j.nt, up, r0, r1);
+        const SwiGlu glu{jf.swiglu_limit, jf.gate_softcap, jf.up_softcap, jf.gelu};
+        for (int t = 0; t < j.nt; ++t)
+            for (int r = r0; r < r1; ++r)
+                sb.ff[t][r] = swiglu(glu, gbuf[t][r], ubuf[t][r]);
+        return;
+    }
+    if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
+        const Exl3Isa isa = exl3_isa();
+        Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
+        const Exl3Act* ga[MAXT];
+        const Exl3Act* ua[MAXT];
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < j.nt; ++t) {
+            gp[t] = sb.ff[t];
+            up[t] = sb.exl3_u[t];
+            ga[t] = &eb.g_act[t];
+            ua[t] = &eb.u_act[t];
+        }
+        const auto prep_one = [&](int exp_idx, bool is_up, int t) -> bool {
+            const ExpertJobMulti& jx = mjobs_[exp_idx];
+            if (t >= jx.nt) return false;
+            const NativeFmt& jfx = jx.fmt ? *jx.fmt : *nfmt_;
+            const bool is_stq = stq_pair_supported(jfx.gu_type);
+            if (!is_stq && !exl3_supported(jfx.gu_type)) return false;
+            Exl3PoolBuf& ebx = *exl3_buf_[(size_t) exp_idx];
+            auto& st = is_up ? ebx.u_state[t] : ebx.g_state[t];
+            if (st.load(std::memory_order_acquire) != 0) return false;
+            uint8_t expect = 0;
+            if (!st.compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) return false;
+            const int nex = (int) jfx.n_embd, nfx = (int) jfx.n_ff;
+            const uint8_t* vecx = jx.blob + jfx.bytes - jfx.tail;
+            const uint8_t* suh = is_up ? (vecx + 2 * (nex + nfx)) : vecx;
+            const auto* const* xpx = (const float* const*) jx.nact;
+            Exl3Act& dst = is_up ? ebx.u_act[t] : ebx.g_act[t];
+            if (is_stq) stq_prep(isa, xpx[t], suh, nex, dst);
+            else exl3_prep(isa, xpx[t], suh, nex, dst);
+            st.store(2, std::memory_order_release);
+            return true;
+        };
+        // Claim g and u preps of expert `e` in parallel first; while waiting for another thread to finish `e`'s
+        // preps, help prep subsequent experts in this batch so later experts incur zero prep spin-wait.
+        for (int t = 0; t < j.nt; ++t) {
+            (void) prep_one(e, false, t);
+            (void) prep_one(e, true, t);
+        }
+        int help_e = e + 1;
+        for (int t = 0; t < j.nt; ++t) {
+            YieldSpin spin(kYieldEvery);
+            while (eb.g_state[t].load(std::memory_order_acquire) != 2 ||
+                   eb.u_state[t].load(std::memory_order_acquire) != 2) {
+                bool helped = false;
+                while (help_e < fused_n_ && !helped) {
+                    const int hnt = (std::min)(mjobs_[help_e].nt, MAXT);
+                    for (int ht = 0; ht < hnt && !helped; ++ht)
+                        helped = prep_one(help_e, false, ht) || prep_one(help_e, true, ht);
+                    if (!helped) ++help_e;
+                }
+                if (!helped) spin();
+            }
+        }
+        if (stq_pair_supported(jf.gu_type))
+            stq_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
+        else exl3_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
+        return;
+    }
+    float* ff[MAXT];
+    for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+    native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1);
+}
+
+void ExpertPool::native_down_range(int e, int r0, int r1) {
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    const ExpertJobMulti& j = mjobs_[e];
+    const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
+    if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
+        // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
+        const ActQ* a2[MAXT];
+        for (int t = 0; t < j.nt; ++t) a2[t] = &sb.a2[t];
+        q2_rows_any(j.blob + jf.down_off, jf.d_row, (int) (jf.n_ff / 64), a2, j.nt, j.out, r0, r1);
+        return;
+    }
+    if (exl3_supported(jf.d_type) || stq_pair_supported(jf.d_type)) {
+        const Exl3Isa isa = exl3_isa();
+        const Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
+        const Exl3Act* da[MAXT];
+        for (int t = 0; t < j.nt; ++t) da[t] = &eb.d_act[t];
+        if (stq_pair_supported(jf.d_type))
+            stq_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+        else exl3_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+        return;
+    }
+    const void* hq[MAXT];
+    for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+    native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
+}
+
+void ExpertPool::native_quantize(int e) {
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+    if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
+        const Exl3Isa isa = exl3_isa();
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; }
+        if (stq_pair_supported(jf.gu_type))
+            stq_gu_finish_swiglu(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
+        else exl3_gu_finish_swiglu(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
+        if (exl3_supported(jf.d_type) || stq_pair_supported(jf.d_type)) {
+            const int ne = (int) jf.n_embd, nf = (int) jf.n_ff;
+            const uint8_t* suh_d = mjobs_[e].blob + jf.bytes - jf.tail + 4 * (ne + nf);
+            Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
+            const bool d_stq = stq_pair_supported(jf.d_type);
+            for (int t = 0; t < mjobs_[e].nt; ++t) {
+                if (d_stq) stq_prep(isa, sb.ff[t], suh_d, nf, eb.d_act[t]);
+                else exl3_prep(isa, sb.ff[t], suh_d, nf, eb.d_act[t]);
+            }
+            return;
+        }
+    }
+    for (int t = 0; t < mjobs_[e].nt; ++t)
+        if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
+        else native_quant_h(jf, sb.ff[t], sb.hq[t]);
+}
+
+}  // namespace basalt::kernels::cpu
