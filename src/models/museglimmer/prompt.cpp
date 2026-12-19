@@ -40,9 +40,8 @@ void PromptPath::layout(Carve& c, const Geometry& g) {
     io_ = c.take<int32_t>(2 * C);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
-    g_ = c.take<float>(C * F);
-    a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, F)));
-    gs_ = c.take<float>(C);
+    a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) E)), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+    gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     act_ = c.take<uint16_t>(C * std::max(E, qd));
     wq_ = c.take<uint16_t>((2 * qd + 2 * kd) * E), wo_ = c.take<uint16_t>(E * qd);
     wb_ = c.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);   // the drafter's matrices (its fc blocks [E][E] the largest)
@@ -260,9 +259,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         // the MLP W4A4 as the release's recipe runs it: its input and the SwiGLU rounded to NVFP4 with the release's
         // static activation scales, gate and up in one product, their SwiGLU in fp32 rounded once
         fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
-        fp4d::swiglu_f32(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, g_, F, st);
-        fp4d::quantize_static(g_, rows, F, F, w.in_down, a4_, gs_, st);
-        fp4d::product(w.down.w, w.down.scale, E, F, a4_, gs_, rows, mlp_, E, false, st);
+        fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         if (l + 1 < g.n_layers) fe.next_w = m.layer(l + 1).attn_norm, fe.act = act_;
