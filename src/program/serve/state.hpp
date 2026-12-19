@@ -451,6 +451,8 @@ public:
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_footprint{};
+    uint64_t ready_file_cache{};
+    uint64_t ready_rss{};
     uint64_t shed_drop{};
     std::string line{};
     // ---- the slots: the slots of the batch windows
