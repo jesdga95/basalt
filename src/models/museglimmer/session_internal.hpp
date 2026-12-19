@@ -173,8 +173,8 @@ public:
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
-    // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
+    // a split or spilled single-card model reads prompts between windows (avoids concurrent access to the layer stage)
+    int prefill_window_rows() const override { return (m_.cut().split() || m_.has_spill()) ? 0 : kChunk; }
     int prefill_beside_rows() const override { return 1; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
