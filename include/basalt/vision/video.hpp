@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,10 @@ struct VideoOptions {
     int gpu = -1;                      ///< the CUDA device NVDEC decodes on; -1: decode on the CPU
     void* cuda_context = nullptr;      ///< the caller's CUDA context on `gpu` (a CUcontext) for FFmpeg to share
     int64_t gpu_spare = -1;            ///< device bytes NVDEC may take (-1: no limit); a larger stream decodes on the CPU
+    /// A model with its own processor: its source indices for `total` frames at `src_fps` (in place of sample_indices),
+    /// and the frames kept at their decoded size (it resizes them itself; max_held_pixels still holds).
+    std::function<std::vector<int64_t>(int64_t total, double src_fps)> sample;
+    bool source_size = false;
 };
 
 /// The source indices to sample from a video of `total` frames at `src_fps` (no fps: 24).
@@ -61,7 +66,7 @@ struct Video {
 
 /// Decodes the video file at `path` (UTF-8) and keeps the sampled frames resized to their canvas. Only a local file in
 /// a container that reads nothing but itself is opened. False with `err` for any other file, one FFmpeg cannot read, a
-/// video past a guard, or when this process has no FFmpeg.
+/// video past a guard, or when this process has no FFmpeg; `err` is this call's alone, whatever it held before.
 bool read_video(const std::string& path, const VideoOptions& o, Video& out, std::string& err);
 
 /// The sampled frames resized to `canvas` from decoded frames: the step `read_video` takes per frame, for callers that

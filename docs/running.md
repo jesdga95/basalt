@@ -365,6 +365,7 @@ Nothing is written to disk on the way. The engine empties the cache between requ
 runs to its end first (between two batch windows when slots decode): the call waits for it. A conversation that left the cache is
 read again by the turn that would have resumed it. What the cache does not hold stays: a slot's own conversation, kept in VRAM for its
 next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
+Servers of one model may share the folder: each resumes what the others stored there.
 `409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
 time (it then clears when it reaches the command).
 
@@ -375,9 +376,11 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - `--vram-reserve-mib` below 256 is raised to 256 on Windows and WSL2 (128 on Linux), and the start log says so: less free VRAM makes the driver page GPU memory.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
-  the driver's tracking of the pages they pin (`RAM floor ...` in the start log). Flash-Next's copy and top-up also leave 2 GiB beside the reserve
-  for the host memory the engine takes after they read the free RAM (CUDA graphs, the first request), so the free RAM settles
-  above the guard, not on it. When some experts stay in the file, the
+  the driver's tracking of the pages they pin (`RAM floor ...` in the start log). Flash-Next's copy leaves 2 GiB beside the reserve
+  for the host memory the engine takes after it reads the free RAM (CUDA graphs, the first request), so the free RAM settles
+  above the guard, not on it. On Windows, where a top-up past the pin allowance is locked as ordinary memory and copied
+  through CUDA staging, the top-up leaves that allowance too, plus the load-check watchdog's 1 GiB floor and the reserve
+  again; other platforms keep the plan's reserve alone. When some experts stay in the file, the
   tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
   those experts, at least 4 GiB, and never more than the RAM the experts are short of. Programs left idle beside a small reserve may be swapped out.
 - While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
@@ -424,12 +427,13 @@ layer split (`gpu-mode split`) it lends the main card's slots and the later card
 then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
 prompt. Gemma 4
 reads images with `dynamic` only, from the room it keeps free beside its caches. Mistral 5 Nano reads images with `dynamic` only, from
-the expert copies it lends while a picture is encoded. Which
+the expert copies it lends while a picture is encoded. Muse Glimmer 1.5 30B reads images and video with `dynamic` only: the tower's
+weights stay in page-locked RAM, and a request's pictures take the prompt path's buffers and the room it keeps free beside its caches. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
 
 ## Video
 
-With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message names a video as it names an image, from
+With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 30B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message names a video as it names an image, from
 the same [sources](configuration/image-sources.md):
 
 | API | Part |
@@ -440,7 +444,10 @@ the same [sources](configuration/image-sources.md):
 
 Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced. A part may set `fps` (up to 60)
 and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default the model's own
-video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt. Audio and rotation metadata are not read: a
+video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt.
+Muse Glimmer reads video as Meta's vLLM port does: 2 frames a second (at most 600), each frame scaled to at most 256 cells of
+56 pixels, and each 2 x 2 square of a frame pair's patches averaged (the release's video compression ratio of 4), so a pair is
+at most 256 tokens; `video-max-tokens` does not apply to it. Audio and rotation metadata are not read: a
 phone's portrait clip arrives sideways.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints

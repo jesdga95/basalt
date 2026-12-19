@@ -44,7 +44,8 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     for (int attempt = 0;; ++attempt) {
         bool short_pool = false;
         std::string e;
-        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor())) break;
+        const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
+        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor() + prompt_room)) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);
@@ -68,7 +69,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
         if (attempt == 0) {
             tier->shrink();
-        } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions))) {
+        } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions) + prompt_room)) {
             lent = true;
         } else {
             std::string r;

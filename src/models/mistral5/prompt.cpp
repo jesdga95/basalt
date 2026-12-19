@@ -139,13 +139,12 @@ bool PromptPath::init(std::string& err) {
 }
 
 // The bytes of the buffers alloc_all takes (the staging apart).
-uint64_t PromptPath::work_bytes(int rows) const {
-    const Geometry& g = m_.geo();
+uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
     const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     Work w;
     uint64_t sum = 0;
-    work_layout(w, g, rows, m_.context(), nullptr, &sum);
+    work_layout(w, g, rows, context, nullptr, &sum);
     sum += mx::act_bytes(R, wide);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
@@ -153,6 +152,12 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
 }
+
+uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
+    return buffer_bytes(g, context, kHomeChunk) + kMargin;
+}
+
+uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
 
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
@@ -364,6 +369,11 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     cudaStreamSynchronize(copy_);
     free_all();
     return restore_tier(st, err);
+}
+
+uint64_t PromptPath::held_bytes() const {
+    if (!began_) return 0;
+    return work_bytes(rows_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {

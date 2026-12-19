@@ -33,6 +33,7 @@ CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
 IMAGE = "[IMG]"
 EFFORTS = ("low", "high", "max")      # the settings' reasoning_effort values; `high` is the release's default
 TURN_JOIN = "\n\n"                    # between the texts of consecutive messages of one role
+JSON_VALUE = {"anyOf": [{"type": "object"}, {"type": "array"}]}      # the settings' schema for a json_object format
 HOLD = (THINK, THINK_END, CALL, ARGS, EOS)
 _CALL_HOLD = (CALL, EOS)
 
@@ -89,7 +90,7 @@ class Mistral5Template:
         return self.render_spans(messages, tools, **kwargs)[0]
 
     def render_spans(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None, reasoning_effort=None,
-                     preserve_thinking=True, **_) -> tuple[str, list, list]:
+                     preserve_thinking=True, json_schema=None, **_) -> tuple[str, list, list]:
         effort = "low" if enable_thinking is False else (reasoning_effort or "high")
         if effort not in EFFORTS:
             raise frontend.TemplateRequestError(f"reasoning_effort {effort!r}: use one of {', '.join(EFFORTS)}")
@@ -124,7 +125,10 @@ class Mistral5Template:
                         data(json.dumps([_tool(t) for t in tools], ensure_ascii=False))
                         ctl(TOOLS_END)
                     ctl(SETTINGS)
-                    data(json.dumps({"reasoning_effort": effort}, ensure_ascii=False))
+                    settings = {"reasoning_effort": effort}
+                    if json_schema is not None:          # the settings' names in order, as the instruct tokenizer sorts them
+                        settings = {"json_schema": json_schema, **settings}
+                    data(json.dumps(settings, ensure_ascii=False))
                     ctl(SETTINGS_END)
                     head_done = True
                 pieces: list = []
@@ -344,6 +348,13 @@ class Mistral5(Dialect):
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
         return {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}.get(level, level)
+
+    def format_kwargs(self, response_format):
+        """The schema the settings state for a JSON response format: the request's own, or any object or array."""
+        kind = response_format.get("type") if isinstance(response_format, dict) else None
+        if kind == "json_schema":
+            return {"json_schema": response_format["json_schema"]["schema"]}
+        return {"json_schema": JSON_VALUE} if kind == "json_object" else {}
 
     def template(self, source):
         return Mistral5Template()
