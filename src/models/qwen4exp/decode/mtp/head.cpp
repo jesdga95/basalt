@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 
 namespace basalt::core {

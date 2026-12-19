@@ -156,7 +156,11 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
 }
 
 ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity) : ExpertPool(n.workers, affinity) {
-    if (n.low >= 1 && n.low < n_) tune_low_ = n.low;
+    if (n.low >= 1 && n.low < n_) {
+        tune_low_ = n.low;
+        basalt::log::info("basalt", "expert pool: comparing %d and %d workers over %d warm-up and %d measured "
+                          "CPU decode batches", tune_low_, n_, kTuneRuns, kTuneRuns * kTuneBlocks);
+    }
 }
 
 ExpertPool::~ExpertPool() {
@@ -170,6 +174,9 @@ ExpertPool::~ExpertPool() {
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
     for (auto& t : threads_) t.join();
+    if (tune_low_ > 0)
+        basalt::log::info("basalt", "expert pool: comparison unfinished at shutdown (%d of %d CPU decode batches)",
+                          tune_run_, kTuneRuns * (1 + kTuneBlocks));
 }
 
 void ExpertPool::publish() {
@@ -391,7 +398,7 @@ void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob) {
         int flo = 0, fhi = 0, dlo = 0, dhi = 0;
         group_rows(g, n_groups_, (int) f.n_ff, flo, fhi);
         group_rows(g, n_groups_, (int) f.n_embd, dlo, dhi);
-        add(g, blob + (size_t) flo * f.gu_row, (uint64_t) (fhi - flo) * f.gu_row);
+        if (f.relu2_cap <= 0.f) add(g, blob + (size_t) flo * f.gu_row, (uint64_t) (fhi - flo) * f.gu_row);   // gateless: no gate rows
         add(g, blob + f.up_off + (size_t) flo * f.up_row, (uint64_t) (fhi - flo) * f.up_row);
         add(g, blob + f.down_off + (size_t) dlo * f.d_row, (uint64_t) (dhi - dlo) * f.d_row);
     }

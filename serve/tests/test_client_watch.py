@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import select
 import socket
 import threading
 import time
@@ -106,6 +107,21 @@ class ClientWatchTest(unittest.TestCase):
         finally:
             client.close()
             server.close()
+
+    @unittest.skipUnless(hasattr(select, "POLLRDHUP"), "needs POLLRDHUP")
+    def test_disconnect_behind_unread_bytes(self):
+        client, server = socket.socketpair()
+        with client, server:
+            client.sendall(b"trailing")
+            client.close()
+            h, cancel, watcher = _start_watch(server)
+            try:
+                self.assertTrue(cancel.wait(timeout=1.5))
+                self.assertEqual(server.recv(8), b"trailing")
+            finally:
+                h.watch_done.set()
+                if watcher:
+                    watcher.join(timeout=1)
 
     def test_peer_disconnect_wakes_immediately(self):
         client, server = socket.socketpair()
