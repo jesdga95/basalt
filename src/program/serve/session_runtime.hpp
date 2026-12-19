@@ -117,7 +117,7 @@ public:
     static constexpr const char* kBesideFailed = "a batch window beside a disk-tier write failed";
     bool write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed);
     /// The least such a write puts on disk, for the disk tier's checks before anything makes room for it: the running
-    /// state and the cells, the checkpoints' states counted out (the store keeps only some of them).
+    /// state and the cells, before adding any checkpoint states.
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, bool cvec, uint64_t floor, const char* what, std::string& e,

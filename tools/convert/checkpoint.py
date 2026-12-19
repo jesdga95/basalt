@@ -34,7 +34,7 @@ from checkpoint_draft import (CheckpointMtp, PleFloat, PleNvfp4, _round_bf16, _p
 from checkpoint_experts import (MXFP8, STATS_PRIOR, CheckpointExperts, ExpertsMxfp8, _expert_job,  # noqa: F401
                                 csf_decode, expert_stats, mxfp8_expert_bytes, mxfp8_matrix, mxfp8_rows,
                                 nvfp4_quantize, nvfp4_rows)
-from checkpoint_file import (CSF_EXC, CSF_FIXED, E2M1, E4M3, FP8_BLOCK, NVFP4, SKIP, TYPE_ID,  # noqa: F401
+from checkpoint_file import (CSF_EXC, CSF_FIXED, E2M1, E4M3, FP8_BLOCK, HCSIDE, NVFP4, SKIP, TYPE_ID,  # noqa: F401
                              VALUES_PER_JOB, Checkpoint, bounded_imap, f32, fp8_block_dequant)
 from checkpoint_tensors import (GLOBAL, I8_ALIGN, I8_SCALE_TYPES, INDEXER_QK, LAYER, METHODS,  # noqa: F401
                                 QUANT_SIDE, CheckpointDense, DenseInt8, F16_MIN_NORMAL, HcFp8, HeadInt8, Tensor,

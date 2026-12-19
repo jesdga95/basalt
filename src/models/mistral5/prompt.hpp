@@ -168,7 +168,8 @@ private:
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;
     std::vector<size_t> batch_len_;
-    bool batch_ok_[2] = {true, true};                // [0 out to the bounce, 1 in to the staging] the runtime took a batched copy
+    bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
+    std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
 };
 

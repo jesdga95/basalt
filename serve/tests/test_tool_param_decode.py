@@ -213,15 +213,20 @@ class StringOrObjectUnion(unittest.TestCase):
             self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [wanted], step)
 
     def test_raw_text_keeps_type(self):
-        for value in ("a\n\n## b", "true", "42", "null", "[1]", "text with {braces}", ""):
+        for value in ("a\n\n## b", "true", "42", "null", "[1]", "text with {braces}",
+                      "{", "{ and } are\nbraces", "{draft} the README is out of date", "{{name}}", ""):
             self.check([value], value)
         self.check(['"{text}"'], "{text}")
+
+    def test_brace_leading_raw_text_keeps_reopened_tag(self):
+        self.check(["{draft}", "second"], "{draft}\n</parameter>\n<parameter=message>\nsecond")
 
     def test_object_keeps_type(self):
         self.check(['{"type": "stop"}'], {"type": "stop"})
         self.check(['{"type": "approve"}'], {"type": "approve"})
         # Repeated objects close separately, preserving the final object's type.
         self.check(['{"type": "stop"}', '{"type": "approve"}'], {"type": "approve"})
+        self.check(['{ "type": "stop" }', '{ "type": "approve" }'], {"type": "approve"})
 
     def test_escaped_ref_resolves_to_decoded_key(self):
         for ref, name in (("a~1b", "a/b"), ("a~0b", "a~b"), ("a~01b", "a~1b")):
