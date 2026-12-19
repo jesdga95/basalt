@@ -68,6 +68,7 @@ struct DraftScratch {
     float* hraw = nullptr;                   ///< the head's rows [kRows][vocab rows]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
+    float* tree_pairs = nullptr;             ///< the same for the tree beside the path, on the tree's stream
     int32_t *tok = nullptr, *bpos = nullptr;
     int64_t att_cells = 0;
 };
@@ -237,6 +238,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
     s.lp = f(kRows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
     s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
+    s.tree_pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
     s.tok = i(B), s.bpos = i(B * 3);
 }
 
