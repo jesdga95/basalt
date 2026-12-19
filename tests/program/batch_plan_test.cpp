@@ -523,6 +523,17 @@ int run_batch_plan_test() {
         check(sim(drift, 0.45, 0.30, 8, 640) > 640 / 2, "SpecPolicy: the drafts come back once they pay again");
         basalt::program::serve::SpecPolicy settled;
         check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 32 / 2, "SpecPolicy: retries of an arm clearly behind back off");
+        basalt::program::serve::SpecPolicy drop;
+        bool retried = false;
+        for (int i = 0; i < 640 && !retried; ++i) {
+            const bool d = drop.draft(4);
+            drop.observe(100, 100.0 / (d ? 0.28 : 0.35));
+            retried = i >= 16 && d;
+        }
+        drop.draft(4);
+        drop.observe(100, 100.0 / 0.28);
+        drop.draft(1);
+        check(retried && !drop.draft(4), "SpecPolicy: lone slot during a retry closes it cleanly");
     }
 
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
