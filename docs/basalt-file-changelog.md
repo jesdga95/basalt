@@ -43,7 +43,7 @@ download or any re-quantizing.
   ([model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them refuses the table by type.
 - **Tensor type 47, `JQ4_K`, no version change:** 4.5 bpw K-class superblock quant — 144 bytes per 256 values
   (fp16 superblock scale, one phase bit per 16 values, 6-bit sub-block scales, 4-bit codes over a 16-level fitted
-  codebook; llama.cpp PR #30715). The Qwen4-35B-A3B JQ4_K pack's routed experts and n-gram table use it
+  codebook; llama.cpp PR #30715). The Qwen4-35B-A3B JQ4_K pack's routed experts and n-gram table are quantized with it
   ([model file](model-file/qwen4-35b-a3b.md#the-jq4_k-pack)). An engine from before it refuses such a pack (the
   experts: no kernels for the type; the table: by type).
 - **Tensor type 45, `NVFP4_PLANES`, no version change:** NVFP4 as a code plane and 128 x 4-tiled UE4M3 scales (the TMA
