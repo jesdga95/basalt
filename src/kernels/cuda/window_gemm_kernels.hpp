@@ -13,6 +13,9 @@ const Kernel& bf16(int nt);
 const Kernel& q8(int nt);
 const Kernel& nvfp4(int nt);
 const Kernel& nvfp4_swiglu(int nt);
+/// NVFP4 windows of up to 16 rows (nt 1, 2): more rows a warp, the slices planned with nvfp4 / nvfp4_swiglu.
+const Kernel& nvfp4_wide(int nt);
+const Kernel& nvfp4_swiglu_wide(int nt);
 
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;
