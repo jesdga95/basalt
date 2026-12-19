@@ -57,6 +57,21 @@ float bf16(float v) {
     return v;
 }
 
+// The streaming encoder gives the pinned encoder's rows bit for bit on pictures and video groups.
+void parity_case(ImageEncoder& pinned, ImageEncoder& streamed, const Geometry& g, int w, int h) {
+    const Rgb pic = pattern(w, h);
+    std::vector<float> a, b, av, bv, ash, bsh;
+    std::string err;
+    const bool ran = pinned.run(pic, nullptr, 1, a, err) && streamed.run(pic, nullptr, 1, b, err) &&
+                     pinned.run(pic, &pic, g.video_pool, av, err, &ash) && streamed.run(pic, &pic, g.video_pool, bv, err, &bsh);
+    const bool same = ran && a.size() == b.size() && av.size() == bv.size() && ash.size() == bsh.size() &&
+                      (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0) &&
+                      (av.empty() || std::memcmp(av.data(), bv.data(), av.size() * sizeof(float)) == 0) &&
+                      (ash.empty() || std::memcmp(ash.data(), bsh.data(), ash.size() * sizeof(float)) == 0);
+    check(same, std::to_string(w) + "x" + std::to_string(h) + ": streaming matches pinned bit for bit" +
+                    (ran ? "" : " (" + err + ")"));
+}
+
 void group_case(ImageEncoder& enc, const Geometry& g, int w, int h) {
     const Rgb pic = pattern(w, h);
     const int gh = h / g.patch, gw = w / g.patch, W = g.width, p = g.video_pool;
@@ -131,7 +146,7 @@ int main(int argc, char** argv) {
     check(g.video_pool == 2, "the pack's video compression ratio is 4 (a 2 x 2 pool)");
     check(g.grid == 32 && g.patch == 14 && g.merge == 2, "a 32 x 32 position table, 14-pixel patches merged 2 x 2");
     const int fd = basalt::platform::open_fd_utf8(path);
-    ImageEncoder enc;
+    ImageEncoder enc, streamed;
     const TensorFind find = [&](const std::string& n, int& type, uint64_t& off, uint64_t& bytes) {
         const TensorRef* t = pack.find(n);
         if (!t) return false;
@@ -141,9 +156,15 @@ int main(int argc, char** argv) {
         return true;
     };
     if (!enc.stage(g, fd, find, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
+    if (!streamed.stage(g, fd, find, err, true)) return std::fprintf(stderr, "stream stage: %s\n", err.c_str()), 1;
     group_case(enc, g, 224, 112);   // wider than tall
     group_case(enc, g, 112, 336);   // taller than wide
+    parity_case(enc, streamed, g, 224, 112);
+    parity_case(enc, streamed, g, 112, 336);
+    streamed.release();
+    parity_case(enc, streamed, g, 224, 112);   // globals refilled from the pack after release
     enc.release();
+    streamed.release();
     basalt::platform::close_fd(fd);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
