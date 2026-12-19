@@ -520,10 +520,13 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
                 const int e = (int) i / pg, part = (int) i % pg;
-                const int r0 = part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_);
-                const int r1 = part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_);
-                native_gu_range(e, r0, r1);
-                gu_rows_done(e, r0, r1);
+                // a fused_stq_ batch: part 2k is the gate rows of the k-th cut, part 2k + 1 its up rows
+                const int k = fused_stq_ ? part / 2 : part, cuts = fused_stq_ ? pg / 2 : pg;
+                const int which = fused_stq_ ? part % 2 : -1;
+                const int r0 = part_row_gran(k, cuts, (int) nfmt_->n_ff, fused_gu_gran_);
+                const int r1 = part_row_gran(k + 1, cuts, (int) nfmt_->n_ff, fused_gu_gran_);
+                native_gu_range(e, r0, r1, which);
+                gu_rows_done(e, r0, r1, which);
             } else {
                 const int k = (int) i - n * pg, e = k / pd, part = k % pd;
                 const int r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_);
@@ -725,12 +728,20 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_stq_ = stq_pair_supported(jf.gu_type) && stq_pair_supported(jf.d_type) && jf.n_ff == f.n_ff &&
                      jf.n_embd == f.n_embd;
     }
-    if (fused_stq_)
+    if (fused_stq_) {
+        // gate and up apart doubles the gate/up tasks; the down rows in parts of about kStqDownRows rows, cut at 32
+        // (two pair-major bands), so part_row_gran gives the last fused_tail_ parts a single cut
+        fused_gu_parts_ *= 2;
+        fused_d_gran_ = 32;
+        fused_d_parts_ = (int) f.n_embd / kStqDownRows;
         for (int e = 0; e < nb; ++e) {
             FusedBlocks& fb = fused_blocks_[(size_t) e];
             fb.blocks_left.store((int) f.n_ff / kExl3Had, std::memory_order_relaxed);
-            for (int b = 0; b < (int) f.n_ff / kExl3Had; ++b) fb.rows_left[b].store(kExl3Had, std::memory_order_relaxed);
+            for (int b = 0; b < (int) f.n_ff / kExl3Had; ++b)
+                fb.rows_left[b].store(2 * kExl3Had, std::memory_order_relaxed);
+            for (int b = 0; b < (int) f.n_embd / kExl3Had; ++b) fb.out_left[b].store(kExl3Had, std::memory_order_relaxed);
         }
+    }
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }
 

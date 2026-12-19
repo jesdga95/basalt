@@ -149,6 +149,15 @@ void stq_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, c
                          const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1);
 void stq_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
                            float* const* out, int r0, int r1);
+/// The gate (`up` false) or the up matrix of stq_gu_rows_prepped alone: the same rows and values.
+void stq_gu_rows_prepped_one(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* act, int nt,
+                             float* const* out, int r0, int r1, bool up);
+/// stq_down_rows_prepped in two steps: the rows [r0, r1), both rounded up to 32, before the output's Hadamard; then,
+/// once all their rows are there, the finish of the 128-row output blocks [b0, b1).
+void stq_down_rows_prepped_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
+                               float* const* out, int r0, int r1);
+void stq_down_finish_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* out, int b0,
+                            int b1);
 void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
                           float* const* u_buf, float* const* ff);
 /// For an expert whose down projection is STQ too: stq_gu_finish_swiglu with ff = g_buf, then the down projection's

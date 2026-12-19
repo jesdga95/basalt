@@ -22,7 +22,7 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
     warm_sink_.fetch_add(acc, std::memory_order_relaxed);
 }
 
-void ExpertPool::native_gu_range(int e, int r0, int r1) {
+void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
@@ -84,10 +84,11 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
             (void) prep_one(e, true, t);
         }
         int help_e = e + 1;
+        const bool need_g = which != 1, need_u = which != 0;
         for (int t = 0; t < j.nt; ++t) {
             YieldSpin spin(kYieldEvery);
-            while (eb.g_state[t].load(std::memory_order_acquire) != 2 ||
-                   eb.u_state[t].load(std::memory_order_acquire) != 2) {
+            while ((need_g && eb.g_state[t].load(std::memory_order_acquire) != 2) ||
+                   (need_u && eb.u_state[t].load(std::memory_order_acquire) != 2)) {
                 bool helped = false;
                 while (help_e < fused_n_ && !helped) {
                     const int hnt = (std::min)(mjobs_[help_e].nt, MAXT);
@@ -98,7 +99,9 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
                 if (!helped) spin();
             }
         }
-        if (stq_pair_supported(jf.gu_type))
+        if (which >= 0)
+            stq_gu_rows_prepped_one(isa, jf, j.blob, which ? ua : ga, j.nt, which ? up : gp, r0, r1, which == 1);
+        else if (stq_pair_supported(jf.gu_type))
             stq_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
         else exl3_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
         return;
@@ -124,7 +127,10 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         const Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
         const Exl3Act* da[MAXT];
         for (int t = 0; t < j.nt; ++t) da[t] = &eb.d_act[t];
-        if (stq_pair_supported(jf.d_type))
+        if (fused_stq_) {
+            stq_down_rows_prepped_raw(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+            down_rows_done(e, r0, r1);
+        } else if (stq_pair_supported(jf.d_type))
             stq_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
         else exl3_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
         return;
@@ -134,7 +140,7 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
 }
 
-void ExpertPool::gu_rows_done(int e, int r0, int r1) {
+void ExpertPool::gu_rows_done(int e, int r0, int r1, int which) {
     if (!fused_stq_) {
         FusedExpert& fe = fused_[(size_t) e];
         if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -148,7 +154,8 @@ void ExpertPool::gu_rows_done(int e, int r0, int r1) {
     r0 = (r0 + 31) & ~31;
     r1 = (r1 + 31) & ~31;
     for (int b = r0 / kExl3Had; b * kExl3Had < r1; ++b) {
-        const int rows = (std::min)(r1, (b + 1) * kExl3Had) - (std::max)(r0, b * kExl3Had);
+        // the block waits for its gate rows and its up rows: a part with both counts its rows twice
+        const int rows = ((std::min)(r1, (b + 1) * kExl3Had) - (std::max)(r0, b * kExl3Had)) * (which < 0 ? 2 : 1);
         // acq_rel: the part that completes a block sees the rows the others wrote
         if (fb.rows_left[b].fetch_sub(rows, std::memory_order_acq_rel) != rows) continue;
         const ExpertJobMulti& j = mjobs_[e];
@@ -164,6 +171,19 @@ void ExpertPool::gu_rows_done(int e, int r0, int r1) {
         stq_gu_finish_prep_blocks(exl3_isa(), j.fmt ? *j.fmt : *nfmt_, j.blob, j.nt, gp, up, da, b, b + 1);
         if (fb.blocks_left.fetch_sub(1, std::memory_order_acq_rel) == 1)
             fused_[(size_t) e].ready.store(1, std::memory_order_release);
+    }
+}
+
+void ExpertPool::down_rows_done(int e, int r0, int r1) {
+    // the rows stq_down_rows_prepped_raw computed: both ends rounded up to 32
+    FusedBlocks& fb = fused_blocks_[(size_t) e];
+    const ExpertJobMulti& j = mjobs_[e];
+    r0 = (r0 + 31) & ~31;
+    r1 = (r1 + 31) & ~31;
+    for (int b = r0 / kExl3Had; b * kExl3Had < r1; ++b) {
+        const int rows = (std::min)(r1, (b + 1) * kExl3Had) - (std::max)(r0, b * kExl3Had);
+        if (fb.out_left[b].fetch_sub(rows, std::memory_order_acq_rel) == rows)
+            stq_down_finish_blocks(exl3_isa(), j.fmt ? *j.fmt : *nfmt_, j.blob, j.nt, j.out, b, b + 1);
     }
 }
 
