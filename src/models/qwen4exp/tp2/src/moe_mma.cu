@@ -42,6 +42,12 @@ void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_c
         k_moe_mma<TYPE, MM_BM, true><<<dim3((w.nrows + MM_BM - 1) / MM_BM, njobs_cap), MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out);
         return;
     }
+    if constexpr (TYPE == T_IQ4_XS || TYPE == T_IQ4_NL || TYPE == T_Q4_K || TYPE == T_Q4_0) {
+        if (w.ncols % 256 == 0 && (w.row_a & 15) == 0 && (w.sa & 15) == 0 && (((uintptr_t) w.wa & 15) == 0 || w.ep != nullptr)) {
+            k_moe_mma_128<TYPE><<<dim3((w.nrows + 127) / 128, njobs_cap), 256, 0, s>>>(w, jobs, njobs, x, w.ncols, out);
+            return;
+        }
+    }
 #endif
     k_moe_mma<TYPE, MM_BM, false><<<dim3((w.nrows + MM_BM - 1) / MM_BM, njobs_cap), MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out);
 }

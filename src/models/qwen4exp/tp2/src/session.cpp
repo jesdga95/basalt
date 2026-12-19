@@ -466,7 +466,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
+    constexpr double ROUND_MS = 7.0, DRAFT_ROW_MS = 1.0, DRAFT_CALL_MS = 0.55, DECAY = 0.97;
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
     auto chain_len = [&](double call_ms) {
         int best = K_;
@@ -505,7 +505,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // DFlash2 in place of the draft layer: one drafter round after each window gives up to 7 fixed drafts with the selector's probabilities; the window
     // keeps the drafts while the product of those probabilities stays at or over FNX_DF2_CONF (as the main engine's --draft-conf), at most K
     const bool df2 = e_.df2_on();
-    const double df2_conf = env_num("FNX_DF2_CONF", 0.35);
+    const double df2_conf = env_num("FNX_DF2_CONF", 0.45);
+    const bool df2_adapt = env_int("FNX_DF2_ADAPT", 0) != 0;
     Finish fin = Finish::length;
     for (;;) {
         if (stop && stop->load()) {
@@ -658,7 +659,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
             // as the draft layer's chain: the length follows how often each position stood (a draft after the first costs a verify row, no call),
             // every 4th round one draft longer so the position past the chosen length stays measured
-            const int k = !adapt ? kmax : std::min(kmax, chain_len(0.0) + (++mtp_chains % 4 ? 0 : 1));
+            const int k = !(adapt && df2_adapt) ? kmax : std::min(kmax, chain_len(0.0) + (++mtp_chains % 4 ? 0 : 1));
             mtp_round = k > 0;
             drafts.assign(rq[0].tokens, rq[0].tokens + k);
             qs.assign(drafts.size(), Dist{});

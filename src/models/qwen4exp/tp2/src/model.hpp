@@ -88,6 +88,12 @@ struct Q8S {
     uint16_t* d = nullptr;
 };
 
+// Q4_0 split for coalesced 16-byte nibble loads: packed nibbles [rows][n / 2], f16 scale bits [rows][n / 32]
+struct Q4S {
+    uint4* q = nullptr;
+    uint16_t* d = nullptr;
+};
+
 // device weight slice: raw ggml blocks, row-major over output rows
 struct DW {
     void* p = nullptr;
@@ -226,6 +232,7 @@ struct MtpCard {
     const float* mix_norm = nullptr;   // the final mixer (no inject)
     Q8S mix_down, mix_up;
     DW head;
+    Q4S head_q4;
     int dv0 = 0, dv1 = 0;
     int dev = 0;
     std::vector<void*> allocs;         // this card's device memory, freed with the Mtp

@@ -27,7 +27,8 @@ __device__ __forceinline__ void mq_zero32(__half* dst) {
 // Q4_0 (value (nibble - 8) * d) and IQ4_NL (kvalues_iq4nl[nibble] * d): 18 bytes, low nibbles are values 0..15, high 16..31
 template <bool NL>
 struct MmTile4 {
-    uint16_t v[9];
+    uint16_t d;
+    uint32_t q[4];
     bool live, item;
     __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
         const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
@@ -35,8 +36,9 @@ struct MmTile4 {
         live = item && row < nrows;
         if (live) {
             const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 18;
+            d = (uint16_t) mq_ld16(b);
 #pragma unroll
-            for (int l = 0; l < 9; ++l) v[l] = (uint16_t) mq_ld16(b + 2 * l);
+            for (int l = 0; l < 4; ++l) q[l] = mq_ld32(b + 2 + 4 * l);
         }
     }
     __device__ __forceinline__ void put(int, int, __half* sw) const {
@@ -46,19 +48,42 @@ struct MmTile4 {
             mq_zero32(sw + r * MM_LD + u * 32);
             return;
         }
-        const float d = mq_half(v[0]);
-        float f[32];
+        if constexpr (!NL) {
+            const __half2 sc = __half2half2(__ushort_as_half(d)), k = __half2half2(__ushort_as_half(0x6408));
+            __half2 lo[8], hi[8];
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const uint32_t q = (uint32_t) v[1 + 2 * w] | ((uint32_t) v[2 + 2 * w] << 16);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int lo = (q >> (8 * k)) & 0xF, hi = (q >> (8 * k + 4)) & 0xF;
-                f[4 * w + k] = d * (float) (NL ? (int) kvalues_iq4nl[lo] : lo - 8);
-                f[16 + 4 * w + k] = d * (float) (NL ? (int) kvalues_iq4nl[hi] : hi - 8);
+            for (int w = 0; w < 4; ++w) {
+                __half2 x0, x1;
+                mm_bytes_h2(q[w] & 0x0F0F0F0Fu, k, x0, x1);
+                lo[2 * w] = __hmul2(x0, sc);
+                lo[2 * w + 1] = __hmul2(x1, sc);
+                mm_bytes_h2((q[w] >> 4) & 0x0F0F0F0Fu, k, x0, x1);
+                hi[2 * w] = __hmul2(x0, sc);
+                hi[2 * w + 1] = __hmul2(x1, sc);
             }
+            mm_store8(sw + r * MM_LD + u * 32, lo);
+            mm_store8(sw + r * MM_LD + u * 32 + 16, hi);
+        } else {
+            const __half2 sc = __half2half2(__ushort_as_half(d)), k = __half2half2(__ushort_as_half(0x6480));
+            __half2 lo[8], hi[8];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t b = q[w];
+                const uint32_t a = (uint32_t) c_iq4nl_u8[(b >> 0) & 0xF] | ((uint32_t) c_iq4nl_u8[(b >> 8) & 0xF] << 8) |
+                                   ((uint32_t) c_iq4nl_u8[(b >> 16) & 0xF] << 16) | ((uint32_t) c_iq4nl_u8[(b >> 24) & 0xF] << 24);
+                const uint32_t c = (uint32_t) c_iq4nl_u8[(b >> 4) & 0xF] | ((uint32_t) c_iq4nl_u8[(b >> 12) & 0xF] << 8) |
+                                   ((uint32_t) c_iq4nl_u8[(b >> 20) & 0xF] << 16) | ((uint32_t) c_iq4nl_u8[(b >> 28) & 0xF] << 24);
+                __half2 x0, x1;
+                mm_bytes_h2(a, k, x0, x1);
+                lo[2 * w] = __hmul2(x0, sc);
+                lo[2 * w + 1] = __hmul2(x1, sc);
+                mm_bytes_h2(c, k, x0, x1);
+                hi[2 * w] = __hmul2(x0, sc);
+                hi[2 * w + 1] = __hmul2(x1, sc);
+            }
+            mm_store8(sw + r * MM_LD + u * 32, lo);
+            mm_store8(sw + r * MM_LD + u * 32 + 16, hi);
         }
-        mq_put32(sw + r * MM_LD + u * 32, f);
     }
 };
 template <> struct MmTile<T_Q4_0> : MmTile4<false> {};
@@ -91,17 +116,26 @@ template <> struct MmTile<T_IQ4_XS> {
         }
         const uint32_t sh = hd[0] >> 16, sl = (hd[1] >> (8 * (ib / 2))) & 0xFF;
         const int ls = (int) (((sl >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4));
-        const float d = mq_half(hd[0] & 0xFFFF) * (float) (ls - 32);
-        float f[32];
+        const __half2 dh2 = __float2half2_rn(mq_half(hd[0] & 0xFFFF) * (float) (ls - 32));
+        const __half2 k = __half2half2(__ushort_as_half(0x6480));
+        __half2 lo[8], hi[8];
 #pragma unroll
-        for (int l = 0; l < 4; ++l)
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t byte = (q[l] >> (8 * k)) & 0xFF;
-                f[4 * l + k] = d * (float) kvalues_iq4nl[byte & 0xF];
-                f[16 + 4 * l + k] = d * (float) kvalues_iq4nl[byte >> 4];
-            }
-        mq_put32(sw + r * MM_LD + u * 32, f);
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t b = q[l];
+            const uint32_t a = (uint32_t) c_iq4nl_u8[(b >> 0) & 0xF] | ((uint32_t) c_iq4nl_u8[(b >> 8) & 0xF] << 8) |
+                               ((uint32_t) c_iq4nl_u8[(b >> 16) & 0xF] << 16) | ((uint32_t) c_iq4nl_u8[(b >> 24) & 0xF] << 24);
+            const uint32_t c = (uint32_t) c_iq4nl_u8[(b >> 4) & 0xF] | ((uint32_t) c_iq4nl_u8[(b >> 12) & 0xF] << 8) |
+                               ((uint32_t) c_iq4nl_u8[(b >> 20) & 0xF] << 16) | ((uint32_t) c_iq4nl_u8[(b >> 28) & 0xF] << 24);
+            __half2 x0, x1;
+            mm_bytes_h2(a, k, x0, x1);
+            lo[2 * l] = __hmul2(x0, dh2);
+            lo[2 * l + 1] = __hmul2(x1, dh2);
+            mm_bytes_h2(c, k, x0, x1);
+            hi[2 * l] = __hmul2(x0, dh2);
+            hi[2 * l + 1] = __hmul2(x1, dh2);
+        }
+        mm_store8(sw + r * MM_LD + u * 32, lo);
+        mm_store8(sw + r * MM_LD + u * 32 + 16, hi);
     }
 };
 

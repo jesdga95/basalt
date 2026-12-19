@@ -673,6 +673,10 @@ void Engine::commit(int n) {
     const int T = (int) pending_.size();
     if (T == 0) throw std::runtime_error("commit: no window to commit");
     if (n < 1 || n > T) throw std::runtime_error("commit: keep 1..T rows");
+    if (df2_ && n < T) {
+        // Early context precomputed all T rows; discard/overwrite slots >= pos_ + n on next launch.
+        df2_->clear_early_context(cur_);
+    }
     if (n < T) {
         // the window read history parity tag & 1 and wrote the other: that one becomes the kept count's history. The
         // kept row's states and histories in one copy_many per card (Flash-Next's as cudaMemcpyAsync calls: 73 a card,
@@ -871,6 +875,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
             download(c, b, m_.cards[c]);
         });
         last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
+        // Overlap DFlash2 context update (fc + k/v_proj + kv_ring) with verify tail (L36..39 + output head) on cs2!
+        static const bool df2_early = env_int("FNX_DF2_EARLY", 1) != 0;
+        if (df2_ && df2_early && !warming_ && df2_taps_ev_ && T <= df2::kRows && (long) df2_->ring_hi(cur_) == pos_) {
+            std::string err;
+            if (!df2_->early_context(cur_, df2_tapw_, T, pos_, df2_taps_ev_, err))
+                throw std::runtime_error(err);
+        }
     }
     unsigned err = 0;
     float gpu_ms = 0.f;
@@ -1737,12 +1748,14 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
         int n = r.used;
         long p0 = r.pos0;
         if (n > df2::kRows) {   // a lookup window kept more rows than a round takes: the first ones only update the ring
+            B.clear_early_context(r.lane);
             if (!B.context(r.lane, src, n - df2::kRows, p0, err)) throw std::runtime_error("dflash2: " + err);
             src += (size_t) (n - df2::kRows) * rowf;
             p0 += n - df2::kRows;
             n = df2::kRows;
         }
-        ck(cudaMemcpyAsync(B.landing(r.lane), src, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane)), "df2 taps");
+        if (!B.has_early_context(r.lane, n, p0))
+            ck(cudaMemcpyAsync(B.landing(r.lane), src, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane)), "df2 taps");
         if (!B.launch(r.lane, n, p0, r.anchor, err)) throw std::runtime_error("dflash2: " + err);
     }
     for (Df2Req& r : reqs)

@@ -893,48 +893,67 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     {
         int eq_acc = w_eq_start;
         const bool need_eq = (want > 0 && s_neq[warp] > 0 && w_eq_start < (int) want);
-        for (int j0 = w_j0; j0 < w_j1; j0 += 32) {
-            const int j = j0 + lane;
-            bool take = false, is_eq = false;
-            if (j < w_j1) {
-                const unsigned k = (unsigned) key[j] & mask;
-                take = k > thr;
-                is_eq = (k == thr);
-            }
-            if (need_eq) {
-#if FNX_HIP
-                const unsigned eq_mask = (unsigned) __ballot_sync(0xffffffffull, is_eq);
-#else
-                const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
-#endif
-                if (is_eq) {
-                    const int idx_in_eq = __popc(eq_mask & ((1u << lane) - 1));
-                    take = (eq_acc + idx_in_eq) < (int) want;
+        auto emit_scalar = [&](int a, int b) {
+            for (int j0 = a; j0 < b; j0 += 32) {
+                const int j = j0 + lane;
+                bool take = false, is_eq = false;
+                if (j < b) {
+                    const unsigned k = (unsigned) __ldg(key + j) & mask;
+                    take = k > thr;
+                    is_eq = (k == thr);
                 }
-                eq_acc += __popc(eq_mask);
-            }
-            const bool is_own = take && kv_card(j) == card;
-            const bool is_peer = take && prow && kv_card(j) != card;
+                if (need_eq) {
 #if FNX_HIP
-            const unsigned m_own = (unsigned) __ballot_sync(0xffffffffull, is_own);
-            const unsigned m_peer = (unsigned) __ballot_sync(0xffffffffull, is_peer);
+                    const unsigned eq_mask = (unsigned) __ballot_sync(0xffffffffull, is_eq);
 #else
-            const unsigned m_own = __ballot_sync(0xffffffffu, is_own);
-            const unsigned m_peer = __ballot_sync(0xffffffffu, is_peer);
+                    const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
 #endif
-            if (is_own) {
-                const int pos = out + __popc(m_own & ((1u << lane) - 1));
+                    if (is_eq) {
+                        const int idx_in_eq = __popc(eq_mask & ((1u << lane) - 1));
+                        take = (eq_acc + idx_in_eq) < (int) want;
+                    }
+                    eq_acc += __popc(eq_mask);
+                }
+                const bool is_own = take && kv_card(j) == card;
+                const bool is_peer = take && prow && kv_card(j) != card;
+#if FNX_HIP
+                const unsigned m_own = (unsigned) __ballot_sync(0xffffffffull, is_own);
+                const unsigned m_peer = (unsigned) __ballot_sync(0xffffffffull, is_peer);
+#else
+                const unsigned m_own = __ballot_sync(0xffffffffu, is_own);
+                const unsigned m_peer = __ballot_sync(0xffffffffu, is_peer);
+#endif
+                if (is_own) {
+                    const int pos = out + __popc(m_own & ((1u << lane) - 1));
 #pragma unroll
-                for (int m = 0; m < QSA_POOL; ++m) row[pos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
-            }
-            if (is_peer) {
-                const int ppos = p_out + __popc(m_peer & ((1u << lane) - 1));
+                    for (int m = 0; m < QSA_POOL; ++m) row[pos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                }
+                if (is_peer) {
+                    const int ppos = p_out + __popc(m_peer & ((1u << lane) - 1));
 #pragma unroll
-                for (int m = 0; m < QSA_POOL; ++m) prow[ppos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                    for (int m = 0; m < QSA_POOL; ++m) prow[ppos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                }
+                out += __popc(m_own);
+                p_out += __popc(m_peer);
             }
-            out += __popc(m_own);
-            p_out += __popc(m_peer);
+        };
+        emit_scalar(w_j0, w_j_v0);
+        int jv = w_j_v0;
+        for (; jv + 256 <= w_j_v1; jv += 256) {
+            const uint4 u = __ldg(reinterpret_cast<const uint4*>(key + jv + lane * 8));
+            const unsigned v[8] = {
+                u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
+                u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
+            };
+            bool any = false;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const unsigned k = v[e] & mask;
+                if (k > thr || (need_eq && k == thr)) any = true;
+            }
+            if (__any_sync(0xffffffffu, any)) emit_scalar(jv, jv + 256);
         }
+        emit_scalar(jv, w_j1);
     }
     if (warp == n_warps - 1 && lane == 0) {   // the last warp's `out` is the card's total selected-block count
         int n = out * QSA_POOL;

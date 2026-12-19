@@ -879,46 +879,62 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
         const int t = tok_at_cell(q);
         return t >= IMAGE_TOK ? m_.ple_image : t;
     };
-    for (int t = 0; t < T; ++t) {
-        const int p = p0 + t;
-        embed_token(tok_at_cell(p), p, emb + (size_t) t * N);
-        // PLE rows: n-grams of this token and the PLE_ORDERS - 1 before it (EOS / sequence start cut the window)
-        int64_t ctx[PLE_ORDERS];
-        ctx[0] = tok_at(p);
-        bool cut = false;
-        for (int s = 1; s < PLE_ORDERS; ++s) {
-            const int q = p - s;
-            const int64_t tk = q >= 0 ? tok_at(q) : -1;
-            cut = cut || tk < 0 || tk == m_.ple_eos;
-            ctx[s] = cut ? m_.ple_eos : tk;
-        }
-        for (int n = 2; n <= PLE_ORDERS; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * m_.ple_mult[0];
-            for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * m_.ple_mult[j];
-            for (int gi = 0; gi < 8; ++gi) {
-                const int h = (n - 2) * 8 + gi;
-                const uint64_t r = mixed % m_.ple_vocab[h] + m_.ple_off[h];
-                const uint8_t* src = pt.data + r * prb;
-                for (int b = 0; b < PLE_DIM / 32; ++b) {
-                    float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
-                    uint16_t dh;
-                    if (pt.type == T_Q8_0) {
-                        std::memcpy(&dh, src + b * 34, 2);
+    auto run_range = [&](int t0, int t1) {
+        for (int t = t0; t < t1; ++t) {
+            const int p = p0 + t;
+            embed_token(tok_at_cell(p), p, emb + (size_t) t * N);
+            // PLE rows: n-grams of this token and the PLE_ORDERS - 1 before it (EOS / sequence start cut the window)
+            int64_t ctx[PLE_ORDERS];
+            ctx[0] = tok_at(p);
+            bool cut = false;
+            for (int s = 1; s < PLE_ORDERS; ++s) {
+                const int q = p - s;
+                const int64_t tk = q >= 0 ? tok_at(q) : -1;
+                cut = cut || tk < 0 || tk == m_.ple_eos;
+                ctx[s] = cut ? m_.ple_eos : tk;
+            }
+            for (int n = 2; n <= PLE_ORDERS; ++n) {
+                uint64_t mixed = (uint64_t) ctx[0] * m_.ple_mult[0];
+                for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * m_.ple_mult[j];
+                for (int gi = 0; gi < 8; ++gi) {
+                    const int h = (n - 2) * 8 + gi;
+                    const uint64_t r = mixed % m_.ple_vocab[h] + m_.ple_off[h];
+                    const uint8_t* src = pt.data + r * prb;
+                    for (int b = 0; b < PLE_DIM / 32; ++b) {
+                        float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
+                        uint16_t dh;
+                        if (pt.type == T_Q8_0) {
+                            std::memcpy(&dh, src + b * 34, 2);
+                            const float d = h2f(dh);
+                            for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
+                            continue;
+                        }
+                        std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
                         const float d = h2f(dh);
-                        for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
-                        continue;
-                    }
-                    std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
-                    const float d = h2f(dh);
-                    const uint8_t* qs = src + b * 18 + 2;
-                    for (int j = 0; j < 16; ++j) {
-                        dst[j] = d * kv4[qs[j] & 15];
-                        dst[j + 16] = d * kv4[qs[j] >> 4];
+                        const uint8_t* qs = src + b * 18 + 2;
+                        for (int j = 0; j < 16; ++j) {
+                            dst[j] = d * kv4[qs[j] & 15];
+                            dst[j + 16] = d * kv4[qs[j] >> 4];
+                        }
                     }
                 }
             }
         }
+    };
+    if (T >= 256) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int nth = std::min<int>(T / 64, (int) std::min<unsigned>(8u, hw ? hw : 4u));
+        if (nth > 1) {
+            std::vector<std::thread> th;
+            th.reserve((size_t) (nth - 1));
+            for (int w = 1; w < nth; ++w)
+                th.emplace_back(run_range, T * w / nth, T * (w + 1) / nth);
+            run_range(0, T / nth);
+            for (auto& tr : th) tr.join();
+            return;
+        }
     }
+    run_range(0, T);
 }
 
 // a sequence's device state on one card, in a fixed order: (pointer, bytes) pieces
@@ -1057,6 +1073,7 @@ void Engine::enqueue(int T, bool dumps) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            if (c == 0) df2_tap_window(l, T);
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
@@ -1083,7 +1100,6 @@ void Engine::enqueue(int T, bool dumps) {
         dd("mixer_out", l, cb_[0]->bo_a, N);
         // ---- FFN half
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
-        df2_tap_window(l, T);
         ++call;
         dd("ffn_mixed", l, cb_[0]->mixed, N);
         dd("ffn_out", l, cb_[0]->bo_f, N);
@@ -1129,6 +1145,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            if (c == 0) df2_tap_window(l, T);
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
@@ -1210,6 +1227,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            if (c == 0) df2_tap_window(l, T);
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
@@ -1252,7 +1270,6 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         });
         ++call;
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
-        df2_tap_window(l, T);
         ++call;
     }
     each([&](int, CardBuf& b, const CardW& w) {
@@ -1267,12 +1284,13 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 namespace fnx {
 
 #if FNX_DF2
-// DFlash2 (df2_bridge.hpp): the drafter's card taps the window's rows after the FFN half of the tapped layers, inside the window's graph
+// DFlash2 (df2_bridge.hpp): taps b.mixed after hc_read at each layer listed in target_layers (GGUF hidden_states indices 20,24,28,32,36 = input of layers 20..36)
 void Engine::df2_tap_window(int l, int T) {
     if (!df2_ || df2_slot_[(size_t) l] < 0) return;
     CardBuf& b = *cb_[0];
-    ck(cudaSetDevice(b.dev), "set");
-    df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * df2::kNEmbd, b.st);
+    df2::Bridge::tap(b.mixed, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * df2::kNEmbd, b.st);
+    if (l == df2_last_tap_layer_ && df2_taps_ev_)
+        ck(cudaEventRecordWithFlags(df2_taps_ev_, b.st, cudaEventRecordExternal), "df2 taps ev");
 }
 
 void Engine::df2_attach(df2::Bridge& br) {
@@ -1280,13 +1298,17 @@ void Engine::df2_attach(df2::Bridge& br) {
     if (br.lanes() < (int) lanes_.size()) throw std::runtime_error("df2_attach: fewer drafters than lanes");
     if (br.tap_layers().size() != (size_t) df2::kTaps) throw std::runtime_error("df2_attach: the pack taps " + std::to_string(br.tap_layers().size()) + " layers, the engine expects " + std::to_string(df2::kTaps));
     df2_slot_.assign((size_t) NL, -1);
+    df2_last_tap_layer_ = -1;
     for (size_t i = 0; i < br.tap_layers().size(); ++i) {
         const int l = br.tap_layers()[i];
-        if (l < 0 || l >= NL - 1) throw std::runtime_error("df2_attach: tapped layer " + std::to_string(l) + " is outside the model");
+        if (l < 0 || l >= NL) throw std::runtime_error("df2_attach: tapped layer " + std::to_string(l) + " is outside the model");
         df2_slot_[(size_t) l] = (int) i;
+        df2_last_tap_layer_ = std::max(df2_last_tap_layer_, l);
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    ck(cudaEventCreateWithFlags(&df2_taps_ev_, cudaEventDisableTiming), "df2 taps ev");
+    own_event(df2_taps_ev_);
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;
 }
@@ -1395,9 +1417,11 @@ void Engine::mtp_enqueue(int T) {
         const MtpCard& mc = mtp_->cards[c];
         ck(cudaSetDevice(b.dev), "set");
         hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(mc.head, b.xq, b.mtp_logits, b, T);
-        penalize_row(b.mtp_logits + (size_t) (T - 1) * (mc.dv1 - mc.dv0), mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
-        argmax(b.mtp_logits, mc.dv1 - mc.dv0, T, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
+        const int nv = mc.dv1 - mc.dv0;
+        float* last_logits = b.mtp_logits + (size_t) (T - 1) * nv;
+        q4s_gemv(mc.head_q4, nv, mc.head.n_in, (const uint8_t*) b.xq + (size_t) (T - 1) * q8_1_bytes(N), last_logits, nv, 1, b.st);
+        penalize_row(last_logits, nv, b.mtp_pen, b.mtp_pen_par, b.st);
+        argmax(last_logits, nv, 1, mc.dv0, b.mtp_bv + (T - 1), b.mtp_bi + (T - 1), b.am_keys, b.ring.err, b.st);
     }
 }
 
@@ -1459,7 +1483,7 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
         const MtpCard& mc = mtp_->cards[c];
         ck(cudaSetDevice(b.dev), "set");
         hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(mc.head, b.xq, b.mtp_logits, b, T);
+        q4s_gemv(mc.head_q4, mc.head.n_out, mc.head.n_in, b.xq, b.mtp_logits, mc.head.n_out, T, b.st);
         const int nv = mc.dv1 - mc.dv0;
         for (int i = 0; i < nl; ++i)   // each lane's last row, penalized as draft() does before the argmax
             if (reqs[(size_t) i].pen)

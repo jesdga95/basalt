@@ -454,6 +454,44 @@ struct Up {
         w.s.d = put<uint16_t>(d.data(), d.size() * 2);
         return w;
     }
+    // Quantize Q8_0 dense matrix rows to split Q4_0 (uint4 packed nibbles [rows][cols/2] + uint16_t f16 scales [rows][cols/32])
+    Q4S q4split(DW w) {
+        if (w.type != T_Q8_0) throw std::runtime_error("mtp: output.weight is not Q8_0");
+        const size_t bytes = (size_t) w.n_out * w.row_bytes, nblk = bytes / 34;
+        std::vector<uint8_t> h(bytes);
+        ck(cudaMemcpy(h.data(), w.p, bytes, cudaMemcpyDeviceToHost), "q4split: download");
+        if (store) store->free_dev(c.dev, w.p, bytes);
+        else ck(cudaFree(w.p), "q4split: free");
+        if (track) track->erase(std::remove(track->begin(), track->end(), (void*) w.p), track->end());
+        c.bytes -= bytes;
+        std::vector<uint4> q(nblk);
+        std::vector<uint16_t> d(nblk);
+        for (size_t b = 0; b < nblk; ++b) {
+            uint16_t d8h;
+            std::memcpy(&d8h, &h[b * 34], 2);
+            const float d8 = f16_to_f32(d8h);
+            const int8_t* qs = reinterpret_cast<const int8_t*>(&h[b * 34 + 2]);
+            float x[32], amax = 0.f, max_val = 0.f;
+            for (int j = 0; j < 32; ++j) {
+                x[j] = d8 * (float) qs[j];
+                const float av = std::fabs(x[j]);
+                if (amax < av) amax = av, max_val = x[j];
+            }
+            const float dq = max_val / -8.0f, id = dq != 0.f ? 1.0f / dq : 0.f;
+            d[b] = f32_to_f16(dq);
+            uint8_t pb[16];
+            for (int j = 0; j < 16; ++j) {
+                const int x0 = std::min(15, std::max(0, (int) (x[j] * id + 8.5f)));
+                const int x1 = std::min(15, std::max(0, (int) (x[j + 16] * id + 8.5f)));
+                pb[j] = (uint8_t) (x0 | (x1 << 4));
+            }
+            std::memcpy(&q[b], pb, 16);
+        }
+        Q4S out;
+        out.q = put<uint4>(q.data(), q.size() * 16);
+        out.d = put<uint16_t>(d.data(), d.size() * 2);
+        return out;
+    }
     // bf16 values [n] as the split int8 layout (per 32 values: d = amax / 127, ggml's rounding)
     Q8S q8split_bf16(const uint16_t* v, size_t n) {
         std::vector<int8_t> q(n);
@@ -1164,8 +1202,10 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
     mc.mix_down = q8("hyper_connection_mixer.input_mix_weight_down.weight");
     mc.mix_up = q8("hyper_connection_mixer.input_mix_weight_up.weight");
     std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
-    mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
-    for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
+    mc.head = up.rows(*m.g.find("output.weight"), rows);
+    mc.head_q4 = up.q4split(mc.head);
+    mc.head.p = nullptr;
+    for (const DW* d : {&w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
         if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
 }
 
@@ -1216,8 +1256,9 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
                 CardW sink;   // Up counts bytes into a CardW
                 sink.dev = mc.dev = m.cards[c].dev;
                 Up up{sink, nullptr, &mc.allocs};
-                mc.head = up.dense(up.rows(*m.g.find("output.weight"), std::vector<int>(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1)));
-                if (!mc.head.s.q) throw std::runtime_error("mtp: output.weight is not Q8_0");
+                mc.head = up.rows(*m.g.find("output.weight"), std::vector<int>(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1));
+                mc.head_q4 = up.q4split(mc.head);
+                mc.head.p = nullptr;
             } catch (const std::exception& e) { errs[c] = e.what(); }
         });
     }

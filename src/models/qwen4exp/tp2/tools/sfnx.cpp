@@ -117,9 +117,12 @@ Args parse_args(int argc, char** argv) {
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
-    if (a.draft == "dflash2") throw std::runtime_error("--draft dflash2 is not built in this engine");
-    if (a.draft != "mtp" && a.draft != "none") throw std::runtime_error("--draft takes mtp or none");
-    if (a.draft == "none") {
+    if (a.draft != "mtp" && a.draft != "dflash2" && a.draft != "none") throw std::runtime_error("--draft takes mtp, dflash2 or none");
+    if (a.draft == "dflash2") {
+        if (a.gguf.empty() || a.draft_model.empty() || (a.draft_vocab.empty() && a.mtp_dir.empty()))
+            throw std::runtime_error("--draft dflash2 needs --native, --draft-model PACK and --draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)");
+        if (a.draft_vocab.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
+    } else if (a.draft == "none") {
         if (a.gguf.empty()) throw std::runtime_error("--native is required");
         a.K = 1;                         // no drafter: nothing to verify beyond the single token
     } else if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
@@ -1243,6 +1246,99 @@ bool build_grammar_vocab(const fnx::Model& m, basalt::program::grammar::PackVoca
     return basalt::program::grammar::vocab_from_pack(vocab, type_json, tokens.size(), ends, out, err);
 }
 
+static float df2_f16_to_f32(uint16_t h) {
+    const uint32_t sign = ((uint32_t) h & 0x8000u) << 16, exp = (h >> 10) & 31u, mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant) {
+            uint32_t m = mant, e = 127 - 14;
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            bits = sign | (e << 23) | ((m & 0x3FFu) << 13);
+        } else bits = sign;
+    } else if (exp == 31) bits = sign | 0x7F800000u | (mant << 13);
+    else bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+static uint16_t df2_f32_to_f16(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    const uint32_t sign = (b >> 16) & 0x8000u, mant = b & 0x7FFFFFu;
+    const int exp = (int) ((b >> 23) & 0xFFu) - 127 + 15;
+    if (exp >= 31) return (uint16_t) (sign | 0x7C00u);
+    if (exp <= 0) return (uint16_t) sign;
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | ((mant + 0x1000u) >> 13));
+}
+
+// DFlash2 (src/df2_bridge.hpp): the pack, the draft vocabulary's rows of output.weight (quantized to Q4_0 by default
+// via FNX_DF2_HEAD_Q4=1, or Q8_0 with =0) and the embedding lookup handed to the bridge on card 0
+void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
+    std::vector<int32_t> vocab;
+    {
+        std::FILE* f = std::fopen(a.draft_vocab.c_str(), "rb");
+        if (!f) throw std::runtime_error("dflash2: cannot open the draft vocabulary " + a.draft_vocab);
+        int32_t id;
+        while (std::fread(&id, 4, 1, f) == 1) vocab.push_back(id);
+        std::fclose(f);
+        if (vocab.empty()) throw std::runtime_error("dflash2: " + a.draft_vocab + " is empty");
+        for (int32_t t : vocab)
+            if (t < 0 || t >= m.vocab) throw std::runtime_error("dflash2: " + a.draft_vocab + " holds a token outside the vocabulary");
+    }
+    const fnx::Tensor* out = m.g.find("output.weight");
+    if (!out || out->type != fnx::T_Q8_0) throw std::runtime_error("dflash2: output.weight is not Q8_0");
+    const bool q4_head = fnx::env_int("FNX_DF2_HEAD_Q4", 1) != 0;
+    const size_t rb_q8 = out->row_bytes();
+    const int nb = fnx::N / 32;
+    const size_t rb = q4_head ? (size_t) nb * 18 : rb_q8;
+    std::vector<uint8_t> rows(vocab.size() * rb);
+    if (q4_head) {
+        for (size_t i = 0; i < vocab.size(); ++i) {
+            const uint8_t* src = out->data + (size_t) vocab[i] * rb_q8;
+            uint8_t* dst = rows.data() + i * rb;
+            for (int b = 0; b < nb; ++b) {
+                uint16_t d8h;
+                std::memcpy(&d8h, src + b * 34, 2);
+                const float d8 = df2_f16_to_f32(d8h);
+                const int8_t* qs = reinterpret_cast<const int8_t*>(src + b * 34 + 2);
+                float x[32], amax = 0.f, max_val = 0.f;
+                for (int j = 0; j < 32; ++j) {
+                    x[j] = d8 * (float) qs[j];
+                    const float av = std::fabs(x[j]);
+                    if (amax < av) amax = av, max_val = x[j];
+                }
+                const float dq = max_val / -8.0f, id = dq != 0.f ? 1.0f / dq : 0.f;
+                const uint16_t dh = df2_f32_to_f16(dq);
+                std::memcpy(dst + b * 18, &dh, 2);
+                for (int j = 0; j < 16; ++j) {
+                    const int x0 = std::min(15, std::max(0, (int) (x[j] * id + 8.5f)));
+                    const int x1 = std::min(15, std::max(0, (int) (x[j + 16] * id + 8.5f)));
+                    dst[b * 18 + 2 + j] = (uint8_t) (x0 | (x1 << 4));
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < vocab.size(); ++i) std::memcpy(rows.data() + i * rb, out->data + (size_t) vocab[i] * rb_q8, rb_q8);
+    }
+    const fnx::Tensor* te = m.tok_embd;
+    auto embed = [te, &m](int tok, float* o) {
+        if (tok < 0 || tok >= m.vocab) throw std::runtime_error("dflash2: embedding of token " + std::to_string(tok));
+        const uint8_t* row = te->data + (size_t) tok * te->row_bytes();
+        for (int b = 0; b < fnx::N / 32; ++b) {
+            uint16_t dh;
+            std::memcpy(&dh, row + b * 34, 2);
+            const float d = df2_f16_to_f32(dh);
+            for (int j = 0; j < 32; ++j) o[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
+        }
+    };
+    std::string err;
+    if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, q4_head ? fnx::T_Q4_0 : fnx::T_Q8_0, embed,
+                 te->data, te->row_bytes(), m.vocab, err))
+        throw std::runtime_error(err);
+    std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
+}
+
 // the engine state after a failure part way is unknown: say why and _exit at once (the front end starts it again). No
 // destructors: freeing the conversation cache's pinned memory takes minutes, and the stdin reader thread keeps the
 // process up, while the front end waits for the ERR line or EOF
@@ -1270,15 +1366,20 @@ int main(int argc, char** argv) {
     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
     std::optional<fnx::Model> m;
     std::optional<fnx::Mtp> mtp;
+    std::optional<fnx::df2::Bridge> df2;
     std::optional<fnx::Engine> e;
     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
     try {
         m.emplace(a.gguf.c_str());
-        if (a.draft == "mtp") {
+        if (a.draft == "dflash2") {
+            df2.emplace();
+            load_dflash2(*df2, *m, a);
+        } else if (a.draft == "mtp") {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
+        else if (df2) e->df2_attach(*df2);
         if (a.grammar) {
             basalt::program::grammar::PackVocab pv;
             std::string gerr;

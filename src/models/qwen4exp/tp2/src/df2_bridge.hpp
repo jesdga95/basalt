@@ -17,7 +17,7 @@ namespace df2 {
 constexpr int kRows = 8;      // block rows: the anchor + 7 masks; also the most context rows a draft() takes
 constexpr int kDrafts = 7;
 constexpr int kTaps = 5;      // tapped layers
-constexpr int kNEmbd = 2560;
+constexpr int kNEmbd = 2048;  // Qwen4-35B-A3B hidden size (q4lite N = 2048)
 constexpr int kRing = 2048;   // positions of taps the drafter looks back over
 
 class Bridge {
@@ -31,20 +31,25 @@ public:
     // vocab: the draft vocabulary's token ids, head_rows: those tokens' rows of output.weight (Q8_0 blocks, vocab.size() * row_bytes, host);
     // embed(tok, out): the token's embedding row (N floats), host side. Everything is allocated here, before the engine sizes its K/V pool
     bool load(const std::string& pack, int device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
-              int head_type, std::function<void(int, float*)> embed, std::string& err);
+              int head_type, std::function<void(int, float*)> embed, const void* tok_embd_q8, size_t tok_embd_row_bytes,
+              int tok_vocab, std::string& err);
     int device() const;
     int lanes() const;
     const std::vector<int>& tap_layers() const;   // {5, 15, 25, 35, 45}
     uint64_t vram_bytes() const;                  // everything it holds on its card
 
-    // window taps: R (stride D = 4 N), bo (stride N) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
+    // window taps: mixed rows (stride N) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
     // for tap slot `slot`. Enqueued on `stream`, so it can be captured into a graph
-    static void tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, void* stream);
+    static void tap(const float* mixed, int rows, int slot, float* out, int64_t out_stride, void* stream);
 
     float* landing(int lane) const;   // [kRows][kTaps][kNEmbd] on the drafter's card: the rows a draft() reads (its graphs are captured on it)
     void* stream(int lane) const;
     // the committed rows' taps (device, [n][kTaps * kNEmbd]) for positions pos0 ... into lane's ring; waits
     bool context(int lane, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    // early context precompute during verify(): starts on cs2 after taps_ev once row 0..n-1 taps are ready in taps_dev
+    bool early_context(int lane, const float* taps_dev, int n, int64_t pos0, void* taps_ev, std::string& err);
+    bool has_early_context(int lane, int n, int64_t pos0) const;
+    void clear_early_context(int lane);
     // one round: rows 0..n_new-1 of landing(lane) are the committed rows at pos0 ..., anchor the last committed token (at pos0 + n_new)
     bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err);
     bool finish(int lane, int32_t* drafts, float* probs, std::string& err);   // kDrafts of each

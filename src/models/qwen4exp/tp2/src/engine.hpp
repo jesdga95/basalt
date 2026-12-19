@@ -362,6 +362,8 @@ private:
     // DFlash2 state
     df2::Bridge* df2_ = nullptr;
     std::vector<int> df2_slot_;      // layer -> tap slot, -1 none
+    int df2_last_tap_layer_ = -1;
+    cudaEvent_t df2_taps_ev_ = nullptr;
     float* df2_tapw_ = nullptr;      // the drafter's card: [MAXT][kTaps][N], the last window's taps
     struct Df2Lane {
         float* ring = nullptr;       // pinned host (mapped): [kRing][kTaps][N], position % kRing
@@ -372,7 +374,7 @@ private:
     void df2_tap_window(int l, int T);
     void df2_catch_up(int lane, int pos0);
     void df2_forget(int lane);       // the lane's sequence changed: drafter ring and host ring empty
-    void df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj);
+    void df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* mixed);
     void mtp_enqueue(int T);
     void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);
     const Mtp* mtp_ = nullptr;

@@ -201,16 +201,19 @@ if(BASALT_TP2)
   set(_tp2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4exp/tp2)
   set(_tp2_engine
     ${_tp2}/src/gguf.cpp ${_tp2}/src/model.cpp ${_tp2}/src/store.cpp ${_tp2}/src/moe_mma.cu ${_tp2}/src/engine.cu
-    ${_tp2}/src/engine_common.cu ${_tp2}/src/prefill.cu ${_tp2}/src/session.cpp ${_tp2}/src/batch.cpp
+    ${_tp2}/src/engine_common.cu ${_tp2}/src/prefill.cu ${_tp2}/src/df2_bridge.cpp ${_tp2}/src/session.cpp ${_tp2}/src/batch.cpp
     ${_tp2}/tools/sfnx.cpp)
   set_source_files_properties(${_tp2}/src/gguf.cpp ${_tp2}/src/model.cpp ${_tp2}/src/store.cpp ${_tp2}/src/session.cpp
-                              ${_tp2}/src/batch.cpp ${_tp2}/tools/sfnx.cpp PROPERTIES LANGUAGE CUDA)
+                              ${_tp2}/src/df2_bridge.cpp ${_tp2}/src/batch.cpp ${_tp2}/tools/sfnx.cpp PROPERTIES LANGUAGE CUDA)
   set(_tp2_parts "")
   foreach(_p RANGE 0 8)
     set(_f ${CMAKE_CURRENT_BINARY_DIR}/tp2_kernels_p${_p}.cu)
     file(GENERATE OUTPUT ${_f} CONTENT "#define FNX_KPART ${_p}\n#include \"${_tp2}/src/kernels.cu\"\n")
     list(APPEND _tp2_parts ${_f})
   endforeach()
+  # p2 holds the MoE dispatch for every expert type and dominates a TP2 build. Split its
+  # optimization across threads without changing the emitted kernels.
+  set_property(SOURCE ${CMAKE_CURRENT_BINARY_DIR}/tp2_kernels_p2.cu APPEND PROPERTY COMPILE_OPTIONS "--split-compile=8")
   add_library(tp2_grammar STATIC
     ${CMAKE_SOURCE_DIR}/src/program/grammar/grammar.cpp
     ${CMAKE_SOURCE_DIR}/src/program/grammar/grammar_mask.cpp
@@ -227,7 +230,7 @@ if(BASALT_TP2)
   add_executable(basalt-tp2 ${_tp2_engine} ${_tp2_parts})
   target_include_directories(basalt-tp2 PRIVATE ${_tp2}/src ${_tp2}/tools ${_tp2} ${CMAKE_SOURCE_DIR}/include ${CUDAToolkit_INCLUDE_DIRS})
   target_compile_definitions(basalt-tp2 PRIVATE FNX_NCARD=2 FNX_ARCH=75 FNX_27B=0 FNX_Q4LITE=1 FNX_HOSTRING=0
-                             FNX_PF_JOB=64 FNX_DIR="${_tp2}")
+                             FNX_PF_JOB=64 FNX_DF2=1 FNX_DIR="${_tp2}")
   target_compile_options(basalt-tp2 PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>

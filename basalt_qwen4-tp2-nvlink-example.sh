@@ -12,11 +12,14 @@
 #   BASE      required: the directory holding split-native-*.gguf, tokenizer/ and mtp-bf16/
 #   ENGINE    the TP2 executable (default: bin/basalt-tp2)
 #
-#   QUANT=iq4nl|iq3s   (default: iq4nl; iq4nl keeps ~2 GiB of experts in RAM at 1M ctx)
+#   QUANT=iq4nl|iq3s   (default: iq4nl; iq4nl keeps ~1 GiB of experts in RAM at 1M ctx)
 #   VISION=1|0         images on|off (default: 1; the basalt-vision-tp2 sidecar)
 #   VISION_GPU=0       encoder card: 0 = CPU (default), otherwise a GPU number
 #   GRAMMAR=0|1        grammar enforcement (default: 0, off; set 1 for JSON Schema/tools)
-#   SPEC=3             (MTP draft depth, default 3)
+#   DRAFT=dflash2|mtp|none  (drafter kind, default dflash2)
+#   DRAFT_MODEL        (required when DRAFT=dflash2: path to DF2P .pack)
+#   DRAFT_VOCAB        (draft vocabulary file; defaults to $MTP_DIR/draft_vocab.bin)
+#   SPEC=7             (draft depth, default 7 for dflash2, 3 for mtp)
 #   LOOKUP=15          (n-gram lookup draft depth, default 15)
 #   MAX_CONTEXT=1048576
 #   BATCH=1            server batch slots (default 1; grammar is enforced in batch slots too)
@@ -47,7 +50,7 @@ case "$QUANT" in
   iq4nl)
     NATIVE="${NATIVE:-$BASE/split-native-iq4nl-q8ple.gguf}"
     MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-iq4nl-tp2-nvlink}"
-    DEF_EXPERT_RAM_GIB="2.0"
+    DEF_EXPERT_RAM_GIB="1.0"
     ;;
   *)
     echo "basalt_qwen4-tp2-nvlink: QUANT must be iq3s or iq4nl (got: $QUANT)" >&2
@@ -57,12 +60,24 @@ esac
 
 TOKENIZER="${TOKENIZER:-$BASE/tokenizer}"
 MTP_DIR="${MTP_DIR:-$BASE/mtp-bf16/rt-lr288-v2}"
+DRAFT="${DRAFT:-dflash2}"
+DRAFT_MODEL="${DRAFT_MODEL:-$BASE/dflash-Qwen4-35B-A3B-q4_0.pack}"
+DRAFT_VOCAB="${DRAFT_VOCAB:-$MTP_DIR/draft_vocab.bin}"
 EXPERT_PROFILE="${EXPERT_PROFILE:-$BASE/expert-profile-q4lite-uniform-raw.bin}"
 
 PORT="${PORT:-8095}"
 GPUS="${GPUS:-0,1}"
 MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
-SPEC="${SPEC:-3}"
+# Up to the K/V pool's own pages, all routed experts fit in VRAM. Longer contexts reserve a
+# host expert budget up front instead of letting the arena lend the experts later.
+if [[ "$QUANT" == iq4nl && "$MAX_CONTEXT" -le 700000 ]]; then
+    DEF_EXPERT_RAM_GIB="0"
+fi
+if [ "$DRAFT" = "dflash2" ]; then
+    SPEC="${SPEC:-7}"
+else
+    SPEC="${SPEC:-3}"
+fi
 LOOKUP="${LOOKUP:-15}"
 CONV_CACHE_MIB="${CONV_CACHE_MIB:-4096}"
 BATCH="${BATCH:-1}"
@@ -110,7 +125,12 @@ check() {
     [ -f "$META_HELPER" ] || die "metadata pack helper missing: $META_HELPER"
     [ -f "$BASALT/serve/server.py" ] || die "Basalt server missing: $BASALT/serve/server.py"
     [ -f "$NATIVE" ] || die "split-native GGUF missing: $NATIVE"
-    [ -d "$MTP_DIR" ] || die "MTP dir missing: $MTP_DIR"
+    if [ "$DRAFT" = "dflash2" ]; then
+        [ -f "$DRAFT_MODEL" ] || die "DFlash2 pack missing: $DRAFT_MODEL"
+        [ -f "$DRAFT_VOCAB" ] || die "draft vocab missing: $DRAFT_VOCAB"
+    elif [ "$DRAFT" = "mtp" ]; then
+        [ -d "$MTP_DIR" ] || die "MTP dir missing: $MTP_DIR"
+    fi
     [ -f "$EXPERT_PROFILE" ] || die "expert profile missing: $EXPERT_PROFILE"
     [ -d "$TOKENIZER" ] || die "tokenizer missing: $TOKENIZER"
     case "$GRAMMAR" in
@@ -135,14 +155,14 @@ write_config() {
     fi
     ENGINE_LOG="$("$PY" "$META_HELPER" "${meta_args[@]}")"
     printf '%s\n' "$ENGINE_LOG" > "$ENGINE_LOG_FILE"
-    "$PY" - "$CONFIG" "$META_PACK" "$NATIVE" "$MTP_DIR" "$MODEL_NAME" "$MAX_CONTEXT" "$SPEC" "$LOOKUP" "$CONV_CACHE_MIB" "$BATCH" "$GPUS" "$VISION_MODE" "$VISION_BIN" "$GRAMMAR" <<'PYEOF'
+    "$PY" - "$CONFIG" "$META_PACK" "$NATIVE" "$DRAFT" "$MTP_DIR" "$DRAFT_MODEL" "$DRAFT_VOCAB" "$MODEL_NAME" "$MAX_CONTEXT" "$SPEC" "$LOOKUP" "$CONV_CACHE_MIB" "$BATCH" "$GPUS" "$VISION_MODE" "$VISION_BIN" "$GRAMMAR" <<'PYEOF'
 import json, sys
-(out, meta_pack, native, mtp_dir, model_name, ctx, spec, lookup, conv_mib, batch, gpus, vision_mode, vision_bin, grammar) = sys.argv[1:]
+(out, meta_pack, native, draft, mtp_dir, draft_model, draft_vocab, model_name, ctx, spec, lookup, conv_mib, batch, gpus, vision_mode, vision_bin, grammar) = sys.argv[1:]
 cfg = {
     "version": 2,
     "engine": {
         "native": native,
-        "mtp": mtp_dir,
+        "draft": draft,
         "max-context": int(ctx),
         "spec": int(spec),
         "lookup": int(lookup),
@@ -156,6 +176,11 @@ cfg = {
         "grammar": bool(int(grammar)),
     }],
 }
+if draft == "dflash2":
+    cfg["engine"]["draft-model"] = draft_model
+    cfg["engine"]["draft-vocab"] = draft_vocab
+elif draft == "mtp":
+    cfg["engine"]["mtp"] = mtp_dir
 if int(batch) != 1:
     cfg["models"][0]["max-running"] = int(batch)
 if vision_mode:

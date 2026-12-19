@@ -15,42 +15,76 @@ with NVLink/CUDA P2P), ported from Strata's sFNX split engine. It is a separate 
 
 - **Build:** `-DBASALT_TP2=ON` builds `bin/basalt-tp2` for `sm_75` (CUDA architecture `75-real`) with the Qwen4-35B-A3B
   (`q4lite`) geometry and two cards (`FNX_NCARD=2`, `FNX_Q4LITE=1`), and the F16 `sm_75` vision sidecar
-  `bin/basalt-vision-tp2` it depends on; the option is off by default and lives in [CMakeLists.txt](CMakeLists.txt) and
-  [qwen4exp.cmake](src/models/qwen4exp/qwen4exp.cmake).
+  `bin/basalt-vision-tp2` it depends on (`tp2_kernels_p2.cu` uses `--split-compile=8` to speed up builds); the option
+  is off by default and lives in [CMakeLists.txt](CMakeLists.txt) and [qwen4exp.cmake](src/models/qwen4exp/qwen4exp.cmake).
 - **Engine:** the Qwen4 topology is split across both cards on every layer: query/attention heads, GDN heads,
   routed and shared expert widths, and the output vocabulary. The hyper-connections, router and embeddings are
   replicated; each layer exchanges its partial sums across the cards. K/V pages are split across the cards by
   position; each card computes its partial attention on its pages and the cards merge the partials on the ring,
   while the output heads are split.
-- **sm_75 tensor-core kernels:** INT8 tensor-core prompt attention with the sm_75 register software-prefetch pipeline;
-  the GDN chunk scan with `mma.sync.aligned.m16n8k8`, single-buffered shared memory (62,480 B / 63,504 B with the fused
-  tail norm), multi-tile `NTL=2` occupancy on 16-head splits, and the 64 KiB GDN layout; the prompt-path routed experts
-  on Turing's HMMA.1688 (`mma.sync.aligned.m16n8k8`)
-  with `ldmatrix.x4` operand loads (`FNX_PFX_MOE_884=1` falls back to the HMMA.884 path for bitwise parity with
-  earlier builds, and pre-sm_75 builds keep HMMA.884), software-pipelining the next K-step's raw weights and
-  activations into registers while the current HMMA step runs, dequantizing weight tiles to f16 in shared memory and
-  computing 32x32 warp corner tiles; QSA active-pool trimming, the 32-row
-  Q-resident 16-page tensor-core scorer, 16-bit scores, `uint4`-vectorized warp-coalesced radix select, and the
-  decode tensor-core scorer and full-SM parallel decode select (both extended up to `T <= 8`).
-  In TP2 decode over NVLink P2P, `k_idx_score_tc_dec` shards the key range across both cards and dual-writes scores,
-  with deterministic ascending cell emission. Small-launch fusion keeps decode and prompt passes compact: the shared
-  expert's gate/up and down in the routed-expert launches (`FNX_SH_FUSE`), the router and routing in one launch,
-  `attn_prep` and `kv_append` in one launch, the QSA indexer's prep and pooling in one launch, the GDN `ab` projection
-  beside `qkvz` where shapes allow, and one-barrier hyper-connection reads for short windows (`FNX_HC1`).
+- **sm_75 tensor-core kernels:** QSA 8-token block-union `Q8->FP16` prompt attention (`k_qsa_build_union` +
+  `k_pf_attn_union_hmma`) using zero-I2F `0x6400`/`0xE480` int8-to-f16 unpacking, full 16-row `HMMA.1688`
+  (`mma.sync.aligned.m16n8k8`), double-buffered cell/mask metadata, 0-spill V register prefetch overlapped with `QK^T`
+  (via `Q_REG_C16=12` + 4-slice `s_qspill`), `ex2.approx.ftz.f32`, and dead `p.k`/`p.v` workspace reuse for zero extra
+  VRAM (`AU_TGRP=8`, chosen over `AU_TGRP=16` which regressed at 800K span due to union inflation and reduced CTA waves;
+  `FNX_PFX_ATTN_I8=2` selects the legacy single-token INT8 IMMA kernel `k_pf_attn_i8` with sm_75 register software
+  prefetch); the GDN chunk scan with `mma.sync.aligned.m16n8k8`, single-buffered shared memory
+  (62,480 B / 63,504 B with the fused tail norm), multi-tile `NTL=2` occupancy on 16-head splits, and the 64 KiB GDN
+  layout; prompt-path routed experts on Turing's `HMMA.1688` (`k_moe_mma_128` 128x64 tiles for `IQ4_NL`, `IQ4_XS`,
+  `Q4_K` and `Q4_0`, using 32/64-bit aligned loads, `0x6480`/`0x6408` `half2` SIMD dequantization and `ldmatrix.x4`,
+  bit-exact to `64x64` `HMMA.1688`; `FNX_PFX_MOE_884=1` falls back to `HMMA.884`); QSA active-pool trimming, the 32-row Q-resident 16-page
+  tensor-core scorer, 16-bit scores, `uint4`-vectorized warp-coalesced radix select (`k_idx_select` Pass 4 uses
+  `__ldg` + `uint4` 256-key warp block-skipping with exact scalar fallback on hits, cutting realistic 800K select
+  from `3.48 ms` to `2.91 ms` with `diff = 0`), and the decode tensor-core scorer
+  and full-SM parallel decode select (both extended up to `T <= 8`). In TP2 decode over NVLink P2P,
+  `k_idx_score_tc_dec` shards the key range across both cards and dual-writes scores, with deterministic ascending cell
+  emission.
+- **Decode & MoE micro-optimizations:** 4-lane/row warp-shuffle `Q4_0` and `IQ4_NL` MoE down (`k_moe_down_q4_0_4l`
+  and `k_moe_down_iq4_nl_4l` paired with `k_moe_h` for `ffs == 256`, eliminating `dn_part` shared memory and the
+  second block barrier via `__ldcs` register-cached weights and `get_int_from_table_16` LUT unpacking for `IQ4_NL`;
+  on GPU microbenchmarks, `IQ4_NL` down drops from `0.0447` to `0.0299 ms` at `T=5, nj=35` and `0.0648` to `0.0387 ms`
+  at `T=8, nj=46`), 64-bit `uint2`
+  `__ldcs` streaming loads in `vec_dot_iq4_xs_q8_1` (`k_moe_gu_sd`), streaming `__ldcs` weights for large dense matrices
+  (`output.weight`, `rows >= 8192` in `k_q8s`), LPT job sorting (descending by row count) for wide MoE windows
+  (`T > 8`), and single-kernel `k_hc` without barrier `__nanosleep` and with hoisted `inj_g` / `__ldg` weights. Small-launch
+  fusion keeps decode and prompt passes compact: the shared expert's gate/up and down in the routed-expert launches
+  (`FNX_SH_FUSE`), the router and routing in one launch, `attn_prep` and `kv_append` in one launch, the QSA indexer's
+  prep and pooling in one launch, the GDN `ab` projection beside `qkvz` where shapes allow, and one-barrier
+  hyper-connection reads for short windows (`FNX_HC1`, default `3`; ABBA against `5` with `k_moe_down_iq4_nl_4l`
+  measured `308.8` vs `305.5 tok/s` on Short CSV and `379.8` vs `380.1 tok/s` on Short LRU).
 - **P2P / NVLink path:** decode sums and the prompt-path exchange use device-memory rings and the prompt P2P push
   (`FNX_HOSTRING=0`), skipping the redundant device-to-device receive copy when peer access is on. The engine checks
   the PCI IOMMU groups (`iommu=pt`) and BAR1 before using it. A prompt chunk's sums run on a copy-engine stream while
   the next chunk computes (`FNX_PF_OVERLAP`), in passes of up to four chunks (`FNX_PF_PASS`).
-- **Prompt path:** dense matrices are converted to f16 and multiplied through cuBLAS tensor cores (fp32 accumulation);
-  the router runs as an f32 sgemm and the bf16 indexer projections through f32 sgemm. Each chunk's
-  hyper-connection read is split across the cards: by default (`FNX_PF_HCSPLIT=2`) each card reads its half of the
-  rows and the cards swap the resulting `mixed` rows through host memory (as f16 with `FNX_PF_HCSPLIT_F16=1`), using a
-  cublasLt algorithm calibrated at start to give row-count-independent results; `FNX_PF_HCSPLIT=1` keeps the split
-  bit-identical to the unsplit read. QSA block selection for prompt rows is split as well: each card selects half of
-  the rows for both cards and exchanges the peer's cell lists over NVLink.
+- **Prompt path:** dense matrices, the GDN `ab` projection and the bf16 QSA indexer projections (`k_bf16_f16` reusing
+  `p.xh`) are converted to f16 and multiplied through cuBLAS tensor cores (`fp32` accumulation), while the router stays
+  `f32` sgemm by default (`FNX_PF_ROUTER_F16=1` opts into FP16 Tensor Core router GEMM reusing `p.wh` and skipping
+  `k_f16_f32` in `swap_join` when `p.moe_q8` is off; measured ~2.5%–3% faster 32K–500K prefill, but kept opt-in because
+  FP16 weight rounding flips borderline top-8 routing decisions). `Engine::embed_rows` parallelizes token embedding and
+  24-head PLE n-gram unpacking across up to 8 CPU threads when `T >= 256`. `k_hcb_prep`, `k_hcb_mixinj`, `k_pfr_addend`,
+  `k_q8s_f16`, `k_f16_f32`/`k_f32_f16` and the P2P ring
+  pack/add/out kernels use `float4` / `uint2` 4-element vectorized memory accesses. Each chunk's hyper-connection read
+  is split across the cards: by default (`FNX_PF_HCSPLIT=2`) each card reads its half of the rows and the cards swap
+  the resulting `mixed` rows through host memory (as f16 with `FNX_PF_HCSPLIT_F16=1`), using a cublasLt algorithm
+  calibrated at start to give row-count-independent results, and `swap_join` passes `p.mixhk[j]` directly as `f16`
+  (skipping `k_f16_f32` on attention halves and eliminating `p.xh` D2D copies across both attention and FFN halves);
+  `FNX_PF_HCSPLIT=1` keeps the split bit-identical to the unsplit read. QSA block selection for prompt rows is split as
+  well: each card selects half of the rows for both cards and exchanges the peer's cell lists over NVLink.
 - **Qwen4/MTP support:** the `q4lite` shape metadata, a uniform q4lite expert profile
-  ([expert-routes-q4lite.bin](src/models/qwen4exp/tp2/data/expert-routes-q4lite.bin)), MTP v2 drafter loading,
-  n-gram lookup drafting and the sFNX stdin/stdout request protocol (`GEN`, `BGEN`, `STOP`, `BYIELD`, `QUIT`).
+  ([expert-routes-q4lite.bin](src/models/qwen4exp/tp2/data/expert-routes-q4lite.bin)), MTP v2 drafter loading with split
+  `Q4_0` (`Q4S`) draft-head quantization (`mc.head`, saving ~54 MiB/card and running `k_q4s` on the last window row
+  only in `mtp_enqueue`), calibrated adaptive chain-length parameters in `session.cpp`, n-gram lookup drafting and the
+  sFNX stdin/stdout request protocol (`GEN`, `BGEN`, `STOP`, `BYIELD`, `QUIT`).
+- **DFlash2 block drafter (`FNX_DF2=1`):** self-contained Turing `sm_75` kernels and bridge
+  ([df2_kernels.cuh](src/models/qwen4exp/tp2/src/df2_kernels.cuh), [df2_bridge.cpp](src/models/qwen4exp/tp2/src/df2_bridge.cpp),
+  [df2_bridge.hpp](src/models/qwen4exp/tp2/src/df2_bridge.hpp)) adapted for Qwen4-35B-A3B (`kNEmbd=2048`, `5` layers,
+  `16` Q heads / `2` KV heads, FP16 KV ring + `HMMA.1688` Tensor Core causal block attention, `Q4_0` trunk + `Q8_0`/`Q4_0`
+  selector codebooks, `Q4_0` split `106,299`-token draft head with `Q4S_R=4`, GPU-side `Q8_0` anchor dequant, early
+  context precompute overlapped with verify tail `L36..39/head`, CUDA graph capture for `n_new=0..8`), tapping
+  `b.mixed` / `p.mixed` at `target_layers = {20, 24, 28, 32, 36}`. [dflash2_gguf_pack.py](src/models/qwen4exp/tp2/tools/dflash2_gguf_pack.py)
+  converts `dflash-Qwen4-35B-A3B-Q8_0.gguf` into the `DF2P` `.pack` format (`Q4_0` trunk). Enable with
+  `--draft dflash2 --draft-model PACK --draft-vocab FILE --spec 7` (or `DRAFT=dflash2` in
+  [basalt_qwen4-tp2-nvlink-example.sh](basalt_qwen4-tp2-nvlink-example.sh)).
 - **Grammar (single-batch and multi-batch):** the `--grammar on` path in the TP2 engine uses Basalt's grammar
   library. It builds the vocabulary from the GGUF tokenizer, enforces JSON Schema, JSON object and tools (raw GBNF
   through the server's `--gbnf-grammar on` raw APIs) and samples under the allow mask from the full logits. The
@@ -72,8 +106,8 @@ with NVLink/CUDA P2P), ported from Strata's sFNX split engine. It is a separate 
   K/V supports a 1M-token context, `--conversation-cache-mib` parks and reuses conversation prefixes, and
   `FNX_EXPERT_RAM_GIB` with the q4lite expert profile places cold experts in host RAM. The MTP draft experts are
   stored as Q4_0 (`FNX_MTP_EXPERTS`).
-- **Tuning switches:** `FNX_PFX_ATTN_I8`, `FNX_PFX_GDN_TC`, `FNX_PF_HCSPLIT=1`, `FNX_DEC_QSA_SHARD`, `FNX_PF_JOB`
-  and `FNX_HC1` expose the measured fast paths for A/B runs.
+- **Tuning switches:** `FNX_PFX_ATTN_I8`, `FNX_PFX_GDN_TC`, `FNX_PF_HCSPLIT=1`, `FNX_PF_ROUTER_F16`,
+  `FNX_DEC_QSA_SHARD`, `FNX_PF_JOB` and `FNX_HC1` expose the measured fast paths for A/B runs.
 - **Conversion tools:** `tools/convert/qwen4_split_gguf.py`, `qwen4_split_native.py`, `qwen4_mtp_lr288.py`,
   `mtp_qwen4_rt.py`, `draft_vocab.py` and their GGUF/quant libraries (`basalt_gguf.py`, `basalt_quants.py`,
   `basalt_quant_tables.py`); `test_qwen4_split_gguf.py` passes.
@@ -86,12 +120,65 @@ with NVLink/CUDA P2P), ported from Strata's sFNX split engine. It is a separate 
 cmake --preset release -DBASALT_MODELS=qwen4exp -DBASALT_TP2=ON
 cmake --build --preset release --target basalt-tp2 basalt-vision-tp2
 
+# Default MTP drafter:
 CUDA_VISIBLE_DEVICES=0,1 bin/basalt-tp2 --serve \
   --native /path/to/split-native-iq4nl-q8ple.gguf \
   --mtp /path/to/mtp-bf16/rt-lr288-v2 \
   --max-context 1048576 --spec 3 --lookup 15 \
   --conversation-cache-mib 4096 --batch 1 --vision
+
+# DFlash2 block drafter (Q4_0 pack + draft vocabulary):
+CUDA_VISIBLE_DEVICES=0,1 bin/basalt-tp2 --serve \
+  --native /path/to/split-native-iq4nl-q8ple.gguf \
+  --draft dflash2 \
+  --draft-model /path/to/dflash-Qwen4-35B-A3B-q4_0.pack \
+  --draft-vocab /path/to/mtp-bf16/rt-lr288-v2/draft_vocab.bin \
+  --max-context 1048576 --spec 7 --lookup 15 \
+  --conversation-cache-mib 4096 --batch 1 --vision
 ```
+
+### Preparing the DFlash2 drafter (`DF2P` pack)
+
+1. **Download `dflash-Qwen4-35B-A3B-Q8_0.gguf`** (`412 MiB`, SHA-256 `641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c`) from
+   [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf`, or mirror `hf-mirror.com`):
+
+   ```sh
+   hf download unsloth/Qwen4-35B-A3B-GGUF \
+     --include "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf" \
+     --local-dir /path/to/Qwen4-35B-A3B
+   # If downloaded into MTP/, move or reference MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf
+   ```
+
+2. **Convert the GGUF to a `DF2P` `.pack`** with [dflash2_gguf_pack.py](src/models/qwen4exp/tp2/tools/dflash2_gguf_pack.py) (requires `numpy`). By default it quantizes the 5-layer dense trunk (`fc`, attention, MLP, dynamic conv projections, and `selector_hidden`) to `Q4_0` and keeps the selector codebooks in `Q8_0` (`286.2 MB`, `273 MiB`, 81 tensors):
+
+   ```sh
+   python3 src/models/qwen4exp/tp2/tools/dflash2_gguf_pack.py \
+     /path/to/Qwen4-35B-A3B/dflash-Qwen4-35B-A3B-Q8_0.gguf \
+     /path/to/Qwen4-35B-A3B/dflash-Qwen4-35B-A3B-q4_0.pack
+   # Optional flags:
+   #   --q8           keep 2D trunk matrices in Q8_0 (420.2 MB)
+   #   --q4-selector  also quantize selector predecessor/successor codebooks to Q4_0
+   ```
+
+3. **Prepare the draft vocabulary (`draft_vocab.bin`)**: DFlash2 shares the `int32` frequent-token list used by MTP (`--draft-vocab /path/to/mtp-bf16/rt-lr288-v2/draft_vocab.bin`, `106,299` tokens). If you do not have an MTP runtime directory, build one from the target GGUF using [draft_vocab.py](tools/convert/draft_vocab.py):
+
+   ```sh
+   python3 tools/convert/draft_vocab.py \
+     --gguf /path/to/Qwen4-35B-A3B-00001-of-00002.gguf \
+     --base src/models/qwen4exp/tp2/data/draft_vocab_en.bin \
+     --add cjk --out /path/to/Qwen4-35B-A3B/draft_vocab.bin
+   ```
+
+4. **Run via the example launcher or directly**:
+   - Via [basalt_qwen4-tp2-nvlink-example.sh](basalt_qwen4-tp2-nvlink-example.sh) (`DRAFT=dflash2`, `SPEC=7`, and `FNX_EXPERT_RAM_GIB=1.0` are the defaults):
+
+     ```sh
+     BASE="/path/to/Qwen4-35B-A3B" ./basalt_qwen4-tp2-nvlink-example.sh start
+     # Override back to MTP if desired:
+     # BASE="/path/to/Qwen4-35B-A3B" DRAFT=mtp ./basalt_qwen4-tp2-nvlink-example.sh start
+     ```
+
+   - Relevant environment variables: `FNX_DF2_HEAD_Q4=1` (default `1`: quantizes the gathered `106,299`-row `output.weight` draft head to `Q4_0` split `Q4S`; `0` keeps `Q8_0`), `FNX_DF2_CONF=0.45` (cumulative selector probability cutoff for block draft length `1..7`), `FNX_DF2_ADAPT=0` (default `0`: use the selector's `kmax`; `1` applies the MTP adaptive `chain_len` cutoff to DFlash2), and `FNX_DF2_TRACE=1` (per-round catch-up and drafter timing trace).
 
 The executable speaks the sFNX line protocol. It also mounts in Basalt's own Python server through
 `tools/tp2_meta_pack.py` (a metadata/tokenizer pack, with the vision projector when images are enabled: the engine
@@ -100,7 +187,8 @@ loads its own native files) and
 objects (JSON schema, JSON object, tools and raw GBNF) on solo and batch (`--batch`/`max-running`) windows alike;
 the batch path also handles the server's held prompts. A grammar lane takes one row a window (no drafts), while
 other batch lanes keep their MTP drafts. Images use Basalt's `bin/basalt-vision-tp2` sidecar (CPU or an sm_75 GPU on
-F16 tensor cores). DFlash2 is not built into this target (the MTP drafter and n-gram lookup are). The full
+F16 tensor cores). Both MTP (`--draft mtp`, default) and DFlash2 (`--draft dflash2 --draft-model PACK --draft-vocab FILE`)
+are supported alongside n-gram lookup. The full
 options, conversion commands, server configuration and limits are in the
 [TP2 guide](docs/models/qwen4-35b-a3b-tp2.md).
 
@@ -123,8 +211,8 @@ BASE="/path/to/Qwen4-35B-A3B" ./basalt_qwen4-tp2-nvlink-example.sh up
 BASE="/path/to/Qwen4-35B-A3B" GRAMMAR=1 VISION_GPU=2 ./basalt_qwen4-tp2-nvlink-example.sh restart
 ```
 
-The defaults are `GRAMMAR=0` (structured/tool grammar off), `VISION_GPU=0` (CPU image encoder), `BATCH=1`,
-`QUANT=iq4nl` and `PORT=8095`. `start` and `restart` wait for the server to report `loaded=true` and run the warm-up;
+The defaults are `DRAFT=dflash2` (`SPEC=7`), `GRAMMAR=0` (structured/tool grammar off), `VISION_GPU=0` (CPU image encoder), `BATCH=1`,
+`QUANT=iq4nl` (`FNX_EXPERT_RAM_GIB=1.0` at 1M ctx) and `PORT=8095`. `start` and `restart` wait for the server to report `loaded=true` and run the warm-up;
 `up` runs in the foreground, prints the ready URL once the server is loaded and continues tailing the logs; `stop`,
 `status` and `log` do what their names say. The other overrides (`SPEC`, `LOOKUP`, `MAX_CONTEXT`, `GPUS`, `VISION`,
 `CACHE`, `BASALT`, `BASE`) are listed in the script header.
@@ -137,22 +225,39 @@ Measured on a two-card Turing (`sm_75`) TP2 setup over NVLink/CUDA P2P, with the
 tokens. Prompt token counts were exact at each tier. Prefill is the engine's prompt throughput and decode is its
 predicted throughput (MTP enabled).
 
-| Context tier | Metric | IQ4_NL (TP2) |
-| --- | --- | ---: |
-| Short conversation (common tasks / long replies) | Prefill | **467.8 tok/s** (0.09 s; 40 tok) |
-| | Decode | **251.4 tok/s** |
-| 32K (31,147 tok) | Prefill | **6,219.3 tok/s** (5.01 s) |
-| | Decode | **223.9 tok/s** |
-| 200K (194,688 tok) | Prefill | **6,137.6 tok/s** (31.72 s) |
-| | Decode | **203.8 tok/s** |
-| 500K (486,618 tok) | Prefill | **5,649.7 tok/s** (86.13 s) |
-| | Decode | **222.7 tok/s** |
-| 800K (778,548 tok) | Prefill | **5,259.5 tok/s** (148.03 s) |
-| | Decode | **232.3 tok/s** |
+| Context tier | Metric | IQ4_NL MTP (`SPEC=3`, `2.0G` RAM) | IQ4_NL DFlash2 (`SPEC=7`, `1.0G` RAM, `CONF=0.45`) |
+| --- | --- | ---: | ---: |
+| Short conversation (40–62 tok; 48–512 out) | Prefill | **303.0 tok/s** (0.18 s; 54 tok) | **606.1 tok/s** (median: 407.7 / 606.1 / 676.5) |
+| | Decode | **257.1 tok/s** (median of 3: 253.9 / 257.1 / 306.6) | **296.4 tok/s** (median of 3: 296.4 / 387.5 / 227.4) |
+| 32K (31,147 / 32,000 tok) | Prefill | **7,255.3 tok/s** (4.29 s) | **7,477 tok/s** (4.28 s) |
+| | Decode | **224.2 tok/s** (12.98 ms/round) | **279.8 tok/s** |
+| 200K (199,999 / 200,000 tok) | Prefill | **7,019.8 tok/s** (28.49 s) | **7,182.6 tok/s** (27.85 s) |
+| | Decode | **249.8 tok/s** (11.39 ms/round) | **299.6 tok/s** (77.8% acc, 12.75 ms/round) |
+| 500K (500,000 tok) | Prefill | **6,316.5 tok/s** (79.16 s) | **6,495.4 tok/s** (76.98 s) |
+| | Decode | **256.8 tok/s** (12.16 ms/round) | **297.5 tok/s** (77.6% acc, 13.24 ms/round) |
+| 800K (800,000 tok) | Prefill | **5,792.2 tok/s** (138.12 s) | **5,968.6 tok/s** (134.03 s) |
+| | Decode | **215.3 tok/s** (13.51 ms/round) | **250.5 tok/s** (73.1% acc, 17.62 ms/round) |
 
-The short-conversation figures are the medians of three runs (prefill 213.7, 470.6 and 467.8 tok/s; decode 221.1,
-251.4 and 251.9 tok/s; the first run was cold). The short prefill is a 40-token prompt and is dominated by fixed
-overhead. The 200K request stopped after 211 generated tokens; the other long-context requests generated 256.
+The short-conversation figures are the medians of three 512-token runs (CSV, LRU, Math: prefill 253.2 / 383.4 / 303.0 tok/s; decode 257.1 / 253.9 / 306.6 tok/s). Long-context tiers generated 256 tokens at 32K and 800K, and 128 tokens at 200K/500K.
+For DFlash2 (`dflash-Qwen4-35B-A3B-q4_0.pack` + `Q4_0` 106,299-token draft head, `405.7 MiB` VRAM on card 0, `280 / 1345 MiB` free at `1M` ctx, `1,328,064` K/V pool positions free), the table reflects the latest lossless defaults: `FNX_DF2_CONF=0.45` (`FNX_DF2_ADAPT=0`), `FNX_DF2_EARLY=1` (early context overlap with verify tail), FP16 `HMMA.1688` attention, GPU `Q8_0` anchor dequant, `k_moe_down_iq4_nl_4l`, `k_idx_select` Pass 4 `uint4` block-skipping, multi-threaded `embed_rows`, `FNX_HC1=3`, `FNX_PF_ROUTER_F16=0`, and `FNX_EXPERT_RAM_GIB=1.0` (`607/10240` experts in RAM, `720,192` native KV positions before dynamic arena lending; `800K` lends `0.68 GiB`; mean drafter wall time **`1.31 ms/call`**). The three short runs (CSV 53→512 tok, LRU 40→512 tok, Math 46→48 tok) accepted `368/541` (`68.0%`), `399/496` (`80.4%`), and `26/46` (`56.5%`) drafts respectively, and long-context tiers (`32K`–`800K`) generated 256 tokens each. Greedy output is bitwise identical to `--draft none` (1,072/1,072 tokens verified). On a separate `8095` HTTP structured JSON run (382 tok), DFlash2 engine decode reached **396.0 tok/s** (`318/432` drafts, `309.4 tok/s` end-to-end).
+
+Notes on the latest optimization wave (compared to the previous DFlash2 defaults of Short `307.1 / 387.1 / 228.5 tok/s`, 32K `4.31 s` / `280.2 tok/s`, 200K `27.92 s` / `299.4 tok/s`, 500K `77.64 s` / `280.7 tok/s`, and 800K `135.83 s` / `258.4 tok/s`):
+
+- **Enabled by default (lossless):** `k_moe_down_iq4_nl_4l` (`moe.cuh`, `max_err = 9.5e-7`), `k_idx_select` Pass 4 `uint4` block-skipping (`qsa.cuh`, `diff = 0`; 8-way privatized histogram was rejected after measuring `3.79 -> 3.77 ms` on skewed 800K scores), and multi-threaded `embed_rows` for `T >= 256` (`engine.cu`). Long-context prefill improved by `-0.66 s` at 500K (`77.64 -> 76.98 s`) and `-1.80 s` at 800K (`135.83 -> 134.03 s`); 500K decode moved from `280.7` to `297.5 tok/s` (256 tokens vs 128 in the prior run), while single-shot Short CSV (`11.99 ms/round`) and 800K (`17.62 vs 17.08 ms/round`) stayed within normal run-to-run variation.
+- **Kept opt-in (`FNX_PF_ROUTER_F16=1`, default `0`):** FP16 Tensor Core router GEMM (`prefill.cu`) sped up prefill (`32K` `4.16 s`, `200K` `27.27 s`, `500K` `76.56 s`, `800K` `135.55 s` in a 5-tier run), but rounding `L.router` to FP16 shifted borderline top-8 routing and caused Short CSV `--draft none` greedy output to diverge at token 169 against the FP32-router baseline (`none` vs `dflash2` still matched `1,064/1,064` tokens internally with `FNX_PF_ROUTER_F16=1`).
+- **Kept at prior default (`FNX_HC1=3`):** ABBA alternating runs (2× RTX 2080 Ti, `250 W` power limit) with `k_moe_down_iq4_nl_4l` measured `FNX_HC1=3` at `1692 / 1624 ms` (mean `1658 ms`, `308.8 tok/s`) on Short CSV and `1343 / 1353 ms` (mean `1348 ms`, `379.8 tok/s`) on Short LRU, versus `FNX_HC1=5` at `1720 / 1632 ms` (mean `1676 ms`, `305.5 tok/s`) and `1347 / 1347 ms` (mean `1347 ms`, `380.1 tok/s`).
+
+`SPEC=15` enables a 16-row MTP window; the engine's adaptive chain-length cutoff still chooses the verified
+window per round. The launcher defaults to `DRAFT=dflash2` (`SPEC=7`, `dflash-Qwen4-35B-A3B-q4_0.pack`), while `DRAFT=mtp`
+defaults to `SPEC=3` because the wider MTP window was not faster on the tested code and long-context prompts, and a fixed
+16-row window was substantially slower. `MAX_CONTEXT` at or below
+700000 keeps all 10240 routed experts in VRAM. At `1M` context, the launchers default to `FNX_EXPERT_RAM_GIB=1.0`
+(raising short–500K decode by `3.7%–13.3%` over `2.0`, with Arena lending `0.68 GiB` dynamically past `720K` tokens).
+
+On the same setup, 32K decode measured 239.5 tok/s with all routed experts resident against 221.1 tok/s with
+`FNX_EXPERT_RAM_GIB=2.0`. At 1M the all-resident setting lends 2.11 GiB of experts per card to the K/V pool and
+prefill measured 3339.9 tok/s against 4985.4 tok/s with the 2 GiB host budget, which is why the launcher keeps the
+context-dependent policy. 32K decode measured 236.8 tok/s with adaptive `SPEC=15` against 239.5 tok/s with `SPEC=3`.
 
 ### System prerequisites
 

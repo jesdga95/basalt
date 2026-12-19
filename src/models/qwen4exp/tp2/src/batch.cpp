@@ -536,7 +536,7 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
 // begins with the round's first draft stands, else the round's drafts up to the plan (and the selector's confidence)
 void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
                              const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room) {
-    static const double conf = env_num("FNX_DF2_CONF", 0.35);
+    static const double conf = env_num("FNX_DF2_CONF", 0.45);
     static const int refresh = (int) env_int("FNX_DF2_REFRESH", 8);   // a lane with no drafts planned runs its drafter every this many windows, so its first draft stays scored
     static const bool defer = env_int("FNX_DF2_DEFER", 1) != 0;
     std::vector<Engine::Df2Req> rq;

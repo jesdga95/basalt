@@ -93,10 +93,39 @@ inline unsigned grid_for(size_t n) { return (unsigned) std::min<size_t>(4096, (n
 
 // the split Q8_0 layout (int8 rows, f16 scale per 32) to f16, d * q as ggml's dequantization to f16 rounds it
 static __global__ void k_q8s_f16(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, size_t n, __half* __restrict__ out) {
+    if ((n & 3u) == 0 && (((uintptr_t) q & 3u) == 0) && (((uintptr_t) out & 7u) == 0)) {
+        const size_t n4 = n >> 2;
+        const int* q4 = reinterpret_cast<const int*>(q);
+        uint2* out4 = reinterpret_cast<uint2*>(out);
+        for (size_t e4 = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e4 < n4; e4 += (size_t) gridDim.x * blockDim.x) {
+            const float ds = __half2float(__ushort_as_half(__ldg(d + (e4 >> 3))));
+            const int v = __ldg(q4 + e4);
+            const int8_t q0 = (int8_t) (v & 0xff), q1 = (int8_t) ((v >> 8) & 0xff);
+            const int8_t q2 = (int8_t) ((v >> 16) & 0xff), q3 = (int8_t) ((v >> 24) & 0xff);
+            uint2 h4;
+            *reinterpret_cast<__half2*>(&h4.x) = __floats2half2_rn(ds * (float) q0, ds * (float) q1);
+            *reinterpret_cast<__half2*>(&h4.y) = __floats2half2_rn(ds * (float) q2, ds * (float) q3);
+            out4[e4] = h4;
+        }
+        return;
+    }
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
         out[e] = __float2half(__half2float(__ushort_as_half(d[e / 32])) * (float) q[e]);
 }
 static __global__ void k_f32_f16(const float* __restrict__ x, size_t n, __half* __restrict__ y) {
+    if ((n & 3u) == 0 && (((uintptr_t) x & 15u) == 0) && (((uintptr_t) y & 7u) == 0)) {
+        const size_t n4 = n >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        uint2* y4 = reinterpret_cast<uint2*>(y);
+        for (size_t e4 = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e4 < n4; e4 += (size_t) gridDim.x * blockDim.x) {
+            const float4 v = x4[e4];
+            uint2 h4;
+            *reinterpret_cast<__half2*>(&h4.x) = __floats2half2_rn(v.x, v.y);
+            *reinterpret_cast<__half2*>(&h4.y) = __floats2half2_rn(v.z, v.w);
+            y4[e4] = h4;
+        }
+        return;
+    }
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) y[e] = __float2half(x[e]);
 }
 
@@ -104,6 +133,21 @@ constexpr int PF_RING_STEPS = pf_ring_steps(NCARD);   // flags a set holds
 
 // out = f16(x) over n values (n even)
 static __global__ void k_pfr_pack(const float2* __restrict__ x, int n2, __half2* __restrict__ out, unsigned* err) {
+    if ((n2 & 1) == 0 && (((uintptr_t) x & 15u) == 0) && (((uintptr_t) out & 7u) == 0)) {
+        const int n4 = n2 >> 1;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        uint2* out4 = reinterpret_cast<uint2*>(out);
+        for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) {
+            const float4 v = x4[e];
+            if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX && fabsf(v.z) <= RING_MAX && fabsf(v.w) <= RING_MAX))
+                atomicOr(err, 2u);
+            uint2 h4;
+            *reinterpret_cast<__half2*>(&h4.x) = __floats2half2_rn(v.x, v.y);
+            *reinterpret_cast<__half2*>(&h4.y) = __floats2half2_rn(v.z, v.w);
+            out4[e] = h4;
+        }
+        return;
+    }
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
         const float2 v = x[e];
         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);   // past fp16's range (or NaN)
@@ -113,6 +157,26 @@ static __global__ void k_pfr_pack(const float2* __restrict__ x, int n2, __half2*
 // out = f16(in + x) over n values (n even)
 static __global__ void k_pfr_add(const __half2* __restrict__ in, const float2* __restrict__ x, int n2, __half2* __restrict__ out,
                                  unsigned* err) {
+    if ((n2 & 1) == 0 && (((uintptr_t) x & 15u) == 0) && (((uintptr_t) in & 7u) == 0) && (((uintptr_t) out & 7u) == 0)) {
+        const int n4 = n2 >> 1;
+        const uint2* in4 = reinterpret_cast<const uint2*>(in);
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        uint2* out4 = reinterpret_cast<uint2*>(out);
+        for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) {
+            const uint2 ih = in4[e];
+            const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&ih.x));
+            const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&ih.y));
+            const float4 b = x4[e];
+            const float v0 = a0.x + b.x, v1 = a0.y + b.y, v2 = a1.x + b.z, v3 = a1.y + b.w;
+            if (!(fabsf(v0) <= RING_MAX && fabsf(v1) <= RING_MAX && fabsf(v2) <= RING_MAX && fabsf(v3) <= RING_MAX))
+                atomicOr(err, 2u);
+            uint2 h4;
+            *reinterpret_cast<__half2*>(&h4.x) = __floats2half2_rn(v0, v1);
+            *reinterpret_cast<__half2*>(&h4.y) = __floats2half2_rn(v2, v3);
+            out4[e] = h4;
+        }
+        return;
+    }
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
         const float2 a = __half22float2(in[e]), b = x[e];
         const float2 v = make_float2(a.x + b.x, a.y + b.y);
@@ -244,10 +308,36 @@ static __global__ void k_pfr_cmp(const uint4* __restrict__ dev, const uint4* __r
     (void) card; (void) what; (void) rows0;
 }
 static __global__ void k_pfr_out(const __half2* __restrict__ ag, float2* __restrict__ x, int n2) {
+    if ((n2 & 1) == 0 && (((uintptr_t) ag & 7u) == 0) && (((uintptr_t) x & 15u) == 0)) {
+        const int n4 = n2 >> 1;
+        const uint2* ag4 = reinterpret_cast<const uint2*>(ag);
+        float4* x4 = reinterpret_cast<float4*>(x);
+        for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) {
+            const uint2 h = ag4[e];
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+            x4[e] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        }
+        return;
+    }
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) x[e] = __half22float2(ag[e]);
 }
 // RCCL's fp16 sum back to x as f32, with the range check the host exchange's adds make (a sum past fp16's range, or NaN: error bit 2)
 static __global__ void k_pfr_out_chk(const __half2* __restrict__ ag, float2* __restrict__ x, int n2, unsigned* err) {
+    if ((n2 & 1) == 0 && (((uintptr_t) ag & 7u) == 0) && (((uintptr_t) x & 15u) == 0)) {
+        const int n4 = n2 >> 1;
+        const uint2* ag4 = reinterpret_cast<const uint2*>(ag);
+        float4* x4 = reinterpret_cast<float4*>(x);
+        for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) {
+            const uint2 h = ag4[e];
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+            if (!(fabsf(f0.x) <= RING_MAX && fabsf(f0.y) <= RING_MAX && fabsf(f1.x) <= RING_MAX && fabsf(f1.y) <= RING_MAX))
+                atomicOr(err, 2u);
+            x4[e] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        }
+        return;
+    }
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
         const float2 v = __half22float2(ag[e]);
         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);

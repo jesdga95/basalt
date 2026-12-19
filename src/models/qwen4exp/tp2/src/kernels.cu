@@ -1461,13 +1461,38 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
 size_t attn_prompt_block_floats(int C) { return (size_t) C * ATT_OWN * AP_W; }
 
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
-                 const int* n_cells, int card, int C, int r0, int T, float* part, void* st) {
+                 const int* n_cells, int card, int C, int r0, int T, float* part, void* st, void* work, size_t work_bytes) {
     if (T == 0) return;   // an empty half of a one-row chunk
 #if !FNX_HIP && FNX_ARCH >= 75
     // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP keeps the f16 kernel
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
     const bool i8 = i8_env >= 0 ? i8_env != 0 : (FNX_ARCH >= 80 && attn_i8_default());
     if (i8 && g.q8) {
+#if FNX_ARCH < 80
+        if (i8_env != 2 && AI_G == 8 && work && work_bytes >= 64 * 1024) {
+            const int u_cap = AU_TGRP * QSA_MAXSEL;
+            const size_t per_grp = (size_t) u_cap * 5 + 16;
+            const int max_grp = (int) (work_bytes / per_grp);
+            if (max_grp >= 1) {
+                const int max_rows = max_grp * AU_TGRP;
+                for (int off = 0; off < T; off += max_rows) {
+                    const int sr0 = r0 + off, sT = std::min(max_rows, T - off);
+                    const int ngrp = (sT + AU_TGRP - 1) / AU_TGRP;
+                    int* u_cells = reinterpret_cast<int*>(work);
+                    uint8_t* u_masks = reinterpret_cast<uint8_t*>(u_cells + (size_t) ngrp * u_cap);
+                    uintptr_t p_cnt = (reinterpret_cast<uintptr_t>(u_masks + (size_t) ngrp * u_cap) + 15u) & ~uintptr_t(15u);
+                    int* u_counts = reinterpret_cast<int*>(p_cnt);
+                    k_qsa_build_union<<<ngrp, 256, 0, (cudaStream_t) st>>>(
+                        cells, QSA_MAXSEL, n_cells, pos0, card, sr0, sT, u_cells, u_masks, u_counts, u_cap);
+                    k_pf_attn_union_hmma<<<dim3(ngrp, NKVH), 128, 0, (cudaStream_t) st>>>(
+                        qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g,
+                        u_cells, u_masks, u_counts, u_cap, C, sr0, sT, part);
+                }
+                ck_launch("attn_prompt (hmma union)");
+                return;
+            }
+        }
+#endif
         static bool attr[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2385,6 +2410,40 @@ void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int o
     Q8Segs g{};
     for (int s = 0; s < Q8S_SEGS; ++s) g.q[s] = w.q, g.d[s] = w.d, g.out[s] = out, g.end[s] = rows, g.stride[s] = out_stride;
     q8s_run<false>(g, rows, cols, y, T, st);
+}
+
+void q4s_gemv(const Q4S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st) {
+    if (cols % 32) throw std::runtime_error("q4s_gemv: columns must be a multiple of 32");
+    const block_q8_1* yq = (const block_q8_1*) y;
+    cudaStream_t s = (cudaStream_t) st;
+    const int rpw = (rows >= 4096 && T <= 8) ? 4 : 1;
+    const int wpb = Q8S_THREADS / 32;
+    const dim3 grid((rows + wpb * rpw - 1) / (wpb * rpw));
+#define FNX_Q4S(t) do { \
+    if (rpw == 4) k_q4s<t, 4><<<grid, Q8S_THREADS, 0, s>>>(w.q, w.d, rows, cols, yq, out, out_stride); \
+    else k_q4s<t, 1><<<grid, Q8S_THREADS, 0, s>>>(w.q, w.d, rows, cols, yq, out, out_stride); \
+} while (0)
+    switch (T) {
+        case 1: FNX_Q4S(1); break;
+        case 2: FNX_Q4S(2); break;
+        case 3: FNX_Q4S(3); break;
+        case 4: FNX_Q4S(4); break;
+        case 5: FNX_Q4S(5); break;
+        case 6: FNX_Q4S(6); break;
+        case 7: FNX_Q4S(7); break;
+        case 8: FNX_Q4S(8); break;
+        case 9: FNX_Q4S(9); break;
+        case 10: FNX_Q4S(10); break;
+        case 11: FNX_Q4S(11); break;
+        case 12: FNX_Q4S(12); break;
+        case 13: FNX_Q4S(13); break;
+        case 14: FNX_Q4S(14); break;
+        case 15: FNX_Q4S(15); break;
+        case 16: FNX_Q4S(16); break;
+        default: throw std::runtime_error("q4s_gemv: T out of range");
+    }
+#undef FNX_Q4S
+    ck_launch("q4s_gemv");
 }
 
 void q8s_gemv_segs(const Q8S* w, const int* rows, float* const* out, const int* out_stride, int n, int cols, const void* y, int T,

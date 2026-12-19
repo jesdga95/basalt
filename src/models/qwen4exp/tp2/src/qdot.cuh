@@ -643,6 +643,26 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq + kbx;
 
     int sumi = 0;
+#if !FNX_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    // block_iq4_xs is 136 B (8-byte aligned), and iqs is 0 or 4, so qs + iqs*4 is 8-byte aligned: two streaming uint2 loads
+    const uint2 q01 = __ldcs(reinterpret_cast<const uint2*>(bq4->qs + iqs * 4));
+    const uint2 q23 = __ldcs(reinterpret_cast<const uint2*>(bq4->qs + iqs * 4 + 8));
+    const uint32_t qv[4] = {q01.x, q01.y, q23.x, q23.y};
+    const int* yqs = reinterpret_cast<const int*>(bq8_1[iqs >> 2].qs);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int2 v = get_int_from_table_16((int) qv[j], kvalues_iq4nl);
+        sumi = qd_dp4a(v.x, __ldg(yqs + j + 0), sumi);
+        sumi = qd_dp4a(v.y, __ldg(yqs + j + 4), sumi);
+    }
+    const uint16_t* sh_p = reinterpret_cast<const uint16_t*>(bq4);
+    const uint16_t d_h = __ldcs(sh_p + 0);
+    const uint16_t sh  = __ldcs(sh_p + 1);
+    const uint8_t sl   = __ldcs(reinterpret_cast<const uint8_t*>(bq4->scales_l) + (iqs >> 3));
+    const int ls = ((sl >> (iqs & 0x04)) & 0x0F) | (((sh >> (iqs >> 1)) & 0x03) << 4);
+    const float d = __half2float(__ushort_as_half(d_h)) * __low2float(__ldg(&bq8_1[iqs >> 2].ds));
+    return d * (sumi * (ls - 32));
+#else
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
@@ -660,6 +680,7 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
 
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
     return d * sumi;
+#endif
 }
 
 }  // namespace fnx

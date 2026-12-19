@@ -51,7 +51,12 @@ struct HcArgs {
 
 __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
     float r = a.R[(size_t) t * D + c * N + i];
-    if (a.bo) r = fmaf(a.bo[(size_t) t * N + i], 2.0f * sigm(a.inj_prev[t * HC + c] / (float) HC), r);
+    if (a.bo) r = fmaf(__ldg(a.bo + (size_t) t * N + i), 2.0f * sigm(__ldg(a.inj_prev + t * HC + c) / (float) HC), r);
+    return r;
+}
+__device__ __forceinline__ float rprime_g(const HcArgs& a, int t, int c, int i, float g) {
+    float r = a.R[(size_t) t * D + c * N + i];
+    if (a.bo) r = fmaf(__ldg(a.bo + (size_t) t * N + i), g, r);
     return r;
 }
 
@@ -84,7 +89,6 @@ __device__ __forceinline__ void grid_sync(unsigned* bar, unsigned* err, unsigned
                 atomicOr(err, 4u);
                 break;
             }
-            __nanosleep(64);
         }
         __threadfence();
     }
@@ -140,9 +144,12 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     {
         float r[T];
         if (t < H_SL) {
-            const float wn = a.w_norm[col0 + t];
+            const float wn = __ldg(a.w_norm + col0 + t);
 #pragma unroll
-            for (int k = 0; k < T; ++k) r[k] = rprime(a, k, c, i0 + t);
+            for (int k = 0; k < T; ++k) {
+                const float g = a.bo ? 2.0f * sigm(__ldg(a.inj_prev + k * HC + c) / (float) HC) : 0.f;
+                r[k] = rprime_g(a, k, c, i0 + t, g);
+            }
 #pragma unroll
             for (int k = 0; k < T; ++k) xs[k][t] = r[k] * wn;
         }
@@ -347,15 +354,18 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     __syncthreads();
     // item (k, c, col): this block's 32 columns of stream c, row k, coalesced along the columns
     const int b = vb;
+    __shared__ float inj_g[T][HC];
+    if (a.bo && t < T * HC) inj_g[t / HC][t % HC] = 2.0f * sigm(__ldg(a.inj_prev + t) / (float) HC);
+    __syncthreads();
     for (int e = t; e < T * HC * H_UPC; e += H_DT) {
-        const int col = e % H_UPC, cc = (e / H_UPC) % HC, k = e / (H_UPC * HC), dc = b * H_UPC + col;
-        const float rv = rprime(a, k, cc, dc);
+        const int col = e & (H_UPC - 1), cc = (e >> 5) & (HC - 1), k = e >> 7, dc = b * H_UPC + col;
+        const float rv = a.bo ? rprime_g(a, k, cc, dc, inj_g[k][cc]) : a.R[(size_t) k * D + cc * N + dc];
         if (a.bo) a.R[(size_t) k * D + cc * N + dc] = rv;
-        gs[k][cc][col] = sigm(gs[k][cc][col]) * (rv * a.w_norm[cc * N + dc] * rs[k][cc]);
+        gs[k][cc][col] = sigm(gs[k][cc][col]) * (rv * __ldg(a.w_norm + cc * N + dc) * rs[k][cc]);
     }
     __syncthreads();
     for (int e = t; e < T * H_UPC; e += H_DT) {
-        const int col = e % H_UPC, k = e / H_UPC;
+        const int col = e & (H_UPC - 1), k = e >> 5;
         const float sum = (gs[k][0][col] + gs[k][1][col] + gs[k][2][col] + gs[k][3][col]) / (float) HC;
         a.mixed[(size_t) k * N + b * H_UPC + col] = sum;
         ms[k][col] = sum;

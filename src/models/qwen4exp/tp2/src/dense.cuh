@@ -58,8 +58,15 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
             float dw[Q8S_R];
 #pragma unroll
             for (int r = 0; r < Q8S_R; ++r) {
+#if !FNX_HIP
+                w[r] = (!SEG && Q8S_R == 4) ? __ldcs(reinterpret_cast<const int4*>(wq(r) + c))
+                                            : __ldg(reinterpret_cast<const int4*>(wq(r) + c));
+                const uint16_t dh = (!SEG && Q8S_R == 4) ? __ldcs(wd(r) + b) : __ldg(wd(r) + b);
+#else
                 w[r] = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
-                dw[r] = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
+                const uint16_t dh = __ldg(wd(r) + b);
+#endif
+                dw[r] = __half2float(__ushort_as_half(dh));
             }
 #pragma unroll
             for (int t0 = 0; t0 < T; t0 += TC) {
@@ -125,8 +132,15 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
 #pragma unroll
         for (int r = 0; r < Q8S_R; ++r) {
             if (row0 + r >= rows) break;
+#if !FNX_HIP
+            const int4 w = (!SEG && Q8S_R == 4) ? __ldcs(reinterpret_cast<const int4*>(wq(r) + c))
+                                                : __ldg(reinterpret_cast<const int4*>(wq(r) + c));
+            const uint16_t dh = (!SEG && Q8S_R == 4) ? __ldcs(wd(r) + b) : __ldg(wd(r) + b);
+#else
             const int4 w = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
-            const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
+            const uint16_t dh = __ldg(wd(r) + b);
+#endif
+            const float dw = __half2float(__ushort_as_half(dh));
 #pragma unroll
             for (int t = 0; t < T; ++t) {
                 int s = __dp4a(w.x, a[t][0], 0);
@@ -157,6 +171,76 @@ template <int T, int Q8S_R, bool SPLIT, bool SEG>
 __global__ void __launch_bounds__(Q8S_THREADS) k_q8s(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
                                                     const int8_t* __restrict__ tq, const float* __restrict__ td) {
     q8s_block<T, Q8S_R, SPLIT, SEG>(g, rows, cols, y, tq, td, blockIdx.x);
+}
+
+// Split Q4_0 matrix x T q8_1 rows: coalesced uint4 nibble loads [rows][cols/2] + uint16_t f16 scales [rows][cols/32]
+template <int T, int Q4S_R>
+__global__ void __launch_bounds__(Q8S_THREADS) k_q4s(
+    const uint4* __restrict__ q4, const uint16_t* __restrict__ d4, int rows, int cols,
+    const block_q8_1* __restrict__ y, float* __restrict__ out, int out_stride) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * (Q8S_THREADS / 32) + warp) * Q4S_R, nb = cols >> 5;
+    float acc[Q4S_R][T];
+#pragma unroll
+    for (int r = 0; r < Q4S_R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[r][t] = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        int a0[T][4], a1[T][4];
+        float da[T], sa[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const block_q8_1* yb = y + (size_t) t * nb + b;
+            const int* yq = reinterpret_cast<const int*>(yb->qs);
+            a0[t][0] = __ldg(yq + 0);
+            a0[t][1] = __ldg(yq + 1);
+            a0[t][2] = __ldg(yq + 2);
+            a0[t][3] = __ldg(yq + 3);
+            a1[t][0] = __ldg(yq + 4);
+            a1[t][1] = __ldg(yq + 5);
+            a1[t][2] = __ldg(yq + 6);
+            a1[t][3] = __ldg(yq + 7);
+            const float2 ds = __half22float2(__ldg(&yb->ds));
+            da[t] = ds.x;
+            sa[t] = ds.y;
+        }
+#pragma unroll
+        for (int r = 0; r < Q4S_R; ++r) {
+            if (row0 + r >= rows) break;
+#if FNX_HIP
+            const uint4 w = __ldg(q4 + (size_t) (row0 + r) * nb + b);
+            const float dw = __half2float(__ushort_as_half(__ldg(d4 + (size_t) (row0 + r) * nb + b)));
+#else
+            const uint4 w = __ldcs(q4 + (size_t) (row0 + r) * nb + b);
+            const float dw = __half2float(__ushort_as_half(__ldcs(d4 + (size_t) (row0 + r) * nb + b)));
+#endif
+            const int w0_lo = (int) (w.x) & 0x0F0F0F0F, w0_hi = (int) (w.x >> 4) & 0x0F0F0F0F;
+            const int w1_lo = (int) (w.y) & 0x0F0F0F0F, w1_hi = (int) (w.y >> 4) & 0x0F0F0F0F;
+            const int w2_lo = (int) (w.z) & 0x0F0F0F0F, w2_hi = (int) (w.z >> 4) & 0x0F0F0F0F;
+            const int w3_lo = (int) (w.w) & 0x0F0F0F0F, w3_hi = (int) (w.w >> 4) & 0x0F0F0F0F;
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                int s = __dp4a(w0_lo, a0[t][0], 0);
+                s = __dp4a(w0_hi, a1[t][0], s);
+                s = __dp4a(w1_lo, a0[t][1], s);
+                s = __dp4a(w1_hi, a1[t][1], s);
+                s = __dp4a(w2_lo, a0[t][2], s);
+                s = __dp4a(w2_hi, a1[t][2], s);
+                s = __dp4a(w3_lo, a0[t][3], s);
+                s = __dp4a(w3_hi, a1[t][3], s);
+                acc[r][t] = fmaf(dw, (float) s * da[t] - 8.0f * sa[t], acc[r][t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Q4S_R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = acc[r][t];
+#pragma unroll
+            for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0 && row0 + r < rows) out[(size_t) t * out_stride + row0 + r] = v;
+        }
 }
 
 // The shared expert inside the routed experts' launches (no second stream): its gate|up as extra blocks of the router's
