@@ -38,6 +38,7 @@ struct ExpertTierSpec {
     /// The main card quantizes an expert's input with kernels::native_quantize_q8_1: a second card quantizes the same way, so an
     /// expert gives the same rows on either card.
     bool lead_quantizer = false;
+    int peer_layers = 0;   ///< > 0: only layers [0, peer_layers) receive peer homes (e.g., exclude main-only MTP layer)
     int n_embd = 0;     ///< width of an expert's input (the layer's input, or the latent a model projects it to)
     int n_ff = 0;       ///< width of an expert's hidden layer
     std::vector<Layer> layers;

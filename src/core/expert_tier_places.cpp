@@ -37,8 +37,16 @@ const uint8_t* ExpertTier::ram_blob(int layer, int e) const {
     return pinned(layer, e) ? blob_of(layer, e) : nullptr;
 }
 
+int ExpertTier::held_places(int layer) const {
+    return ram_n_.empty() ? cover_ : (int) std::max<int64_t>(cover_, ram_n_[(size_t) layer]);
+}
+
+bool ExpertTier::ram_moves(int layer) const {
+    return ram_moves() || (held_places(layer) > cover_ && (homes_.file > 0 || homes_.main > 0));
+}
+
 uint64_t ExpertTier::held_bytes(int layer) const {
-    if (!has_place_off(layer)) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) cover_;
+    if (!has_place_off(layer)) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) held_places(layer);
     const bool exact = exact_places(layer);
     uint64_t n = 0;
     for (int e = 0; e < n_expert_; ++e)
@@ -47,8 +55,8 @@ uint64_t ExpertTier::held_bytes(int layer) const {
 }
 
 uint64_t ExpertTier::ram_span(int layer) const {
-    return has_place_off(layer) ? place_off_[(size_t) layer].back()
-                                : s_.layers[(size_t) layer].blob_bytes * (uint64_t) (cover_ + (ram_moves() ? 1 : 0));
+    if (has_place_off(layer)) return place_off_[(size_t) layer].back();
+    return s_.layers[(size_t) layer].blob_bytes * (uint64_t) (held_places(layer) + (ram_moves(layer) ? 1 : 0));
 }
 
 int32_t ExpertTier::free_place(int layer, uint64_t bytes) const {

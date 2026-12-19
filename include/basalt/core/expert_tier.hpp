@@ -316,14 +316,16 @@ public:
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
     core::PeerExperts* peer_for(int layer) const {
-        return (peers_.empty() || layer < 0 || (size_t) layer >= layer_card_.size())
-                   ? nullptr
-                   : peers_[(size_t) layer_card_[(size_t) layer]].get();
+        if (peers_.empty() || layer < 0 || (size_t) layer >= layer_card_.size() || layer_card_[(size_t) layer] < 0)
+            return nullptr;
+        return peers_[(size_t) layer_card_[(size_t) layer]].get();
     }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
     /// Index into `peers()` for `layer`, or -1 without peers.
-    int peer_card_index(int layer) const { return peers_.empty() ? -1 : layer_card_[(size_t) layer]; }
+    int peer_card_index(int layer) const {
+        return (peers_.empty() || layer < 0 || layer >= (int) layer_card_.size()) ? -1 : layer_card_[(size_t) layer];
+    }
     /// The second card holding (layer, e) now (an index into peers()), or -1 when none does. With split homes it differs
     /// by expert within a layer; peer_card_index(layer) is then only the layer's prompt-share card.
     int home_card(int layer, int e) const;
@@ -356,7 +358,8 @@ public:
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
     prefill::PeerShare* share_for(int layer) const {
-        return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
+        if (shares_.empty() || layer < 0 || layer >= (int) layer_card_.size() || layer_card_[(size_t) layer] < 0) return nullptr;
+        return shares_[(size_t) layer_card_[(size_t) layer]].get();
     }
     /// Releases any temporary peer-side prompt reduction buffers across all second cards.
     void release_peer_reduce();
@@ -567,6 +570,10 @@ private:
     /// Whether experts move in and out of the RAM tier, a home leaving a card or a read from the file: a layer whose places
     /// take any expert then has a free one.
     bool ram_moves() const { return homes_.ram > 0 && (homes_.file > 0 || homes_.main > 0 || homes_.peer > 0); }
+    /// `layer`'s places that hold experts (cover_, or more in a layer no second card takes, ExpertTierSpec::peer_layers),
+    /// and whether experts move through them there (ram_moves(), or that layer's own share beside main homes or a file).
+    int held_places(int layer) const;
+    bool ram_moves(int layer) const;
     /// The bytes of `layer`'s RAM places: the ones that hold experts, or with the free ones.
     uint64_t held_bytes(int layer) const;
     uint64_t ram_span(int layer) const;
@@ -790,6 +797,7 @@ private:
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
+    std::vector<int64_t> ram_n_;            ///< [layer] experts the layer holds in RAM (above cover_ only in a peerless layer)
     int ram_places_ = 0;                    ///< RAM places per layer the load holds for the lead copies (past the RAM head); 0: none
     bool lead_on_ = false;                  ///< a lead-copies tier: the copy slots fill from RAM, so no extra slots open beside the prompt workspaces
     std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty
@@ -825,6 +833,8 @@ private:
     /// The device address of (layer, e) on the second card holding it, or null.
     const uint8_t* peer_blob(int layer, int e) const;
     /// Peer rank n of `layer`: the card holding it and its slot in that card's own numbering.
+    /// The layers [0, end) a second card takes homes of (ExpertTierSpec::peer_layers, else every layer).
+    int peer_layer_end() const { return s_.peer_layers > 0 && s_.peer_layers < n_layers_ ? s_.peer_layers : n_layers_; }
     int peer_card_of(int layer, int n) const { return split_.on() ? split_.card[(size_t) n] : layer_card_[(size_t) layer]; }
     int32_t peer_local_of(int layer, int n) const {
         return split_.on() ? split_.local(layer, n) : core::policy::local_slot(blocks_, homes_.peer, layer, n);

@@ -54,7 +54,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
-            for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? n_layers_ : blocks_.hi[c]); ++l) {
+            for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? peer_layer_end() : blocks_.hi[c]); ++l) {
                 const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), homes_.ram);
                 for (int s = 0; s < homes_.peer; ++s) {
                     if (split_.on() && split_.card[(size_t) s] != c) continue;   // another card's slot
@@ -78,15 +78,21 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     // Copies-only beside a second card (ram_places_ > homes_.ram, set by open() only for a lead-copies tier): the hottest
     // experts the second card homes are held in RAM as well, as many a layer as the estimate counted (lead_dup_in_layer).
+    // A layer no second card takes (ExpertTierSpec::peer_layers) holds its second-card share in RAM instead, in its own
+    // span: it does not widen the other layers' cover.
     int most = cover_;
     std::vector<double> peer_group_share(peers_.size(), 0.0);
+    std::vector<int64_t> held_count((size_t) n_layers_, 0);
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
-        int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
+        core::policy::Homes homes_l = homes_;
+        const bool peerless = !peers_.empty() && peer_for(l) == nullptr;
+        if (peerless) homes_l.peer = 0, homes_l.ram = std::max(0, n_expert_ - homes_l.main - homes_l.file);
+        int dup_left = !peerless && ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
         double stripe_share = 0.0;
         const bool uniform = !peer_compact_ && !has_per_expert(l);
-        if (uniform && !lead_on_ && homes_.peer > 0 && !peers_.empty()) {
+        if (!peerless && uniform && !lead_on_ && homes_.peer > 0 && !peers_.empty()) {
             double main_gbps = 0.0, peer_gbps = 0.0;
             peer_bandwidths(l, main_gbps, peer_gbps);
             stripe_share = core::policy::peer_stripe_share(main_gbps, peer_gbps, uniform);
@@ -111,7 +117,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
+            switch (core::policy::place_of_rank(homes_l, homes_l.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {
@@ -158,10 +164,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             }
         }
         std::sort(held.begin(), held.end());
+        held_count[(size_t) l] = (int64_t) held.size();
         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
-        most = std::max(most, (int) held.size());
+        if (!peerless) most = std::max(most, (int) held.size());
     }
     cover_ = most;
+    ram_n_ = held_count;
     for (size_t c = 0; c < peers_.size(); ++c) peers_[c]->set_group_share(peer_group_share[c]);
     if (cover_ <= 0 && device_home.empty()) return true;
     if (cover_ > 0) {
@@ -199,7 +207,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                         off_gpu_bytes.push_back(blob_bytes_at(l, ranked(l, r)));
                 }
                 const auto plan_l = core::policy::plan_ram_class_slots(ram_class_caps_[(size_t) l], all_bytes, off_gpu_bytes,
-                                                                       held_sizes, ram_moves());
+                                                                       held_sizes, ram_moves(l));
                 std::vector<uint64_t>& off = place_off_[(size_t) l];
                 off.push_back(0);
                 for (const uint64_t cap : plan_l.slot_caps) off.push_back(off.back() + cap);
@@ -209,14 +217,14 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                               std::to_string(l);
                         return false;
                     }
-                if (ram_moves()) free_places_[(size_t) l].push_back((int32_t) held_experts.size());
+                if (ram_moves(l)) free_places_[(size_t) l].push_back((int32_t) held_experts.size());
                 if (n_tiered++ == 0) first_tiered = l;
                 tiered_experts += (int64_t) held_experts.size();
                 tiered_bytes += plan_l.total_bytes;
                 const int64_t same_room = (int64_t) (plan_l.total_bytes / s_.layers[(size_t) l].blob_bytes);
-                uniform_experts += std::max<int64_t>(0, same_room - (ram_moves() ? 1 : 0));
-            } else if (ram_moves()) {
-                free_places_[(size_t) l].push_back(cover_);
+                uniform_experts += std::max<int64_t>(0, same_room - (ram_moves(l) ? 1 : 0));
+            } else if (ram_moves(l)) {
+                free_places_[(size_t) l].push_back(held_places(l));
             }
         }
         if (n_tiered > 0) {
@@ -237,7 +245,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
-        if (cover_ <= 0) continue;
+        if (held_places(l) <= 0) continue;
         ram_total += core::ram_padded(ram_span(l));
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
@@ -276,7 +284,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     };
     uint8_t* at = ram_range_;
     for (int l = 0; l < n_layers_; ++l) {
-        if (cover_ <= 0) continue;
+        if (held_places(l) <= 0) {   // no RAM place (cover_ 0 beside a layer no second card takes): its entry keeps the order
+            layers.push_back({0, nullptr, nullptr});
+            continue;
+        }
         const uint64_t span = ram_span(l);
         layers.push_back({span, at, beside ? std::make_shared<core::HostSpan>(at) : nullptr});
         if (!beside && !back(l, layers.back())) {
@@ -294,7 +305,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ram_backing_ = std::thread([this, layers, back, main_device] {
             const bool current = cudaSetDevice(main_device) == cudaSuccess;
             for (size_t l = 0; l < layers.size(); ++l)
-                layers[l].span->backed(current && !ram_backing_stop_ && back((int) l, layers[l]) ? ram_allocations_[l].data() : nullptr);
+                if (layers[l].span) layers[l].span->backed(current && !ram_backing_stop_ && back((int) l, layers[l]) ? ram_allocations_[l].data() : nullptr);
         });
     // Bounded registrations need the whole tier's ordered budget. Otherwise register each
     // completed layer while the other workers are already reading the following layers.
