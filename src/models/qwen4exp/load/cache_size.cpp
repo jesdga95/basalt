@@ -162,6 +162,8 @@ int cache_size(Context& context) {
         la.mtp = *context.mtp_on;
         la.prompt_reads = o.prefill_chunk > 0;
         la.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;
+        la.gdn_fold = basalt::core::Verifier::fold_rule(g, o.serve, o.batch, stages.empty(), slot_windows,
+                                                        *context.mtp_on && !*context.df_on && !*context.dm_on, o.vision);
         // the deferred checkpoint copy's spare device buffer: one running state of the first card's layers, its head
         // included (on a layer split too)
         la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? (multi_gpu ? (*context.split_at)[0] : g.n_layers) : 0;

@@ -165,6 +165,18 @@ int main() {
     la.peer_prompt = 5ull << 20;
     check(generate::late_bytes(la, 32, budget, false).held() == sized.held() + la.peer_prompt,
           "the peer prompt's main-card allocation is reserved before the cache");
+    // ---- the GDN fold's pending rows: counted only where its rule holds
+    using V = core::Verifier;
+    check(V::fold_rule(g, true, 4, true, true, true, false), "the fold's rule: two or more slots on one card, MTP alone, text");
+    check(!V::fold_rule(g, true, 1, true, true, true, false) && !V::fold_rule(g, true, 4, false, true, true, false) &&
+              !V::fold_rule(g, true, 4, true, false, true, false) && !V::fold_rule(g, true, 4, true, true, false, false) &&
+              !V::fold_rule(g, true, 4, true, true, true, true) && !V::fold_rule(g, false, 4, true, true, true, false),
+          "no fold with one slot, a layer split, slots taking turns, a block drafter, image input or no server");
+    la.gdn_fold = true;
+    const uint64_t fold_rows = V::slots_arena_bytes(g, la.k, 4, 32, true) - V::slots_arena_bytes(g, la.k, 4, 32, false);
+    check(fold_rows > 0 && generate::window_bytes(la, 32) == sized.windows + fold_rows,
+          "the fold's pending rows in the windows' bytes");
+    la.gdn_fold = false;
 
     // ---- what a batch start without the elastic KV's tail leaves out of its cache for the slots' first use
     const uint64_t counts = (uint64_t) core::Verifier::batch_graph_count(32), per = 8ull << 20;
