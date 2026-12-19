@@ -154,13 +154,15 @@ void parity_swiglu(int64_t rows, int64_t K) {
     std::printf("%-24s SwiGLU vs double: %.3g%s\n", "FP4 gate+up", worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     int diff = 0;
-    for (int T : {1, 3, 8, 9, 16, 17, 32}) {
+    for (int T : {1, 3, 8, 9, 16, 17, 32, 33, 40, 48, 49, 64}) {
         cudaMemset(d_h, 0xFF, (size_t) R * rows * 4);
         wg::gemm(c, act, T, ws, nullptr);
         const auto ht = down(d_h, (size_t) R * rows);
         diff += std::memcmp(ht.data(), h16.data(), (size_t) T * rows * 4) != 0;
+        for (size_t i = (size_t) T * rows; i < ht.size(); ++i) diff += !std::isnan(ht[i]);
     }
-    std::printf("%-24s SwiGLU rows bitwise across T: %s\n", "FP4 gate+up", diff ? "DIFFER  FAIL" : "yes");
+    std::printf("%-24s SwiGLU (%lldx%lld) rows bitwise across T: %s\n", "FP4 gate+up", (long long) rows, (long long) K,
+                diff ? "DIFFER  FAIL" : "yes");
     if (diff) ++fails;
     cudaFree(d_g); cudaFree(d_u); cudaFree(d_x); cudaFree(act); cudaFree(d_yg); cudaFree(d_yu); cudaFree(d_h);
     cudaFree(d_sg); cudaFree(d_su); cudaFree(d_h16);
@@ -862,6 +864,8 @@ int main(int argc, char** argv) {
     }
     for (const Shape& sh : kShapes) parity(sh);
     parity_swiglu(17408, 5120);
+    parity_swiglu(19968, 6656);
+    parity_swiglu(6144, 2048);
     parity_multi();
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);

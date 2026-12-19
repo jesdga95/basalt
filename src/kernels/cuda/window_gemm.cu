@@ -463,6 +463,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         refuse("matrices", c);
     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
     if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
+    if (c.fmt != Format::F8 && (((uintptr_t) act) & 31) != 0) refuse("unaligned activations", c);
     for (int i = 0; i < c.n; ++i) {
         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);
         if (c.fmt == Format::Nvfp4 && c.m[i].rows % 128 != 0) refuse("NVFP4 rows not a multiple of 128", c);
@@ -471,10 +472,12 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int64_t pr = part_rows(c);
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
-    const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
+    const int nt = T > 48 ? 8 : T > 32 ? 6 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
     // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
     const bool wide = c.fmt == Format::Nvfp4;
-    const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
+    const bool swiglu_128 = p.ks == 1 && (c.m[0].rows / 64) * groups > sm_count();
+    const Kernel& k = !wide ? kernel_for(c, nt)
+                            : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, swiglu_128) : detail::nvfp4_wide(nt);
     const int64_t R = resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
     if (wide) {
