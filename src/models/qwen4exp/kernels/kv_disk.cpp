@@ -176,10 +176,7 @@ void KvDiskBacking::release() {
     }
 
     file_.close();
-    if (!file_path_.empty()) {
-        platform::remove_file(file_path_);
-        file_path_.clear();
-    }
+    file_path_.clear();
 
     platform::DirectFile::free_aligned(h_io_buf_);
     h_io_buf_ = nullptr;

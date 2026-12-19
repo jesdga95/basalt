@@ -109,7 +109,7 @@ public:
     bool init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
               int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks);
 
-    /// Stops the worker, releases CUDA/host buffers, and closes + deletes the temporary backing file.
+    /// Stops the worker, releases CUDA/host buffers, and closes the backing file (DirectFile cleans it up on close).
     void release();
 
     /// Registers one layer's host circular ring pointers (CPU-accessible host addresses) and allocates scale tables.
