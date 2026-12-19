@@ -45,7 +45,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         err = "a batch window of " + std::to_string(v.w.rows) + " rows (at most " + std::to_string(b.w.R) + ")";
         return false;
     }
-    if (!m_.experts()->begin_window(stream_, err)) return false;
+    if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
     segs_.clear();
     any_head_ = false;
     for (int i = 0; i < v.n; ++i) {
