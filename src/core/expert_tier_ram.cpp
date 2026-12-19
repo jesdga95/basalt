@@ -17,6 +17,21 @@
 
 namespace basalt::core {
 
+void ExpertTier::peer_bandwidths(int layer, double& main_gbps, double& peer_gbps) const {
+    main_gbps = peer_gbps = 0.0;
+    if (s_.gpus.cards.empty() || peers_.empty()) return;
+    main_gbps = s_.gpus.cards[0].info.mem_gbps;
+    const core::PeerExperts* p = peer_for(layer);
+    if (p == nullptr) return;
+    const int pdev = p->device();
+    for (size_t i = 1; i < s_.gpus.cards.size(); ++i) {
+        if (s_.gpus.cards[i].device == pdev) {
+            peer_gbps = s_.gpus.cards[i].info.mem_gbps;
+            return;
+        }
+    }
+}
+
 bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t max_blob = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
@@ -25,9 +40,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
     spare_.assign((size_t) n_layers_, -1);
     last_miss_.assign((size_t) n_layers_ * n_expert_, 0);
+    ema_main_.clear();
+    ema_peer_.clear();
+    ema_obs_.clear();
     std::vector<int32_t> device_home;   // [layer * n_expert + e] the slot of a home on either card, or -1
     if (homes_.main > 0 || homes_.peer > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
     if (!peers_.empty()) {   // peer_owner_ keeps the global slot l * homes_.peer + n; each card numbers its own from 0
+        ema_main_.assign((size_t) n_layers_, 0.0f);
+        ema_peer_.assign((size_t) n_layers_, 0.0f);
+        ema_obs_.assign((size_t) n_layers_, 0u);
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
@@ -55,10 +76,17 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
+        double stripe_share = 0.0;
+        const bool uniform = !peer_compact_ && !has_per_expert(l);
+        if (uniform && homes_.peer > 0 && !peers_.empty()) {
+            double main_gbps = 0.0, peer_gbps = 0.0;
+            peer_bandwidths(l, main_gbps, peer_gbps);
+            stripe_share = core::policy::peer_stripe_share(main_gbps, peer_gbps, uniform);
+        }
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
+            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {

@@ -188,10 +188,72 @@ inline int unified_carve_homes_by_bytes(uint64_t host_avail, int main_homes, Hom
     return main_homes - h;
 }
 
+/// Target fraction of top GPU-resident ranks assigned to a peer card by memory bandwidth for layers with uniform
+/// per-expert blob sizes. Returns 0 when per-expert blob sizes vary (preserving prefix Hall-condition slot sizing and
+/// compact peer packing), bandwidth is unknown, or the peer is under 40% of the main card's bandwidth (preserving
+/// main-first banded placement for much slower peers).
+inline double peer_stripe_share(double main_gbps, double peer_gbps, bool uniform_blobs = true) {
+    if (!uniform_blobs || main_gbps <= 0.0 || peer_gbps <= 0.0) return 0.0;
+    if (peer_gbps < 0.4 * main_gbps) return 0.0;
+    return peer_gbps / (main_gbps + peer_gbps);
+}
+
+constexpr double kPeerBwPenaltyScale = 400.0;   // LRU age handicap (lookups) per unit of (main_bw / peer_bw - 1) slowdown
+constexpr double kPeerLoadBiasScale = 320.0;    // max LRU age shift (lookups) from per-layer load skew
+
+/// Whether a promotion into the second card is preferred over the main card, combining LRU victim age
+/// with memory-bandwidth ratio and per-layer EMA load balance.
+inline bool prefer_peer_promotion(uint64_t peer_stamp, uint64_t main_stamp, bool has_main,
+                                  double main_gbps, double peer_gbps, float ema_main, float ema_peer) {
+    if (!has_main) return true;
+    if (main_gbps <= 0.0 || peer_gbps <= 0.0) return peer_stamp + kPeerMoveAge < main_stamp;
+    const double ratio = std::clamp(peer_gbps / main_gbps, 0.1, 4.0);
+    const int64_t base_pen = ratio < 1.0 ? (int64_t) ((1.0 / ratio - 1.0) * kPeerBwPenaltyScale) : 0;
+    const double lm = (double) ema_main + 1.0;
+    const double lp = (double) ema_peer / ratio;
+    const double imb = (lm - lp) / std::max(1.0, lm + lp);
+    const int64_t load_bias = (int64_t) std::llround(imb * kPeerLoadBiasScale);
+    const int64_t age_diff = peer_stamp <= main_stamp
+                                 ? (int64_t) std::min<uint64_t>(main_stamp - peer_stamp, 1ull << 60)
+                                 : -(int64_t) std::min<uint64_t>(peer_stamp - main_stamp, 1ull << 60);
+    return age_diff + load_bias > base_pen;
+}
+
+constexpr double kPeerMainLoadOffset = 1.5;     // main-card expert-equivalent offset for shared-expert / dense work
+constexpr double kPeerRebalanceThreshold = 2.0; // sustained normalized load skew (experts) that triggers one background swap
+
+/// Per-layer active rebalance direction: +1 moves one hot expert main -> peer, -1 moves peer -> main, 0 holds.
+inline int peer_rebalance_dir(double main_gbps, double peer_gbps, float ema_main, float ema_peer) {
+    if (main_gbps <= 0.0 || peer_gbps <= 0.0) return 0;
+    const double ratio = std::clamp(peer_gbps / main_gbps, 0.1, 4.0);
+    const double lm = (double) ema_main + kPeerMainLoadOffset;
+    const double lp = (double) ema_peer / ratio;
+    if (lm - lp > kPeerRebalanceThreshold) return 1;
+    if (lp - lm > kPeerRebalanceThreshold) return -1;
+    return 0;
+}
+
 /// Where the expert at routing rank `r` lives: the main card's homes first, then the head of the RAM tier when the
 /// main card's slots copy it (`copies` slots), the second card's homes, the rest of the RAM tier, the file.
+/// With `peer_share > 0`, the top `main_n + h.peer` ranks interleave across main and peer in proportion to `peer_share`.
 enum class Place { Main, Peer, Ram, File };
-inline Place place_of_rank(const Homes& h, int copies, int r) {
+inline Place place_of_rank(const Homes& h, int copies, int r, double peer_share = 0.0) {
+    if (peer_share > 0.0 && h.peer > 0) {
+        const int main_n = h.main > 0 ? h.main : (copies < h.ram ? copies : h.ram);
+        const int gpu_n = main_n + h.peer;
+        if (r >= 0 && r < gpu_n) {
+            const double p = std::clamp(peer_share, 0.0, 1.0);
+            auto peer_upto = [&](int k) {
+                if (k <= 0) return 0;
+                const int want = (int) std::floor((double) k * p + 0.5);
+                const int lo = k > main_n ? k - main_n : 0;
+                return want < lo ? lo : want > h.peer ? h.peer : want;
+            };
+            if (peer_upto(r + 1) > peer_upto(r)) return Place::Peer;
+            return h.main > 0 ? Place::Main : Place::Ram;
+        }
+        return r < h.main + h.peer + h.ram ? Place::Ram : Place::File;
+    }
     if (r < h.main) return Place::Main;
     const int lead = h.main > 0 ? 0 : copies < h.ram ? copies : h.ram;
     if (r - h.main < lead) return Place::Ram;
@@ -440,8 +502,11 @@ inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusSha
 }
 
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride
-/// over the rest: about the experts a window of `n_tok` rows sends it.
-inline int64_t peer_groups(int n_tok) { return 2 * (int64_t) n_tok + 1; }
+/// over the rest: sized to cover balanced multi-card windows up to the decode group cap without unnecessary striding.
+inline int64_t peer_groups(int n_tok) {
+    const int64_t t = n_tok > 1 ? (int64_t) n_tok : 1;
+    return std::min<int64_t>(24, 8 * t);
+}
 
 /// Copies of at most kPieceBytes needed for `bytes`.
 inline int pieces(uint64_t bytes) { return (int) ((bytes + kPieceBytes - 1) / kPieceBytes); }
