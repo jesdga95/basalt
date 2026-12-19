@@ -161,8 +161,9 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 
 ## Vision
 
-`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card; its 3.1 GiB of weights are streamed
-from the model file a layer at a time through transient pinned staging (~0.2 GiB) during an encode and take no resident RAM at
+`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card. By default its 3.1 GiB of weights
+are staged in page-locked RAM at startup (the original behavior). `--vision-stream` opts into streaming them from the model
+file a layer at a time through ~0.2 GiB of transient pinned host staging during an encode, so they take no resident RAM at
 startup. A picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back when the
 answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
