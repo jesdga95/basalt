@@ -25,6 +25,30 @@ def _monitor():
 
 
 class MonitorTest(unittest.TestCase):
+    def test_live_usage_is_detached_and_scoped_to_the_current_request(self):
+        import threading
+        mon = _monitor()
+        old = mon.begin("/v1/messages", {})
+        mon.finish()
+        current = mon.begin("/v1/messages", {})
+        mon.svc.live_reqs = {
+            1: (dict(thread=threading.get_ident(), slot=0, prompt_tokens=89, generated=0), []),
+            2: (dict(thread=-1, slot=1, prompt_tokens=99, generated=8), []),
+        }
+        mon._eat(current, "anthropic", ("content_block_start", {
+            "index": 0, "content_block": {"type": "tool_use", "name": "lookup"}}))
+        row, previous = mon.snapshot()["requests"]
+        self.assertEqual(row["slot"], 0)
+        self.assertEqual(row["tool_call_count"], 1)
+        self.assertNotIn("tool_calls", row)
+        self.assertEqual(row["usage"], {"prompt_tokens": 89, "completion_tokens": 0})
+        self.assertEqual(mon.snapshot(current["id"])["usage"], row["usage"])
+        self.assertEqual(current["usage"], {})
+        self.assertEqual(previous["id"], old["id"])
+        self.assertEqual(previous["usage"], {})
+        current["usage"] = {"input_tokens": 90, "output_tokens": 3}
+        self.assertEqual(mon.snapshot(current["id"])["usage"], current["usage"])
+
     def test_without_a_request_it_is_transparent(self):
         mon = _monitor()                                # no begin() on this thread: nothing to record into
         self.assertEqual(list(mon.capture(iter([{"choices": [{"delta": {"content": "hi"}}]}]), "openai")),

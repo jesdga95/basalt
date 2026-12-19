@@ -149,7 +149,7 @@ class Monitor:
                   "tool_calls": [], "tool_calls_truncated": False, "_slots": {},
                   "error": None, "http_status": None, "usage": {}, "timings": {},
                   "wallclock_s": None, "first_token_s": None,
-                  "_clock": time.perf_counter(), "_cleared": False,
+                  "_thread": threading.get_ident(), "_clock": time.perf_counter(), "_cleared": False,
                   "_bufs": {"output": _TextBuf(), "reasoning": _TextBuf(), "calls": []}}
         with self.lock:
             self.records.append(record)
@@ -428,13 +428,29 @@ class Monitor:
     def snapshot(self, request_id: str | None = None):
         """This model's records, newest first; with an id, that one record in full, or None."""
         with self.lock:
+            running = getattr(self.svc, "live_reqs", {}) or {}
+            by_thread = {st["thread"]: st for st, _ in running.values() if "thread" in st}
+
+            def snapshot_row(record):
+                row = self._detail(record) if request_id else self._summary(record)
+                row["tool_call_count"] = len(record["tool_calls"])
+                # Connections reuse their thread. Never attach a later turn to a finished record.
+                st = by_thread.get(record["_thread"]) if record["finished_at"] is None else None
+                if st is not None:
+                    row["slot"] = st.get("slot")
+                    usage = row["usage"]
+                    for key, other, field in (("prompt_tokens", "input_tokens", "prompt_tokens"),
+                                              ("completion_tokens", "output_tokens", "generated")):
+                        if key not in usage and other not in usage and st.get(field) is not None:
+                            usage[key] = st[field]
+                return row
+
             if request_id:
                 for record in reversed(self.records):
                     if record["id"] == request_id:
-                        return self._detail(record)
+                        return snapshot_row(record)
                 return None
-            in_flight = len(getattr(self.svc, "live_reqs", {}) or {})
-            return {"requests": [self._summary(r) for r in reversed(self.records)], "in_flight": in_flight}
+            return {"requests": [snapshot_row(r) for r in reversed(self.records)], "in_flight": len(running)}
 
 
 def clear(services) -> dict:

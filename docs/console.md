@@ -123,8 +123,9 @@ as `.prev.json`. The same prices can be set at start, where the command line win
 
 ## The Requests page
 
-Requests in the top bar (`/api-monitor`) is the request monitor: the recent API calls, with a count of those running. Pick one to
-read it:
+Requests in the top bar (`/api-monitor`) is the request monitor: the recent API calls, with a count of those running.
+While a request runs, its row shows the assigned slot, prompt and output token counts, and the number of tool calls as they become available.
+Pick a request to read it:
 
 - **Read:** the conversation as sent, then the thinking, the answer and any tool calls, with a line for its timing (time to
   first token, how much of it went to reading the prompt, the tokens from cache, then the decode rate).

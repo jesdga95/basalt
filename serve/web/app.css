@@ -677,6 +677,7 @@ a.tot { color: inherit; text-decoration: none; }
 .mon-row .ep { font: 500 13px/1.3 var(--font-mono); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mon-row .r { font: 400 12px/1.3 var(--font-mono); color: var(--fg-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .mon-row .r .state { font-size: 12px; }
+.mon-row .meta.usage { white-space: normal; text-wrap: balance; overflow-wrap: anywhere; color: var(--fg-2); }
 .mon-row .meta { grid-column: 1 / -1; font: 400 12px/1.3 var(--font-mono); color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mon-none { padding: 28px 12px; font: 400 13px/1.5 var(--font-sans); color: var(--fg-3); max-width: 46ch; }
 #empty { padding: 48px 0; }
