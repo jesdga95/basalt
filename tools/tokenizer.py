@@ -80,12 +80,24 @@ MINICPM5_PATTERNS = [
     r"\p{N}{1,3}",
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 ]
-PRE_PATTERNS = {"minicpm5": MINICPM5_PATTERNS, "joyai-llm": JOYAI_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS,
+# `mistral5` (Tekken v15, tekken.json's own pattern): the GPT-4o letter classes, digits in right-aligned runs of three,
+# applied by tiktoken (a piece that is an entry is that token)
+MISTRAL5_PATTERNS = [
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+]
+PRE_PATTERNS = {"minicpm5": MINICPM5_PATTERNS, "joyai-llm": JOYAI_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS,
                 "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS}
-PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
+PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "mistral5": "TEKKEN", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4"}   # qwen4: the qwen35 split, tiktoken-encoded
+IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4", "mistral5"}   # qwen4: the qwen35 split, tiktoken-encoded
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
@@ -236,7 +248,10 @@ class Tokenizer:
                     heapq.heappush(heap, (r2, p, parts[p], parts[i]))
         return [s for s in parts if s is not None]
 
-    PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered; bounds the memo's memory
+    PIECE_CACHE_MAX = 200_000
+    # Runs of letters or whitespace can span the request. Bound both the retained
+    # string and its token list (at most four byte tokens per character).
+    PIECE_CACHE_CHARS = 128
 
     def _split(self, text: str) -> list[str]:
         if len(self._res) == 1:
@@ -264,11 +279,12 @@ class Tokenizer:
         cache = self.__dict__.setdefault("_piece_ids", {})
         for piece in self._split(text):
             got = cache.get(piece)
-            if got is None and self.sentencepiece:
+            if got is not None:
+                out.extend(got)
+                continue
+            if self.sentencepiece:
                 got = [self.ids[t] for t in self._bpe(self._spm_symbols(piece))]
-                if len(cache) < self.PIECE_CACHE_MAX:
-                    cache[piece] = got
-            if got is None:
+            else:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 got = []
                 whole = self.ids.get(mapped) if self.ignore_merges else None
@@ -279,8 +295,8 @@ class Tokenizer:
                     if i is None:
                         raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                     got.append(i)
-                if len(cache) < self.PIECE_CACHE_MAX:
-                    cache[piece] = got
+            if len(piece) <= self.PIECE_CACHE_CHARS and len(cache) < self.PIECE_CACHE_MAX:
+                cache[piece] = got
             out.extend(got)
         return out
 

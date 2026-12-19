@@ -34,6 +34,7 @@ class Dialect:
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
+    vision_layers_key = ""                  # metadata for encoders stored with the text tensors instead of vision/mmproj
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
@@ -110,6 +111,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch in ("hy4flash", "hy_v4_flash"):
         from serve.models.hy4flash import Hy4Flash
         return Hy4Flash()
+    if arch == "mistral5":
+        from serve.models.mistral5 import Mistral5
+        return Mistral5()
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()

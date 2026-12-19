@@ -115,6 +115,16 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(split_vision_test PROPERTIES TIMEOUT 1200 SKIP_RETURN_CODE 77)
 endif()
 
+# a sampled window queues its head sampling after the host serves its rings: with the stream's queue nearly full, a
+# launch before that blocked in the driver while the window waited for the host (#1806). The test's fill (FILL=1019) is
+# tuned to the ~1021-entry queue measured on Windows; BASALT_WINDOW_FILL sets another driver's
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME window_fill_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/window_fill_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} -- ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(window_fill_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+endif()
+
 # a seeded reply continued in a new run (solo, batch slot, a pass after a thinking budget) draws what one run draws
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME reply_seed_test
@@ -487,7 +497,8 @@ target_include_directories(hc_fp8_mix_ref_parity PRIVATE ${_gpu_include_director
 target_link_libraries(hc_fp8_mix_ref_parity PRIVATE model_qwen4exp_hc_fp8_mix $<LINK_ONLY:kernels> ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fp8_mix_ref_parity COMMAND hc_fp8_mix_ref_parity)
 set_tests_properties(hc_fp8_mix_ref_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp)
+add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp
+    tests/models/qwen4exp/kernels/mid_chain_parity_a3b_bench.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mid_chain_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mid_chain_parity COMMAND mid_chain_parity 20)
@@ -496,7 +507,8 @@ basalt_gpu_test(NAME mid_chain_parity_a3b COMMAND mid_chain_parity --a3b-parity)
 set_tests_properties(mid_chain_parity_a3b PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 # mid_chain with one SM held (mid_chain_parity --hold), built with a short wait bound: below it the launch waits for the
 # release and is bitwise, past it the waits give up through the abort word instead of trapping
-add_executable(mid_chain_hold tests/models/qwen4exp/kernels/mid_chain_parity.cpp src/models/qwen4exp/kernels/mid_chain.cu)
+add_executable(mid_chain_hold tests/models/qwen4exp/kernels/mid_chain_parity.cpp
+    tests/models/qwen4exp/kernels/mid_chain_parity_a3b_bench.cpp src/models/qwen4exp/kernels/mid_chain.cu)
 target_include_directories(mid_chain_hold PRIVATE ${_gpu_include_directories})
 target_compile_definitions(mid_chain_hold PRIVATE MKB_NS=200000000ull)
 target_link_libraries(mid_chain_hold PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -791,3 +803,11 @@ target_link_libraries(mtp_rows_parity PRIVATE model_qwen4exp_kernels ${_gpu_runt
 basalt_gpu_test(NAME mtp_rows_parity COMMAND mtp_rows_parity)
 set_tests_properties(mtp_rows_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+# Mistral 5 Nano's routed experts at decode, L2-cold: the time a layer and the outputs' hash (synthetic, GPU, no model)
+add_executable(m5_expert_bench tests/kernels/m5_expert_bench.cu)
+target_include_directories(m5_expert_bench PRIVATE ${_gpu_include_directories})
+target_link_libraries(m5_expert_bench PRIVATE kernels ${_gpu_runtime_target})
+# Mistral 5 Nano's dense MXFP8 GEMVs at decode, L2-cold: the time a call, GB/s and the outputs' hash (synthetic, GPU)
+add_executable(m5_mx_bench tests/kernels/m5_mx_bench.cu)
+target_include_directories(m5_mx_bench PRIVATE ${_gpu_include_directories})
+target_link_libraries(m5_mx_bench PRIVATE kernels ${_gpu_runtime_target})

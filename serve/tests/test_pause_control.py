@@ -94,6 +94,23 @@ class PauseControl(unittest.TestCase):
             self.router.cv.notify_all()
         self.router.leave(turn)
 
+    def test_unload_waits_for_admitted_work_even_before_engine_entry(self):
+        turn = self.router.join(self.svc)
+        try:
+            self.assertEqual(self.post("/pause", b'{"unload": true}')[:2],
+                             (200, {"status": "paused", "unload": "busy"}))
+            self.assertEqual(self.engine.closes, 0)
+            self.assertEqual(self.chat()[0], 503)
+        finally:
+            self.router.leave(turn)
+        self.assertEqual(self.post("/pause", b'{"unload": true}')[1]["unload"], "unloaded")
+
+    def test_unload_waits_for_queued_preload(self):
+        with mock.patch.object(self.router, "_start_worker"):
+            self.router.preload(self.svc)
+            self.assertEqual(self.router.pause(unload=True), "busy")
+            self.assertEqual(self.engine.closes, 0)
+
     def test_pause_with_unload_unloads_the_model(self):
         self.assertEqual(self.post("/pause", b'{"unload": true}')[:2],
                          (200, {"status": "paused", "unload": "unloaded"}))

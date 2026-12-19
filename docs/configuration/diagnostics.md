@@ -3,6 +3,29 @@
 Flags for measuring, debugging and testing the engine. All are off by default and are not settings.
 Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `basalt-bench`.
 
+## A native crash in the Python server
+
+Check which process exited. If stderr shows `Fatal Python error` and frames from
+`serve.server`, save the traceback from the server. The server enables Python's
+`faulthandler` at import. A failing allocation in the tokenizer may be where the
+allocator detected damage from an earlier write. An instrumented engine binary
+cannot check the separate Python process's heap.
+
+For a short reproduction from a Linux checkout, use the same Python environment,
+engine and configuration as the failing run. Start the server with CPython's
+debug allocator and allocation traces enabled.
+
+```sh
+PYTHONMALLOC=debug PYTHONTRACEMALLOC=5 python -m serve.server --engine-bin bin/basalt --config basalt_config.json
+```
+
+Replay a synthetic request with the same image count, approximate token count and
+concurrency. Compare it with a text-only request and a single client. Save the first
+allocator diagnostic, Python version, package versions and server revision. Tracing adds
+memory and CPU overhead. The checks only cover Python-managed allocations and cannot
+rule out errors in native libraries. Keep core dumps private because they can contain
+credentials and prompt data. Review any backtraces for sensitive values before sharing.
+
 ## One-shot generation
 
 <!-- flag rows: engine -->
@@ -86,6 +109,10 @@ pass; the server's queue is not counted.
 | `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek: the card the drafter runs on. |
 | `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
 
+With `--decode-timing`, each new image encode reports its grid, row count and elapsed time.
+A prompt part containing media reports media rows, total tokens and wall time for the whole part,
+including text and any interleaved work. Reusing cached embeddings skips the encode.
+
 ## Experts and n-gram table
 
 <!-- flag rows: engine -->
@@ -93,6 +120,14 @@ pass; the server's queue is not counted.
 |---|---|---|---|
 | `--ple-delay-us U` | engine | 0 | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
 | `--diag-tier-ram N`, `--diag-tier-vram N` | CLI, serve | off | Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements. |
+
+### CPU expert pool measurements
+
+On a hybrid CPU, look in the engine log for `expert pool: comparing`. The comparison counts
+CPU decode batches that have work. A generated token can account for several batches or none.
+The final `active workers` line names the chosen count. If the pool shuts down early, the log
+gives the batch count reached. Qwen4's `pool_workers` in the startup information counts created
+threads and stays the same when the comparison parks some of them.
 
 ## Quality suite, KLD gate and bench
 
