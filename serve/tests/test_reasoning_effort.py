@@ -20,6 +20,7 @@ from serve.models.glm5next import Glm5Next
 from serve.models.hy4flash import Hy4Flash
 from serve.models.inkling2 import Inkling2
 from serve.models.museglimmer import MuseGlimmer
+from serve.models.nemotronh import NemotronH
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
 from serve.models import Dialect
@@ -133,7 +134,8 @@ def dialect_services(effort=None):
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
         ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")),
-        ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja")))]
+        ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja")),
+        ("nemotronh", NemotronH(), fixture("nemotronh_chat_template.jinja")))]
 
 
 def concrete_dialects():
