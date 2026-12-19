@@ -4,6 +4,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -778,6 +780,35 @@ __global__ void swiglu_pair_f16_kernel(const uint16_t* __restrict__ g, const uin
 }
 unsigned blocks_of(int64_t n) { return (unsigned) ((n + 255) / 256); }
 }  // namespace
+
+namespace {
+// the outputs as prefill/mx8_dense.hpp takes them
+int mx8_outs(const Gemm::MX8Out* outs, int n, prefill::mxfp8::DenseOut* d) {
+    if (n < 1 || n > prefill::mxfp8::kDenseMaxOut) return 0;
+    for (int i = 0; i < n; ++i) d[i] = {outs[i].W_blocks, outs[i].N, outs[i].Y, outs[i].ldy > 0 ? outs[i].ldy : outs[i].N};
+    return n;
+}
+}  // namespace
+
+bool Gemm::mx8_fits(int64_t T, int64_t K, const MX8Out* outs, int n) const {
+    prefill::mxfp8::DenseOut d[prefill::mxfp8::kDenseMaxOut];
+    if (T <= 0 || K <= 0 || mx8_outs(outs, n, d) == 0 || !prefill::mxfp8::dense_fits(K, d, n)) return false;
+    return i8_act_ != nullptr && prefill::mxfp8::act_bytes(T, K) <= i8_act_bytes_;
+}
+
+void Gemm::mx8_multi(const uint16_t* X, int64_t T, int64_t K, const MX8Out* outs, int n, bool bf16) {
+    if (T <= 0 || n <= 0) return;
+    prefill::mxfp8::DenseOut d[prefill::mxfp8::kDenseMaxOut];
+    if (X == nullptr || !mx8_fits(T, K, outs, n)) {
+        basalt::log::error("basalt", "prefill mxfp8: %d outputs of %lld x %lld not a dense product the bound plane (%zu bytes) "
+                           "takes", n, (long long) T, (long long) K, i8_act_bytes_);
+        std::exit(1);
+    }
+    mx8_outs(outs, n, d);
+    uint8_t* act = static_cast<uint8_t*>(i8_act_);
+    prefill::mxfp8::quantize_f16(X, T, K, K, act, stream_);   // once for every output
+    prefill::mxfp8::dense(d, n, K, act, T, bf16, stream_);
+}
 
 void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
                        int64_t ldy) {

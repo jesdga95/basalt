@@ -94,6 +94,24 @@ public:
     /// when it cannot hold them all), the FP32 sums stored, added or rounded once to BF16 by `epi`.
     void q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, int n, prefill::q8::Epilogue epi);
 
+    /// One MXFP8 output of `mx8_multi`: block_mxfp8 rows [N][K / 128] (per 128 values 4 UE8M0 scales, then 128 E4M3
+    /// codes; N a multiple of 128), Y rows ldy apart (0: N), FP32 or BF16.
+    struct MX8Out {
+        const void* W_blocks;
+        int64_t N;
+        void* Y;
+        int64_t ldy;
+    };
+    /// Whether `mx8_multi` takes these outputs at T tokens: prefill/mx8_dense.hpp's dense_fits (K a multiple of 512,
+    /// whole 128-row tiles, aligned outputs, at most kDenseMaxOut) and T x K activation planes inside the bound plane.
+    /// The callers send any other product to the dequantizing path (`native`, `native_bf16`).
+    bool mx8_fits(int64_t T, int64_t K, const MX8Out* outs, int n) const;
+    /// Products of one FP16 X [T][K] with MXFP8 matrices on the block-scaled FP8 tensor cores, for outputs `mx8_fits`
+    /// takes: X rounded per 32 values to E4M3 codes and UE8M0 scales into the bound plane once (prefill/moe_mxfp8.hpp),
+    /// then every output in one launch of prefill/mx8_dense.hpp's TMA product reading W's blocks in place. Each output
+    /// value is one fixed-order FP32 chain over K (no split of K), stored as FP32 or (`bf16`) rounded once to BF16; no Add.
+    void mx8_multi(const uint16_t* X, int64_t T, int64_t K, const MX8Out* outs, int n, bool bf16);
+
     /// Y = X . W^T on the int8 tensor cores (prefill/i8_gemm.hpp): X (`x_type` 1 FP16, 2 BF16) rounded to int8 per
     /// token, W int8 codes [N][K] with FP32 row scales (N, K multiples of 128). `beta` 0 or 1.
     void i8(const uint16_t* X, int x_type, const void* codes, const void* scales, float* Y, int64_t T, int64_t N, int64_t K,

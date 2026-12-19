@@ -4,7 +4,9 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/log.hpp"
+#include <atomic>
 #include <string>
 
 namespace basalt::prefill {
@@ -71,11 +73,35 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
         gm.q8_multi(X, T, K, q, nq, qe);
         return true;
     }
+    // MXFP8 blocks (type 46): X rounded once to E4M3 + UE8M0 per 32 values, each weight read in place on the
+    // block-scaled FP8 tensor cores, stored or rounded once to BF16, where Gemm::mx8_fits takes the shapes; an Add or
+    // any other shape takes the dequantizing path below
+    Gemm::MX8Out q[prefill::mxfp8::kDenseMaxOut];
+    int nq = 0;
+    bool all_mx8 = epi != prefill::i8::Epilogue::Add;
     for (const DenseOut& p : outs) {
+        all_mx8 = all_mx8 && p.w->native_type == 46 && nq < prefill::mxfp8::kDenseMaxOut;
+        if (nq < prefill::mxfp8::kDenseMaxOut) q[nq++] = {p.w->native_data, p.w->ne1, p.Y, p.ldy};
+    }
+    if (all_mx8 && gm.mx8_fits(T, K, q, nq)) {
+        gm.mx8_multi(X, T, K, q, nq, epi == prefill::i8::Epilogue::StoreBF16);
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            basalt::log::info("basalt prefill", "dense projections: MXFP8 blocks on the block-scaled FP8 tensor cores");
+        return true;
+    }
+    for (const DenseOut& p : outs) {
+        if (p.w->native_type == 46) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                basalt::log::warn("basalt prefill", "%s: MXFP8 blocks dequantized to FP16 (not the MXFP8 tensor-core path)",
+                                  v.name(p.suffix).c_str());
+        }
         if (epi == prefill::i8::Epilogue::StoreBF16)
             gm.native_bf16(X, p.w->native_type, p.w->native_data, static_cast<uint16_t*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
         else
-            gm.native(X, p.w->native_type, p.w->native_data, static_cast<float*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
+            gm.native(X, p.w->native_type, p.w->native_data, static_cast<float*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy,
+                      epi == prefill::i8::Epilogue::Add ? 1.0f : 0.0f);
     }
     return true;
 }
