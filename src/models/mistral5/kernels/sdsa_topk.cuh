@@ -373,6 +373,32 @@ __device__ void top_select_f32_stage(TopRadixShared& sm, const float* __restrict
 constexpr int kTwoBin = 6144, kTwoTake = 4096;
 constexpr size_t kTwoSweepSmem = (size_t) kTwoBin * 8 + 2 * (size_t) kTwoTake * 4;   // bin members, indices above, indices picked
 
+// Calls body(keys, valid, first_index) for each tile of 4 * kTopThreads elements of a row, a thread taking four consecutive elements
+// (valid has a bit for each that exists). In a row aligned to 16 bytes the next whole tile is read while the body works on the
+// one before it, so a tile's loads are not waited for after its barriers.
+template <class Load4, class Body>
+__device__ __forceinline__ void for_tiles(const float4* __restrict__ s4, int64_t n, bool aligned16, int tid, Load4 load4, Body body) {
+    constexpr int64_t kTile = 4 * kTopThreads;
+    int64_t c0 = 0;
+    if (aligned16) {
+        const int64_t full = n & ~(kTile - 1);
+        float4 cur = full > 0 ? s4[tid] : float4{};
+        for (; c0 < full; c0 += kTile) {
+            const float4 next = c0 + kTile < full ? s4[(size_t) ((c0 + kTile) >> 2) + tid] : float4{};
+            const uint32_t ks[4] = {order_key(cur.x), order_key(cur.y), order_key(cur.z), order_key(cur.w)};
+            body(ks, (uint8_t) 0xFu, (int64_t) (((c0 >> 2) + tid) << 2));
+            cur = next;
+        }
+    }
+    for (; c0 < n; c0 += kTile) {
+        uint32_t ks[4];
+        uint8_t vm;
+        int64_t bidx;
+        load4(c0, ks, vm, bidx);
+        body(ks, vm, bidx);
+    }
+}
+
 // `out(rank, index, key)` is called with key 0: the keys of the indices above the bin are not kept.
 template <class Out>
 __device__ bool top_select_f32_two_sweep(TopRadixShared& sm, uint8_t* dyn, const float* __restrict__ s, int64_t n, uint32_t take,
@@ -383,7 +409,6 @@ __device__ bool top_select_f32_two_sweep(TopRadixShared& sm, uint8_t* dyn, const
     int32_t* above = reinterpret_cast<int32_t*>(dyn + (size_t) kTwoBin * 8);
     int32_t* picked = above + kTwoTake;
     const int tid = (int) threadIdx.x;
-    const int lane = tid & 31;
     const bool aligned16 = (((uintptr_t) s) & 15u) == 0u;
     const float4* __restrict__ s4 = reinterpret_cast<const float4*>(s);
     const int64_t n4 = n >> 2;
@@ -405,21 +430,16 @@ __device__ bool top_select_f32_two_sweep(TopRadixShared& sm, uint8_t* dyn, const
         }
     };
 
-    // Sweep 1: the histogram of the top 11 bits.
+    // Sweep 1: the histogram of the top 11 bits, an atomic add in shared memory for each key. (The stages that read a row four times
+    // add the keys of a warp that share a bin together first; here that costs more than the adds it saves.)
     sm.hist[tid] = 0u;
     sm.hist[tid + kTopThreads] = 0u;
     __syncthreads();
-    for (int64_t c0 = 0; c0 < n; c0 += 4 * kTopThreads) {
-        uint32_t ks[4];
-        uint8_t vm;
-        int64_t bidx;
-        load4(c0, ks, vm, bidx);
+    for_tiles(s4, n, aligned16, tid, load4, [&](const uint32_t (&ks)[4], uint8_t vm, int64_t) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const bool ok = ((vm >> q) & 1u) != 0u;
-            hist_add_warp(sm.hist, ok, ok ? (ks[q] >> 21) : 0u, lane);
-        }
-    }
+        for (int q = 0; q < 4; ++q)
+            if ((vm >> q) & 1u) atomicAdd(&sm.hist[ks[q] >> 21], 1u);
+    });
     __syncthreads();
     find_thr_bin_2048(sm, take);
     if (sm.eq_total > (uint32_t) kTwoBin) { resume = true; return false; }
@@ -430,11 +450,7 @@ __device__ bool top_select_f32_two_sweep(TopRadixShared& sm, uint8_t* dyn, const
     // Sweep 2: the indices above the bin and the bin's members, each list in index order. A thread's counts of the two kinds are
     // packed in one scan (16 bits each; a block's 4096 elements keep each count below 2^16).
     int above_base = 0, member_base = 0;
-    for (int64_t c0 = 0; c0 < n; c0 += 4 * kTopThreads) {
-        uint32_t ks[4];
-        uint8_t vm;
-        int64_t bidx;
-        load4(c0, ks, vm, bidx);
+    for_tiles(s4, n, aligned16, tid, load4, [&](const uint32_t (&ks)[4], uint8_t vm, int64_t bidx) {
         uint8_t above_m = 0, member_m = 0;
         int n_above = 0, n_member = 0;
 #pragma unroll
@@ -456,7 +472,7 @@ __device__ bool top_select_f32_two_sweep(TopRadixShared& sm, uint8_t* dyn, const
         above_base += total & 0xFFFF;
         member_base += total >> 16;
         __syncthreads();
-    }
+    });
 
     // The rest of the key among the members, in shared memory: the same two histograms (11 bits, then 10) as the four sweep stage.
     uint32_t pre = thr_bin << 21;
