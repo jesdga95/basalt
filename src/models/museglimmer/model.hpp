@@ -84,6 +84,7 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
+    uint64_t host_embedding_bytes() const { return host_embd_bytes_; }   ///< the token embedding in page-locked RAM (0: on the card)
     int window_rows() const { return museglimmer::window_rows(sessions()); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
@@ -104,7 +105,9 @@ public:
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
-    bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    /// `host`: the matrix in mapped page-locked RAM (the token embedding), VRAM when pinning fails
+    bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
+             bool host = false);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
@@ -129,6 +132,8 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    void* embd_host_ = nullptr;              ///< the token embedding's page-locked RAM (null: in VRAM)
+    uint64_t host_embd_bytes_ = 0;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card

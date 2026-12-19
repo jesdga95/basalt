@@ -13,6 +13,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -160,6 +161,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -220,7 +222,8 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
     return static_cast<float*>(p);
 }
 
-bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err) {
+bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
+                           bool host) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
     if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
@@ -228,22 +231,28 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
         err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
-    if (!p) {
-        err = "out of device memory loading " + name;
-        return false;
-    }
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
     it.bytes = t->bytes;
-    it.dev = p;
-    it.device = load_dev_;
+    void* p = nullptr;
+    if (host) {   // mapped page-locked RAM the card reads a row of per token (VRAM when pinning fails)
+        core::MappedTable mt;
+        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt museglimmer", name.c_str(), [&](uint64_t b) { return device_buf(b); }, mt, err))
+            return false;
+        p = mt.dev, embd_host_ = mt.host;
+        if (mt.host) host_embd_bytes_ = t->bytes;
+    } else if (!(p = device_buf(t->bytes))) {
+        err = "out of device memory loading " + name;
+        return false;
+    } else {
+        it.dev = p, it.device = load_dev_;
+    }
     reads.add(it);
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
     m.K = K;
-    weight_bytes_ += t->bytes;
+    weight_bytes_ += host && embd_host_ ? 0 : t->bytes;
     m.scale = small_f32(name + ".scale", reads, file, err);
     return m.scale != nullptr;
 }
@@ -288,7 +297,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+    if (!mat("token_embd", Vr, E, reads, file, embd_, err, true) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -523,6 +532,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             continue;
         }
         if (name.ends_with(".ffn_up.input_scale")) continue;   // the prompt path reads gate's for both
+        if (name == "token_embd.weight") {   // in page-locked RAM (mat)
+            p.host.pinned += t.bytes;
+            continue;
+        }
         c.weights += core::cuda_malloc_bytes(t.bytes);
     }
     if (req.draft) c.weights += drafter_card_bytes(pack);

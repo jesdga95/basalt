@@ -66,7 +66,7 @@ constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what
 uint64_t main_fixed_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool vision, bool draft) {
     const Geometry& g = pack.geo;
     uint64_t n = 0;
-    for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
+    for (const char* t : {"token_embd.scale", "output.weight", "output.scale"})   // the embedding's rows are in RAM (mat)
         if (const TensorRef* r = pack.find(t)) n += r->bytes;
     if (draft) n += drafter_card_bytes(pack);
     n += (uint64_t) g.n_embd * 4;   // the final norm's factors
