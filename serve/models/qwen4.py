@@ -27,7 +27,8 @@ _MARK_ESCAPED = tuple((escaped, tag) for _, escaped, tag in _MARK_PAIRS)
 
 class Qwen4Template:
     """Renders messages with Qwen4's encoder, taking the keyword arguments of its Jinja template: `enable_thinking`,
-    `reasoning_effort` (xhigh, high, low, off) and `preserve_thinking`. A request the encoder refuses is a 400."""
+    `reasoning_effort` (xhigh, high, low, off), `preserve_thinking` and `terse` (the Qwen Sharp terse block). A request
+    the encoder refuses is a 400."""
 
     source = "qwen4 encoder (serve/models/qwen4_encoding.py)"
 
@@ -38,7 +39,7 @@ class Qwen4Template:
         return self.render_spans(messages, tools, **kwargs)[0]
 
     def render_spans(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None,
-                     reasoning_effort=None, preserve_thinking=True, **_) -> tuple[str, list, list]:
+                     reasoning_effort=None, preserve_thinking=True, terse=False, **_) -> tuple[str, list, list]:
         """(prompt, plain, cuts): the encoder's segments joined, the character spans of its data segments (control-token
         text there is text) and the offsets between segments. The model's tokenizer reads each segment on its own, so
         tokenizing starts afresh at every cut."""
@@ -48,7 +49,7 @@ class Qwen4Template:
         try:
             segments = self.encoder.encode(messages, tools, add_generation_prompt=add_generation_prompt,
                                            enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
-                                           preserve_thinking=preserve_thinking)
+                                           preserve_thinking=preserve_thinking, terse=terse)
         except (ValueError, TypeError, KeyError, AttributeError) as e:
             raise frontend.TemplateRequestError(str(e)) from None
         texts, plain, cuts, at = [], [], [], 0
@@ -127,6 +128,7 @@ class Qwen4(Qwen):
     turn (xhigh, high, low or off) and the tool results in their own role."""
     name = "qwen4"
     uses_template_source = False
+    terse_block = True
     reasoning_close = "</think>"
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.</think>"
     effort_turn = ""
