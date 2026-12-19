@@ -34,7 +34,7 @@ class Dialect:
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
-    vision_kv_key = ""                      # gguf_kv key proving embedded vision weights (when not in vision/mmproj)
+    vision_layers_key = ""                  # metadata for encoders stored with the text tensors instead of vision/mmproj
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off

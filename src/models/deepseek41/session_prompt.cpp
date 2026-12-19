@@ -98,6 +98,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 
 model::Result Session::prepare() {
     std::string e;
+    // Allocate small pinned staging (CardScratch, h_x, h_rows) for every card before any card's ExpertTier pins host RAM.
+    for (int c = 0; c < nc_; ++c)
+        if (op_[(size_t) c] && !op_[(size_t) c]->ensure_staging(e)) return {model::Status::Error, e};
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
     return {};

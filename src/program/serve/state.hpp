@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
 #include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -345,6 +346,8 @@ public:
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes.
     void trim_check_pool();
+    /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
+    bool checks_read = false;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
     /// (conv_cache::pool_checkpoints), set by the runtime once it knows that state's bytes (check_bytes).  Shorter
     /// conversations' checkpoints take their own bytes: the chains hold up to check_pool x check_bytes, and at most
@@ -370,6 +373,7 @@ public:
     void set_park_prefault_target(int64_t positions, bool exact, int slot = 0);
     void wake_park_prefault();
     void run_park_prefault();
+    void release_park_heap();
     basalt::core::RefusalEpisodes parking_refusals;
     // park refusals grouped by the check that decided them, plus the two paths that never asked admission:
     // refused= stays the total; these name which gate turned the capture away
@@ -458,6 +462,7 @@ public:
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
         std::optional<DecodeTiming> decode_timing;
+        std::optional<FirstTokenTiming> first_token_timing;   ///< a request's, when this slot writes its first token
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
         // instead of reading its history again (see `slot_source` in the request path).
@@ -651,6 +656,9 @@ public:
     int admit_slot{};
     int solo_slot{};
     long long admit_max_new{};
+    // The cells admit_room() backed for the request (n + cap): a respell may grow the prompt not past them, the
+    // read writes K/V up to its length and backs nothing of its own.
+    long long admit_backed{};
     // BGEN ... more=1: the server has another request waiting for admission, so the next round waits for its lines
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};

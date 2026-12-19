@@ -55,21 +55,31 @@ bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
     return moe(l, R, err, fuse_tail);
 }
 
+// Small pinned staging (h_x, h_rows) for the current card, separated so split loads allocate every card's staging
+// before any card's ExpertTier pins host RAM.
+bool Session::ensure_tier_staging(std::string& err) {
+    const int card = card_;
+    Hy4Model::SharedTier& shared = m_.shared_tier(card);
+    constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+    const int rows = m_.batch_rows();
+    if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_latent * 4, kMapped) != cudaSuccess) ||
+        (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) rows * kMaxUsed * g_.n_latent * 4, kMapped) != cudaSuccess)) {
+        cudaGetLastError();
+        err = "cannot allocate the pinned expert staging";
+        return false;
+    }
+    return true;
+}
+
 // The expert tier, opened by the first session while the model starts and shared by the rest: the sessions run one at a
 // time over the same pinned rows. With a split, every card gets the tier of its own layers, opened on its own device.
 bool Session::ensure_tier(std::string& err) {
     if (tier_) return true;
+    if (!ensure_tier_staging(err)) return false;
     const int card = card_;
     Hy4Model::SharedTier& shared = m_.shared_tier(card);
-    constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
     if (!shared.tier) {
         const int rows = m_.batch_rows();
-        if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_latent * 4, kMapped) != cudaSuccess) ||
-            (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) rows * kMaxUsed * g_.n_latent * 4, kMapped) != cudaSuccess)) {
-            cudaGetLastError();
-            err = "cannot allocate the pinned expert staging";
-            return false;
-        }
         core::PeerExperts::set_capacity((int64_t) rows * g_.n_used);   // a batch window's entries on a second card
         auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card));
         const core::ExpertTier::Reserve r = tier_reserve();
@@ -79,8 +89,8 @@ bool Session::ensure_tier(std::string& err) {
             return false;
         }
         if (!t->open(r, shared.h_rows, *reads, err)) return false;
-        if (t->pool() && t->pool()->groups() == 0) t->pool()->split_by_groups(platform::cpu_l3_groups());   // the split's
-        // two tiers share one pool: the first tier to open pins it, the second joins it
+        // The split's two tiers share one pool: the first tier to open pins it, the second joins it.
+        if (t->pool() && t->pool()->groups() == 0) t->pool()->split_by_groups(platform::cpu_l3_groups(/*respect_affinity=*/true));
         shared.tier = std::move(t);
     }
     tier_ = shared.tier;

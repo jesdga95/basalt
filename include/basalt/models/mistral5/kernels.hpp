@@ -15,6 +15,7 @@
 namespace basalt::models::mistral5 {
 
 constexpr int kRows = 16;            ///< rows of a decode window
+constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
 constexpr int kSdsaMaxHeads = 16;    ///< its query heads
@@ -32,22 +33,34 @@ void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int w
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
 /// streams[r][s] = x[r] for every stream s.
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
-/// out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * w: a block's read of the streams through its norm.
-void read_norm(const float* streams, const float* logit, const float* w, float eps, int rows, int width, float* out,
-               void* stream);
-/// streams[r][s] = streams[r][s] * (1 - max_forget sigmoid(-retain[s])) + 2 sigmoid(write[s]) update[r].
-void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,
-                   int rows, int width, void* stream);
+/// A read of the streams through a norm: out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm, and with `out_q`
+/// its q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of out).
+struct StreamRead {
+    const float* logit = nullptr;
+    const float* norm = nullptr;
+    float* out = nullptr;
+    void* out_q = nullptr;
+};
+/// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
+/// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
+/// of the streams as written. Rows of up to 4,096 values, a multiple of 32.
+void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
+                 float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
+/// relu2 and the q8_1 codes of y in `yq` (the bits of basalt::kernels::native_quantize_q8_1 of y); n a multiple of 32.
+void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
+/// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
+/// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
+void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);
@@ -63,14 +76,17 @@ struct MoeBell {
     alignas(64) uint32_t done;
     uint32_t abort;
 };
-constexpr int kMoePairs = kRows * 16;   ///< a window's (row, slot) pairs at most
-/// When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
+constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
+/// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
+/// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
-              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream);
-/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`.
+              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false);
+/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`. With
+/// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
-               int width, MoeBell* bell, const uint32_t* seq, void* stream);
+               int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
+               size_t warm_bytes = 0);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
@@ -83,32 +99,66 @@ struct GdpShape {
     int v_cols() const { return heads * n * kGdpV; }
     int conv_cols() const { return q_cols() + k_cols() + v_cols(); }
     int out_cols() const { return heads * kGdpV; }
+    int rec_n() const { return 16; }   ///< floats of a head's prompt record of a row: its decay, betas and inner products (gdp_gram), at most 15
 };
 /// The causal depthwise convolution of the projection's first conv_cols() columns (row r at proj + r * ld) and SiLU,
 /// into out [rows][conv_cols]: each channel over its last `conv` inputs, the ones before the call from `state`
-/// ([conv - 1][conv_cols], oldest first, left as it is). w is [conv_cols][conv].
+/// ([conv - 1][conv_cols], oldest first, left as it is). w is [conv_cols][conv]. With `in_copy`, the rows' inputs are
+/// also copied there ([rows][conv_cols]).
 void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s, float* out,
-              void* stream);
+              float* in_copy, void* stream);
 /// The convolution states of `layers` layers (`in_stride` floats apart in `in`, conv_cols() rows of `ld` floats; the states
 /// one after another) moved on by `rows` inputs.
 void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* state, int layers, int rows, const GdpShape& s,
                      void* stream);
 /// The rows' scan inputs made ready in place: in `conv` (gdp_conv's output) each head's q and each step's k L2-normed (a
 /// 1e-6 floor under the squared norm); in `ab` (rows `ld_ab` apart) the decay input of head h to its decay
-/// exp(-exp(a_log[h]) softplus(ab[r][h] + dt_bias[h])) and the step inputs ab[r][heads + h * n + j] to their betas
-/// sigmoid(.). Run once a row, before any scan of it.
+/// exp(-exp(a_log[h]) softplus(ab[r][h] + dt_bias[h])) and the
+/// step inputs ab[r][heads + h * n + j] to their betas sigmoid(.). Run once a row, before any scan of it.
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream);
+/// gdp_conv (with `in_copy`) and gdp_prep of the rows in one launch, the same bits.
+void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
+                   float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                   void* stream);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
 /// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
 /// ab as gdp_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
               const GdpShape& s, float* out, void* stream);
+/// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,
+/// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the rows gdp_prep left in `conv`, in 16 floats at
+/// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).
+void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
+/// gdp_scan of a prompt slice from the inner products gdp_gram wrote: the same recurrence, each row's dots with the state
+/// reduced together in one pass and the steps' coupling from the inner products, so a row costs one reduction chain rather
+/// than one a step (the sums associate differently from gdp_scan's).
+void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+                     const GdpShape& s, float* out, void* stream);
+/// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
+/// GdpOff adds a layer's offset, the same for every session).
+struct GdpSeg {
+    const float* conv_state = nullptr;   // the convolution histories
+    float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;   // the window's records
+    const float* state = nullptr;        // the kept states
+    float* state_win = nullptr;          // the window's final states
+    int row0 = 0, rows = 0;
+};
+struct GdpOff {
+    int64_t conv_state = 0, rec = 0, ab = 0, state = 0;
+};
+/// gdp_conv_prep of a batch window's `rows` rows (proj and ab_in the window's rows), each segment's on its session's
+/// history into its records (the prepared decays and betas into rec_ab): each row the bits of its own window's.
+void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
+                        int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
+                        void* stream);
+/// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
+void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
-/// apart.
+/// apart. With `yq`, also y's q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of y).
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, void* stream);
+                   float* y, void* yq, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
@@ -129,10 +179,15 @@ constexpr size_t kIdxRowBytes = kIdxDim + 4;
 
 /// One SDSA layer's caches: rows by position.
 struct SdsaCache {
-    uint8_t* kv = nullptr;       ///< [positions][kv_row_bytes]
-    uint8_t* idx = nullptr;      ///< [positions][kIdxRowBytes]
+    uint8_t* kv = nullptr;       ///< position p's row at kv + p * kv_stride()
+    uint8_t* idx = nullptr;      ///< position p's indexer key at idx + p * idx_stride()
     KvFmt fmt = KvFmt::Fp8;
+    /// The cell stride: a position's cells of every cache side by side in one range (core::PooledKv::add_cells), each
+    /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
+    int64_t cs = 0;
 };
+constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
+constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
@@ -149,16 +204,29 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream);
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
-/// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1.
+/// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
+/// is selected in two stages over several blocks, with the same result as one block.
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
-              void* stream);
+              void* scratch, void* stream);
+/// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
+size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at
 /// `ld_q` floats a row, scores q . k * scale, softmax in fp32, into out [rows][heads][256]. The keys go in fixed chunks,
-/// each a block, merged in order by a second kernel.
+/// each a block, merged in order by a second kernel. With `row_kv` (device [rows]) row r reads its keys and values at
+/// row_kv[r] (c's format and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                 float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream);
+                 float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
+                 const uint8_t* const* row_kv = nullptr);
+/// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
+void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                      float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
+                      const uint8_t* const* row_kv = nullptr);
+/// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
+/// no chunk split), no scratch.
+void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                      float scale, const SdsaCache& c, float* out, void* stream);
 
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 

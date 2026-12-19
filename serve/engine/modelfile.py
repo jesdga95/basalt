@@ -2,6 +2,7 @@
 its sections into memory, and the vision programs open the projector inside the file themselves."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import struct
@@ -108,19 +109,26 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     words = with_conversation_dir(list(spec.engine_words), cdir)
     args = ["--model", path]   # settings come from the engine defaults and the server
     args += words
-    cdir.mkdir(parents=True, exist_ok=True)
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        if not isinstance(e, PermissionError) and e.errno != errno.EROFS:
+            raise
+        raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
+                      "Give the server user write access to the cache parent. In a container, check that /data is writable",
+                      str(cdir)) from e
     cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
-    dialect = dialect_for(cfg["arch"])
-    if vision and dialect.in_engine_vision:
+    if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-        kv_key = dialect.vision_kv_key
-        has_embedded = isinstance(kv_key, str) and bool(kv_key) and bool((meta.get("gguf_kv") or {}).get(kv_key))
-        if "vision/mmproj" not in mf.sections and not has_embedded:
+        if dialect.vision_layers_key:
+            if not (meta.get("gguf_kv") or {}).get(dialect.vision_layers_key):
+                raise ValueError("this model file has no image encoder; drop --vision")
+        elif "vision/mmproj" not in mf.sections:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}

@@ -226,11 +226,14 @@ int run_prefix_anchor_test() {
         HeldMeet best;
         int64_t cap = 0;
         const HeldMeet live{101, 100, false}, parked{102, 100, false};
-        check(respell_offer(live, 262125, 10, 262144, false, -1, best, cap), "live spelling fits");
-        check(!respell_offer(parked, 262125, 10, 262144, false, -1, best, cap) && best.held == 101 && cap == 10,
+        check(respell_offer(live, 262125, 10, 262144, false, -1, 262135, best, cap), "live spelling fits");
+        check(!respell_offer(parked, 262125, 10, 262144, false, -1, 262135, best, cap) && best.held == 101 && cap == 10,
               "over-cap parked spelling leaves the qualified live spelling");
-        check(respell_offer(parked, 262125, 10, 262145, false, -1, best, cap) && best.held == 102 && cap == 10,
+        check(respell_offer(parked, 262125, 10, 262145, false, -1, 262135, best, cap) && best.held == 102 && cap == 10,
               "the longer spelling wins when it fits");
+        const HeldMeet over{103, 100, false};   // grown 262128, one past the backed cells; the context leaves it room
+        check(!respell_offer(over, 262125, 10, 262200, false, -1, 262127, best, cap) && best.held == 102,
+              "a respell past the backed cells leaves the qualified one");
     }
     return failures == 0 ? 0 : 1;
 }
