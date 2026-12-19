@@ -4,6 +4,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/pin_calibration.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -263,12 +264,21 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         break;
     }
     case Flag::expert_profile: o.expert_profile = text; break;
+    case Flag::pin_ram_reserve_mib: core::pin_calibration.reserve = uint64_t(v.number) << 20; break;
+    case Flag::reuse_pin_calibration: break;  // Consumed by the server before launch.
     case Flag::resident_budget_gib: {
         const char* raw = args.next(row.name);
+        core::pin_calibration.auto_budget = std::strcmp(raw, "auto") == 0;
+        if (core::pin_calibration.auto_budget) {
+            // Plan the probe with the full available tier. Its result sizes the serving process.
+            o.resident_budget = 0;
+            o.resident_budget_given = false;
+            break;
+        }
         char* end = nullptr;
         const double gib = std::strtod(raw, &end);
         if (end == raw || *end != '\0' || !std::isfinite(gib) || !(gib > 0.0) || gib > (double) (UINT64_MAX >> 30)) {
-            basalt::log::error("basalt generate", "--resident-budget-gib needs a finite number > 0");
+            basalt::log::error("basalt generate", "--resident-budget-gib needs a finite number > 0 or auto");
             return 2;
         }
         o.resident_budget = (uint64_t) (gib * 1073741824.0);
@@ -337,6 +347,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         int code = 0;
         if (!model::read_flag(*row, arch, args, value, code)) return code;
         if (const std::optional<int> done = store_flag(*row, value, a, args, o, adapter, have_tokens)) return done;
+    }
+    if (core::pin_calibration.auto_budget && !o.gpu_plan && !core::pin_calibration.measuring &&
+        !core::pin_calibration.calibrated) {
+        basalt::log::error("basalt", "--resident-budget-gib auto requires Windows serve with expert pin calibration");
+        return 2;
     }
     if (!o.plan_reclaim.empty() && !o.gpu_plan) {
         basalt::log::error("basalt", "--plan-reclaim-mib: only with --gpu-plan");

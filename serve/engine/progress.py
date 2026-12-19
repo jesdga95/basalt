@@ -567,6 +567,9 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
                     last = time.time()
                 elif (w := engine_warning(line)) is not None:
                     bars.say(f"[server] warning: {w}")
+                elif (entry := engine_line(line)) is not None and entry.level != ERR and entry.text.startswith(
+                        ("Expert RAM: ", "Expert pin limit: ", "Pinned expert layers: ", "Automatic expert RAM budget: ")):
+                    bars.say(tagged("ram", entry.text))
                 elif (r := engine_ram_floor(line)) is not None:
                     bars.say(tagged("ram", f"floor {r}"))
         if on_progress is not None and chunk.count(b"\n"):

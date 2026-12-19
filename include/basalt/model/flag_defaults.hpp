@@ -59,6 +59,7 @@ inline constexpr double prefill_cpu_share = 0.6;
 inline constexpr int adapt_swaps = 96;
 inline constexpr int peer_adapt_swaps = -1;
 inline constexpr int pool_workers = 0;
+inline constexpr int64_t pin_ram_reserve_mib = 1536;
 inline constexpr int diag_drafter_gpu = -1;
 inline constexpr int diag_gpu_cut = 0;
 inline constexpr int diag_rows = 0;

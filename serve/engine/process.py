@@ -288,6 +288,18 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self._start(lazy=lazy)
 
     def _start(self, *, lazy=False):
+        if not lazy and getattr(self, "calibrate_pins", False):
+            from serve.engine.pin_calibration import calibrated_start
+            engine_bin, args, cwd, log, env = self.spawn
+            if log:
+                Path(log).parent.mkdir(parents=True, exist_ok=True)
+                self._rotate_log(log)
+            # Each retry gets a fresh EngineRun after the failed child has been reaped.
+            calibrated_start(engine_bin, args, cwd, env, log, ENGINE_READY_S, self._start_run)
+        else:
+            self._start_run((), lazy=lazy)
+
+    def _start_run(self, prefix, *, lazy=False):
         engine_bin, args, cwd, log, env = self.spawn
         with self.slot_cv:
             self._run = EngineRun(ended=True)
@@ -313,7 +325,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             return
         if log:
             Path(log).parent.mkdir(parents=True, exist_ok=True)   # open() creates the file, not its folder: a deleted cache dir must not wedge the start
-            self._rotate_log(log)
+            if not prefix:
+                self._rotate_log(log)
         loading = threading.Event()                     # set once READY: stops the narrator
         kv_rooms: list = []                             # INFO kv_room words, all in before READY: the narrator's kv line
         narrator = None
@@ -329,7 +342,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                                             daemon=True)
                 narrator.start()
             self.max_context = 0
-            ready_q = self._launch(engine_bin, args, cwd, log, env)
+            ready_q = self._launch(engine_bin, args, cwd, log, env, prefix)
             failure = self._wait_ready(ready_q, kv_rooms)
         except BaseException:
             self._abort_start(kill=True)
@@ -357,11 +370,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self._abort_start(kill=True)
             raise
 
-    def _launch(self, engine_bin, args, cwd, log, env):
+    def _launch(self, engine_bin, args, cwd, log, env, prefix=()):
         sink = None if log else ProcessEngine.stderr_sink
         stamped = log and self.log
         try:
-            proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            proc = lifeline.popen([engine_bin, *prefix, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,
                                   text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
             with self.slot_cv:
@@ -651,7 +664,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                         pass
                     if self.proc.poll() is None:
                         raise EngineStuck("the engine is still releasing GPU/RAM; retry starting after it exits") from None
-                    if i == tries - 1 or self.proc.returncode == SETTINGS_REFUSED_EXIT:   # refused its settings: so would a retry
+                    # The calibrated load already retries allocation failures in a fresh process.
+                    if getattr(e, "pin_retry_exhausted", False) or i == tries - 1 or self.proc.returncode == SETTINGS_REFUSED_EXIT:
                         raise
                     print(f"[server] warning: the engine did not start (try {i + 1} of {tries}): {e}; retrying in "
                           f"{self.RESTART_RETRY_S:g} s", flush=True)

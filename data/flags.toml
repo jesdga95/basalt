@@ -395,9 +395,17 @@ resident-cpu-experts.doc = {type = "switch", default = "off (implied by `residen
 resident-experts.flag = {models = ["qwen4exp"]}
 resident-experts.help = "(the default with an expert profile) the low-RAM resident mode: --mmap-experts --resident-cpu-experts\nwith the copy page-locked when possible, the RAM floor left free (see\ndocs/running.md, Memory floors), plain mmap if it does not fit.  Same answers as --mmap-experts for the same placement.\nThe copy leaves --ram-reserve-mib free beside what the engine takes after it,\nand the OS file cache's floor while some experts stay in the file."
 resident-experts.doc = {type = "switch", default = "on with a profile", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short."}
-resident-budget-gib.flag = {value = "N", type = "custom"}
-resident-budget-gib.help = "the resident mode with at most N GiB of experts in RAM (hottest first;\nauto when not set: what fits);\na budget that would leave less than the RAM floor free is refused, naming\nthe largest safe value."
-resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}
+resident-budget-gib.flag = {value = "N|auto", type = "custom"}
+resident-budget-gib.help = "at most N GiB of experts in RAM, hottest first.\nOmit to use what fits. On Windows with pin calibration, select auto\nto keep all experts resident when possible and adjust for disk spill otherwise."
+resident-budget-gib.doc = {type = "GiB or auto", default = "what fits", text = "At most N GiB of experts in RAM, hottest first. On Windows with Hy4 Flash, ERNIE 5.5 or DeepSeek V4.1 in single or peer mode, explicit `auto` keeps all experts resident when possible. As the RAM shortfall grows, the budget approaches the larger of usable pinned RAM and half of physical RAM rounded to the nearest GiB. A smaller tier can keep more layers pinned but increase disk reads. See [choosing an expert RAM budget](expert-ram.md). Available memory, the RAM floor and whole expert slots can limit the result. Omit the budget to use what fits."}
+
+reuse-pin-calibration.flag = {models = ["hy4flash", "ernie55", "deepseek41"]}
+reuse-pin-calibration.help = "Windows server: reuse a matching expert pin measurement (default false)"
+reuse-pin-calibration.doc = {type = "boolean", default = "false", text = "On Windows in single or peer mode, reuse the last successful expert pin measurement for this model, engine, GPU, driver and memory configuration. Otherwise a separate process measures each start. An allocation failure triggers one fresh measurement and retry."}
+
+pin-ram-reserve-mib.flag = {models = ["hy4flash", "ernie55", "deepseek41"], value = "N", type = "count", limit = "mib", default = 1536}
+pin-ram-reserve-mib.help = "Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 1536)"
+pin-ram-reserve-mib.doc = {type = "MiB", default = "1536", text = "Subtract this many MiB from the measured peak before pinning whole expert layers. The engine warns below 1280 MiB of headroom and enforces 912 MiB where possible. A reserve at or above the peak leaves all expert layers pageable."}
 diag-batch-check.doc = {binary = "CLI", text = "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."}
 diag-drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["deepseek41"]}
 diag-drafter-gpu.doc = {binary = "CLI, serve", text = "DeepSeek: the card the drafter runs on."}
