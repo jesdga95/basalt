@@ -4,12 +4,12 @@
 // tensor cores (prefill/moe_mxfp8.hpp, through MMQ's Product), the BF16 ones on cuBLAS with the rows rounded to BF16,
 // the routed experts' MXFP4 codes widened to E4M3 against MXFP8 rows on the same tensor cores (prefill/moe_mxfp8.hpp,
 // W4A8), grouped by expert and read in place: the card's from the tier, the others copied into a staging two layers ahead,
-// from the RAM tier or, for those only the pack holds, read through core::FileReads into pinned buffers. The path's
+// from the RAM tier or, for those only the pack holds, read from the pack (core::FileStaging). The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
 #pragma once
 
-#include "basalt/core/file_reads.hpp"
+#include "basalt/core/file_staging.hpp"
 #include "models/mistral5/model.hpp"
 
 #include <cuda_runtime.h>
@@ -65,8 +65,7 @@ public:
 
 private:
     void issue(int l);
-    void from_file(int l, int b);
-    bool open_file(std::string& err);
+    void from_file(int l);
     bool alloc_all(std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -100,19 +99,12 @@ private:
     int stage_n_ = 0;
     struct Staged {
         int k;
-        const uint8_t* host;   // the host copy (null for an expert only the pack holds)
+        const uint8_t* host;
         uint64_t bytes;
-        uint64_t off;          // the expert's offset in the pack
     };
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in from host memory, by staging slot
-    std::vector<std::vector<Staged>> file_;          // [moe layer] the experts read from the pack, by staging slot
-    // the experts only the pack holds: read in batches into two pinned buffers, one filling while the other's copies run;
-    // the reads go around the OS file cache where FileReads can, rather than faulting the pack's mapping in
-    core::FileReads reads_;
-    uint8_t* file_host_[2] = {};
-    cudaEvent_t file_copied_[2] = {};
-    uint64_t file_stride_ = 0;
-    int file_next_ = 0;
+    std::vector<std::vector<core::FileStaging::Copy>> file_;   // [moe layer] the experts only the pack holds, to their staging slots
+    core::FileStaging pack_reads_;
 };
 
 }  // namespace basalt::models::mistral5
