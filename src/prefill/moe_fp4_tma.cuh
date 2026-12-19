@@ -111,6 +111,19 @@ __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, i
                  : "memory");
 }
 
+__device__ __forceinline__ void stcs_u4(void* p, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+__device__ __forceinline__ void quad_transpose4(uint32_t (&w)[4], int tig) {
+    const uint32_t t0 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w[0] : w[1], 1);
+    const uint32_t t1 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w[2] : w[3], 1);
+    if (tig & 1) { w[0] = t0; w[2] = t1; } else { w[1] = t0; w[3] = t1; }
+    const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? w[0] : w[2], 2);
+    const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? w[1] : w[3], 2);
+    if (tig & 2) { w[0] = u0; w[1] = u1; } else { w[2] = u0; w[3] = u1; }
+}
+
 // A stage's generic-proxy reads ordered before its async-proxy refill
 __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 
@@ -286,25 +299,31 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
         if (col_begin >= columns) continue;
         if constexpr (GATE) {
             const float4 tail = *(const float4*) (a.blob[j] + a.tail_off);
+            static_assert(S::nt == 4, "GATE quad_transpose4 requires nt == 4 (32 BF16 features per warp)");
 #pragma unroll
             for (int m = 0; m < S::mt; ++m)
 #pragma unroll
                 for (int p = 0; p < 2; ++p) {
                     const int col = col_begin + m * 16 + group + 8 * p;
-                    if (col >= columns) continue;
-                    const int64_t row = row0 + first + col;
-                    const float g = a.gs[a.ids[row]];
-                    uint16_t* out = a.h + row * a.ld + rb * S::features + warp_n * S::warp_feat + 2 * tig;
+                    const bool live = col < columns;
+                    const int64_t row = row0 + first + (live ? col : 0);
+                    const float g = live ? a.gs[a.ids[row]] : 0.0f;
+                    uint32_t w[4];
 #pragma unroll
-                    for (int n = 0; n < S::nt; ++n) {
+                    for (int n = 0; n < 4; ++n) {
                         const float v0 = swiglu_tail(__fmul_rn(acc[m][0][n][2 * p], g), __fmul_rn(acc[m][1][n][2 * p], g), tail);
                         const float v1 = swiglu_tail(__fmul_rn(acc[m][0][n][2 * p + 1], g), __fmul_rn(acc[m][1][n][2 * p + 1], g), tail);
                         const __nv_bfloat162 bf2 = __floats2bfloat162_rn(v0, v1);
-                        *reinterpret_cast<uint32_t*>(out + 8 * n) = *reinterpret_cast<const uint32_t*>(&bf2);
+                        w[n] = *reinterpret_cast<const uint32_t*>(&bf2);
+                    }
+                    quad_transpose4(w, tig);
+                    if (live) {
+                        uint16_t* out = a.h + row * a.ld + rb * S::features + warp_n * S::warp_feat + 8 * tig;
+                        *reinterpret_cast<uint4*>(out) = make_uint4(w[0], w[1], w[2], w[3]);
                     }
                 }
         } else {
-            // one warp stages 16 tokens at a time and stores whole 16-byte runs of each output row
+            // one warp stages 16 tokens at a time and stores whole 16-byte runs of each output row (streaming st.global.cs for dm16)
             float* tile = reinterpret_cast<float*>(smem + kStages * S::stage) + cw * 16 * S::epi_stride;
             const int64_t tile0 = (int64_t) a.tile_off[j] + S::bt * tp;
 #pragma unroll
@@ -321,20 +340,33 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                             make_float2(acc[m][0][n][2 * p] * g, acc[m][0][n][2 * p + 1] * g);
                 }
                 __syncwarp();
+                if (a.dm16) {
+                    static_assert(S::warp_feat % 8 == 0, "16-byte BF16 stores need 8-feature runs");
 #pragma unroll
-                for (int idx = lane; idx < 16 * (S::warp_feat / 4); idx += 32) {
-                    const int lc = idx / (S::warp_feat / 4), r4 = (idx % (S::warp_feat / 4)) * 4;
-                    const int col = base + lc;
-                    if (col >= columns) continue;
-                    const int64_t row = row0 + first + col;
-                    const int f = rb * S::features + warp_n * S::warp_feat + r4;
-                    const float4 v = *reinterpret_cast<const float4*>(tile + lc * S::epi_stride + r4);
-                    if (a.dm16) {
-                        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
-                        *reinterpret_cast<uint2*>(a.dm16 + row * a.ld + f) =
-                            make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
-                    } else {
-                        *reinterpret_cast<float4*>(a.dm + row * a.ld + f) = v;
+                    for (int idx = lane; idx < 16 * (S::warp_feat / 8); idx += 32) {
+                        const int lc = idx / (S::warp_feat / 8), r8 = (idx % (S::warp_feat / 8)) * 8;
+                        const int col = base + lc;
+                        if (col >= columns) continue;
+                        const int64_t row = row0 + first + col;
+                        const int f = rb * S::features + warp_n * S::warp_feat + r8;
+                        const float4 v0 = *reinterpret_cast<const float4*>(tile + lc * S::epi_stride + r8);
+                        const float4 v1 = *reinterpret_cast<const float4*>(tile + lc * S::epi_stride + r8 + 4);
+                        const __nv_bfloat162 b0 = __floats2bfloat162_rn(v0.x, v0.y), b1 = __floats2bfloat162_rn(v0.z, v0.w);
+                        const __nv_bfloat162 b2 = __floats2bfloat162_rn(v1.x, v1.y), b3 = __floats2bfloat162_rn(v1.z, v1.w);
+                        stcs_u4(a.dm16 + row * a.ld + f,
+                                make_uint4(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1),
+                                           *reinterpret_cast<const uint32_t*>(&b2), *reinterpret_cast<const uint32_t*>(&b3)));
+                    }
+                } else {
+#pragma unroll
+                    for (int idx = lane; idx < 16 * (S::warp_feat / 4); idx += 32) {
+                        const int lc = idx / (S::warp_feat / 4), r4 = (idx % (S::warp_feat / 4)) * 4;
+                        const int col = base + lc;
+                        if (col >= columns) continue;
+                        const int64_t row = row0 + first + col;
+                        const int f = rb * S::features + warp_n * S::warp_feat + r4;
+                        const float4 v = *reinterpret_cast<const float4*>(tile + lc * S::epi_stride + r4);
+                        stcs_u4(a.dm + row * a.ld + f, *reinterpret_cast<const uint4*>(&v));
                     }
                 }
                 __syncwarp();
@@ -404,7 +436,7 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
         const cuuint32_t box[2] = {(cuuint32_t) kStepBytes, (cuuint32_t) S::features}, es[2] = {1, 1};
         const CUresult enc = f(reinterpret_cast<CUtensorMap*>(&maps.w[j]), CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(base), dim, str, box, es,
               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
-              GATE ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE,
+              CU_TENSOR_MAP_L2_PROMOTION_NONE,
               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
         if (enc != CUDA_SUCCESS) {
             // the code separates a sticky device error (an earlier fault wearing this label) from an argument failure
