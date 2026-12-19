@@ -9,9 +9,9 @@
 
 namespace basalt::program {
 
-/// The startup banner on stderr: "Basalt v<version>[-dev] (<commit>[-dirty])".
-inline void print_build_banner() {
-    basalt::log::raw_text(std::string(BASALT_BUILD_ID) + "\n");
+/// The startup banner on stderr: "[<prefix>]Basalt v<version>[-dev] (<commit>[-dirty])".
+inline void print_build_banner(const char* prefix = "") {
+    basalt::log::raw_text(std::string(prefix) + BASALT_BUILD_ID + "\n");
 }
 
 /// `basalt --version`: the same build identification on stdout.

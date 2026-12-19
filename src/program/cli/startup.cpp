@@ -110,7 +110,8 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) return basalt::program::print_build_version();
-    basalt::program::print_build_banner();
+    // `basalt serve` speaks the server's [server] console prefix from its first line; the other programs keep the bare line.
+    basalt::program::print_build_banner(argc >= 2 && std::strcmp(argv[1], "serve") == 0 ? "[server] " : "");
     if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) {   // the server's flag check: before anything touches CUDA
         for (const char* flag : model::built_flag_names()) std::printf("%s\n", flag);
         return 0;
