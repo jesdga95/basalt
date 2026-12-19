@@ -543,7 +543,16 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         return slot;
     }
     if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
-    pieces(dst, src, bytes, cudaMemcpyHostToDevice);
+    if (!sparse_down_) {
+        pieces(dst, src, bytes, cudaMemcpyHostToDevice);
+    } else {
+        const size_t down_off = fmt_[(size_t) layer].down_off;
+        const size_t down_bytes = (size_t) bytes - down_off;
+        uint8_t* scr = (stream == fetch_stream_) ? sparse_down_fetch_scratch_ : sparse_down_copy_scratch_;
+        pieces(dst, src, down_off, cudaMemcpyHostToDevice);
+        pieces(scr, src + down_off, down_bytes, cudaMemcpyHostToDevice);
+        unpermute_mxfp4_down_gpu(scr, dst + down_off, s_.n_embd, s_.n_ff, stream);
+    }
     cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
     return slot;
@@ -618,6 +627,10 @@ void ExpertTier::issue(int layer, int pieces) {
         cudaMemcpyAsync(q.dst + q.off, q.src + q.off, len, cudaMemcpyHostToDevice, copy_stream_);
         q.off += len;
         if (q.off >= q.bytes) {
+            if (sparse_down_) {
+                const size_t down_off = fmt_[(size_t) q.p.layer].down_off;
+                unpermute_mxfp4_down_inplace_gpu(q.dst + down_off, sparse_down_copy_scratch_, s_.n_embd, s_.n_ff, copy_stream_);
+            }
             cudaEventRecord(events_[(size_t) q.p.event], copy_stream_);
             pending_.push_back(q.p);
         }
@@ -790,7 +803,15 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     waited_scratch = true;
                 }
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
-                cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
+                if (!sparse_down_) {
+                    cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
+                } else {
+                    const size_t down_off = fmt_[(size_t) layer].down_off;
+                    const size_t down_bytes = (size_t) e_bytes - down_off;
+                    cudaMemcpyAsync(dst, lk.host[i], down_off, cudaMemcpyHostToDevice, fetch_stream_);
+                    cudaMemcpyAsync(sparse_down_fetch_scratch_, lk.host[i] + down_off, down_bytes, cudaMemcpyHostToDevice, fetch_stream_);
+                    unpermute_mxfp4_down_gpu(sparse_down_fetch_scratch_, dst + down_off, s_.n_embd, s_.n_ff, fetch_stream_);
+                }
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;

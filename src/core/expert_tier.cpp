@@ -74,6 +74,8 @@ ExpertTier::~ExpertTier() {
     cudaFreeHost(held_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
+    if (sparse_down_copy_scratch_) cudaFree(sparse_down_copy_scratch_);
+    if (sparse_down_fetch_scratch_) cudaFree(sparse_down_fetch_scratch_);
 }
 
 uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reserve) {

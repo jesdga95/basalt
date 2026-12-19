@@ -4,14 +4,18 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/kernels/cpu/expert.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -194,6 +198,51 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    if (!init_sparse_down(err)) return false;
+    return true;
+}
+
+bool ExpertTier::init_sparse_down(std::string& err) {
+    (void) err;
+    if (!kernels::cpu::cpu_features().usable()) return true;
+    if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return true;
+    if (n_layers_ <= 0 || s_.n_embd <= 0 || s_.n_ff <= 0 || (s_.n_embd % 64) != 0 || (s_.n_ff % 32) != 0) return true;
+    for (int l = 0; l < n_layers_; ++l) {
+        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+        if (el.gu_type != GGML_TYPE_MXFP4 || el.d_type != GGML_TYPE_MXFP4 || el.relu2 <= 0.f) return true;
+        if (fmt_[(size_t) l].tail != 0) return true;
+    }
+    const size_t down_off = fmt_[0].down_off;
+    const size_t down_bytes = (size_t) s_.layers[0].blob_bytes - down_off;
+    if (down_bytes != (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u) return true;
+    if (cudaMalloc((void**) &sparse_down_copy_scratch_, down_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &sparse_down_fetch_scratch_, down_bytes) != cudaSuccess) {
+        cudaGetLastError();
+        if (sparse_down_copy_scratch_) { cudaFree(sparse_down_copy_scratch_); sparse_down_copy_scratch_ = nullptr; }
+        if (sparse_down_fetch_scratch_) { cudaFree(sparse_down_fetch_scratch_); sparse_down_fetch_scratch_ = nullptr; }
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int n_threads = std::min<int>(8, std::max<int>(1, (int) std::thread::hardware_concurrency() / 2));
+    std::atomic<int> next_layer{0};
+    std::vector<std::thread> workers;
+    workers.reserve((size_t) n_threads);
+    for (int t = 0; t < n_threads; ++t) {
+        workers.emplace_back([&] {
+            for (;;) {
+                const int l = next_layer.fetch_add(1, std::memory_order_relaxed);
+                if (l >= n_layers_) break;
+                for (int e = 0; e < n_expert_; ++e)
+                    kernels::cpu::mxfp4_permute_down_colmajor(ram_ptr(l, e) + down_off, s_.n_embd, s_.n_ff);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    sparse_down_ = true;
+    for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
+    basalt::log::info(s_.area.c_str(), "sparse column-major W_down enabled (%d layers x %d experts in %.2f s)",
+                      n_layers_, n_expert_, sec);
     return true;
 }
 
