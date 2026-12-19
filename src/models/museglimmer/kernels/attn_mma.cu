@@ -63,6 +63,17 @@ struct Cfg {
     static constexpr size_t smem(bool direct) { return 2 * (size_t) kTile + (direct ? 0 : 2 * (size_t) kRaw); }
 };
 
+// 2^x: a decode row's as exp2f, a prompt row's as the hardware's approximation (flushing a result under 2^-126 to zero)
+template <bool DEC> __device__ __forceinline__ float exp2_of(float x) {
+    if constexpr (DEC) {
+        return exp2f(x);
+    } else {
+        float y;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    }
+}
+
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -297,13 +308,13 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 }
             mx = quad_max(mx);
             const float mn = fmaxf(m[e], mx);
-            const float corr = mn == -INFINITY ? 1.f : exp2f(m[e] - mn);
+            const float corr = mn == -INFINITY ? 1.f : exp2_of<DEC>(m[e] - mn);
             float sum = 0.f;
 #pragma unroll
             for (int nt = 0; nt < NK; ++nt)
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
-                    p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : exp2f(v[nt][c] - mn);
+                    p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : exp2_of<DEC>(v[nt][c] - mn);
                     sum += p[e][nt][c];
                 }
             l[e] = l[e] * corr + sum;
