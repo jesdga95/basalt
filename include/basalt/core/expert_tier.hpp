@@ -290,6 +290,9 @@ public:
                     const uint64_t* before);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
+    /// Run the reading experts on the CPU as each blob lands. `start`/`tok`/`row` are null for single-token decode.
+    bool run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
+                         float* rows, std::string& err);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
     /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
     /// the caller launches the GPUs' shares; finish_cpu joins it. `lk` and `rows` stay as they are until then.
@@ -667,6 +670,11 @@ private:
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
+    FileReads::ReadState read_states_[kMaxK] = {};
+    int read_index_[kMaxK] = {};                 ///< lookup entry -> blob in the current batch (duplicate picks share a blob)
+    int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
+    int read_layer_ = 0;
+    std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
