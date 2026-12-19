@@ -254,7 +254,7 @@ class ServiceCore:
                 ids = self.tok.encode(tag, parse_special=True)
                 if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
-                marks[ids[0]] = LITERAL_TAGS[tag]
+                marks[ids[0]] = self.literals[tag]
             self._marks = marks
         return self._marks
 

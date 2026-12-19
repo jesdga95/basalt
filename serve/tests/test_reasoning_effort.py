@@ -19,6 +19,7 @@ from serve.models.gemma4 import Gemma4
 from serve.models.glm5next import Glm5Next
 from serve.models.hy4flash import Hy4Flash
 from serve.models.inkling2 import Inkling2
+from serve.models.muse_glimmer import MuseGlimmer
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
 from serve.models import Dialect
@@ -131,6 +132,7 @@ def dialect_services(effort=None):
         ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
+        ("muse_glimmer", MuseGlimmer(), fixture("muse_glimmer_chat_template.jinja")),
         ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")))]
 
 
@@ -169,7 +171,7 @@ class EffortTiers(unittest.TestCase):
             if not svc.dialect.caps["supports_reasoning_effort"]:
                 continue
             tiers = svc.supported_efforts()
-            if name != "mistral5":                                       # always thinks: no `none` level
+            if name not in ("mistral5", "muse_glimmer"):                                       # always thinks: no `none` level
                 self.assertEqual(tiers[-1], "none", name)
             levels = [t for t in tiers if t != "none"]
             self.assertEqual(len({rendered(svc, t) for t in levels}), len(levels), name)
@@ -234,7 +236,7 @@ class EffortTiers(unittest.TestCase):
                 self.assertEqual(svc.default_effort(), "low" if name != "hy4flash" else "high", name)   # Hy4's low is high
         for name, svc in dialect_services("none"):
             if svc.dialect.caps["supports_reasoning_effort"]:
-                if name == "mistral5":                                  # always thinks: `none` asks for `low`
+                if name in ("mistral5", "muse_glimmer"):                                  # always thinks: `none` asks for `low`
                     self.assertEqual(svc.default_effort(), "low")
                     continue
                 self.assertEqual(svc.default_effort(), "none", name)
