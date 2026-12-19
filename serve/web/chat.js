@@ -600,9 +600,11 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function header() {
     const opts = choices(), many = opts.length > 1, model = streaming ? sending : target();
     const mdl = root.querySelector(".mdl"), pk = root.querySelector(".pk");
-    mdl.hidden = many; pk.hidden = !many;
+    if (mdl.hidden !== many) mdl.hidden = many;               // a same-value write still fires an attribute mutation every frame
+    if (pk.hidden !== !many) pk.hidden = !many;
     if (!many || streaming) picking = false;
-    mdl.textContent = many ? "" : model || t("chat.noModel");
+    const name = many ? "" : model || t("chat.noModel");
+    if (mdl.textContent !== name) mdl.textContent = name;
     const label = chatEsc(t("chat.pickModel"));
     const h = !many ? "" : `<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="${picking}" aria-label="${label}" title="${label}"${streaming ? " disabled" : ""}>`
       + `<span>${chatEsc(model)}</span><i class="chev" aria-hidden="true"></i></button>`
