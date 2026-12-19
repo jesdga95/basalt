@@ -15,6 +15,8 @@
 #include "basalt/model/pack_json.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/cvec.hpp"
+#include "basalt/model/control_vectors.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
@@ -416,6 +418,18 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "hy4flash: " + err};
+    // the control vector (issue #964's wiring, ported from PR #1558): the tables before any graph is captured, on
+    // the card the session runs; every layer's write is followed by the vector where the residual holds it.  gpu-mode
+    // split needs the tables on every card and is not wired here; peer and single take the vector as it stands.
+    if (req.cvec.given()) {
+        std::string cvec_summary, cvec_err;
+        if (!model::load_control_vectors(req.cvec, g.n_layers, g.n_embd, g.hc_mult, "hy4flash", cvec_summary,
+                                         cvec_err))
+            return {model::Status::Error, "hy4flash: control vector: " + cvec_err};
+    }
+    if (basalt::kernels::cvec().loaded() && req.gpus.mode == program::GpuMode::Split)
+        return {model::Status::Error, "hy4flash: control vectors with gpu-mode split need the tables on every "
+                                        "card (cvec_replicate is not wired here)"};
 
     uint64_t dense = 0;
     for (const auto& [name, t] : pack_.tensors) {

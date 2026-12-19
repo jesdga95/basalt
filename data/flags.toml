@@ -263,19 +263,19 @@ kv-pool.help = "a model with a KV pool backs every slot's cells from it, each sl
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
 mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
-control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5", "deepseek41"]}
+control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5", "deepseek41", "hy4flash"]}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  It applies to every request; --serve\nrequests turn it off for one (cvec=0)"
 control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Vectors with their scales."}
-control-vector.flag = {value = "FILE", type = "custom", models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5", "deepseek41"]}
+control-vector.flag = {value = "FILE", type = "custom", models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5", "deepseek41", "hy4flash"]}
 control-vector.help_in = "control-vector-scaled"
 control-vector.doc = {type = "file", default = "off", text = "A vector at scale 1."}
-control-vector-layer-range.flag = {value = "A B", form = "two", parts = ["start", "end"], type = "custom", models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5", "deepseek41"]}
+control-vector-layer-range.flag = {value = "A B", form = "two", parts = ["start", "end"], type = "custom", models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5", "deepseek41", "hy4flash"]}
 control-vector-layer-range.help = "the layers it follows (inclusive; default 1 .. the last; layer 0 has none)"
 control-vector-layer-range.doc = {type = "`A B`", default = "1 to last layer", text = "Layers it applies to, inclusive."}
-cvec-mode.flag = {value = "add|project", type = "custom", default = "add", models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5", "deepseek41"]}
+cvec-mode.flag = {value = "add|project", type = "custom", default = "add", models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5", "deepseek41", "hy4flash"]}
 cvec-mode.help = "h += s v (default) or h -= s (h.v) v with v unit"
 cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "`add`: h += s v. `project`: h -= s (h.v) v."}
-cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5", "deepseek41"]}
+cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5", "deepseek41", "hy4flash"]}
 cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
 cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Each layer's own direction, or layer L's everywhere."}
 prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
