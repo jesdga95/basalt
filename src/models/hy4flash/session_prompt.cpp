@@ -207,7 +207,7 @@ void Session::open_stq_peers(int rows) {
         dims.max_tokens = rows;
         dims.max_rows = (int64_t) rows * g_.n_used;
         dims.max_blob_bytes = max_blob;
-        dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
+        dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
         auto sp = std::make_unique<StqPeerPrefill>();
         std::string pe;
         if (!sp->open(dims, pe)) {
