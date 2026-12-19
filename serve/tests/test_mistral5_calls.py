@@ -42,8 +42,8 @@ class Base(unittest.TestCase):
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
 
-    def post(self, body, stream=False):
-        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps({"model": "m5", "max_tokens": 200, **body}).encode(),
+    def post(self, body, stream=False, path="/v1/chat/completions"):
+        req = urllib.request.Request(self.base + path, data=json.dumps({"model": "m5", "max_tokens": 200, **body}).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=20) as r:
             raw = r.read().decode()
@@ -89,6 +89,23 @@ class Replies(Base):
         self.serve(bad + '[TOOL_CALLS]time[ARGS]{}')
         self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
                          ("", bad, [("time", "{}")], "tool_calls"))
+
+    def test_malformed_arguments_stay_text_in_messages_and_responses(self):
+        text = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris}'
+        self.serve(text)
+        fn = TOOLS[0]["function"]
+        messages = {"messages": self.MSG, "tools": [{"name": fn["name"], "input_schema": fn["parameters"]}]}
+        responses = {"input": "weather?", "tools": [{"type": "function", **fn}]}
+        for path, body, forbidden in (("/v1/messages", messages, "tool_use"),
+                                      ("/v1/responses", responses, "function_call")):
+            with self.subTest(path=path):
+                reply = self.post(body, path=path)
+                self.assertNotIn(forbidden, json.dumps(reply))
+                blocks = reply["content"] if path == "/v1/messages" else reply["output"][-1]["content"]
+                self.assertEqual(blocks[0]["text"], text)
+                sse = self.post({**body, "stream": True}, stream=True, path=path)
+                self.assertNotIn(forbidden, sse)
+                self.assertIn("[TOOL_CALLS]get_weather[ARGS]", sse)
 
     def test_reasoning_and_answer_split(self):
         self.serve(ANSWER)
