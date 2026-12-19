@@ -54,6 +54,8 @@ private:
     void layout(Carve& c, const Geometry& g);
     /// y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
+    /// The same product from the matrix's bf16 values already in `wb`.
+    void gemm(const Mat& w, const uint16_t* wb, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
@@ -62,11 +64,12 @@ private:
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]
     float *qg_ = nullptr, *qp_ = nullptr, *att_ = nullptr;      // [C][qgkv rows], [C][n_head hd] x 2
-    float *g_ = nullptr, *u_ = nullptr;                         // [C][n_ff]
+    float* g_ = nullptr;                                        // the SwiGLU [C][n_ff]
     void* a4_ = nullptr;                                        // the MLP's FP4 activations
     float* gs_ = nullptr;                                       // and their scales [C]
     void* act_ = nullptr;                                       // bf16 rows [C][max(E, qd)]
-    uint16_t* wb_ = nullptr;                                    // a matrix's values as bf16, for its product
+    uint16_t *wq_ = nullptr, *wo_ = nullptr;                    // the q/gate/k/v and o matrices' values as bf16
+    uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
     void* blas_ws_ = nullptr;
@@ -77,6 +80,9 @@ private:
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    // the side stream writing a layer's bf16 matrices while the chunk computes; wq_/wo_ ready, and read
+    cudaStream_t dq_ = nullptr;
+    cudaEvent_t q_ready_ = nullptr, o_ready_ = nullptr, q_used_ = nullptr, o_used_ = nullptr, start_ = nullptr;
 };
 
 }  // namespace basalt::models::museglimmer
