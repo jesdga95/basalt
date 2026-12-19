@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace basalt::prefill::mxfp8 {
 
@@ -76,6 +77,15 @@ struct Product {
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
 };
+
+/// True when 1 / cap is exact (cap a positive power of two with a normal reciprocal): dividing by it and multiplying by its
+/// reciprocal then round the same real value, so the squared-ReLU epilogue multiplies, with the same bits and no division.
+inline bool relu2_exact_inverse(float cap) {
+    uint32_t b;
+    std::memcpy(&b, &cap, sizeof b);
+    const uint32_t e = b >> 23;   // the sign bit set puts this above 255
+    return (b & 0x7FFFFFu) == 0u && e >= 1u && e <= 253u;
+}
 
 void run(const Product& p, void* stream);
 

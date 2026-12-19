@@ -224,6 +224,7 @@ struct GemmArgs {
     uint8_t* mx_codes;   // the plain product's squared-ReLU rows as MXFP8 planes (codes, then scales), in place of dst
     uint8_t* mx_scales;
     float relu2_cap;
+    float relu2_inv;   // 1 / relu2_cap, set only when relu2_exact_inverse(relu2_cap)
 };
 
 template <bool SWIGLU>
@@ -269,7 +270,8 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     }
 }
 
-template <bool GATHER, bool SWIGLU, bool W4>
+// INV: the squared-ReLU epilogue scales by relu2_inv instead of dividing by relu2_cap (the same bits when 1 / cap is exact).
+template <bool GATHER, bool SWIGLU, bool W4, bool INV = false>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBT];
@@ -455,7 +457,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 for (int r = 0; r < 4; ++r)
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
-                        const float c = fmaxf(cap * tanhf(acc[mt][r][2 * h + e] / cap), 0.0f);
+                        const float y = acc[mt][r][2 * h + e];
+                        const float c = fmaxf(cap * tanhf(INV ? y * a.relu2_inv : y / cap), 0.0f);
                         v[2 * r + e] = c * c;
                         amax = fmaxf(amax, v[2 * r + e]);
                     }
@@ -631,7 +634,10 @@ void run(const Product& p, void* stream) {
         opt(gemm_kernel<false, true, false>);
         opt(gemm_kernel<true, false, false>);
         opt(gemm_kernel<false, false, false>);
+        opt(gemm_kernel<false, false, false, true>);
         if (cudaFuncSetAttribute(gemm_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
+                cudaSuccess ||
+            cudaFuncSetAttribute(gemm_kernel<true, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess) {
@@ -668,7 +674,9 @@ void run(const Product& p, void* stream) {
         a.mx_codes = static_cast<uint8_t*>(p.relu2_act);
         a.mx_scales = a.mx_codes + scale_off(p.relu2_rows, p.w_rows);
         a.relu2_cap = p.relu2_cap;
+        if (relu2_exact_inverse(p.relu2_cap)) a.relu2_inv = 1.0f / p.relu2_cap;
     }
+    const bool inv = a.relu2_inv != 0.0f;   // the two products the squared ReLU runs in have a kernel of each form
     const dim3 grid((unsigned) (p.w_rows / kBR), (unsigned) p.blocks);
     cudaStream_t s = (cudaStream_t) stream;
     if (p.w_mxfp4) {
@@ -676,12 +684,14 @@ void run(const Product& p, void* stream) {
             basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product");
             std::exit(1);
         }
-        if (p.ids) gemm_kernel<true, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
+        if (p.ids && inv) gemm_kernel<true, false, true, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
+        else if (p.ids) gemm_kernel<true, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
         else       gemm_kernel<false, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
     }
     else if (p.ids && p.swiglu)  gemm_kernel<true, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else if (!p.ids && p.swiglu) gemm_kernel<false, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else if (p.ids && !p.swiglu) gemm_kernel<true, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
+    else if (inv)                gemm_kernel<false, false, false, true><<<grid, kThreads, kSmemBytes, s>>>(a);
     else                         gemm_kernel<false, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     ck("run");
 }
