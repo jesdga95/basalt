@@ -10,6 +10,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -658,15 +659,37 @@ class ParallelService(ParallelCase):
             self.assertEqual(len(self.svc.history), 2)
         self.assertFalse(any(self.engine.slot_busy))
 
+    def _wait_log(self, pred, desc):
+        deadline = time.monotonic() + 10
+        while True:
+            lines = self.log.read_text().splitlines() if self.log.exists() else []
+            if any(len(p) == 4 and pred(p) for p in (line.split() for line in lines)):
+                return
+            if time.monotonic() >= deadline:
+                self.fail(f"timed out waiting for {desc}: {lines}")
+            time.sleep(0.01)
+
+    def _admission_race(self, long_q, short_q):
+        def timed(text):
+            start = time.monotonic()
+            reply = self.chat(text)["choices"][0]["message"]["content"]
+            return reply, time.monotonic() - start
+
+        # The background starts solo. Only send the short request once the long read is beside an active slot.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            bg = pool.submit(self.chat, "background LONGREPLY", max_tokens=60)
+            self._wait_log(lambda p: p[0] == "GEN", "background generation")
+            long_reply = pool.submit(timed, long_q)
+            self._wait_log(lambda p: p[0] == "BGEN" and int(p[2]) > 1000 and int(p[3]) > 0, "long admission")
+            short_reply = timed(short_q)
+            bg.result()
+            return {long_q: long_reply.result(), short_q: short_reply}
+
     def test_an_admission_gives_way_too(self):
         """The same while another request decodes in a slot: the long one is being admitted, a short one waits."""
         self.start(3)
-        bg = threading.Thread(target=lambda: self.chat("background", max_tokens=60))
-        bg.start()
-        time.sleep(0.05)
         long_q, short_q = "long " * 600, "short"
-        res = self.race(long_q, short_q)
-        bg.join(30)
+        res = self._admission_race(long_q, short_q)
         self.assertEqual(res[long_q][0], "ok, done.")
         self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
         log = self.log.read_text().splitlines()
@@ -677,12 +700,8 @@ class ParallelService(ParallelCase):
         """The engine reads a prompt beside the slots' windows and sends no progress line: a short request that
         arrives meanwhile still gets the engine at the next chunk boundary, and the long read finishes after it."""
         self.start(3, nopp=True)
-        bg = threading.Thread(target=lambda: self.chat("background", max_tokens=60))
-        bg.start()
-        time.sleep(0.05)
         long_q, short_q = "long " * 600, "short"
-        res = self.race(long_q, short_q)
-        bg.join(30)
+        res = self._admission_race(long_q, short_q)
         self.assertEqual(res[long_q][0], "ok, done.")
         self.assertEqual(res[short_q][0], "ok, done.")
         self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
