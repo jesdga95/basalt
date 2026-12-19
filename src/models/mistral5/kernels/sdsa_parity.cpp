@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <string>
@@ -388,6 +389,9 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"two_topk3000_r128", 128, 3000, 70000, 70000, 0, 0, false},
         {"two_topk5000_fallback_r128", 128, 5000, 70000, 70000, 0, 0, false},
         {"two_n_8500_r128", 128, 2048, 9000, 8500, 0, 0, false},
+        // Whole tiles of 4096 keys, and whole tiles and one more group of four keys.
+        {"two_whole_tiles_r128", 128, 2048, 12288, 12288, 9, 0, false},
+        {"two_tiles_and_four_r128", 128, 2048, 12292, 8196, 9, 0, false},
         // Mode 9: keys with an exponential tail, the shape of real indexer scores (a threshold bin of one to two thousand keys).
         {"two_exponential_r128_70000", 128, 2048, 70000, 70000, 9, 0, false},
         {"two_exponential_unaligned3", 128, 2048, 30000, 29997, 9, 3, false},
@@ -518,19 +522,23 @@ void bench_idx_topk_wide(cudaStream_t st) {
     ck(cudaEventCreate(&ev1), "ev1");
     struct Shape { int rows; int64_t depth; };
     // Uniform keys put a tenth of a row in the threshold bin (too many for the two sweep select: it falls back to four sweeps);
-    // keys with an exponential tail, like real scores, put one to two thousand there.
-    for (const int expo_keys : {0, 1})
-    // The last two are what a prompt read at that depth sends: a pass is as many rows as the scores' scratch holds, so at 200,000 and
-    // 400,000 keys few rows (a select of chunks, not of whole rows, on a device of 80 to 170 multiprocessors).
-    for (const Shape sh : {Shape{1024, 98304}, Shape{512, 200000}, Shape{128, 400000}, Shape{83, 200000}, Shape{41, 400000}}) {
+    // keys with an exponential tail, like real scores, put one to two thousand there. Half of the keys exact zeros, and all keys
+    // equal, are the rows with the most keys in one bin.
+    const Shape deep[] = {Shape{128, 98304}, Shape{83, 200000}, Shape{64, 262144}, Shape{41, 400000}, Shape{32, 400000}, Shape{32, 300000}};
+    const Shape few[] = {Shape{128, 98304}, Shape{32, 400000}};
+    const char* const kind_name[] = {"uniform", "exponential", "half_zeros", "all_equal"};
+    for (const int kind : {0, 1, 2, 3})
+    // The shapes are what a prompt read at that depth sends: a pass is as many rows as the scores' scratch holds, so at 200,000 keys
+    // and more few rows (a select of chunks, not of whole rows, on a device of 80 to 170 multiprocessors).
+    for (const Shape sh : (kind < 2 ? std::vector<Shape>(std::begin(deep), std::end(deep)) : std::vector<Shape>(std::begin(few), std::end(few)))) {
         std::vector<float> h_sc;
-        if (expo_keys) {
+        if (kind == 0) {
+            h_sc = rnd((size_t) sh.rows * sh.depth, -10.f, 10.f, 811);
+        } else {
             std::mt19937 rng(811);
             std::exponential_distribution<float> expo(1.0f);
             h_sc.resize((size_t) sh.rows * sh.depth);
-            for (float& v : h_sc) v = expo(rng);
-        } else {
-            h_sc = rnd((size_t) sh.rows * sh.depth, -10.f, 10.f, 811);
+            for (float& v : h_sc) v = kind == 1 ? expo(rng) : kind == 2 ? ((rng() & 1u) ? expo(rng) : 0.0f) : 1.0f;
         }
         float* d_sc = dev(h_sc);
         int32_t* d_sel = zeros<int32_t>((size_t) sh.rows * kTop);
@@ -549,7 +557,7 @@ void bench_idx_topk_wide(cudaStream_t st) {
         std::sort(t_us.begin(), t_us.end());
         const double us = t_us[t_us.size() / 2];
         std::printf("BENCH idx_topk wide %-11s rows=%-4d depth=%-6lld %9.1f us median of 20  (%6.1f GB/s of scores, each read once)\n",
-                    expo_keys ? "exponential" : "uniform", sh.rows, (long long) sh.depth, us,
+                    kind_name[kind], sh.rows, (long long) sh.depth, us,
                     (double) sh.rows * (double) sh.depth * 4.0 / (us * 1e3));
         cudaFree(d_sc);
         cudaFree(d_sel);
