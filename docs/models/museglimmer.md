@@ -65,7 +65,8 @@ for every pooled model, and a start whose `--max-context` or floor does not fit 
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
 log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
 its share of the window's rows, and the slots' drafter blocks run together in passes of four; from 16 slots a round takes
-one row a slot without drafts, which is faster there.
+one row a slot without drafts, which is faster there, and those rounds skip the drafter's view of the rows: once fewer
+slots run, a slot's drafter reads its context from its first drafted round on.
 
 ## Drafter
 
