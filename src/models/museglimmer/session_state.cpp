@@ -103,6 +103,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         };
         k.k.resize_for_overwrite(run);
         k.v.resize_for_overwrite(run);
+        const core::OnDevice on(m_.device_of(m_.card_of(l)));   // [split] the cells' card: its pool maps them for it alone
         if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
             return {model::Status::Error, "museglimmer: reading a cache back failed"};
         kv.push_back(std::move(k));
@@ -131,6 +132,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
                 return core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, n, row, cs, false);
             });
         };
+        const core::OnDevice on(m_.device_of(m_.card_of(l)));
         if (!up(caches_[(size_t) l].k, kv[i].k) || !up(caches_[(size_t) l].v, kv[i].v))
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
