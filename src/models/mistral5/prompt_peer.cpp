@@ -436,7 +436,8 @@ bool PromptPeer::open_with_budget(const std::vector<uint64_t>& budgets, int chun
     }
     if (!cards_.empty()) {
         int all_peer = 0;
-        for (int n : card_layer_count_) all_peer += n;
+        for (size_t c = 0; c < cards_.size(); ++c)
+            if (cards_[c]->block_rows > 0) all_peer += card_layer_count_[c];
         std::string line = std::to_string(all_peer) + " of " + std::to_string(n_layers_) + " MoE layers all-peer";
         for (size_t c = 0; c < cards_.size(); ++c) {
             const int n = card_layer_count_[c];
