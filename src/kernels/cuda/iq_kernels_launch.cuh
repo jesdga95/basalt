@@ -83,6 +83,22 @@ bool sm90_usable(const void* func) {
     }
     return v == 1;
 }
+// Whether the current device is an sm_8x card (sm_86 and sm_80 peers of a -DPEER_AMPERE=ON build, sm_89): the down kernel that
+// overlaps the second half of its row with the first half's arithmetic is selected on them only.
+bool sm8x_device() {
+    static std::atomic<int> ok[64];   // per device: 0 unknown, 1 yes, 2 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int v = ok[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0;
+        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+        if (!q) (void) cudaGetLastError();
+        v = q && major == 8 ? 1 : 2;
+        ok[dev].store(v, std::memory_order_release);
+    }
+    return v == 1;
+}
 // IQ3_XXS gate/up on int8 tensor cores (1), or only for the calls whose caller asks (2): off (0)
 constexpr int g_gu_mma = 0;
 thread_local int t_gu_mma_hint = 0;
@@ -277,7 +293,7 @@ bool down_sub8(const NativeExpertLayout& L) {
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
-                 float* out, bool dep = false, bool mxfp4_cpasync = false) {
+                 float* out, bool dep = false, bool mxfp4_cpasync = false, bool overlap = false) {
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
@@ -310,6 +326,11 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             return;
         }
         if (mxfp4_down_staged_usable(L)) {
+            if (overlap) {
+                if (dep) launch_dependent(native_down_staged_ov_kernel<true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_staged_ov_kernel<false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
             if (dep) launch_dependent(native_down_staged_kernel<true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else native_down_staged_kernel<false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             return;
