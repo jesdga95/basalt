@@ -111,36 +111,40 @@ function drawCatalog() {
   if (packsErr && !packs) { set(el, `<p class="mgr-none">${esc(packsErr)}</p>`); return; }
   if (!packs) { set(el, `<p class="mgr-none">${esc(BTI18N.t("manage.readingCatalog"))}</p>`); return; }
   const byRepo = new Map();
+  const local = [];
   for (const p of packs.packs) {
+    if (p.local) { local.push(p); continue; }
     if (!byRepo.has(p.repo)) byRepo.set(p.repo, []);
     byRepo.get(p.repo).push(p);
   }
   let h = deleteCard() + restartCallout();
   const badge = (text, ok) => `<span class="mgr-badge${ok ? " ok" : ""}">${esc(text)}</span>`;
+  const row = p => {
+    const size = gib(p.bytes) ? `${gib(p.bytes)} GB` : "";
+    const tags = [p.quant ? badge(p.quant) : "",
+      p.local ? "" : p.official ? badge(BTI18N.t("manage.official")) : "",
+      p.installed ? badge(BTI18N.t("manage.onDisk"), true) : "",
+      p.alias ? badge(BTI18N.t("manage.registeredAs", { alias: p.alias }), true) : "",
+      partsNote(p) ? badge(partsNote(p)) : ""].join("");
+    const pulls = job && job.state === "downloading";
+    const jobFor = pulls && job.files.some(f => packs.packs.some(q => q.repo === p.repo && q.files.some(x => x.name === f.name)));
+    const name = `<div class="mgr-name"><b>${esc(packName(p))}</b>` +
+      (p.max_context ? `<span>${esc(BTI18N.num(p.max_context))}</span>` : "") + "</div>";
+    const facts = `<div class="mgr-facts"><span>${esc(size)}</span>` +
+      (p.input || []).filter(x => x !== "text").map(x => `<span>${esc(x)}</span>`).join("") + "</div>";
+    const prog = !jobFor ? "" : `<div class="mgr-prog">${bar(job.done / (job.total || 1))}<span>` +
+      esc(BTI18N.t("manage.downloading", { percent: job.percent ?? 0 })) + " " + esc(speed(job.bytes_per_s)) + "</span></div>";
+    const acts = p.installed
+      ? `<button type="button" class="btn q sm danger" data-do="del" data-file="${esc(p.file)}">${esc(BTI18N.t("manage.delete"))}</button>`
+      : `<button type="button" class="btn sm" data-do="pull" data-repo="${esc(p.repo)}" data-file="${esc(p.file)}"` +
+        (pulls ? " disabled" : "") + `>${esc(BTI18N.t("manage.download"))}</button>`;
+    return `<div class="mgr-row">${name}${facts}${prog}<div class="mgr-acts">${tags}${acts}</div></div>`;
+  };
   for (const [repo, list] of byRepo) {
     h += `<h3 class="mgr-repo">${esc(repo.split("/")[0])}<span>${esc(repo.split("/")[1])}</span></h3>`;
-    h += list.map(p => {
-      const size = gib(p.bytes) ? `${gib(p.bytes)} GB` : "";
-      const tags = [p.quant ? badge(p.quant) : "",
-        p.official ? badge(BTI18N.t("manage.official")) : "",
-        p.installed ? badge(BTI18N.t("manage.onDisk"), true) : "",
-        p.alias ? badge(BTI18N.t("manage.registeredAs", { alias: p.alias }), true) : "",
-        partsNote(p) ? badge(partsNote(p)) : ""].join("");
-      const pulls = job && job.state === "downloading";
-      const jobFor = pulls && job.files.some(f => packs.packs.some(q => q.repo === p.repo && q.files.some(x => x.name === f.name)));
-      const name = `<div class="mgr-name"><b>${esc(packName(p))}</b>` +
-        (p.max_context ? `<span>${esc(BTI18N.num(p.max_context))}</span>` : "") + "</div>";
-      const facts = `<div class="mgr-facts"><span>${esc(size)}</span>` +
-        (p.input || []).filter(x => x !== "text").map(x => `<span>${esc(x)}</span>`).join("") + "</div>";
-      const prog = !jobFor ? "" : `<div class="mgr-prog">${bar(job.done / (job.total || 1))}<span>` +
-        esc(BTI18N.t("manage.downloading", { percent: job.percent ?? 0 })) + " " + esc(speed(job.bytes_per_s)) + "</span></div>";
-      const acts = p.installed
-        ? `<button type="button" class="btn q sm danger" data-do="del" data-file="${esc(p.file)}">${esc(BTI18N.t("manage.delete"))}</button>`
-        : `<button type="button" class="btn sm" data-do="pull" data-repo="${esc(p.repo)}" data-file="${esc(p.file)}"` +
-          (pulls ? " disabled" : "") + `>${esc(BTI18N.t("manage.download"))}</button>`;
-      return `<div class="mgr-row">${name}${facts}${prog}<div class="mgr-acts">${tags}${acts}</div></div>`;
-    }).join("");
+    h += list.map(row).join("");
   }
+  if (local.length) h += `<h3 class="mgr-repo">${esc(BTI18N.t("manage.localSection"))}</h3>` + local.map(row).join("");
   set(el, (h || `<p class="mgr-none">${esc(BTI18N.t("manage.noPacks"))}</p>`));
   if (registering) {
     h += "";

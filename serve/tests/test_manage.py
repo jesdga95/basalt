@@ -305,6 +305,26 @@ class Config_test(unittest.TestCase):
         qwen = [p["file"] for p in r if p["repo"].endswith("Qwen4-35B-A3B-Basalt")]
         self.assertEqual(qwen, ["Qwen4-35B-A3B-NVFP4.basalt", "Qwen4-35B-A3B-MXFP8.basalt"])
 
+    def test_a_converted_pack_shows_as_a_local_row_with_its_parts(self):
+        files = [("Qwen4-35B-A3B-NVFP4.basalt", 40, "a" * 64)]
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d)
+            (here / "Caveling-2-Mini-NVFP4-MX8.basalt").write_bytes(b"x" * 12)
+            (here / "Qwen4-35B-A3B-NVFP4.basalt").write_bytes(b"x")   # the repo's own pack, on disk: no second row
+            configured = lambda: {str(here / "Caveling-2-Mini-NVFP4-MX8.basalt"): "caveling-2-mini"}
+            with mock.patch.object(manage, "MODELS_JSON", Path("/nonexistent")), \
+                 mock.patch.object(manage, "_hf_json", hf_rows("jesdga/Qwen4-35B-A3B-Basalt", files)):
+                r = manage.Catalog(configured, here).rows()
+        packs = r["packs"]
+        local = [p for p in packs if p.get("local")]
+        self.assertEqual([p["file"] for p in local], ["Caveling-2-Mini-NVFP4-MX8.basalt"])
+        self.assertEqual(local[0]["quant"], "NVFP4")
+        self.assertEqual(local[0]["bytes"], 12)
+        self.assertEqual(local[0]["alias"], "caveling-2-mini")
+        self.assertTrue(all(p["repo"] for p in packs if not p.get("local")))
+        repo_row = next(p for p in packs if p.get("local") is not True and "Qwen4" in p["file"])
+        self.assertTrue(repo_row["installed"])                     # the repo pack on disk is that row's, not a local one
+
 
 def manage_config_register(cfg, file, models_dir, alias, settings):
     from serve.manage_config import register

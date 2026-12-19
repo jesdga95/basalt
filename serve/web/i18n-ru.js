@@ -346,6 +346,7 @@ window.BASALT_LOCALES.ru = {
   "manage.footLine": "{n} packs offered",
   "manage.footDownloading": "Downloading {percent}% \u00b7 {speed}",
   "manage.addSetting": "Add a setting",
+  "manage.localSection": "On this machine",
   "manage.add": "Add",
   "manage.delete": "Delete",
   "manage.deleteKeep": "Keep",

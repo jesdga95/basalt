@@ -42,7 +42,10 @@ function bootManage({ posts } = {}) {
         if (_url === "api/manage/catalog")
           return ok({ packs: [{ repo: "jesdga/Q-Basalt", file: "Q-NVFP4.basalt", files: [{ name: "Q-NVFP4.basalt", size: 5, sha256: "0" }],
             bytes: 5, quant: "NVFP4", official: true, model: "Q", model_id: "Q", max_context: 4096, input: [], guide: "",
-            part_count: 1, installed: true, path: "/m/Q-NVFP4.basalt", alias: null }], read_at: 0, owners: ["jesdga"] });
+            part_count: 1, installed: true, path: "/m/Q-NVFP4.basalt", alias: null },
+            { repo: "", file: "Converted-2-Mini-NVFP4-MX8.basalt", files: [{ name: "Converted-2-Mini-NVFP4-MX8.basalt", size: 9, sha256: "" }],
+            bytes: 9, quant: "NVFP4", official: false, model: "", model_id: "", max_context: null, input: [], guide: "",
+            part_count: 1, local: true, installed: true, path: "/m/Converted-2-Mini-NVFP4-MX8.basalt", alias: "caveling" }], read_at: 0, owners: ["jesdga"] });
         if (_url === "api/manage/pull/status") return ok({ job: null });
         if (_url === "api/manage/config")
           return ok({ config: { version: 2, server: {}, engine: {}, models: [{ alias: "m1", model: "models/m1.basalt" }] },
@@ -109,6 +112,9 @@ async function main() {
     const row = t.getEl("#mgr-catalog").innerHTML;
     assert.ok(row.includes('data-do="del"'), "an installed pack offers Delete");
     assert.ok(row.includes(">NVFP4<"), "the pack's quant is shown on its row");
+    assert.ok(row.includes("On this machine"), "local-only packs get their own section");
+    assert.ok(row.includes("Converted-2-Mini-NVFP4-MX8"), "the local pack is listed by its name");
+    assert.ok(row.indexOf("On this machine") > row.indexOf("jesdga"), "the local section follows the repos");
     t.click({ do: "del", file: "Q-NVFP4.basalt" });
     await t.settle(); await t.settle(); await t.settle();
     const card = t.getEl("#mgr-catalog").innerHTML;

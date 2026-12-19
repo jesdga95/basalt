@@ -180,11 +180,13 @@ class Catalog:
 
     def rows(self) -> dict:
         """The catalog as the page lists it: one row per pack, the engine maker's repos first, then a model's other
-        makers, each section by model and within it the smaller pack first; installed and registered marked."""
+        makers, each section by model and within it the smaller pack first; installed and registered marked; and at
+        the end, the packs this machine holds that no repo ships (converted by hand, say)."""
         with self._lock:
             if time.time() - self._at >= CATALOG_TTL_S:
                 self._read()
             rows, at, owners = [dict(r) for r in self._rows], self._at, list(self._owners)
+            repo_names = {f["name"] for r in self._rows for f in r["files"]}
         have = {str(p): alias for p, alias in self.configured().items()}
         for row in rows:
             first = self.models_dir / row["file"]
@@ -195,12 +197,42 @@ class Catalog:
             row["alias"] = have.get(path) if path else None
 
         def order(r: dict):
+            if r.get("local"):
+                return (3, "", "", r["file"].lower())
             owner = r["repo"].split("/")[0]
             maker = 0 if owner == OFFICIAL_OWNER else 1 if r["official"] else 2
             model = (r["model"] or model_label(r["file"])).lower()
             return (maker, r["repo"].lower(), model, r["bytes"], r["file"].lower())
+        rows.extend(self._local_packs(have, repo_names))
         rows.sort(key=order)
         return {"packs": rows, "read_at": at, "owners": owners}
+
+    def _local_packs(self, have: dict, repo_names: set) -> list[dict]:
+        """The models folder's own packs: every .basalt whose name matches no repo row, a multi-part pack under its
+        part 1. The folder is read on every call, so a pack converted or copied in shows up without waiting out the
+        catalog's cache."""
+        if not self.models_dir.is_dir():
+            return []
+        out, seen = [], set()
+        for f in sorted(self.models_dir.glob("*.basalt")):
+            if f.name in seen or f.name in repo_names:
+                continue
+            stem = pack_stem(f.name)
+            names = [f.name] + [p.name for p in sorted(self.models_dir.glob(stem + "-??.basalt"))]
+            seen.update(names)
+            files = []
+            for n in names:
+                fp = self.models_dir / n
+                if fp.is_file():
+                    files.append({"name": n, "size": fp.stat().st_size, "sha256": ""})
+            if not files:
+                continue
+            path = str(self.models_dir / names[0])
+            out.append({"repo": "", "file": names[0], "files": files, "bytes": sum(x["size"] for x in files),
+                        "quant": quant_of(names[0]), "official": False, "local": True,
+                        "model": "", "model_id": "", "max_context": None, "input": [], "guide": "",
+                        "installed": True, "path": path, "alias": have.get(path)})
+        return out
 
 
 # ---------------------------------------------------------------- the download
