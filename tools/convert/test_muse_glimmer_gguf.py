@@ -79,7 +79,7 @@ def _write_synthetic_main(path: pathlib.Path, H: int = 128, V: int = 130) -> Non
     w.write(path)
 
 
-def _write_synthetic_dflash(path: pathlib.Path, H: int = 128, V: int = 130) -> None:
+def _write_synthetic_dflash(path: pathlib.Path, H: int = 128, V: int = 130, fc_type: str = "NVFP4") -> bytes:
     w = GGUFWriter()
     w.add("general.architecture", "dflash")
     w.add("dflash.block_count", 1)
@@ -98,9 +98,22 @@ def _write_synthetic_dflash(path: pathlib.Path, H: int = 128, V: int = 130) -> N
     w.add("dflash.rope.freq_base", 500000.0)
     w.add("dflash.attention.layer_norm_rms_epsilon", 1e-6)
     rng = np.random.default_rng(11)
-    fc_nv = rng.integers(0, 256, size=(H * (2 * H) // 64 * 36,), dtype=np.uint8).tobytes()
-    w.add_raw("fc.weight", [2 * H, H], "NVFP4", fc_nv)
-    w.add_raw("fc.scale", [1], "F32", struct.pack("<f", 0.75))
+    if fc_type == "NVFP4":
+        fc_raw = rng.integers(0, 256, size=(H * (2 * H) // 64 * 36,), dtype=np.uint8).tobytes()
+        w.add_raw("fc.weight", [2 * H, H], "NVFP4", fc_raw)
+        w.add_raw("fc.scale", [1], "F32", struct.pack("<f", 0.75))
+    elif fc_type == "Q8_0":
+        fc_raw = rng.integers(0, 256, size=(H * (2 * H // 32) * 34,), dtype=np.uint8).tobytes()
+        w.add_raw("fc.weight", [2 * H, H], "Q8_0", fc_raw)
+    elif fc_type == "BF16":
+        fc_raw = rng.integers(0, 256, size=(H * (2 * H) * 2,), dtype=np.uint8).tobytes()
+        w.add_raw("fc.weight", [2 * H, H], "BF16", fc_raw)
+    elif fc_type == "F8_E4M3":
+        fc_raw = rng.integers(0, 256, size=(H * (2 * H),), dtype=np.uint8).tobytes()
+        w.add_raw("fc.weight", [2 * H, H], "F8_E4M3", fc_raw)
+        w.add_raw("fc.scale", [1], "F32", struct.pack("<f", 0.5))
+    else:
+        raise AssertionError(fc_type)
     w.add_raw("enc.output_norm.weight", [H], "F32", np.ones(H, dtype="<f4").tobytes())
     w.add_raw("output_norm.weight", [H], "F32", np.ones(H, dtype="<f4").tobytes())
     w.add_raw("selector_hidden.weight", [H, 32], "BF16", np.zeros(H * 32, dtype="<u2").tobytes())
@@ -110,6 +123,7 @@ def _write_synthetic_dflash(path: pathlib.Path, H: int = 128, V: int = 130) -> N
     w.add_raw("blk.0.attn_conv_base", [H, 4], "F32", np.zeros(H * 4, dtype="<f4").tobytes())
     w.add_raw("blk.0.attn_conv_proj.weight", [H, 32], "BF16", np.zeros(H * 32, dtype="<u2").tobytes())
     w.write(path)
+    return fc_raw
 
 
 class TestMuseGlimmerGGUF(unittest.TestCase):
@@ -168,6 +182,90 @@ class TestMuseGlimmerGGUF(unittest.TestCase):
             self.assertIn("dflash.blk.0.attn_conv.base", tens)
             self.assertIn("dflash.blk.0.attn_conv.weight", tens)
             self.assertIn("tokenizer/vocab.json", mf.sections)
+
+    def test_non_nvfp4_dflash_fc_slicing(self):
+        H = 128
+        for fc_type, row_b, slice_b in (
+            ("Q8_0", (2 * H // 32) * 34, (H // 32) * 34),
+            ("BF16", 2 * H * 2, H * 2),
+            ("F8_E4M3", 2 * H, H),
+        ):
+            with self.subTest(fc_type=fc_type), tempfile.TemporaryDirectory() as td:
+                d = pathlib.Path(td)
+                main_gguf = d / "main.gguf"
+                df_gguf = d / "dflash.gguf"
+                out_pack = d / "out.basalt"
+                _write_synthetic_main(main_gguf, H=H)
+                fc_raw = _write_synthetic_dflash(df_gguf, H=H, fc_type=fc_type)
+                argv = ["--gguf", str(main_gguf), "--drafter", str(df_gguf), "--out", str(out_pack), "--force"]
+                old = sys.argv
+                try:
+                    sys.argv = ["convert.py", *argv]
+                    CV.main()
+                finally:
+                    sys.argv = old
+                mf = ModelFile(out_pack, one_file=True)
+                meta = json.loads(mf.read("meta"))
+                tens = meta["tensors"]
+                gguf_off = mf.sections["gguf"][0]
+                arr = np.frombuffer(fc_raw, dtype=np.uint8).reshape(H, row_b)
+                raw_file = out_pack.read_bytes()
+                for j in (0, 1):
+                    t = tens[f"dflash.fc.{j}.weight"]
+                    self.assertEqual(t["type"], fc_type)
+                    self.assertEqual(t["shape"], [H, H])
+                    if fc_type == "F8_E4M3":
+                        self.assertEqual(tens[f"dflash.fc.{j}.scale"]["type"], "F32")
+                    else:
+                        self.assertNotIn(f"dflash.fc.{j}.scale", tens)
+                    off = gguf_off + t["offset"]
+                    got = raw_file[off:off + t["bytes"]]
+                    want = np.ascontiguousarray(arr[:, j * slice_b:(j + 1) * slice_b]).tobytes()
+                    self.assertEqual(got, want)
+
+    def test_q8_head_4d_shape_strips_trailing_ones(self):
+        H, V = 128, 130
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            main_gguf = d / "main_q8.gguf"
+            out_pack = d / "out_q8.basalt"
+            w = GGUFWriter()
+            w.add("general.architecture", "muse-glimmer")
+            w.add("general.name", "Muse-Glimmer-Q8-Tiny")
+            w.add("muse-glimmer.block_count", 1)
+            w.add("muse-glimmer.context_length", 1024)
+            w.add("muse-glimmer.embedding_length", H)
+            w.add("muse-glimmer.feed_forward_length", 128)
+            w.add("muse-glimmer.attention.head_count", 4)
+            w.add("muse-glimmer.attention.head_count_kv", 2)
+            w.add("muse-glimmer.attention.key_length", 128)
+            w.add("muse-glimmer.attention.sliding_window", 256)
+            w.add("muse-glimmer.attention.sliding_window_pattern", [True])
+            tokens = [f"t{i}" for i in range(V)]
+            tokens[0], tokens[1], tokens[2] = "<|begin_of_text|>", "<|eot|>", "<|end_of_text|>"
+            w.add("tokenizer.ggml.model", "gpt2")
+            w.add("tokenizer.ggml.tokens", tokens)
+            w.add("tokenizer.ggml.token_type", [3, 3, 3] + [1] * (V - 3))
+            w.add("tokenizer.ggml.merges", [], "array:string")
+            w.add("tokenizer.ggml.bos_token_id", 0)
+            w.add("tokenizer.ggml.eos_token_id", 1)
+            q8 = np.zeros((V * H // 32, 34), dtype=np.uint8)
+            w.add_raw("token_embd.weight", [H, V, 1, 1], "Q8_0", q8.tobytes())
+            w.add_raw("output_norm.weight", [H], "F32", np.ones(H, dtype="<f4").tobytes())
+            w.add_raw("output.weight", [H, V, 1, 1], "Q8_0", q8.tobytes())
+            w.write(main_gguf)
+            old = sys.argv
+            try:
+                sys.argv = ["convert.py", "--gguf", str(main_gguf), "--out", str(out_pack), "--force"]
+                CV.main()
+            finally:
+                sys.argv = old
+            mf = ModelFile(out_pack, one_file=True)
+            tens = json.loads(mf.read("meta"))["tensors"]
+            self.assertEqual(tens["token_embd.weight"]["shape"], [H, V])
+            self.assertEqual(tens["output.weight"]["type"], "Q8_0")
+            self.assertEqual(tens["output.weight"]["shape"], [H, V])
+            self.assertEqual(tens["output.weight"]["bytes"], V * (H // 32) * 34)
 
 
 if __name__ == "__main__":

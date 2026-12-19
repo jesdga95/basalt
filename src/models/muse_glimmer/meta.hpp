@@ -79,7 +79,7 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
     o.rope.theta = 500000.0f;
     if (const MetaValue* f = key(g, "rope.freq_base")) o.rope.theta = (float) f->num();
     o.rope.interleaved = true;
-    if (const TensorInfo* out = g.find("output.weight"); out && out->shape.size() == 2)
+    if (const TensorInfo* out = g.find("output.weight"); out && out->shape.size() >= 2 && out->shape[1] >= (uint64_t) o.n_vocab)
         o.head_rows_pad = (int64_t) out->shape[1];
     else
         o.head_rows_pad = (o.n_vocab + 127) / 128 * 128;

@@ -18,7 +18,7 @@ from gguf_reader import GGUFFile, TensorInfo  # noqa: E402
 from model_file import Stream, TENSOR_ALIGN  # noqa: E402
 
 ARCH = "muse_glimmer"
-TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "NVFP4_PLANES": 45}
+TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
 ROW_CHUNK = 1024
 
 
@@ -97,6 +97,17 @@ def _stream_raw(path: str, offset: int, nbytes: int) -> Stream:
         for o in range(0, nbytes, step):
             yield bytes(H.pread(path, offset + o, min(step, nbytes - o)))
     return Stream(nbytes, gen())
+
+
+def _stream_slice_rows(path: str, offset: int, rows: int, row_bytes: int, col_off: int, slice_bytes: int) -> Stream:
+    def gen():
+        chunk_rows = max(1, (16 << 20) // max(row_bytes, 1))
+        for r0 in range(0, rows, chunk_rows):
+            nr = min(chunk_rows, rows - r0)
+            raw = H.pread(path, offset + r0 * row_bytes, nr * row_bytes)
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(nr, row_bytes)
+            yield np.ascontiguousarray(arr[:, col_off:col_off + slice_bytes]).tobytes()
+    return Stream(rows * slice_bytes, gen())
 
 
 def _map_kv(main_kv: dict, dflash_kv: dict | None, name: str) -> dict:
@@ -186,6 +197,8 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                 continue
             foff = sh.data_start + ti.offset
             shape = [int(d) for d in ti.shape]
+            while len(shape) > 1 and shape[-1] == 1:
+                shape.pop()
             if ti.name == "token_embd.weight":
                 if ti.type_name == "Q8_0":
                     cols, rows = shape[0], shape[1]
@@ -225,18 +238,44 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
         for ti in dflash.tensors:
             foff = dflash.data_start + ti.offset
             shape = [int(d) for d in ti.shape]
+            while len(shape) > 1 and shape[-1] == 1:
+                shape.pop()
             if ti.name == "fc.weight":
                 src_k, rows = shape[0], shape[1]
                 n_taps = len(targets)
                 if src_k != hidden * n_taps or rows != hidden:
                     die(f"unexpected dflash fc.weight shape {shape}, expected [{hidden * n_taps}, {hidden}]")
-                if ti.type_name != "NVFP4" or fc_scale_bytes is None:
-                    die("dflash fc.weight requires NVFP4 weights and fc.scale")
-                nb = (rows * hidden // 64) * 36
-                for j in range(n_taps):
-                    entries.append((f"dflash.fc.{j}.weight", "NVFP4_PLANES", TYPE_ID["NVFP4_PLANES"], [hidden, hidden], nb,
-                                    _stream_nvfp4_planes(dpstr, foff, rows, rows, src_k, j * hidden, hidden)))
-                    entries.append((f"dflash.fc.{j}.scale", "F32", TYPE_ID["F32"], [1], 4, fc_scale_bytes))
+                if ti.type_name == "NVFP4":
+                    if fc_scale_bytes is None:
+                        die("dflash NVFP4 fc.weight requires fc.scale")
+                    nb = (rows * hidden // 64) * 36
+                    for j in range(n_taps):
+                        entries.append((f"dflash.fc.{j}.weight", "NVFP4_PLANES", TYPE_ID["NVFP4_PLANES"], [hidden, hidden], nb,
+                                        _stream_nvfp4_planes(dpstr, foff, rows, rows, src_k, j * hidden, hidden)))
+                        entries.append((f"dflash.fc.{j}.scale", "F32", TYPE_ID["F32"], [1], 4, fc_scale_bytes))
+                elif ti.type_name == "Q8_0":
+                    if hidden % 32 != 0:
+                        die(f"dflash Q8_0 fc.weight requires hidden ({hidden}) divisible by 32")
+                    row_b = (src_k // 32) * 34
+                    slice_b = (hidden // 32) * 34
+                    for j in range(n_taps):
+                        entries.append((f"dflash.fc.{j}.weight", "Q8_0", TYPE_ID["Q8_0"], [hidden, hidden], rows * slice_b,
+                                        _stream_slice_rows(dpstr, foff, rows, row_b, j * slice_b, slice_b)))
+                elif ti.type_name == "BF16":
+                    row_b = src_k * 2
+                    slice_b = hidden * 2
+                    for j in range(n_taps):
+                        entries.append((f"dflash.fc.{j}.weight", "BF16", TYPE_ID["BF16"], [hidden, hidden], rows * slice_b,
+                                        _stream_slice_rows(dpstr, foff, rows, row_b, j * slice_b, slice_b)))
+                elif ti.type_name == "F8_E4M3":
+                    if fc_scale_bytes is None:
+                        die("dflash F8_E4M3 fc.weight requires fc.scale")
+                    for j in range(n_taps):
+                        entries.append((f"dflash.fc.{j}.weight", "F8_E4M3", TYPE_ID["F8_E4M3"], [hidden, hidden], rows * hidden,
+                                        _stream_slice_rows(dpstr, foff, rows, src_k, j * hidden, hidden)))
+                        entries.append((f"dflash.fc.{j}.scale", "F32", TYPE_ID["F32"], [1], 4, fc_scale_bytes))
+                else:
+                    die(f"dflash fc.weight has unsupported type {ti.type_name} (expected NVFP4, Q8_0, BF16 or F8_E4M3)")
             elif ti.name == "fc.scale":
                 continue
             elif ti.name in fixed:
