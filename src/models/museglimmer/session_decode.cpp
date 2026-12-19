@@ -52,7 +52,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     for (int t = 1; t < T; ++t)
         if (r.tokens[t] != ds_->ids_h[t - 1]) return false;   // not this drafter's drafts
     // the window's nodes: the tree's first ones of depth below T (a kept path fits the request's rows), at least T and up
-    // to kTreeWide of them when the tree has them (rows up to about 8 cost a window about the same)
+    // to kTreeWide of them when the tree has them (a dozen rows cost a window little more than a few)
     const int N_max = std::min(std::max(T, kTreeWide), kTreeNodes);
     int32_t tok[kTreeNodes], par[kTreeNodes], dep[kTreeNodes], map[kTreeNodes];
     int N = 0;
