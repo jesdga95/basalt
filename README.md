@@ -17,6 +17,8 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
   <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
 </p>
 
+Installing a release for the first time? Follow the [step-by-step installation guide](docs/install.md).
+
 ## Requirements
 
 - Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
