@@ -1,7 +1,8 @@
 // src/prefill/q8_gemm.cu - see include/basalt/prefill/q8_gemm.hpp.
 // Blackwell TMA + int8 tensor-core GEMM for block-32 Q8_0 matrices in planes:
-// - Large shapes (>= 12 waves at 128x128): a persistent CTA an SM over 128x128 tiles, a producer warp and 8 consumer
-//   warps through a 5-stage TMA + mbarrier ring of 64 K values a stage (persist_stage).
+// - Large shapes (from 1024 tokens and K 512, 128x128 tiles that fill the SMs' rounds): a persistent CTA an SM over
+//   128x128 tiles, a producer warp and 8 consumer warps through a 5-stage TMA + mbarrier ring of 64 K values a stage
+//   (persist_stage).
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
 #include "basalt/prefill/q8_gemm.hpp"
@@ -769,7 +770,11 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     }
     const int tok_128 = (int) ((rows + 127) / 128);
     const int sms = sm_count(dev);
-    const bool use_128 = (rows >= 1024 && tiles_128 >= 32 && tok_128 * tiles_128 >= 800);
+    // the persistent kernel from 1024 tokens and 512 columns, where its 128 x 128 tiles give every SM one and fill the
+    // SMs' rounds to at least three quarters (an SM idle in the last round waits for that round's tiles); the 64 x 64
+    // kernel, two CTAs an SM over four times the tiles, otherwise
+    const int tiles_p = tok_128 * tiles_128, rounds = (tiles_p + sms - 1) / sms;
+    const bool use_128 = rows >= 1024 && w_cols >= 512 && tiles_p >= sms && 4 * tiles_p >= 3 * rounds * sms;
     const int bt = use_128 ? 128 : 64;
     const int br = use_128 ? 128 : 64;
 
