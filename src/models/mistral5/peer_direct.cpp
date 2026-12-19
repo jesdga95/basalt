@@ -141,6 +141,7 @@ struct PeerDirect::Impl {
         c.last = s.last + l;
         c.done = done + (size_t) l * kPeerFlagStride;
         c.lost = s.lost;
+        c.arrive = s.arrive;
         c.layer = l;
         c.live = live ? 1 : 0;
         return c;
@@ -163,7 +164,7 @@ struct PeerDirect::Impl {
                              s.stream);
                 bk::native_expert_grouped(L, s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, s.exq, s.scr, s.out,
                                           s.stream, std::min<int64_t>(pairs, core::policy::peer_groups(n)));
-                peer_return(c, s.out, rows, (size_t) pairs * LT * sizeof(float), main_dev, s.dev, s.stream);
+                peer_return(c, s.out, rows, s.dst, s.start, s.ng, pairs, LT, s.stream);
             }
         } catch (const std::exception& e) {
             bk::native_grouped_set_dependents(dep);
