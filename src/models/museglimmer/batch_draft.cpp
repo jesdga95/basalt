@@ -65,8 +65,18 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
             seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
         }
-        // a lone block's head and selector skip its anchor row
-        const int skip = S == 1 ? 1 : 0, Rh = R - skip;
+        // the drafts each block offers: a lone block every one the window and the context take (its tree walks all B - 1
+        // rows); a block of a batch round's pass at most what its session asked (its share of the next round's rows: the
+        // selector's walk picks draft j from the rows before it, so the first ones are those of the whole block)
+        int kd[kernels::kWindowSegsMax], h0[kernels::kWindowSegsMax + 1] = {};
+        for (int k = 0; k < S; ++k) {
+            const int i = act[a0 + (size_t) k];
+            kd[k] = (int) std::min<int64_t>({(int64_t) B - 1, (int64_t) ss[i]->max_window() - 1, m_.context() - pos[i] - 1});
+            if (count > 1) kd[k] = std::min(kd[k], n[i]);
+            h0[k + 1] = h0[k] + (count == 1 ? B - 1 : kd[k]);
+        }
+        // the head and the selector over the drafts' rows only: a lone block's rows 1 .. B - 1 in place, a pass's gathered
+        const int Rh = h0[S];
         {
             bk::PdlScope pdl(true, true);
             const Mat& em = m_.embedding();
@@ -77,7 +87,13 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             DraftOps ops{w, g_, d.act, d.xn, sh.ws, s};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
-            wg::norm_pack(d.x + (size_t) skip * E, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
+            const float* rows = d.x + E;
+            if (S > 1) {
+                for (int k = 0; k < S; ++k)
+                    cudaMemcpyAsync(d.tmp + (size_t) h0[k] * E, d.x + (size_t) (r0[k] + 1) * E, (size_t) kd[k] * E * 4, cudaMemcpyDeviceToDevice, s);
+                rows = d.tmp;
+            }
+            wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
             const Mat& hm = m_.head();
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
@@ -97,7 +113,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         for (int k = 0; k < S; ++k) {   // each block's path through its candidates, then its drafts to its session
             Session& x = *ss[act[a0 + (size_t) k]];
             DraftState& ds = *x.ds_;
-            const int64_t row = r0[k] + 1 - skip;   // the block's first draft row among the head's rows
+            const int64_t row = h0[k];   // the block's first draft row among the head's rows
             if (count == 1) {
                 // spec::dflash2::draft_path's two steps, the candidates' best-first tree for a solo window (tree_window)
                 // walked beside the path on the tree's stream (a batch window takes the path)
@@ -112,16 +128,14 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                                    ds.conf, bk::CandidateDraw{}, s);
                 cudaStreamWaitEvent(s, ds.tree_done, 0);
             } else {
-                spec::dflash2::draft_path(d.hl + (size_t) row * V, (int) V, B, d.tok + r0[k] + 1, dg.top_k, d.lp, d.lp_scratch,
-                                          d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank, ds.anchor, ds.ids, ds.conf,
-                                          bk::CandidateDraw{}, s);
+                spec::dflash2::draft_path(d.hl + (size_t) row * V, (int) V, kd[k] + 1, d.tok + r0[k] + 1, dg.top_k, d.lp,
+                                          d.lp_scratch, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank, ds.anchor, ds.ids,
+                                          ds.conf, bk::CandidateDraw{}, s);
             }
-            const int64_t p = pos[act[a0 + (size_t) k]];
-            const int kd = (int) std::min<int64_t>({(int64_t) B - 1, (int64_t) x.max_window() - 1, m_.context() - p - 1});
-            cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd * 4, cudaMemcpyDeviceToHost, s);
-            cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd * 4, cudaMemcpyDeviceToHost, s);
-            ds.pending = kd;
-            if (count == 1) ds.tree_drafts = kd, ds.tree_ready = true;
+            cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
+            cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
+            ds.pending = kd[k];
+            if (count == 1) ds.tree_drafts = kd[k], ds.tree_ready = true;
         }
     }
     cudaEventRecord(sh.draft_done, s);
