@@ -917,6 +917,12 @@ def main():
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return
+    if src_arch in ("muse-glimmer", "muse_glimmer"):
+        if a.dry_run:
+            ap.error("--dry-run is not supported for muse_glimmer GGUF conversions")
+        import muse_glimmer_gguf as MG
+        MG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
+        return
     arch = A.for_architecture(src_arch)
     if arch.side_sections:
         a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
