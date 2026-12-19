@@ -169,9 +169,13 @@ struct CommonOptions {
     /// --vision-external).
     bool vision = false;
     /// --vision (not --vision-external): the image encoder runs in this process on the model's GPU.  It reads the
-    /// model file's `vision/mmproj` section in place; its weights stay in pinned host memory; each ENC command borrows
-    /// expert-cache slots, encodes in them and refills them.
+    /// model file's `vision/mmproj` section in place; its weights are staged in pinned host memory (or streamed from
+    /// the model file with --vision-stream); each ENC command borrows expert-cache slots, encodes in them and refills
+    /// them.
     bool vision_in_engine = false;
+    /// --vision-stream: Mistral 5 only: stream the image encoder's weights from the model file instead of pinning them
+    /// in RAM.  A no-op without --vision.
+    bool vision_stream = false;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
