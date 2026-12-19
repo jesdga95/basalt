@@ -434,7 +434,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             continue;
                         }
                         float* dst = y + cg * ld + r;
-                        if (a.epi == (int) Epilogue::Add) *dst += v;
+                        // Add, pinned as the compiler contracted it: one tile of columns rounds the product, then
+                        // adds; wider tiles fuse the two (a row's bits differ between the widths)
+                        if (a.epi == (int) Epilogue::Add)
+                            *dst = NT == 1 ? __fadd_rn(*dst, __fmul_rn(acc[mt][t][j], sc)) : __fmaf_rn(acc[mt][t][j], sc, *dst);
                         else *dst = v;
                     }
         }

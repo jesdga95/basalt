@@ -427,8 +427,19 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int64_t pr = part_rows(c);
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
-    const Kernel& k = kernel_for(c, T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1);   // 8-column tiles; a row's sums are the same in any
-    resident(k);   // its smem allowance
+    const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
+    // an NVFP4 window of up to 16 rows runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
+    const bool wide = c.fmt == Format::Nvfp4 && nt <= 2;
+    const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
+    const int64_t R = resident(k);   // (also its smem allowance)
+    int tiles = p.tiles, grid = p.grid;
+    if (wide) {
+        tiles = 0;
+        if (c.epi == Epilogue::SwiGLU) tiles = (int) ((c.m[0].rows + k.rs - 1) / k.rs);
+        else
+            for (int i = 0; i < c.n; ++i) tiles += (int) ((c.m[i].rows + k.rs - 1) / k.rs);
+        grid = (int) std::min<int64_t>((int64_t) tiles * p.ks * groups, R);
+    }
     Args a{};
     int t0 = 0;
     int64_t off = 0;
@@ -446,13 +457,13 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         off += c.m[i].rows;
         if (c.epi != Epilogue::SwiGLU) t0 += (int) ((c.m[i].rows + k.rs - 1) / k.rs);
     }
-    a.tile0[c.n] = c.epi == Epilogue::SwiGLU ? p.tiles : t0;
+    a.tile0[c.n] = c.epi == Epilogue::SwiGLU ? tiles : t0;
     a.n = c.epi == Epilogue::SwiGLU ? 1 : c.n;
     a.K = c.K;
     a.part_rows = pr;
     a.T = T;
     a.groups = groups;
-    a.tiles = p.tiles;
+    a.tiles = tiles;
     a.ks = p.ks;
     a.cps = p.cps;
     a.nchunks = p.nchunks;
@@ -461,7 +472,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     a.act_out = (uint16_t*) c.act_out;
     a.partial = ws.partial;
     a.tickets = ws.tickets;
-    launch_pdl(k.fn, dim3((unsigned) p.grid), dim3((unsigned) k.threads), (size_t) k.smem,
+    launch_pdl(k.fn, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem,
                (cudaStream_t) stream, a);
     check("window gemm");
 }
