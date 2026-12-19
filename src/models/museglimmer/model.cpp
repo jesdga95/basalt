@@ -495,10 +495,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
     for (const auto& [name, t] : pack.tensors) {
-        if (name.starts_with("dflash.")) {   // the drafter, when it runs: its BF16 vectors as fp32, the rest as stored
-            if (req.draft) c.weights += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
-            continue;
-        }
+        if (name.starts_with("dflash.")) continue;   // the drafter's, below
         if (t.type == kTypeBF16) {   // a norm: its fp32 factors
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
@@ -506,6 +503,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (name.ends_with(".ffn_up.input_scale")) continue;   // the prompt path reads gate's for both
         c.weights += core::cuda_malloc_bytes(t.bytes);
     }
+    if (req.draft) c.weights += drafter_card_bytes(pack);
     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
@@ -547,6 +545,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     p.cards.push_back(c);
     p.host.available = ask.host_available;
+}
+
+uint64_t drafter_card_bytes(const Pack& pack) {
+    uint64_t n = 0;
+    for (const auto& [name, t] : pack.tensors)
+        if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+    return n;
 }
 
 }  // namespace basalt::models::museglimmer
