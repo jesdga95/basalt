@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import collections
+import hashlib
+import json
 import threading
 import time
 
@@ -390,6 +392,127 @@ class ServiceCore:
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
+        # Bounded LRU of recent assistant reasoning blocks keyed by (prev_msg, content, canonical tool calls) so
+        # multi-turn OpenAI clients that strip `reasoning_content` from history still preserve thinking & KV cache.
+        self._reasoning_cache: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._reasoning_cache_lock = threading.Lock()
+        self._reasoning_cache_max = 512
+
+    @staticmethod
+    def _extract_msg_text(content) -> str:
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if isinstance(p, str):
+                    parts.append(p)
+                elif isinstance(p, dict):
+                    t = p.get("text")
+                    if isinstance(t, str):
+                        parts.append(t)
+                    elif p.get("type"):
+                        parts.append(f"<{p['type']}>")
+            return "".join(parts)
+        return str(content)
+
+    @classmethod
+    def _prev_msg_sig(cls, msg: dict | None) -> str:
+        if not isinstance(msg, dict):
+            return ""
+        role = str(msg.get("role") or "")
+        text = cls._extract_msg_text(msg.get("content"))
+        h = hashlib.sha256()
+        h.update(role.encode("utf-8", "replace"))
+        h.update(b"\x00")
+        h.update(text.encode("utf-8", "replace"))
+        return h.hexdigest()
+
+    @staticmethod
+    def _canonical_calls(tool_calls) -> list[list[str]]:
+        out: list[list[str]] = []
+        if not tool_calls:
+            return out
+        for c in tool_calls:
+            if isinstance(c, tuple) and len(c) == 2:
+                name, args = c
+            elif isinstance(c, dict):
+                fn = c.get("function", c)
+                name = fn.get("name") if isinstance(fn, dict) else None
+                args = fn.get("arguments") if isinstance(fn, dict) else None
+            else:
+                continue
+            if isinstance(args, str):
+                s = args.strip()
+                if s:
+                    try:
+                        args = json.loads(s)
+                    except ValueError:
+                        args = s
+                else:
+                    args = {}
+            if isinstance(args, (dict, list)):
+                args_s = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            elif args is None:
+                args_s = "{}"
+            else:
+                args_s = str(args).strip()
+            out.append([str(name or ""), args_s])
+        return out
+
+    @classmethod
+    def _reasoning_cache_key(cls, prev_msg: dict | None, content: str, calls) -> str:
+        payload = json.dumps(
+            [cls._prev_msg_sig(prev_msg), content.strip(), cls._canonical_calls(calls)],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()
+
+    def remember_reasoning(self, prev_msg: dict | None, content: str, calls, reasoning: str) -> None:
+        """Cache a completed assistant turn's reasoning so clients that omit `reasoning_content` on replay keep it."""
+        if not reasoning or not reasoning.strip():
+            return
+        if not content.strip() and not calls:
+            return
+        key = self._reasoning_cache_key(prev_msg, content, calls)
+        with self._reasoning_cache_lock:
+            self._reasoning_cache[key] = reasoning
+            self._reasoning_cache.move_to_end(key)
+            while len(self._reasoning_cache) > self._reasoning_cache_max:
+                self._reasoning_cache.popitem(last=False)
+
+    def restore_history_reasoning(self, messages: list[dict], kw: dict | None) -> list[dict]:
+        """Restore omitted `reasoning_content` on prior assistant turns from this service's recent cache."""
+        kw = kw or {}
+        if (kw.get("preserve_thinking") is False or kw.get("preserve_reasoning") is False
+                or kw.get("drop_thinking") is True or kw.get("clear_thinking") is True
+                or kw.get("enable_thinking") is False or kw.get("reasoning_effort") in ("off", "none")):
+            return messages
+        if not self._reasoning_cache:
+            return messages
+        out = None
+        for i, m in enumerate(messages):
+            if not isinstance(m, dict) or m.get("role") != "assistant":
+                continue
+            if m.get("reasoning_content") or m.get("reasoning"):
+                continue
+            content = self._extract_msg_text(m.get("content"))
+            calls = m.get("tool_calls") or []
+            if not content.strip() and not calls:
+                continue
+            key = self._reasoning_cache_key(messages[i - 1] if i > 0 else None, content, calls)
+            with self._reasoning_cache_lock:
+                cached = self._reasoning_cache.get(key)
+                if cached is not None:
+                    self._reasoning_cache.move_to_end(key)
+            if cached is not None:
+                if out is None:
+                    out = list(messages)
+                out[i] = dict(m, reasoning_content=cached)
+        return messages if out is None else out
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()

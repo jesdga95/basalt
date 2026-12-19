@@ -225,6 +225,87 @@ class GrammarTest(unittest.TestCase):
     def test_a_request_without_a_grammar_gets_none(self):
         self.assertIsNone(self.sent(False, None))
 
+    def test_history_reasoning_restored_when_openai_client_strips_it(self):
+        """Multi-turn OpenAI clients omit reasoning_content on replay; restore it to keep thinking and KV prefix."""
+        svc = service()
+        u1 = {"role": "user", "content": "Compute the sum of primes below 20."}
+        svc.remember_reasoning(
+            u1,
+            "Checking files first.",
+            [("read_file", {"path": "/tmp/a.txt", "line": 1})],
+            "Let me inspect the helper file before computing.",
+        )
+        msgs = [
+            u1,
+            {
+                "role": "assistant",
+                "content": "Checking files first.",
+                "tool_calls": [
+                    {
+                        "id": "call_rewritten_99",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"line": 1, "path": "/tmp/a.txt"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "content": "ok"},
+        ]
+        restored = svc.restore_history_reasoning(msgs, {})
+        self.assertEqual(restored[1].get("reasoning_content"), "Let me inspect the helper file before computing.")
+        # Client-supplied reasoning_content is never overwritten
+        explicit = [u1, dict(msgs[1], reasoning_content="Client reasoning"), msgs[2]]
+        self.assertEqual(svc.restore_history_reasoning(explicit, {})[1]["reasoning_content"], "Client reasoning")
+        # Explicit opt-outs leave history untouched
+        for opt_out in (
+            {"preserve_thinking": False},
+            {"preserve_reasoning": False},
+            {"drop_thinking": True},
+            {"clear_thinking": True},
+            {"enable_thinking": False},
+            {"reasoning_effort": "off"},
+        ):
+            with self.subTest(opt_out=opt_out):
+                self.assertNotIn("reasoning_content", svc.restore_history_reasoning(msgs, opt_out)[1])
+        # Unrelated preceding message does not match
+        other = [{"role": "user", "content": "Different prompt."}, msgs[1], msgs[2]]
+        self.assertNotIn("reasoning_content", svc.restore_history_reasoning(other, {})[1])
+
+    def test_openai_chunks_caches_reasoning_and_preserves_qwen4_prefix(self):
+        """End-to-end openai_chunks -> restore_history_reasoning preserves exact Qwen4 prompt prefix across turns."""
+        from serve.api.openai import openai_chunks, openai_collect
+
+        tok = Tok()
+        dialect = Qwen4()
+        reply = "First add 2+3+5+7+11+13+17+19.</think>The sum is 77.<|im_end|>"
+        svc = Service(MockEngine(tok, reply, max_context=4096), tok, dialect.template(""), model_name="q4", dialect=dialect)
+
+        u1 = {"role": "user", "content": "Sum primes below 20."}
+        ids1, thinking1, max_new1 = svc.prepare([u1], None, {}, 256)
+        resp1 = openai_collect(openai_chunks(svc, {}, ids1, thinking1, None, max_new1, threading.Event(), prev_msg=u1))
+        self.assertEqual(resp1["choices"][0]["message"]["reasoning_content"], "First add 2+3+5+7+11+13+17+19.")
+        self.assertEqual(resp1["choices"][0]["message"]["content"], "The sum is 77.")
+
+        # Client replays Turn 1 without reasoning_content
+        msgs2 = [u1, {"role": "assistant", "content": "The sum is 77."}, {"role": "user", "content": "Add 23."}]
+        restored2 = svc.restore_history_reasoning(msgs2, {})
+        self.assertEqual(restored2[1].get("reasoning_content"), "First add 2+3+5+7+11+13+17+19.")
+
+        # Restored prompt tokens keep the full Turn 1 prompt + reasoning + answer prefix (no empty <think></think>)
+        ids2_restored, _, _ = svc.prepare(restored2, None, {}, 256)
+        ids2_stripped, _, _ = svc.prepare(msgs2, None, {}, 256)
+        self.assertEqual(ids2_restored[: len(ids1)], ids1)
+        self.assertGreater(len(ids2_restored), len(ids2_stripped))
+        self.assertIn("First add 2+3+5+7+11+13+17+19.", tok.decode(ids2_restored))
+
+        # Cancelled completions are not cached
+        u_cancel = {"role": "user", "content": "Cancelled turn."}
+        ids_c, thinking_c, max_new_c = svc.prepare([u_cancel], None, {}, 256)
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        list(openai_chunks(svc, {}, ids_c, thinking_c, None, max_new_c, cancel_ev, prev_msg=u_cancel))
+        msgs_c = [u_cancel, {"role": "assistant", "content": "The sum is 77."}, {"role": "user", "content": "Next"}]
+        self.assertNotIn("reasoning_content", svc.restore_history_reasoning(msgs_c, {})[1])
+
 
 class SelectionTest(unittest.TestCase):
     def test_the_packs_protocol_picks_the_dialect(self):

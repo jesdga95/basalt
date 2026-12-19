@@ -50,14 +50,17 @@ class ChatRoutes:
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
+        if hasattr(self.svc, "restore_history_reasoning"):
+            messages = self.svc.restore_history_reasoning(messages, kw)
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                              image_access=self._image_access())
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
+        prev_msg = messages[-1] if messages else None
         chunks = primed(self.svc.monitor.capture(
             openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                           session=self._session_id(req), live=self.live, include_usage=include_usage,
-                          pin_session=self._pin_session()), "openai"), ids)
+                          pin_session=self._pin_session(), prev_msg=prev_msg), "openai"), ids)
         if not req.get("stream"):
             return self._json(200, openai_collect(chunks))
         self._sse()
