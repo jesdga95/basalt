@@ -35,7 +35,7 @@ Either unpack a prebuilt archive (Linux and Windows, x64 and Arm64) from a
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64
-uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12+ if the machine has none
+uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12-3.14 if the machine has none
 ```
 
 Or build from source, which also makes `.venv` (and fetches uv when it is not installed):

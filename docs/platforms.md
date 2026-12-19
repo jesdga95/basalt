@@ -12,11 +12,11 @@ architecture is Blackwell-only.
 | --- | --- | --- | --- | --- |
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU | Windows 11 Arm64, the same integrated sm_121 GPU |
 | Compiler, build | GCC 13+, CMake 3.30+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.30+ | GCC 13+, CMake 3.30+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.30+ |
-| CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ | 13.4+, 3.12+ |
+| CUDA, Python | 13, 3.12-3.14 | 13, 3.12-3.14 | 13, 3.12-3.14 | 13.4+, 3.12-3.14 |
 
 CMake 3.30 is what `CMakePresets.json` needs; a configure by hand takes 3.24. The configure checks the CUDA version, the
 compiler and the generator before anything compiles ([building](building.md#what-a-build-needs)). uv makes the Python
-environment and installs a Python 3.12+ where there is none.
+environment and installs a Python 3.12-3.14 where there is none.
 
 ## Release archives
 
@@ -46,7 +46,7 @@ They hold no CUDA libraries and no Python environment. Needs:
   which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
 - The server's Python environment in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is
   there. [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and
-  installs a Python 3.12+ when the machine has none:
+  installs a Python 3.12-3.14 when the machine has none:
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
