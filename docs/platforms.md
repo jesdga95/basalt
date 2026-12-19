@@ -127,6 +127,11 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 
 - WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
   table is on a rotational disk appears there whatever the drive is.
+- WSL2 [limits page-locked host memory](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications).
+  CUDA can fail to pin memory even with free RAM in the guest. If Qwen4 reports `cannot pin the encoder weights` with
+  dynamic vision, try `--vision cpu`. The CPU encoder is slower but does not need to pin the weights.
+  If `verify: mapped staging allocation failed` follows a failed `cudaHostRegister`, try reducing `--checkpoint-pool-mib`
+  to leave more page-locked memory for staging. The pool must still fit at least two checkpoints.
 
 ## Windows limitations
 
