@@ -48,8 +48,9 @@ public:
     /// After layer l's router and latent projection (before the card's own experts): the choices and `x` (the latent rows)
     /// to the second card that holds layer l's experts, when the window runs card to card.
     void peer_send(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
-    /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the experts' latent input
-    /// rows); and the window's choices into the log.
+    /// Device output for a body router. Its choices stay here through the merge and the window's read-back.
+    int32_t* choices(int l, int rows) const;
+    /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the latent input rows).
     void ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
     /// A drafter's layer (no log, no CPU pool): only the pairs of the experts a second card holds go through the doorbell,
     /// and merge_peer lays their rows in; the rows of the others off the cards are left as they were (zeroed).
@@ -58,8 +59,7 @@ public:
     void merge_peer(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the layer's event. While
     /// it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
-    void merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream, const void* warm = nullptr,
-               size_t warm_bytes = 0);
+    void merge(int l, int rows, float* out, cudaStream_t stream, const void* warm = nullptr, size_t warm_bytes = 0);
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
     /// layer's queued copies go out behind its event.
     void issue_copies();
