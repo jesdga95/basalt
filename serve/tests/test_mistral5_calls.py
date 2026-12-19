@@ -129,6 +129,8 @@ class Replies(Base):
                                "chat_template_kwargs": {"enable_thinking": False}})["choices"][0]
                 self.assertEqual(c["finish_reason"], "tool_calls", c)
                 self.assertEqual(json.loads(c["message"]["tool_calls"][0]["function"]["arguments"]), {"city": "Rome"})
+                self.assertEqual(len(self.engine.requests), 1)
+                self.assertFalse(c["message"].get("content"))
                 self.assertTrue(self.prompt().endswith(ends), self.prompt()[-60:])
 
     def test_tool_choice_none_offers_no_tools(self):

@@ -130,12 +130,15 @@ class ServicePrompt:
         start = len(prompt)
         return prompt + lead, list(plain) + [(start, start + len(lead))], list(cuts) + ([start] if start else [])
 
-    def thinking_on(self, kwargs: dict) -> bool:
+    def thinking_on(self, kwargs: dict, force=None) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
         its own `none` level (Inkling 2): there the level turns thinking down and the model still opens a short block,
-        so banning the block as well changes the reply (a call turn opens as text and ends, #980)."""
+        so banning the block as well changes the reply (a call turn opens as text and ends, #980). When a forced tool
+        call is already prefilled onto the prompt with thinking off, the reply starts inside that call, not thinking."""
         if kwargs.get("enable_thinking", True) is not False:
             return True
+        if force:
+            return False
         return self.dialect.none_effort
 
     def minimal_off(self, kwargs: dict) -> dict:
@@ -258,7 +261,7 @@ class ServicePrompt:
         prompt.max_new = max_new
         if self.fit_max_tokens and not unset:
             prompt.asked_max_new = max_new
-        return prompt, self.thinking_on(kwargs), max_new
+        return prompt, self.thinking_on(kwargs, force), max_new
 
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
@@ -284,7 +287,7 @@ class ServicePrompt:
         if not media and getattr(self.engine, "takes_text", False):
             return self._prepare_text(messages, tools, kwargs, max_new, force)
         ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
-        return self._fit(ids, kwargs, max_new)
+        return self._fit(ids, kwargs, max_new, force=force)
 
     def _prompt_ids(self, messages, tools, kwargs, force, image_access, media):
         images = [item["source"] for item in media if item["type"] == "image"]
@@ -323,7 +326,7 @@ class ServicePrompt:
             _refuse_images("the prompt and its images do not match")
         return out
 
-    def _fit(self, ids, kwargs, max_new):
+    def _fit(self, ids, kwargs, max_new, force=None):
         """(ids, thinking, max_new) with the answer cap settled against the context."""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -343,7 +346,7 @@ class ServicePrompt:
                 raise overflow_error(len(ids), max_new, ctx)
             log_shortening(max_new, room, len(ids), ctx)
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
-        return ids, self.thinking_on(kwargs), max_new
+        return ids, self.thinking_on(kwargs, force), max_new
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
