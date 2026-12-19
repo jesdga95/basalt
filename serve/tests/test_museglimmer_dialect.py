@@ -68,6 +68,18 @@ class Template(unittest.TestCase):
         self.assertIn('<atem:parameter name="city">Paris</atem:parameter>', text)
         self.assertIn('<|start|>tool get_weather<|message|><tool_output name="get_weather">\nsunny\n</tool_output>', text)
 
+    def test_openai_unmatched_tool_result_uses_fallback_name(self):
+        body = {"messages": [{"role": "user", "content": "turn on the desk lamp"},
+                             {"role": "assistant", "content": "I checked the room state."},
+                             {"role": "tool", "tool_call_id": "ctx-1", "content": "light.desk_lamp: off"},
+                             {"role": "user", "content": "what about now?"}]}
+        msgs, tools, kwargs = openai_to_messages(body)
+        text = self.render(msgs, tools=tools, **kwargs)
+        self.assertIn("turn on the desk lamp", text)
+        self.assertIn("I checked the room state.", text)
+        self.assertIn('<|start|>tool tool<|message|><tool_output name="tool">\nlight.desk_lamp: off\n</tool_output>', text)
+        self.assertIn("what about now?", text)
+
 
 class Controls(unittest.TestCase):
     def test_forced_opening_parses_as_a_call(self):
@@ -114,6 +126,33 @@ class Parse(unittest.TestCase):
         events = parse(" to=get_weather" + MESSAGE + "<atem:function_calls>" + EOT, tools=None)
         self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_call")])
         self.assertEqual(merged(events), [("content", "<atem:function_calls>")])
+
+
+class ForcedCall(unittest.TestCase):
+    """A forced call (tool_choice required) after the model opened a commentary message: the message ends first, so
+    the call is a message of its own and the parser reads it."""
+
+    class Tok:
+        def encode(self, text, parse_special=False):
+            return [text]
+
+    def test_an_open_commentary_message_is_closed_before_the_forced_call(self):
+        from serve.service_think import ServiceThink
+        svc = ServiceThink.__new__(ServiceThink)
+        svc.dialect, svc.tok = MuseGlimmer(), self.Tok()
+        force = MuseGlimmer().forced_opening("get_weather")
+        parser = GlimmerParser(True, WEATHER)
+        parser.feed(" to=commentary" + MESSAGE + "Checking.")
+        self.assertEqual(parser.state, "content")
+        extra, close_n, left, stop = svc._continuation(
+            ended_thinking=False, wrap=False, resumed=False, quoted=False, force=force, room_left=100, parser=parser,
+            tail="", n=0, thought=0, thinking_n=0, looped=False, asked=False, reopened=False, loop_reason="", run_n=0,
+            marker="")
+        self.assertEqual(extra, [EOM + START + "assistant", force])
+        self.assertEqual((close_n, left, stop), (1, None, None))
+        events = parser.feed(EOM + START + "assistant" + force + "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+                             "</atem:invoke>\n</atem:function_calls>" + EOT) + parser.finish()
+        self.assertEqual(merged(events)[-1], ("call", "get_weather", {"city": "Paris"}))
 
 
 if __name__ == "__main__":

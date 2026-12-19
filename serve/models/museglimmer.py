@@ -215,6 +215,8 @@ class _Renderer:
                     name = (calls[n].get("function") or {}).get("name")
                     if name:
                         m = dict(m, name=name)
+                if not m.get("name"):
+                    m = dict(m, name="tool")
                 n += 1
             elif m.get("role") == "assistant" and m.get("tool_calls"):
                 calls, n = [], 0
@@ -239,6 +241,7 @@ class MuseGlimmer(Dialect):
     stop_texts = (EOT, END_TEXT)
     # reasoning that reached its budget ends its message; the next message opens and the model names its recipient
     reasoning_close = EOM + START + ROLE
+    closes_message_for_call = True      # a call is a message of its own: the open one (commentary) ends first
     answer_lead = ""
     call_newlines = 0
     image_pad = IMAGE_PAD
