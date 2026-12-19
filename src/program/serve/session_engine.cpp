@@ -108,8 +108,8 @@ int SessionRuntime::init_after_input() {
         }
     note_free_vram();
     start_guard();
-    // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
-    if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
+    // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
+    if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                 sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
     kv_ceiling_note();
