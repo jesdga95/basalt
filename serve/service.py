@@ -215,12 +215,15 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         # exactly what was kept: the next pass extends its live state instead of reading the overshoot
                         # again through the prompt path (which rounds differently from decoding). A text prompt the
                         # engine may clip learns its cap, and so its budget, from the engine's count (below).
-                        if thinking and not budget_ready and not (isinstance(ids, PromptText) and ids.clip):
+                        # If the explicit reserve already leaves only one token, clipping cannot lower that
+                        # budget further. Cap the first window before the engine can draft past the boundary.
+                        fixed = max_new > 1 and self.answer_room != "auto" and self.answer_room >= max_new - 1
+                        if thinking and not budget_ready and (fixed or not (isinstance(ids, PromptText) and ids.clip)):
                             budget = self.answer_budget(budget_req, max_new, budget)
                             budget_ready = True
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
-                            thinking and parser.state == "between" and thought == 0 and not answered)
+                            thinking and parser.state == "between" and not thinking_n and not answered)
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
@@ -361,10 +364,15 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
-                                if phase_thinking and not phase_stopped and soft is not None \
-                                        and parser.state != "reasoning" and not parser.buf and not detok.pending():
-                                    soft.set()      # the tag closed the thinking: the next pass answers
-                                    phase_stopped = True
+                                if (phase_thinking and not phase_stopped and parser.state != "reasoning"
+                                        and not (parser.state == "between" and not thinking_n and not answered)
+                                        and not parser.buf and not detok.pending()):
+                                    if soft is not None:
+                                        soft.set()      # the tag closed the thinking: the next pass answers
+                                        phase_stopped = True
+                                    elif n < max_new and not force:
+                                        resumed = True  # no soft stop, end this pass at the phase boundary
+                                        break
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # only at a clean point: no held tag or split character; a pass the budget caps
