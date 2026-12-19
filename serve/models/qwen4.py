@@ -129,6 +129,9 @@ class Qwen4Parser(frontend.OutputParser):
         return super()._hold(text, tags)
 
     def feed(self, delta: str, *, final: bool = False) -> list[frontend.Event]:
+        if not self.schemas and self.call_open in delta:
+            # No tools are offered: keep native call openers as plain text in the active channel.
+            delta = delta.replace(self.call_open, TAG_OF[self.call_open])
         if self.holding and not final and self.call_close not in delta:
             self._call_parts.append(delta)
             return []

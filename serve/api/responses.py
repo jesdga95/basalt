@@ -403,6 +403,9 @@ def request_tools(req: dict):
             if params is not None and not isinstance(params, dict):
                 raise ResponsesError(f'tool "{name}": "parameters" must be an object (its JSON schema)',
                                      param + ".parameters")
+            if isinstance(params, dict) and params.get("properties") is not None and not isinstance(params["properties"], dict):
+                raise ResponsesError(f'tool "{name}": "parameters.properties" must be an object',
+                                     param + ".parameters.properties")
             params = params or {"type": "object", "properties": {}}
         else:                                        # custom: free-form text, maybe in a grammar the model reads
             fmt = tool.get("format") or {}
@@ -690,7 +693,7 @@ class Assembler:
         self.item = item
         self._chunks.clear()
         self._call_idx = None
-        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call"):
+        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call", "tool_search_call"):
             item["logprobs"] = []
             if item["type"] != "reasoning":
                 self._call_idx = len(self.calls)

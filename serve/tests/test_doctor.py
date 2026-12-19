@@ -46,6 +46,32 @@ class Lock(unittest.TestCase):
         with self.assertRaises(ValueError):
             doctor.locked_versions('version = 1\n[[package]]\nname = "numpy"\nversion = "2.0"\n')
 
+    def test_every_locked_package_has_wheels_for_requires_python(self):
+        import re
+        import tomllib
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+        req = project["requires-python"]
+        self.assertEqual(req, lock["requires-python"])
+        m = re.fullmatch(r">=3\.(\d+),\s*<3\.(\d+)", req)
+        self.assertIsNotNone(m, f"expected bounded requires-python, got {req!r}")
+        low, high = int(m.group(1)), int(m.group(2))
+        self.assertEqual(low, 12)
+        minors = [f"cp3{n}" for n in range(low, high)]
+        platforms = ("win_amd64", "win_arm64", r"manylinux.*x86_64", r"manylinux.*aarch64")
+        for pkg in lock["package"]:
+            wheels = pkg.get("wheels")
+            if not wheels:
+                continue
+            urls = [w["url"] for w in wheels]
+            if any(u.endswith("-none-any.whl") for u in urls):
+                continue
+            for plat in platforms:
+                for minor in minors:
+                    pat = re.compile(rf"-(?:{minor}-{minor}[^-]*|cp3\d+-abi3)-.*{plat}\.whl$")
+                    self.assertTrue(any(pat.search(u) for u in urls),
+                                    f"{pkg['name']} {pkg['version']} lacks a {minor} wheel for {plat}")
+
 
 class Packages(unittest.TestCase):
     WANTED = {"numpy": "2.5.3", "pillow": "12.3.0", "regex": "2026.9.10"}
