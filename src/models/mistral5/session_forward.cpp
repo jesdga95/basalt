@@ -150,6 +150,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
         gdp_gram(w.conv, ab, lab, rows, s, stream_);
+        if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
         gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
@@ -241,14 +242,29 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool 
     moe_finish(w, mw, rows, ring, out);
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+// A prompt chunk's routed experts of layer scan_fork_: forked to side_ from where stream_ has got to, joined (join_ev_)
+// before the shared expert.
+void Session::experts_beside(Work& w, int rows) {
+    cudaEventRecord(fork_ev_, stream_);
+    cudaStreamWaitEvent(side_, fork_ev_, 0);
+    prompt_->experts(scan_fork_, w.ids, rows, w.ex_rows, side_);
+    cudaEventRecord(join_ev_, side_);
+    scan_fork_ = -1;
+}
+
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside, bool at_scan) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         prompt_->latent(w.lat, rows, stream_);
-        prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
+        if (beside) {   // the experts read only this block's pre-mixer inputs: they run beside its mixer
+            scan_fork_ = mw.layer;
+            if (!at_scan) experts_beside(w, rows);
+        } else {
+            prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
+        }
     } else {
         moe_route(w, mw, x, rows, ring);
         decode_own(w, mw, rows);
@@ -327,6 +343,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
+    scan_fork_ = -1;   // none pending from a body that stopped early
     void* xq = prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !prompt_rows(rows);
     struct Write {
@@ -373,21 +390,25 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
             } else {
-                moe_start(w, b.moe, w.xr, rows, true);
+                moe_start(w, b.moe, w.xr, rows, true, true, b.b.kind == Kind::Gdp);
             }
         } else {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+        if (scan_fork_ >= 0) experts_beside(w, rows);   // a mixer that did not start them
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+        if (!fork) cudaStreamWaitEvent(stream_, join_ev_, 0);   // a prompt chunk's routed experts: the shared expert reuses their hidden planes
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
         if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
         const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b.moe, rows, true, w.routed, warm);
+        // routed is read by the next block's first step (or the closing commit step) before that block forks its experts, which
+        // is what lets the experts' hidden planes lie over it
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     if (only_block >= 0) {

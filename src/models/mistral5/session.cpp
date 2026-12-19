@@ -35,12 +35,31 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
     w.streams = f((int64_t) R * kStreams * E);
-    w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
-    // In a prompt the routed experts finish before the mixer starts, and the shared MLP
-    // follows it on the same stream. A decode window can run the two streams concurrently.
     const bool chunk = R > kRows && !batch;
+    if (!chunk) {
+        w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
+    } else {
+        // In a prompt chunk the routed experts run beside the mixer and are joined before the shared expert, which reuses
+        // their hidden planes (ExpertBufs::xq_h). The planes lie over buffers idle meanwhile: the experts' input, the
+        // merge's rows, the final rows (written after the last block), the router's rows and the latent rows.
+        w.xa = f(R * E), w.xf = f(R * E), w.upd = f(R * E);
+        const size_t sizes[6] = {(size_t) R * E * 4,         (size_t) R * E * 4,         (size_t) R * E * 4,
+                                 (size_t) R * g.n_expert * 4, (size_t) R * g.n_latent * 4, (size_t) R * g.n_latent * 4};
+        size_t total = 0;
+        for (const size_t s : sizes) total += (s + 255) & ~(size_t) 255;
+        char* const base = static_cast<char*>(a(std::max(total, ExpertBufs::hidden_bytes(g, R))));
+        w.hid = base;
+        size_t off = 0;
+        const auto carve = [&](size_t s) {
+            float* p = reinterpret_cast<float*>(base + off);
+            off += (s + 255) & ~(size_t) 255;
+            return p;
+        };
+        w.xr = carve(sizes[0]), w.routed = carve(sizes[1]), w.hn = carve(sizes[2]);
+        w.rlog = carve(sizes[3]), w.lat = carve(sizes[4]), w.latn = carve(sizes[5]);
+    }
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
-    w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
+    w.proj = (float*) a(proj);
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
     w.conv = f(std::max((int64_t) R * g.gdp.conv_cols(), chunk ? att : 0));
@@ -54,7 +73,9 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
-    w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
+    if (!chunk) w.rlog = f((int64_t) R * g.n_expert);
+    w.rw = f(P);
+    if (!chunk) w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
     w.ex_ptr = (unsigned long long*) a((size_t) P * 8);

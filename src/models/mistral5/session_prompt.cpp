@@ -100,6 +100,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         prompt_->use(0);
     } catch (const std::exception& e) {
+        scan_fork_ = -1;   // a block that stopped between its route and the experts' launch leaves none pending
         prompt_->hold(false);
         err = e.what();
         return false;

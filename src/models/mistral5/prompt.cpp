@@ -166,7 +166,8 @@ cudaError_t PromptPath::alloc_all() {
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
-    eb_.xq_h = w_->proj;
+    eb_.xq_h = w_->hid;   // over the Work's carved block, which only a prompt chunk's Work has
+    ok = ok && w_->hid != nullptr;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
