@@ -93,7 +93,9 @@ several slots draft only where the rounds measured more tokens a second that way
 
 ## Images and video
 
-`--vision dynamic`, a GPU number or `cpu` ([vision](../running.md#vision---vision)). Video works with images on and FFmpeg on the
+`--vision dynamic`, a GPU number or `cpu` ([vision](../running.md#vision---vision)). With `dynamic`, by default the vision projector
+weights are staged in page-locked host RAM at startup; `--vision-stream` opts into streaming them from the pack's `vision/mmproj`
+section during each image encode through small transient pinned staging. Video works with images on and FFmpeg on the
 machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 
 ## Chat, thinking and tools

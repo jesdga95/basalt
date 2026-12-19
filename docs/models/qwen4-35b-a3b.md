@@ -93,6 +93,8 @@ Images need `--vision dynamic` (`basalt serve` starts with vision off). Each ima
   resident tokens and active decode windows. On a layer split it returns the slots before a window reads, and the
   picture's rows go across both cards.
 
+By default the vision projector weights are staged in page-locked host RAM at startup; `--vision-stream` opts into
+streaming them from the pack's `vision/mmproj` section during each image encode through small transient pinned staging.
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
 469,762,048, about 224k video tokens) is `--video-max-tokens 229376` with a context to hold it.
