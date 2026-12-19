@@ -7,6 +7,7 @@
 #include "decode_gaps.hpp"
 #include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
+#include "park_route.hpp"
 #include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -391,6 +392,32 @@ public:
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
     uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
+    using ParkMode = basalt::program::CommonOptions::ConversationParkMode;
+    // --conversation-cache-park-mode: whether the disk tier takes parks even where RAM could hold one.
+    bool park_prefers_stream() const { return o.conversation_cache_park_mode == ParkMode::Stream; }
+    /// --conversation-cache-park-mode, in the terms park_route chooses between.
+    basalt::program::serve::ParkModeRoute park_mode_route() const {
+        switch (o.conversation_cache_park_mode) {
+            case ParkMode::Image: return basalt::program::serve::ParkModeRoute::Image;
+            case ParkMode::Stream: return basalt::program::serve::ParkModeRoute::Stream;
+            case ParkMode::Auto: break;
+        }
+        return basalt::program::serve::ParkModeRoute::Auto;
+    }
+    /// which route this park asks for first: written from the session, or held as a whole image for the writer.
+    /// `tier_refuses` is the RAM tier's verdict on a park of this size, `ram_admits` whether RAM admits its image.
+    basalt::program::serve::ParkRoute chosen_park_route(bool can_stream, bool tier_refuses, bool ram_admits) const {
+        return basalt::program::serve::park_route(park_mode_route(), can_stream, tier_refuses, ram_admits);
+    }
+    /// what the boot line says the mode is.
+    const char* park_mode_text() const {
+        switch (o.conversation_cache_park_mode) {
+            case ParkMode::Stream: return "from the session";
+            case ParkMode::Image: return "as whole images";
+            case ParkMode::Auto: break;
+        }
+        return "auto";
+    }
     uint64_t disk_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
@@ -453,6 +480,8 @@ public:
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_footprint{};
+    uint64_t ready_file_cache{};
+    uint64_t ready_rss{};
     uint64_t shed_drop{};
     std::string line{};
     // ---- the slots: the slots of the batch windows

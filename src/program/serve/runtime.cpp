@@ -273,7 +273,12 @@ void Runtime::start_guard() {
     }
     // what a stop's error compares against, to tell the engine's own growth from other programs'
     ready_avail = basalt::platform::available_memory();
-    ready_footprint = (uint64_t) basalt::platform::process_memory().footprint_mib << 20;
+    {
+        const basalt::platform::ProcessMemory pm = basalt::platform::process_memory();
+        ready_footprint = (uint64_t) pm.footprint_mib << 20;
+        ready_file_cache = (uint64_t) pm.file_cache_mib << 20;
+        ready_rss = (uint64_t) pm.rss_mib << 20;
+    }
 }
 
 void Runtime::clear_conversation_cache() {
