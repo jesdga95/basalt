@@ -392,8 +392,10 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
     float s[EP], b[EP];
 #pragma unroll
     for (int j = 0; j < EP; ++j) {
-        s[j] = score(tl[lane + 32 * j], gate);
-        b[j] = bias ? s[j] + bias_reg[j] : s[j];
+        const float lg = tl[lane + 32 * j];
+        s[j] = score(lg, gate);
+        const float key_base = gate == 3 ? lg : s[j];
+        b[j] = bias ? key_base + bias_reg[j] : key_base;
         if (isnan(b[j])) { b[j] = -INFINITY; s[j] = 0.f; }
     }
     unsigned used = 0u;

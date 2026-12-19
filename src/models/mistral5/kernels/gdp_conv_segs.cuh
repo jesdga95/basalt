@@ -22,7 +22,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* 
                                                                    const float* __restrict__ ab_in, int64_t ld_ab,
                                                                    const float* __restrict__ a_log,
                                                                    const float* __restrict__ dt_bias, int heads, int n,
-                                                                   const GdpSeg* __restrict__ segs, int nseg, GdpOff off,
+                                                                   float decay_lb, const GdpSeg* __restrict__ segs, int nseg, GdpOff off,
                                                                    const uint8_t* __restrict__ seg_of) {
     float wt[kMaxTaps];
     conv_taps(w, cols, taps, blockIdx.x, wt);
@@ -34,7 +34,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* 
     float* hist = sg.conv_state + off.conv_state;
     conv_prep_row(proj + (size_t) sg.row0 * ld, ld, wt, hist, cols, taps, sg.rec_conv + off.rec,
                   sg.rows == 1 ? nullptr : sg.rec_in + off.rec, ab_in + (size_t) sg.row0 * ld_ab, sg.rec_ab + off.ab, ld_ab, a_log, dt_bias, heads, n,
-                  rg - sg.row0, blockIdx.x, v, sg.rows == 1 ? hist : nullptr);
+                  decay_lb, rg - sg.row0, blockIdx.x, v, sg.rows == 1 ? hist : nullptr);
 }
 
 // Vectorized 4-tap path: 4 warps per block (each warp handles one 128-column vector via float4 loads/stores).
@@ -44,7 +44,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_v4_kernel(const floa
                                                                       const float* __restrict__ ab_in, int64_t ld_ab,
                                                                       const float* __restrict__ a_log,
                                                                       const float* __restrict__ dt_bias, int heads, int n,
-                                                                      const GdpSeg* __restrict__ segs, int nseg, GdpOff off,
+                                                                      float decay_lb, const GdpSeg* __restrict__ segs, int nseg, GdpOff off,
                                                                       const uint8_t* __restrict__ seg_of) {
     const int nvec = cols / kGdpK;
     const int ab_block = (nvec + 3) / 4;
@@ -58,7 +58,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_v4_kernel(const floa
         float* abr = sg.rec_ab + off.ab + (size_t) r * ld_ab;
         for (int i = threadIdx.x; i < heads * (1 + n); i += kGdpK) {
             const float x = abi[i];
-            abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+            abr[i] = i < heads ? expf(fmaxf(-expf(a_log[i]) * softplusf(x + dt_bias[i]), decay_lb)) : 1.0f / (1.0f + expf(-x));
         }
         return;
     }
@@ -172,12 +172,12 @@ void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows,
                          ((((uintptr_t) proj | (uintptr_t) w) & 15) == 0);
     if (aligned) {
         bk::launch_pdl(gdp_conv_prep_segs_v4_kernel, dim3((unsigned) ((nvec + 3) / 4 + 1), (unsigned) rows), dim3(kGdpK), 0,
-                       (cudaStream_t) stream, proj, ld, w, cols, ab_in, ld_ab, a_log, dt_bias, s.heads, s.n, segs, nseg, off,
-                       seg_of);
+                       (cudaStream_t) stream, proj, ld, w, cols, ab_in, ld_ab, a_log, dt_bias, s.heads, s.n,
+                       s.decay_lower_bound, segs, nseg, off, seg_of);
     } else {
         bk::launch_pdl(gdp_conv_prep_segs_kernel, dim3((unsigned) (nvec + 1), (unsigned) rows), dim3(kGdpK), 0,
-                       (cudaStream_t) stream, proj, ld, w, cols, s.conv, ab_in, ld_ab, a_log, dt_bias, s.heads, s.n, segs, nseg,
-                       off, seg_of);
+                       (cudaStream_t) stream, proj, ld, w, cols, s.conv, ab_in, ld_ab, a_log, dt_bias, s.heads, s.n,
+                       s.decay_lower_bound, segs, nseg, off, seg_of);
     }
     check("gdp_conv_prep_segs");
 }
