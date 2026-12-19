@@ -5,7 +5,7 @@
 // places the rows at the image's pad tokens and gives them their 2-D M-RoPE positions (see --serve GENI in
 // src/program/serve/commands.cpp).
 //
-//   basalt-vision --model <model.basalt> [--gpu] [--threads N] [--max-tokens N]
+//   basalt-vision --model <model.basalt> [--gpu] [--stream] [--threads N] [--max-tokens N]
 //
 // The projector is read in place from the model file's `vision/mmproj` section; nothing is copied out.
 //
@@ -91,17 +91,18 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
 }
 
 const char* const kUsage =
-    "usage: basalt-vision --model <model.basalt> [--gpu] [--threads N] [--max-tokens N]\n"
+    "usage: basalt-vision --model <model.basalt> [--gpu] [--stream] [--threads N] [--max-tokens N]\n"
     "  reads the projector in place from the model file's vision/mmproj section;\n"
     "  reads \"ENC <image> <output>\" lines on stdin and writes each image's embeddings to <output>,\n"
     "  and \"ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]\" lines, one record per group;\n"
-    "  --gpu runs the encoder on the GPU, else on the CPU\n";
+    "  --gpu runs the encoder on the GPU, else on the CPU\n"
+    "  --stream fills the GPU encoder's weights from the model file instead of a host image (GPU encoder only)\n";
 
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string model;
-    bool gpu = false;
+    bool gpu = false, stream = false;
     int threads = 0, max_tokens = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -115,6 +116,7 @@ int main(int argc, char** argv) {
         }
         if (a == "--model") model = next();
         else if (a == "--gpu") gpu = true;
+        else if (a == "--stream") stream = true;
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--max-tokens") max_tokens = std::atoi(next().c_str());
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
@@ -155,7 +157,7 @@ int main(int argc, char** argv) {
 #ifdef BASALT_VISION_CUDA
         // Sized and warmed at the largest picture before READY: the engine is started after this process and sizes
         // its expert cache from the memory that is left, so nothing may be allocated later.
-        if (!cuda.init(mp, geo.max_tokens, err)) { std::printf("ERR cannot load the vision encoder: %s\n", err.c_str()); std::fflush(stdout); return 1; }
+        if (!cuda.init(mp, geo.max_tokens, err, stream)) { std::printf("ERR cannot load the vision encoder: %s\n", err.c_str()); std::fflush(stdout); return 1; }
         mp.release();   // the weights are on the device: give the mapped file back
 #else
         std::printf("ERR this build has no GPU encoder\n");
