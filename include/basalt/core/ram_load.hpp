@@ -106,11 +106,13 @@ inline constexpr uint64_t kPostPlanHostBytes = 2ull << 30;
 /// allowance for what the engine takes after the sizing.  0 (the guard off) leaves nothing, as asked.
 inline uint64_t plan_reserve(uint64_t reserve) { return reserve > 0 ? reserve + kPostPlanHostBytes : 0; }
 
-/// The reserve a RAM top-up is sized against: the plan's reserve, the loading watchdog's floor
-/// (`platform::kRamHardFloor`) and, with the guard on, the guard's line again for the host memory the start's warm-up
-/// takes while a top-up locked as ordinary memory is copied through CUDA staging.  A guard that is off still leaves
-/// the watchdog's floor.
+/// The reserve a RAM top-up is sized against.  Under the Windows driver model (`platform::kBoundHostRegistration`) a
+/// top-up past the pin allowance is locked as ordinary memory and copied through CUDA staging while the start warms
+/// up: leave the plan's reserve plus the guard's line again and the loading watchdog's floor (`platform::kRamHardFloor`;
+/// the floor alone with the guard off).  Other platforms keep plan_reserve(): they have no such staging path.
 inline uint64_t top_up_reserve(uint64_t reserve) {
+    const uint64_t planned = plan_reserve(reserve);
+    if constexpr (!platform::kBoundHostRegistration) return planned;
     if (reserve == 0) return platform::kRamHardFloor;
     constexpr uint64_t extra = kPostPlanHostBytes + platform::kRamHardFloor;
     return reserve > (UINT64_MAX - extra) / 2 ? UINT64_MAX : 2 * reserve + extra;
