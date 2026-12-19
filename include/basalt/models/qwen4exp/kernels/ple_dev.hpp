@@ -16,6 +16,7 @@ struct PleDev {
     const uint8_t* rows = nullptr;     ///< the table, device-visible
     uint64_t n_rows = 0;
     uint32_t row_bytes = 0;
+    uint32_t rper = 1;                 ///< logical rows per reader row (JQ4_K: 256 / hd; every other format: 1)
     int hd = 0, fmt = -1, exl3_k = 0;
     const float* bias = nullptr;       ///< EXL3: 16 x hd, device
     const float* mul1 = nullptr;       ///< EXL3: 1021 values, device

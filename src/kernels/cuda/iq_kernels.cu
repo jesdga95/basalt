@@ -183,6 +183,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
         case 46: return (size_t) (n / 128) * sizeof(block_mxfp8);
+        case 47: return (size_t) (n / 256) * sizeof(block_jq4_k);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
         default: return 0;
     }

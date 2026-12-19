@@ -738,6 +738,68 @@ static void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, co
 
 }
 
+// JQ4_K row . Q8_K row (llama.cpp PR #30715, EAddario, MIT)
+
+static inline __m256i jqk_scale_pair(int ls1, int ls2) {
+    return MM256_SET_M128I(_mm_set1_epi16((short)ls2), _mm_set1_epi16((short)ls1));
+}
+
+static inline __m256i jqk_phase_pair(int phase, uint16_t extra, int ib) {
+    return MM256_SET_M128I(_mm_set1_epi8((char)(phase*((extra >> (ib + 1)) & 1))), _mm_set1_epi8((char)(phase*((extra >> (ib + 0)) & 1))));
+}
+
+static inline __m256i jqk_values_tbl(const int8_t * values, int n_values) {
+    int8_t tbl[16];
+    for (int i = 0; i < 16; ++i) { tbl[i] = values[i % n_values]; }
+    const __m128i t = _mm_loadu_si128((const __m128i *)tbl);
+    return MM256_SET_M128I(t, t);
+}
+
+static void ggml_vec_dot_jq4_k_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_jq4_k * GGML_RESTRICT x = vx;
+    const block_q8_K  * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_K;
+
+    const __m256i values = jqk_values_tbl(kvalues_jq4k, 16);
+    const __m256i m4 = _mm256_set1_epi8(0x0f);
+
+    __m256 accum = _mm256_setzero_ps();
+    for (int ibl = 0; ibl < nb; ++ibl) {
+        const uint8_t * qs = x[ibl].qs;
+        const int8_t  * q8 = y[ibl].qs;
+        const uint16_t extra = x[ibl].extra;
+
+        __m256i sumi = _mm256_setzero_si256();
+        for (int ib = 0; ib < QK_K / 16; ib += 2) {
+            const __m128i lbits = _mm_loadu_si128((const __m128i *)qs);
+            qs += 16;
+            const __m256i idx = _mm256_and_si256(MM256_SET_M128I(_mm_srli_epi16(lbits, 4), lbits), m4);
+
+            const uint8_t hb = x[ibl].scales_h[ib / 4];
+            const int ls1 = ((x[ibl].scales_l[ib / 2] & 0xf) | (((hb >> (2 * (ib % 4))) & 3) << 4)) - 32;
+            const int ls2 = ((x[ibl].scales_l[ib / 2] >> 4) | (((hb >> (2 * (ib % 4) + 2)) & 3) << 4)) - 32;
+
+            const __m256i v = _mm256_add_epi8(_mm256_shuffle_epi8(values, idx), jqk_phase_pair(JQ4K_PHASE, extra, ib));
+            const __m256i p16 = mul_add_epi8(v, _mm256_loadu_si256((const __m256i *)q8));
+            q8 += 32;
+            const __m256i p = _mm256_madd_epi16(p16, jqk_scale_pair(ls1, ls2));
+            sumi = _mm256_add_epi32(p, sumi);
+        }
+
+        accum = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ibl].d) * y[ibl].d), _mm256_cvtepi32_ps(sumi), accum);
+    }
+
+    *s = hsum_float_8(accum);
+}
+
 static void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy,  size_t by, int nrc) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
@@ -2478,6 +2540,7 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_MXFP4]   = {NULL, ggml_vec_dot_mxfp4_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_NVFP4]   = {NULL, ggml_vec_dot_nvfp4_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_MXFP8]   = {NULL, ggml_vec_dot_mxfp8_q8_0, GGML_TYPE_Q8_0, 1},
+    [GGML_TYPE_JQ4_K]   = {NULL, ggml_vec_dot_jq4_k_q8_K, GGML_TYPE_Q8_K, 1},
 };
 
 const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {

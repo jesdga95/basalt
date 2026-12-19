@@ -25,7 +25,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: native_expert_parity <shard.gguf> [layer ...]\n"
                              "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1; a"
                              " pack's own shape with GU/DOWN@n_embd:n_ff)\n"
-                             "       native_expert_parity --cpu-synthetic GU/DOWN ...   (CPU tier only, e.g. q6_K/q8_0)\n"
+                             "       native_expert_parity --cpu-synthetic GU/DOWN ...   (CPU tier only, e.g. q6_K/q8_0; a"
+                             " pack's own shape with GU/DOWN@n_embd:n_ff)\n"
                              "       native_expert_parity --mxfp4 [GU]   (MXFP4 down at the deepseek41 geometry, CPU tier only)\n"
                              "       native_expert_parity --experts experts.bin|MODEL.basalt [layer ...]   (NVFP4)\n"
                              "       native_expert_parity --gemma4   (NVFP4 and MXFP8 GELU experts at Gemma 4's geometry)\n"
@@ -63,12 +64,19 @@ int main(int argc, char** argv) {
         failures += check_q8_embd_hot(gpu());
     } else if (mode == "--cpu-synthetic") {
         for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
+            std::string arg = argv[i];
+            int64_t hs = H, fs = FF;
+            if (const size_t at = arg.find('@'); at != std::string::npos) {   // a pack's own expert geometry
+                hs = std::atoll(arg.c_str() + at + 1);
+                const size_t colon = arg.find(':', at);
+                fs = colon == std::string::npos ? 0 : std::atoll(arg.c_str() + colon + 1);
+                arg = arg.substr(0, at);
+            }
             const size_t slash = arg.find('/');
             const int gu = slash == std::string::npos ? -1 : type_of(arg.substr(0, slash));
             const int dn = slash == std::string::npos ? -1 : type_of(arg.substr(slash + 1));
             if (gu < 0 || dn < 0) { std::printf("%s: not GU/DOWN type names\n", arg.c_str()); ++failures; continue; }
-            failures += check_cpu_pair(gu, dn, i);
+            failures += check_cpu_pair(gu, dn, i, hs, fs);
         }
     } else if (mode == "--synthetic") {
         // Several cases in one run: `iq2_xxs/iq3_xxs@4096:2048,iq2_s/iq4_xs@4096:2048#c10`

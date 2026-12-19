@@ -195,7 +195,8 @@ from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
-                            splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
+                            splice_experts_jq4, splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy,
+                            splice_ple)
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
@@ -596,6 +597,11 @@ def main():
                     help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
                          "--checkpoint (the others NVFP4), or with --splice PACK, a qwen4exp BF16 --checkpoint DIR and --out "
                          "(the others keep PACK's experts)")
+    ap.add_argument("--experts-jq4", metavar="LAYERS",
+                    help="the layers (e.g. 0,5,10-12) whose routed experts are JQ4_K, rounded once from BF16: with a "
+                         "Qwen4 MoE --checkpoint, or with --splice PACK, a qwen4exp BF16 --checkpoint DIR and --out "
+                         "(the others keep PACK's experts); --expert-stats weighs the rounding by the experts' routed "
+                         "inputs' mean squares")
     ap.add_argument("--nvfp4", action="store_true",
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
@@ -653,9 +659,10 @@ def main():
                          "tensors' bytes and every other section is copied byte for byte")
     ap.add_argument("--dense-i8-scale", choices=("fp32", "fp16"), default="fp32",
                     help="with --dense-i8: the scales' type (default fp32); the codes are rounded against the stored scale")
-    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"),
+    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0", "jq4_k"),
                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
-                         "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way); "
+                         "and 24 GiB smaller), q8_0 (170 B/row, the default; the FP8 source is re-rounded either way) "
+                         "or jq4_k (JQ4_K, 72 B/row at 128 values — two rows share one 256-value superblock); "
                          "with --splice PACK, --checkpoint DIR and --out: PACK with its table rounded again from DIR")
     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
@@ -702,7 +709,7 @@ def main():
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
-                   or a.experts_mxfp8 or a.mlp_nvfp4 or a.dense_q6k):
+                   or a.experts_mxfp8 or a.experts_jq4 or a.mlp_nvfp4 or a.dense_q6k):
         ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --ngram-from-base, --name, "
                          "--workers and --force, and no other operation")
     if a.chat_template and not a.exl3:
@@ -711,6 +718,12 @@ def main():
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a --checkpoint (gemma4 or Qwen4 MoE) and no --sections-from, or with --splice and a qwen4exp --checkpoint")
+    if a.experts_jq4 and (not a.checkpoint or a.sections_from):
+        ap.error("--experts-jq4 goes with a --checkpoint (Qwen4 MoE) and no --sections-from, or with --splice and a qwen4exp --checkpoint")
+    if a.experts_mxfp8 and a.experts_jq4:
+        ap.error("--experts-mxfp8 and --experts-jq4 round the same experts to one format")
+    if a.experts_jq4 and a.expert_device == "cuda":
+        ap.error("--expert-device cuda rounds NVFP4 experts; the JQ4_K experts run on the CPU workers")
     a.trunk_bf16 = (a.trunk == "bf16")
     if a.dry_run and (
         a.mtp or a.splice or a.into or a.roll_back or a.undo_dir or a.verify
@@ -734,6 +747,12 @@ def main():
                 or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf:
             ap.error("--splice with --experts-mxfp8 takes --checkpoint and --out")
         splice_experts_mxfp8(a)
+        return
+    if a.splice and a.experts_jq4:
+        if a.head_i8 or a.drafter or a.hc_fp8 or a.dense_i8 or a.one_copy or a.ple_q or not a.out or a.into \
+                or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf:
+            ap.error("--splice with --experts-jq4 takes --checkpoint and --out")
+        splice_experts_jq4(a)
         return
     if a.splice and a.ple_q:
         if a.head_i8 or a.drafter or a.hc_fp8 or a.dense_i8 or a.one_copy or not a.checkpoint or not a.out or a.into \
@@ -826,8 +845,8 @@ def main():
         return
     if a.checkpoint and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "deepseek_v41":
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run or a.drafter \
-                or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 or a.head_i8 or a.dense_i8 \
-                or a.ple_q or a.expert_stats or a.compat_bf16 or a.no_vision or a.sections_from:
+                or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.experts_jq4 or a.mlp_nvfp4 or a.head_i8 \
+                or a.dense_i8 or a.ple_q or a.expert_stats or a.compat_bf16 or a.no_vision or a.sections_from:
             ap.error("a DeepSeek-V4.1 --checkpoint takes only --out, --name, --stream-shards, --workers and --force")
         import checkpoint_deepseek41 as D
         D.build(a, Job, source_record)
@@ -850,8 +869,8 @@ def main():
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or (a.dense_q8_0 and not qwen4) \
                 or a.stream_shards or a.dry_run:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
-                     "--experts-mxfp8, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also --dense-q8-0, "
-                     "--ple-q, --head-i8, --expert-stats and the --dense-i8 options)")
+                     "--experts-mxfp8, --experts-jq4, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also "
+                     "--dense-q8-0, --ple-q, --head-i8, --expert-stats and the --dense-i8 options)")
         if a.head_i8 and not qwen4:
             ap.error("--head-i8 goes with a Qwen4 --checkpoint")
         if a.drafter and not Path(a.drafter).is_dir():
@@ -862,6 +881,8 @@ def main():
             ap.error(f"missing input: {a.checkpoint}")
         if a.experts_mxfp8 and not qwen4 and checkpoint_model_type(Path(a.checkpoint)) != "gemma4":
             ap.error("--experts-mxfp8 goes with a gemma4 or Qwen4 MoE checkpoint")
+        if a.experts_jq4 and not qwen4:
+            ap.error("--experts-jq4 goes with a Qwen4 MoE checkpoint")
         if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
             ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):

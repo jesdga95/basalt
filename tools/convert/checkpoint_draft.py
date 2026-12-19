@@ -106,9 +106,11 @@ class PleFloat:
 
     def __init__(self, ck: Checkpoint, dim: int, chunk_rows: int = 65536, quant: str = "q8_0"):
         if quant not in S.PLE_ROW_BLOCK_BYTES:
-            raise S.ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
+            raise S.ConvertError(f"{quant}: the PLE is iq4_nl, q8_0 or jq4_k")
         if dim % 32:
             raise S.ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
+        if quant == "jq4_k" and (dim > 128 or 256 % dim):
+            raise S.ConvertError(f"JQ4_K PLE rows pair into 256-value superblocks: a row is 32, 64 or 128 values, not {dim}")
         self.chunk_rows, self.dim, self.quant = chunk_rows, dim, quant
         found = {int(m.group(1)): k for k in ck.t for m in [re.search(r"ngram_embedding\.shard_(\d+)\.weight$", k)] if m}
         whole = [k for k in ck.t if k.endswith("ngram_embedding.weight")]
@@ -136,7 +138,8 @@ class PleFloat:
             for r in range(0, rows, self.chunk_rows):
                 yield (str(path), off + r * self.dim * w, dt, min(self.chunk_rows, rows - r), self.dim, self.quant)
 
-    def chunks(self, pool, depth: int = 16):
+    def chunks(self, pool, depth: int | None = None):
+        depth = depth or 4 * getattr(pool, "_processes", 16)   # a result is ~4.7 MB
         yield from bounded_imap(pool, _ple_float_job, self.jobs(), depth)
 
 
@@ -148,6 +151,10 @@ def _ple_float_job(args):
         x = np.fromfile(path, dtype="<f4", count=rows * dim, offset=off)
     if not np.isfinite(x).all():
         raise S.ConvertError("the n-gram table holds a non-finite value")
+    if quant == "jq4_k":
+        if rows % (256 // dim):
+            raise S.ConvertError(f"a JQ4_K n-gram chunk holds {rows} rows of {dim}; rows pair into 256-value superblocks")
+        return S.jq4_k(x)
     return S.iq4_nl(x) if quant == "iq4_nl" else S.q8_0(x)
 
 

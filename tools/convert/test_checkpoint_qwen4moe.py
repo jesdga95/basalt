@@ -14,7 +14,9 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checkpoint as C  # noqa: E402
+import ggufq  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
 from model_file import ModelFile  # noqa: E402
@@ -226,6 +228,17 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
             got = b"".join(ple.chunks(pool))
         L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
         want = b"".join(S.iq4_nl(self.v[L + f"shard_{i}.weight"].reshape(-1)) for i in range(s.ple_parts))
+        self.assertEqual(got, want)
+
+    def test_ple_table_from_bf16_shards_as_jq4_k(self):
+        s = self.spec
+        ple = C.ple_table(self.ck, s.ple_head_dim, quant="jq4_k")
+        self.assertEqual((ple.type_name, ple.type_id, ple.nbytes),
+                         ("JQ4_K", 47, s.ple_rows(0) * s.ple_head_dim // 32 * 18))
+        with multiprocessing.Pool(2) as pool:
+            got = b"".join(ple.chunks(pool))
+        L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
+        want = b"".join(S.jq4_k(self.v[L + f"shard_{i}.weight"]) for i in range(s.ple_parts))
         self.assertEqual(got, want)
 
 
@@ -506,6 +519,12 @@ class StandalonePackTest(unittest.TestCase):
                              ["model-00001-of-00001.safetensors", "model-00001-weights.safetensors"])
 
 
+def jq4_values(blob: bytes, rows: int, cols: int) -> np.ndarray:
+    """Type-47 rows (144 bytes per 256 values) as float32, through ggufq's JQ4_K dequantizer."""
+    return ggufq.dequantize(np.frombuffer(blob, np.uint8).reshape(rows * cols // 256, 144),
+                            ggufq.GGMLQuantizationType.JQ4_K).reshape(rows, cols).astype(np.float32)
+
+
 def mxfp8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:
     """Type-46 rows (per 128 values 4 UE8M0 scales, then 128 E4M3 codes) as float64."""
     b = np.frombuffer(blob, np.uint8).reshape(rows, cols // 128, 132)
@@ -645,6 +664,171 @@ class ExpertsMxfp8Test(unittest.TestCase):
             base = Path(tmp) / "base.basalt"
             self.convert("--checkpoint", d, "--out", base)
             err = self.convert("--splice", base, "--experts-mxfp8", "0", "--checkpoint", d, "--out", Path(tmp) / "x.basalt", ok=False)
+            self.assertIn("not BF16", err)
+
+
+class ExpertsJq4Test(unittest.TestCase):
+    """--splice PACK --experts-jq4 LAYERS --checkpoint DIR: the layers' routed experts rounded once from DIR's BF16
+    weights to JQ4_K, every other layer's experts and every other section PACK's bytes."""
+
+    def setUp(self):
+        import copy
+        cfg = copy.deepcopy(FIXTURE["base"])
+        cfg["config"].get("text_config", cfg["config"])["moe_intermediate_size"] = 256   # whole 256-value superblocks
+        FIXTURE["jq4"] = cfg
+        self.addCleanup(FIXTURE.pop, "jq4")
+
+    def convert(self, *args, ok=True):
+        run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), *map(str, args),
+                              "--workers", "2"], capture_output=True, text=True)
+        self.assertEqual(run.returncode == 0, ok, run.stderr + run.stdout)
+        return run.stderr
+
+    @needs_regex
+    def test_rounding_rule(self):
+        rng = np.random.default_rng(3)
+        x = (rng.standard_normal((4, 256)) * 0.01).astype(np.float32)
+        x[1, :] = 0.0                                     # an all-zero super-block
+        x[2, 32:64] *= 1e-6                              # a sub-block far below the others
+        x[3, 64] = 448.0 * 4                             # a large-magnitude value
+        got = jq4_values(C.jq4_matrix(x), 4, 256)
+        self.assertEqual(C.jq4_matrix(x), C.jq4_matrix(x))
+        self.assertTrue((got[1] == 0).all())
+        self.assertLess(np.linalg.norm(got - x) / np.linalg.norm(x), 0.12)
+        self.assertEqual(C.jq4_expert_bytes(256, 256), 2 * 256 * 144 + 256 * 144)
+
+    @needs_regex
+    def test_splice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, vals = build(d, "jq4", experts="bf16")
+            tokenizer_files(d, spec.vocab)
+            base, out = Path(tmp) / "base.basalt", Path(tmp) / "jq4.basalt"
+            self.convert("--checkpoint", d, "--out", base)
+            self.convert("--splice", base, "--experts-jq4", "0,2-3", "--checkpoint", d, "--out", out)
+            b, m = ModelFile(str(base)), ModelFile(str(out))
+            self.assertEqual(m.names(), b.names())
+            for name in b.names():
+                if name not in ("experts", "experts.layout", "meta"):
+                    self.assertEqual(m.read(name), b.read(name), name)
+                self.assertTrue(m.verify(name), name)
+            h, ff, ne = spec.hidden, spec.moe_ff, spec.experts
+            blob = C.jq4_expert_bytes(h, ff)
+            lines = [list(map(int, x.split())) for x in m.read("experts.layout").decode().splitlines()[1:] if x.strip()]
+            old = [list(map(int, x.split())) for x in b.read("experts.layout").decode().splitlines()[1:] if x.strip()]
+            self.assertTrue(m.read("experts.layout").decode().startswith("# experts v6:"))
+            off = 0
+            for (l, gt, dt, o, bb), (_, ogt, odt, oo, obb) in zip(lines, old):
+                self.assertEqual(o, off)
+                if l in (0, 2, 3):
+                    self.assertEqual((gt, dt, bb), (47, 47, blob))
+                else:
+                    self.assertEqual((gt, dt, bb), (ogt, odt, obb))
+                    self.assertEqual(m.read("experts")[o:o + bb * ne], b.read("experts")[oo:oo + obb * ne])
+                off += bb * ne
+            self.assertEqual(m.section("experts")[1], off)
+            ex = m.read("experts")
+            l, e = 2, 5
+            at = lines[l][3] + e * blob
+            p = PREFIX + f"layers.{l}.mlp.experts.{e}."
+            rows = [(vals[p + "gate_proj.weight"], ff, h), (vals[p + "up_proj.weight"], ff, h),
+                    (vals[p + "down_proj.weight"], h, ff)]
+            for w, r, c in rows:
+                n = r * (c // 256) * 144
+                self.assertEqual(ex[at:at + n], C.jq4_matrix(w))
+                self.assertTrue(np.array_equal(jq4_values(ex[at:at + n], r, c), jq4_values(C.jq4_matrix(w), r, c)))
+                at += n
+            rec = json.loads(m.read("meta"))["checkpoint"]["experts"]
+            self.assertEqual(rec["format"], "nvfp4 + jq4_k")
+            self.assertIn("layers 0, 2, 3", rec["repack"])
+            self.assertIn("other_layers", rec)
+            err = self.convert("--splice", base, "--experts-jq4", "4", "--checkpoint", d, "--out", Path(tmp) / "x.basalt", ok=False)
+            self.assertIn("do not exist", err)
+            err = self.convert("--splice", base, "--experts-jq4", "0", "--ple-q", "q8_0", "--checkpoint", d,
+                               "--out", Path(tmp) / "y.basalt", ok=False)
+            self.assertIn("--splice with --experts-jq4 takes --checkpoint and --out", err)
+            err = self.convert("--splice", base, "--experts-mxfp8", "0", "--experts-jq4", "0", "--checkpoint", d,
+                               "--out", Path(tmp) / "z.basalt", ok=False)
+            self.assertIn("round the same experts", err)
+            err = self.convert("--checkpoint", d, "--experts-jq4", "0-3", "--expert-device", "cuda",
+                               "--out", Path(tmp) / "w.basalt", ok=False)
+            self.assertIn("run on the CPU workers", err)
+
+    @needs_regex
+    def test_expert_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "jq4", experts="bf16")
+            tokenizer_files(d, spec.vocab)
+            h, ff, ne = spec.hidden, spec.moe_ff, spec.experts
+            rng = np.random.default_rng(1)
+            stats = Path(tmp) / "stats.npz"
+            np.savez(stats, **{f"{k}_{l}": arr for l in range(spec.layers)
+                               for k, arr in (("x2", rng.uniform(0.5, 2.0, (ne, h))),
+                                              ("h2", rng.uniform(0.5, 2.0, (ne, ff))),
+                                              ("n", rng.integers(1, 10, ne)))})
+            base, out = Path(tmp) / "base.basalt", Path(tmp) / "jq4s.basalt"
+            self.convert("--checkpoint", d, "--out", base)
+            self.convert("--splice", base, "--experts-jq4", "0", "--checkpoint", d, "--expert-stats", str(stats),
+                         "--out", out)
+            rec = json.loads(ModelFile(str(out)).read("meta"))["checkpoint"]["experts"]
+            self.assertIn("mean squares", rec["repack"])
+            self.assertEqual(rec["format"], "nvfp4 + jq4_k")
+
+    @needs_regex
+    def test_pack_from_the_checkpoint(self):
+        """--checkpoint DIR --experts-jq4 0-3 --dense-q8-0 --head-i8: the experts and head_i8 sections are the ones the
+        splices write, the projections are Q8_0 blocks, and the layers must all be named."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "jq4", experts="bf16")
+            tokenizer_files(d, spec.vocab)
+            base, spl, whole = (Path(tmp) / f"{n}.basalt" for n in ("base", "spl", "whole"))
+            self.convert("--checkpoint", d, "--dense-q8-0", "--out", base)
+            self.convert("--splice", base, "--experts-jq4", "0-3", "--checkpoint", d, "--out", spl)
+            self.convert("--checkpoint", d, "--experts-jq4", "0-3", "--dense-q8-0", "--head-i8", "--out", whole)
+            s, w = ModelFile(str(spl)), ModelFile(str(whole))
+            self.assertEqual(set(w.names()) - set(s.names()), {"head_i8"})
+            for name in ("dense", "dense.index", "experts", "experts.layout", "gguf", "hc8"):
+                self.assertEqual(w.read(name), s.read(name), name)
+            self.assertTrue(w.verify("head_i8"))
+            meta = json.loads(w.read("meta"))
+            self.assertEqual(meta["checkpoint"]["experts"]["format"], "jq4_k")
+            self.assertEqual(meta["head_i8"]["section"], "head_i8")
+            self.assertEqual({t["type"] for n, t in meta["tensors"].items() if n.startswith("blk.0.ffn_") and "shexp" in n and "inp" not in n},
+                             {"Q8_0"})
+            err = self.convert("--checkpoint", d, "--experts-jq4", "0-2", "--out", Path(tmp) / "x.basalt", ok=False)
+            self.assertIn("names every layer", err)
+
+    @needs_regex
+    def test_ple_jq4_k_end_to_end(self):
+        """--checkpoint DIR --ple-q jq4_k: the n-gram table goes into the gguf section as type 47 rows."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "jq4", experts="bf16")
+            tokenizer_files(d, spec.vocab)
+            out = Path(tmp) / "ple.basalt"
+            self.convert("--checkpoint", d, "--ple-q", "jq4_k", "--out", out)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            ple = meta["tensors"]["per_layer_token_embd.weight"]
+            self.assertEqual((ple["type"], ple["type_id"], ple["shape"]),
+                             ("JQ4_K", 47, [spec.ple_head_dim, spec.ple_rows(0)]))
+            self.assertEqual(ple["bytes"], spec.ple_rows(0) * spec.ple_head_dim // 32 * 18)
+
+    @needs_regex
+    def test_nvfp4_checkpoint_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "jq4")
+            tokenizer_files(d, spec.vocab)
+            base = Path(tmp) / "base.basalt"
+            self.convert("--checkpoint", d, "--out", base)
+            err = self.convert("--splice", base, "--experts-jq4", "0", "--checkpoint", d, "--out", Path(tmp) / "x.basalt", ok=False)
             self.assertIn("not BF16", err)
 
 

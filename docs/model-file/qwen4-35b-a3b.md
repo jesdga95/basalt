@@ -72,6 +72,35 @@ python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --experts-mxfp8 0-39
 A checkpoint revision that changes only the MTP weights is built from a directory that links the base shards and holds the new
 ones. The pack runs on one GPU or across peer GPUs (`--gpu-mode peer`); its experts are 33.2 GB, and what fits on peer GPUs or in RAM stays off the SSD while uncached experts stream over PCIe.
 
+## The JQ4_K pack
+
+For cards with the VRAM for it (the experts are 16.9 GiB), one command builds the JQ4_K pack straight from the BF16
+checkpoint and the DFlash 2 drafter (CPU only; the routed experts take most of the time):
+
+```sh
+python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --experts-jq4 0-39 --dense-q8-0 --ple-q jq4_k --head-i8 \
+    --drafter Qwen4-35B-A3B-Dflash2 --out Qwen4-35B-A3B-JQ4_K.basalt
+```
+
+| Part | Form |
+| --- | --- |
+| Routed experts | JQ4_K (type 47), every layer, rounded once from BF16 (as `--splice --experts-jq4` above); `--expert-stats` weighs the rounding by the experts' routed inputs' mean squares |
+| Attention, GDN and shared-expert projections | Q8_0 blocks in `gguf` (`--dense-q8-0`), the prompt path on the int8 tensor cores, per-32 activation rounding |
+| Hyper-connections | `hc8`: int8 codes with an fp16 scale per 32 values, from the BF16 matrices |
+| Output head | `head_i8` (`--head-i8`), beside the Q8_0 `output.weight` |
+| n-gram table | JQ4_K (`--ple-q jq4_k`): 144 bytes per 256-value superblock, two 128-value rows sharing one — 11,520,258,048 bytes, byte-neutral against the published pack's IQ4_NL table |
+| Drafters | the MTP layer from the checkpoint's `mtp.*` tensors, DFlash 2 as `dflash2` (`--drafter`) |
+
+JQ4_K is 4.5 bpw like the published NVFP4 experts (144 bytes per 256-value superblock), with no tail: an expert blob is
+1,769,472 bytes, 163,840 bytes smaller than the published NVFP4 one. Decode runs the q8_1 grouped kernels (the Q4_K class) and the
+prompt path dequantizes to fp16 like the other GGUF-block experts; the pack runs on one GPU, peer GPUs or a layer
+split.
+
+Measured over the [quality suite](../precision/qwen4-35b-a3b.md#the-jq4_k-pack) against the published BF16 reference, paired with
+the published pack in one run: KLD 0.0622 against 0.0711 and top-1 94.04% against 93.66% at a 5,120-token context (0.0619 / 94.05%
+against 0.0709 / 93.67% at 32,768). The same ABBA on one card at 145 W ran decode at 130.8 against 149.3 tok/s and the 16k prefill
+at 4,465 against 7,393 tok/s — the packs also differ in dense format, so that run does not attribute the gap to the rounding alone.
+
 ## Sections
 
 - `experts`, `experts.layout`: 256 routed experts per layer, NVFP4 blobs ending in an FP32 tail `{s_gate, s_up, s_down, 0}`. The

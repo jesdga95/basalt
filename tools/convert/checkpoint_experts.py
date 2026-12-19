@@ -591,3 +591,123 @@ class ExpertsMxfp8:
         return ("layers " + ", ".join(map(str, sorted(self.layers))) + ": rounded once from the BF16 weights to MXFP8 "
                 "(type 46; gate, up and down): per 32 values the UE8M0 scale that brings the largest magnitude within "
                 "448, E4M3 to nearest (ties to even); no tail")
+
+
+JQ4 = 47
+
+
+def jq4_expert_bytes(h: int, ff: int) -> int:
+    """A JQ4_K expert blob [gate | up | down]: 144 bytes per 256 values, no tail (h and ff multiples of 256)."""
+    return 2 * ff * (h // 256 * 144) + h * (ff // 256 * 144)
+
+
+def jq4_matrix(x: np.ndarray, col_weight: np.ndarray | None = None) -> bytes:
+    """[rows][K] values (K a multiple of 256) as JQ4_K (type 47): quantize_row_jqk_impl's rule per 256-value
+    superblock (quant_codecs.jq4_k), plain (weights x^2) or against `col_weight` [K]'s per-column weights."""
+    rows, K = x.shape
+    if rows == 0 or K == 0:
+        return b""
+    if K % 256:
+        raise S.ConvertError(f"JQ4_K experts need widths that are multiples of 256, not {rows} x {K}")
+    return S.jq4_k(x, col_weight)
+
+
+def _jq4_expert_job(args):
+    """JQ4_K blobs of a run of BF16 experts and their per-expert role weights ((entries, weights): [expert][role]
+    source entries; weights [expert][gate/up, down] column weights or None), or a message on a non-finite value."""
+    entries, weights = args
+    out = []
+    for e, ex in enumerate(entries):
+        for r, ent in enumerate(ex):
+            x = _source_matrix(ent)
+            if isinstance(x, str):
+                return x
+            cw = None if weights is None else weights[e][r // 2]
+            out.append(jq4_matrix(x, cw))
+    return b"".join(out)
+
+
+class ExpertsJq4:
+    """The routed experts of `layers` rounded once from a BF16 checkpoint's weights to JQ4_K (jq4_matrix), gate, up
+    and down alike; every other layer keeps its blobs in `base` (path, the experts section's offset, its layout
+    lines).  `stats` (a path) weighs the rounding by the experts' own routed-input mean squares per column."""
+
+    GROUP = 8      # experts a job rounds
+
+    def __init__(self, ck: Checkpoint, layers: list[int], base_layout: list[tuple[int, int, int, int, int]] | None = None,
+                 base: tuple | None = None, stats: str | None = None):
+        """`base_layout` and `base` (see above) are None for a pack whose every layer is JQ4_K, with no other pack to keep."""
+        ce = CheckpointExperts(ck)
+        if not ce.quantized or ce.source_form != "bf16":
+            raise S.ConvertError("--experts-jq4 rounds a BF16 checkpoint's experts; this checkpoint's are not BF16")
+        tc = ck.text
+        self.h, self.ff = int(tc["hidden_size"]), int(tc["moe_intermediate_size"])
+        if self.h % 256 or self.ff % 256:
+            raise S.ConvertError(f"JQ4_K experts need widths that are multiples of 256, not {self.h} x {self.ff}")
+        self.n_layers, self.n_expert = ce.n_layers, ce.n_expert
+        bad = sorted(set(layers) - set(range(self.n_layers)))
+        if bad:
+            raise S.ConvertError(f"--experts-jq4: layers {bad} do not exist (the model has {self.n_layers})")
+        if base_layout is None:
+            if sorted(set(layers)) != list(range(self.n_layers)):
+                raise S.ConvertError(f"--experts-jq4 without a base pack names every layer (0-{self.n_layers - 1})")
+            base_layout, base = [(l, JQ4, JQ4, 0, 0) for l in range(self.n_layers)], (None, 0)
+        if [x[0] for x in base_layout] != list(range(self.n_layers)):
+            raise S.ConvertError("the base pack's expert layout does not list every layer once, in order")
+        self.layers = frozenset(layers)
+        self.entries = [[[ex[r] for r in range(3)] for ex in layer] for layer in ce.entries]
+        self.stats = None if stats is None else expert_stats(stats, self.n_layers, self.n_expert, self.h, self.ff)
+        self.base_path, self.base_off = base
+        self.blob = jq4_expert_bytes(self.h, self.ff)
+        self.layout, off = [], 0
+        for l, gt, dt, boff, bb in base_layout:
+            if l in self.layers:
+                gt, dt, bb = JQ4, JQ4, self.blob
+            self.layout.append((l, gt, dt, off, bb, boff))
+            off += bb * self.n_expert
+        self.total = off
+
+    def layout_text(self) -> bytes:
+        return S.nvfp4_layout_text(self.n_expert, self.total, [x[:5] for x in self.layout])
+
+    def parts(self, pool, depth: int | None = None):
+        """The experts section as add_parts parts: a layer's JQ4_K blobs streamed, another layer's base bytes copied.
+        ONE bounded window of jobs runs across every layer, so workers never idle at a layer boundary, and the
+        window is 4 x workers deep (a result is ~14 MB, so this is ~2 GB at 32 workers)."""
+        from model_file import Stream
+        depth = depth or 4 * getattr(pool, "_processes", 16)
+        per_layer = -(-self.n_expert // self.GROUP)
+        st = self.stats
+
+        def all_jobs():
+            for l, *_ in self.layout:
+                if l not in self.layers:
+                    continue
+                for s in range(0, self.n_expert, self.GROUP):
+                    yield (self.entries[l][s:s + self.GROUP],
+                           None if st is None else [(st[0][l][e], st[1][l][e])
+                                                     for e in range(s, min(s + self.GROUP, self.n_expert))])
+        results = bounded_imap(pool, _jq4_expert_job, all_jobs(), depth)   # lazy: starts on the first next()
+
+        for l, _, _, _, bb, boff in self.layout:
+            if l not in self.layers:
+                yield (self.base_path, self.base_off + boff, bb * self.n_expert)
+                continue
+
+            def chunks(l=l):
+                for _ in range(per_layer):
+                    b = next(results)
+                    if isinstance(b, str):
+                        raise S.ConvertError(f"layer {l}: {b}")
+                    yield b
+            yield Stream(bb * self.n_expert, chunks())
+
+    def repack_text(self) -> str:
+        rule = ("per 256-value superblock: each 16-value sub-block's scale the best of 2 phases x 2 endpoints x 15 "
+                "scale trials under weighted least squares (weights x^2), the superblock scale the largest sub-block "
+                "scale over -32 rounded to fp16 away from zero, sub-block scales clipped to -32..31, then one "
+                "whole-superblock weighted-LSE refit of d with the codes picked again (llama.cpp PR #30715)")
+        if self.stats is not None:
+            rule = rule.replace("weights x^2", "the expert's routed-input mean squares times sqrt(sigma2 + x^2)")
+        return ("layers " + ", ".join(map(str, sorted(self.layers))) + ": rounded once from the BF16 weights to JQ4_K "
+                "(type 47; gate, up and down): " + rule + "; no tail")

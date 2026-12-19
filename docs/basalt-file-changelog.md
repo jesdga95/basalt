@@ -41,6 +41,11 @@ download or any re-quantizing.
 - **EXL3 n-gram row types, no version change:** `per_layer_token_embd.weight` of type `180 + K` (K = 1 to 8, `2 + 20K`
   bytes per 160-value row) with `per_layer_token_embd.head_bias` (F16, 160 x 16) beside it
   ([model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them refuses the table by type.
+- **Tensor type 47, `JQ4_K`, no version change:** 4.5 bpw K-class superblock quant — 144 bytes per 256 values
+  (fp16 superblock scale, one phase bit per 16 values, 6-bit sub-block scales, 4-bit codes over a 16-level fitted
+  codebook; llama.cpp PR #30715). The Qwen4-35B-A3B JQ4_K pack's routed experts and n-gram table are quantized with it
+  ([model file](model-file/qwen4-35b-a3b.md#the-jq4_k-pack)). An engine from before it refuses such a pack (the
+  experts: no kernels for the type; the table: by type).
 - **Tensor type 45, `NVFP4_PLANES`, no version change:** NVFP4 as a code plane and 128 x 4-tiled UE4M3 scales (the TMA
   layout; [model file](model-file/qwen38-27b.md#nvfp4_planes-tensor-type-45)), the FP32 scale a separate `<name>.scale`. The Qwen3.8-27B
   pack's MLP and head use it; the engine refuses that pack's older ggml-block form.

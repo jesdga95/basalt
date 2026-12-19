@@ -351,3 +351,125 @@ class Q6KRequantTest(unittest.TestCase):
             with multiprocessing.Pool(1) as pool:
                 with self.assertRaises(S.ConvertError):
                     list(plan2.chunks("blk.0.attn_q.weight", tens2["blk.0.attn_q.weight"], str(t / "nan_q8.basalt"), gguf_off2, pool))
+
+
+def jq4k_reference_row(x):
+    """quantize_row_jqk_impl (16 levels, phase 15, scales -32..31, ntry 7, plain weights) with the block's own
+    dequantization, one 256-value superblock in scalar Python: the reference the vectorized quantizer is checked
+    against (float ties may flip between the two, so comparisons carry a tolerance)."""
+    kv = (-127, -96, -78, -62, -47, -34, -22, -11, -1, 11, 23, 36, 51, 67, 85, 104)
+    phase = 15
+    x = [float(v) for v in x]
+    sigma2 = 2.0 * sum(v * v for v in x) / 256.0
+    cb = (kv, tuple(v + phase for v in kv))
+
+    def bindex(vals, v):
+        idx, step = 0, 8
+        while step:
+            j = idx + step
+            idx = j if 2.0 * v >= float(vals[j - 1] + vals[j]) else idx
+            step //= 2
+        return idx
+
+    extra, scales, max_scale = 0, [0.0] * 16, 0.0
+    for ib in range(16):
+        xb = x[16 * ib:16 * ib + 16]
+        w = [v * v for v in xb]
+        if max(abs(v) for v in xb) < 1e-15:
+            continue
+        maxv = xb[max(range(16), key=lambda j: abs(xb[j]))]
+        d = best = 0.0
+        best_p = 0
+        for p in (0, 1):
+            for v0 in (cb[p][0], cb[p][15]):
+                for itry in range(-7, 8):
+                    iden = (itry + v0) / maxv
+                    sqx = sumq2 = 0.0
+                    for j in range(16):
+                        q = cb[p][bindex(cb[p], iden * xb[j])]
+                        sqx += w[j] * q * xb[j]
+                        sumq2 += w[j] * q * q
+                    if sumq2 > 0 and sqx * sqx > best * sumq2:
+                        d, best, best_p = sqx / sumq2, sqx * sqx / sumq2, p
+        scales[ib] = d
+        if best_p:
+            extra |= 1 << ib
+        if abs(d) > abs(max_scale):
+            max_scale = d
+    raw = max_scale / -32.0
+    hp = np.array(raw, dtype=np.float16)
+    if abs(float(hp)) < abs(raw):
+        hp = (hp.view(np.uint16) + np.uint16(1)).view(np.float16)
+    d = float(hp)
+    idg = 1.0 / d if d != 0.0 else 0.0
+    ls = [min(31, max(-32, int(np.rint(idg * s)))) for s in scales]
+
+    def codes(dl_d):
+        L = []
+        for ib in range(16):
+            dl = dl_d * ls[ib]
+            idl = 1.0 / dl if dl != 0.0 else 0.0
+            v = cb[(extra >> ib) & 1]
+            L += [bindex(v, idl * x[16 * ib + j]) for j in range(16)]
+        return L
+
+    L = codes(d)
+    sqx = sumq2 = 0.0
+    for ib in range(16):
+        v = cb[(extra >> ib) & 1]
+        for j in range(16):
+            q = v[L[16 * ib + j]] * ls[ib]
+            sqx += x[16 * ib + j] ** 2 * q * x[16 * ib + j]
+            sumq2 += x[16 * ib + j] ** 2 * q * q
+    if sumq2 > 0:
+        d = float(np.array(sqx / sumq2, dtype=np.float16))
+        L = codes(d)
+    out = []
+    for ib in range(16):
+        dl = d * ls[ib]
+        ph = phase if (extra >> ib) & 1 else 0
+        for j in range(16):
+            out.append(dl * (kv[L[16 * ib + j]] + ph))
+    return np.array(out, np.float32)
+
+
+class Jq4KTest(unittest.TestCase):
+    """JQ4_K rows (type 47): the block layout and the scale and code ranges, the zero and weighted paths, the
+    quantizer's determinism, and the vectorized quantizer against the scalar reference of its own rule."""
+
+    @staticmethod
+    def decode(blob: bytes) -> np.ndarray:
+        return ggufq.dequantize(np.frombuffer(blob, np.uint8), ggufq.GGMLQuantizationType.JQ4_K)
+
+    def test_against_the_scalar_reference(self):
+        rng = np.random.default_rng(3)
+        x = (rng.standard_normal((6, 256)) * 0.05).astype(np.float32)
+        x[1, :16] = 0.0                       # an all-zero sub-block
+        x[2, 16:32] *= 1e-9                   # a sub-block far below the others
+        x[3] = 1e4 * rng.standard_normal(256).astype(np.float32)
+        got = self.decode(S.jq4_k(x)).reshape(x.shape)
+        for r in range(x.shape[0]):
+            want = jq4k_reference_row(x[r])
+            rel = np.linalg.norm(got[r] - want) / max(np.linalg.norm(want), 1e-30)
+            self.assertLess(rel, 5e-3, f"row {r}: rel {rel:.2e}")
+
+    def test_blocks_ranges_and_paths(self):
+        rng = np.random.default_rng(5)
+        x = (rng.standard_normal((5, 256)) * 0.05).astype(np.float32)
+        x[1, :16] = 0.0
+        x[2, 16:32] *= 1e-9
+        x[3] = 1e4 * rng.standard_normal(256).astype(np.float32)
+        got = S.jq4_k(x)
+        self.assertEqual(len(got), 5 * 144)
+        self.assertEqual(got, S.jq4_k(x))                       # deterministic
+        y = self.decode(got).reshape(x.shape)
+        self.assertLess(np.linalg.norm(y - x) / np.linalg.norm(x), 0.12)
+        zero = self.decode(S.jq4_k(np.zeros((2, 256), np.float32))).reshape(2, 256)
+        self.assertTrue((zero == 0).all())                      # an all-zero superblock decodes to zeros
+        w = np.linspace(0.2, 3.0, 256).astype(np.float32)
+        yw = self.decode(S.jq4_k(x, w)).reshape(x.shape)
+        self.assertLess(np.linalg.norm(yw - x) / np.linalg.norm(x), 0.12)
+        with self.assertRaises(ValueError):
+            S.jq4_k(np.zeros((3, 100), np.float32))             # not whole superblocks
+        with self.assertRaises(ValueError):
+            S.jq4_k(x, np.zeros(200, np.float32))               # weights of another width

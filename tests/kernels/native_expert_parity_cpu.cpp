@@ -439,11 +439,11 @@ std::vector<IsaTable> isa_tables() {
     }
 }
 
-int check_cpu_pair(int gu, int dn, int seed) {
+int check_cpu_pair(int gu, int dn, int seed, int64_t hs, int64_t fs) {
     int failures = 0;
     cpu::NativeFmt f;
     std::string err;
-    if (!cpu::native_fmt(gu, dn, H, FF, f, err)) {
+    if (!cpu::native_fmt(gu, dn, hs, fs, f, err)) {
         std::printf("%s/%s: %s\n", ggml_type_name((ggml_type) gu), ggml_type_name((ggml_type) dn), err.c_str());
         return 1;
     }
@@ -452,35 +452,35 @@ int check_cpu_pair(int gu, int dn, int seed) {
     const auto* td = ggml_get_type_traits((ggml_type) dn);
     std::mt19937 rng(11 + seed);
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<float> x((size_t) NT * H);
+    std::vector<float> x((size_t) NT * hs);
     for (auto& v : x) v = nd(rng);
     std::vector<std::vector<uint8_t>> act(NT, std::vector<uint8_t>(cpu::kNativeActBytes));
     const void* a[NT];
     for (int k = 0; k < NT; ++k) {
-        cpu::native_quant_act(f, x.data() + k * H, act[k].data());
+        cpu::native_quant_act(f, x.data() + k * hs, act[k].data());
         a[k] = act[k].data();
     }
     // the activations the dot sees (Q8_K), dequantized
-    std::vector<float> xd((size_t) NT * H);
+    std::vector<float> xd((size_t) NT * hs);
     for (int k = 0; k < NT; ++k) {
         if (f.gu_act != GGML_TYPE_Q8_K) {
             std::printf("  the pair's activation is not Q8_K\n");
             return 1;
         }
         // block_q8_K: float d, int8 qs[256], int16 bsums[16]
-        for (int64_t b = 0; b < H / 256; ++b) {
+        for (int64_t b = 0; b < hs / 256; ++b) {
             const uint8_t* blk = act[k].data() + b * 292;
             float d;
             std::memcpy(&d, blk, 4);
-            for (int i = 0; i < 256; ++i) xd[k * H + b * 256 + i] = d * (float) (int8_t) blk[4 + i];
+            for (int i = 0; i < 256; ++i) xd[k * hs + b * 256 + i] = d * (float) (int8_t) blk[4 + i];
         }
     }
-    std::vector<float> G((size_t) FF * H), U((size_t) FF * H), D((size_t) H * FF);
-    for (int64_t r = 0; r < FF; ++r) {
-        tg->to_float(blob.data() + r * f.gu_row, G.data() + r * H, H);
-        tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
+    std::vector<float> G((size_t) fs * hs), U((size_t) fs * hs), D((size_t) hs * fs);
+    for (int64_t r = 0; r < fs; ++r) {
+        tg->to_float(blob.data() + r * f.gu_row, G.data() + r * hs, hs);
+        tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * hs, hs);
     }
-    for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
+    for (int64_t r = 0; r < hs; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * fs, fs);
     const std::vector<IsaTable> isas = isa_tables();
     for (const auto& isa : isas) {
         if (!isa.ok) continue;
@@ -492,12 +492,12 @@ int check_cpu_pair(int gu, int dn, int seed) {
         }
         double worst = 0.0;
         for (int k = 0; k < NT; ++k)
-            for (int64_t r = 0; r < FF; ++r) {
+            for (int64_t r = 0; r < fs; ++r) {
                 float got = 0.f;
-                tc->vec_dot((int) H, &got, 0, blob.data() + r * f.gu_row, 0, a[k], 0, 1);
+                tc->vec_dot((int) hs, &got, 0, blob.data() + r * f.gu_row, 0, a[k], 0, 1);
                 double want = 0.0, mag = 0.0;
-                for (int64_t i = 0; i < H; ++i) {
-                    const double t = (double) G[r * H + i] * xd[k * H + i];
+                for (int64_t i = 0; i < hs; ++i) {
+                    const double t = (double) G[r * hs + i] * xd[k * hs + i];
                     want += t;
                     mag += std::fabs(t);
                 }
@@ -512,10 +512,10 @@ int check_cpu_pair(int gu, int dn, int seed) {
         const int it = 50;
         auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < it; ++i)
-            for (int64_t r = 0; r < FF; ++r) {
+            for (int64_t r = 0; r < fs; ++r) {
                 float gg, uu;
-                tc->vec_dot((int) H, &gg, 0, blob.data() + r * f.gu_row, 0, a[0], 0, 1);
-                tc->vec_dot((int) H, &uu, 0, blob.data() + f.up_off + r * f.gu_row, 0, a[0], 0, 1);
+                tc->vec_dot((int) hs, &gg, 0, blob.data() + r * f.gu_row, 0, a[0], 0, 1);
+                tc->vec_dot((int) hs, &uu, 0, blob.data() + f.up_off + r * f.gu_row, 0, a[0], 0, 1);
             }
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / it;
         std::printf("          gate+up one token one thread: %s %s %.0f us (%.2f GB/s, weights cache-resident)\n",
@@ -523,30 +523,30 @@ int check_cpu_pair(int gu, int dn, int seed) {
     }
     // the expert through the tier's own entry points against the float expert
     std::vector<std::vector<uint8_t>> hq(NT, std::vector<uint8_t>(cpu::kNativeHBytes));
-    std::vector<std::vector<float>> ff(NT, std::vector<float>(FF));
-    std::vector<float> got((size_t) NT * H), ref((size_t) NT * H);
+    std::vector<std::vector<float>> ff(NT, std::vector<float>(fs));
+    std::vector<float> got((size_t) NT * hs), ref((size_t) NT * hs);
     float* ffp[NT];
     const void* hp[NT];
     float* op[NT];
     for (int k = 0; k < NT; ++k) ffp[k] = ff[k].data();
-    cpu::native_gu_rows(f, blob.data(), a, NT, ffp, 0, (int) FF);
+    cpu::native_gu_rows(f, blob.data(), a, NT, ffp, 0, (int) fs);
     for (int k = 0; k < NT; ++k) {
         cpu::native_quant_h(f, ff[k].data(), hq[k].data());
         hp[k] = hq[k].data();
-        op[k] = got.data() + k * H;
+        op[k] = got.data() + k * hs;
     }
-    cpu::native_down_rows(f, blob.data(), hp, NT, op, 0, (int) H);
+    cpu::native_down_rows(f, blob.data(), hp, NT, op, 0, (int) hs);
     for (int k = 0; k < NT; ++k) {
-        std::vector<float> h(FF);
-        for (int64_t r = 0; r < FF; ++r) {
+        std::vector<float> h(fs);
+        for (int64_t r = 0; r < fs; ++r) {
             double g = 0, u = 0;
-            for (int64_t i = 0; i < H; ++i) { g += (double) G[r * H + i] * x[k * H + i]; u += (double) U[r * H + i] * x[k * H + i]; }
+            for (int64_t i = 0; i < hs; ++i) { g += (double) G[r * hs + i] * x[k * hs + i]; u += (double) U[r * hs + i] * x[k * hs + i]; }
             h[r] = (float) (g / (1.0 + std::exp(-g)) * u);
         }
-        for (int64_t r = 0; r < H; ++r) {
+        for (int64_t r = 0; r < hs; ++r) {
             double o = 0;
-            for (int64_t i = 0; i < FF; ++i) o += (double) D[r * FF + i] * h[i];
-            ref[k * H + r] = (float) o;
+            for (int64_t i = 0; i < fs; ++i) o += (double) D[r * fs + i] * h[i];
+            ref[k * hs + r] = (float) o;
         }
     }
     const double ec = rel(got, ref);

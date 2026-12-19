@@ -85,6 +85,12 @@ def from_checkpoint(a) -> None:
                 die("--experts-mxfp8 goes with a Qwen4 MoE checkpoint")
             import checkpoint_gemma4 as G4
             mx8 = C.ExpertsMxfp8(ck, G4.parse_layers(a.experts_mxfp8))
+        jq4 = None       # --experts-jq4: every layer's experts rounded once from BF16 to JQ4_K, in place of experts' NVFP4
+        if a.experts_jq4:
+            if experts is None:
+                die("--experts-jq4 goes with a Qwen4 MoE checkpoint")
+            import checkpoint_gemma4 as G4
+            jq4 = C.ExpertsJq4(ck, G4.parse_layers(a.experts_jq4), stats=a.expert_stats)
         head_i8 = C.HeadInt8(ck) if a.head_i8 else None
         dflash2 = None
         if a.drafter:
@@ -141,7 +147,14 @@ def from_checkpoint(a) -> None:
                 job.file(f"tokenizer/{p.name}", p)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
-            if mx8 is not None:
+            if jq4 is not None:
+                t0 = time.time()
+                w.add_parts("experts", list(jq4.parts(pool)), 16)
+                if w.entries[-1][2] != jq4.total:
+                    die(f"the experts section is {w.entries[-1][2]} bytes, its layout {jq4.total}")
+                job._report("experts", w.entries[-1][2], time.time() - t0)
+                job.bytes("experts.layout", jq4.layout_text())
+            elif mx8 is not None:
                 t0 = time.time()
                 w.add_parts("experts", list(mx8.parts(pool)), 16)
                 if w.entries[-1][2] != mx8.total:
@@ -264,7 +277,9 @@ def from_checkpoint(a) -> None:
             srcs = list(dense_src.sources.values())
             meta["checkpoint"] = {
                 "dir": Path(a.checkpoint).name, "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
-                "experts": None if experts is None else {"format": "mxfp8", "source": "weight (BF16)", "repack": mx8.repack_text()}
+                "experts": None if experts is None else {"format": "jq4_k", "source": "weight (BF16)",
+                                                         "repack": jq4.repack_text()} if jq4 is not None else
+                {"format": "mxfp8", "source": "weight (BF16)", "repack": mx8.repack_text()}
                 if mx8 is not None else {
                             "format": "nvfp4",
                             "source": {None: "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
