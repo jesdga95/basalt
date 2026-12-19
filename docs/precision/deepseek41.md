@@ -211,3 +211,17 @@ Reproduce (the base is [basalt-kld-bases](https://huggingface.co/datasets/jesdga
 basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --kld 100 --kld-base dsv41-bf16-base.kld -- --route-prior 0.1
 basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 -t conv,struct,prose --seed 1 -- --route-prior 0.1
 ```
+
+## Runtime projection edits
+
+`--proj-edit FILE` is off by default; when omitted, no kernel is launched and output stays bit for bit identical to the unedited build. When enabled, the low-rank edit (`y' = y - s * Q (Q^T y)`) runs in FP32 after `attn_output_b` and `ffn_down_shexp` across decode and prefill while keeping the `.basalt` pack read-only on disk.
+
+Measured on `DeepSeek-V4.1-Flash-1214-STQ-1.750bpw.basalt` (two cards in `split` mode, 250 W each, 0% SSD spill, `--kv fp16`, 10-chunk wikitext KLD against the `1214` native base) using `abliteration-edit.npz` (MIT License, by `Piecrust`, [`Piecrust/DeepSeek-V4.1-Flash-1214-Abliterated`](https://huggingface.co/Piecrust/DeepSeek-V4.1-Flash-1214-Abliterated)):
+
+| `--proj-edit` | PPL | KLD | Same top-1 |
+|---|---:|---:|---:|
+| off | 1.9588 +/- 0.0714 | 0.16859 | 90.78% |
+| `abliteration-edit.npz` | 1.9694 +/- 0.0724 | 0.16956 | 90.98% |
+
+On greedy (`temperature = 0`) dual-use and false-positive probes (a defensive SQL-injection code-review slide, a historical summary, and thriller fiction), the unedited run refused or stalled in deliberation while `--proj-edit` answered directly and coherently; parallel tool calling stayed 2/2 and decode speed matched the unedited run within noise in ABBA (`basalt-bench -t conv,struct,prose --seed 1 -- --reproducible`).
+

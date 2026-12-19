@@ -452,6 +452,9 @@ spec-corrupt.doc = {binary = "CLI", text = "Replace every Nth draft with a wrong
 spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next"]}
 spec-oracle.help = "with --spec N on a pack without a drafter: draft from the expected continuation\nin FILE (the verify exactness test)"
 spec-oracle.doc = {binary = "CLI", text = "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}
+proj-edit.flag = {value = "FILE", type = "string", models = ["deepseek41"]}
+proj-edit.help = "apply an external .npz projection edit (a Q basis and per-layer scales) to the\nmodel's FP32 output projections at runtime; the model file stays read-only"
+proj-edit.doc = {type = "file", default = "off", text = "DeepSeek only. Apply an external `.npz` projection edit (a Q basis and per-layer attention and shared-expert scales) to the FP32 output projections at runtime: the `.basalt` file stays read only and no weight is re-quantized."}
 version.flag = {command = true}
 list-flags.flag = {command = true}
 list-flags.doc = {binary = "engine", default = "", text = "Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config."}

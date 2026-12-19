@@ -116,6 +116,11 @@ DsModel::~DsModel() {
         if (vhead_proxy_) cudaFree(vhead_proxy_);
         if (vhead_ws_) cudaFree(vhead_ws_);
     }
+    for (int c = 0; c < 2; ++c) {   // the projection edit's basis rides with the cards that run layers
+        if (!proj_edit_q_[(size_t) c]) continue;
+        core::OnDevice here(card_device(c));
+        cudaFree(proj_edit_q_[(size_t) c]);
+    }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
@@ -162,6 +167,25 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
+
+    // the projection edit's basis beside the dense tensors, on every card that runs layers
+    if (proj_edit_.active()) {
+        const size_t basis_bytes = (size_t) proj_edit_.rank * (size_t) proj_edit_.n_embd * sizeof(float);
+        for (int c = 0; c < cards(); ++c) {
+            core::OnDevice here(card_device(c));
+            void* q = nullptr;
+            if (cudaMalloc(&q, basis_bytes) != cudaSuccess) {
+                err = "out of device memory loading the projection edit";
+                return false;
+            }
+            if (cudaMemcpy(q, proj_edit_.basis.data(), basis_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(q);
+                err = "cannot copy the projection edit's basis to the GPU";
+                return false;
+            }
+            proj_edit_q_[(size_t) c] = q;
+        }
+    }
 
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
@@ -687,6 +711,22 @@ std::string DsModel::gpu_report(int card) const {
     return p ? p->peer_report((size_t) card) : std::string();
 }
 
+void DsModel::apply_proj_edit_attn(int il, float* out, int rows, void* stream) const {
+    const float scale = proj_edit_.attn_scale(il);
+    if (!proj_edit_.active() || scale == 0.0f) return;
+    const void* q = proj_edit_q_[(size_t) card_of(il)];
+    if (!q) return;
+    proj_edit_apply(out, static_cast<const float*>(q), rows, proj_edit_.n_embd, proj_edit_.rank, scale, stream);
+}
+
+void DsModel::apply_proj_edit_shared(int il, float* out, int rows, void* stream) const {
+    const float scale = proj_edit_.shared_scale(il);
+    if (!proj_edit_.active() || scale == 0.0f) return;
+    const void* q = proj_edit_q_[(size_t) card_of(il)];
+    if (!q) return;
+    proj_edit_apply(out, static_cast<const float*>(q), rows, proj_edit_.n_embd, proj_edit_.rank, scale, stream);
+}
+
 model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                             std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
@@ -763,6 +803,15 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     split_spec_ = {};
     tier_lo_ = {0, 0};
     tier_n_ = {g.n_layers, g.n_layers};
+    // --proj-edit: the external FP32 output-projection edit, read and checked against the geometry before the split
+    // decides which card runs which layer
+    if (!req.proj_edit.empty()) {
+        if (!load_proj_edit(req.proj_edit, g.n_embd, g.n_layers, proj_edit_, err))
+            return {model::Status::Error, "deepseek41: " + err};
+        basalt::log::info("basalt deepseek41", "projection edit: rank %d over %d dims, %d attention and %d shared layers",
+                          proj_edit_.rank, proj_edit_.n_embd, proj_edit_.active_attn_layers(),
+                          proj_edit_.active_shared_layers());
+    }
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
     const bool split_ok = split_open(req.gpus, err);

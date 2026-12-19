@@ -248,7 +248,8 @@
     "image-pad-id": {"type": ["string", "number"], "description": "A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's)."},
     "prefill-until": {"type": ["string", "number"], "description": "Batch the first P prompt positions; run the rest teacher-forced."},
     "spec-corrupt": {"type": ["string", "number"], "description": "Replace every Nth draft with a wrong token, to test rejection."},
-    "spec-oracle": {"type": ["string", "number"], "description": "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}
+    "spec-oracle": {"type": ["string", "number"], "description": "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."},
+    "proj-edit": {"type": ["string", "number"], "description": "DeepSeek only. Apply an external `.npz` projection edit (a Q basis and per-layer attention and shared-expert scales) to the FP32 output projections at runtime: the `.basalt` file stays read only and no weight is re-quantized."}
    }
   }
  }

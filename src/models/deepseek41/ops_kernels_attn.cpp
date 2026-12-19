@@ -217,6 +217,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
     attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    m_.apply_proj_edit_attn(il, out, R, stream);
     return true;
 }
 

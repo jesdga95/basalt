@@ -17,6 +17,7 @@
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/proj_edit.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -207,6 +208,11 @@ public:
     PromptHost& prompt_host() const { return prompt_host_; }
     /// The image encoders' cuBLAS handle, opened by the expert tier at load when images are on.
     VisionBlas& vision_blas() const { return vision_blas_; }
+    /// --proj-edit: the external FP32 low-rank edit of layer `il`'s attention output (`out`: `rows` rows of n_embd
+    /// floats on the card that runs the layer), in place on `stream`; a no-op without an edit or at a 0 scale.
+    void apply_proj_edit_attn(int il, float* out, int rows, void* stream) const;
+    /// --proj-edit: the same edit of layer `il`'s shared-expert output.
+    void apply_proj_edit_shared(int il, float* out, int rows, void* stream) const;
 
 private:
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
@@ -256,6 +262,8 @@ private:
     int experts_fd_ = -1;
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
+    ProjEdit proj_edit_;                     // --proj-edit: the external FP32 output-projection edit (rank 0: off)
+    std::array<void*, 2> proj_edit_q_ {nullptr, nullptr};   // the edit's basis on each card that runs layers
 };
 
 }  // namespace basalt::models::deepseek41
