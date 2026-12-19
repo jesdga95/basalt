@@ -152,9 +152,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.act = x.act;
         attn_rows(a, qd, rows, st);
         product(x, w.o, x.tmp, E, rows, x.act, st);
-        add_norm(x.x, x.tmp, w.post_attn, g_.post_eps, rows, E, st);
+        // the post-attention norm and residual, then the MLP's input
+        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
-        wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
         {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
