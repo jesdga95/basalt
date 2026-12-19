@@ -127,6 +127,69 @@ __device__ __forceinline__ void raw_pair(const uint8_t* row, int hd, int i, KvTy
     }
 }
 
+// Vectorized NVFP4-to-FP16 helpers (matching inkling2/kernels/attn_common.cuh):
+// do NOT fold k16384 * sc in fp16 because 448 * 16384 overflows fp16.
+__device__ __forceinline__ void nvfp4_sc2_h2(uint32_t sc2, unsigned& s0_h2, unsigned& s1_h2) {
+    const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (sc2 & 0xFFFFu), __NV_E4M3);
+    const unsigned sh_u = *reinterpret_cast<const unsigned*>(&sh);
+    s0_h2 = __byte_perm(sh_u, sh_u, 0x1010u);
+    s1_h2 = __byte_perm(sh_u, sh_u, 0x3232u);
+}
+__device__ __forceinline__ uint4 decode8_nvfp4_h2(uint32_t codes, unsigned sc_h2) {
+    const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
+    const __half2 sc = *reinterpret_cast<const __half2*>(&sc_h2);
+    uint32_t r[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const uint32_t b = (codes >> (8 * e)) & 0xffu;
+        const uint32_t h14 = ((b & 0x08u) << 12) | ((b & 0x07u) << 9) |
+                             ((b & 0x80u) << 24) | ((b & 0x70u) << 21);
+        const __half2 v = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), k16384), sc);
+        r[e] = *reinterpret_cast<const uint32_t*>(&v);
+    }
+    return make_uint4(r[0], r[1], r[2], r[3]);
+}
+__device__ __forceinline__ uint4 mul_kn8_f32(uint4 v, float4 k0, float4 k1) {
+    const __half2* vh = reinterpret_cast<const __half2*>(&v);
+    const float2 f0 = __half22float2(vh[0]), f1 = __half22float2(vh[1]);
+    const float2 f2 = __half22float2(vh[2]), f3 = __half22float2(vh[3]);
+    __half2 out[4];
+    out[0] = __floats2half2_rn(f0.x * k0.x, f0.y * k0.y);
+    out[1] = __floats2half2_rn(f1.x * k0.z, f1.y * k0.w);
+    out[2] = __floats2half2_rn(f2.x * k1.x, f2.y * k1.y);
+    out[3] = __floats2half2_rn(f3.x * k1.z, f3.y * k1.w);
+    return *reinterpret_cast<const uint4*>(out);
+}
+__device__ __forceinline__ void rot_kn8(uint4 vx, uint4 vy, float4 wx0, float4 wx1, float4 wy0, float4 wy1,
+                                        const float2* __restrict__ hi, const float2* __restrict__ lo, int d_off, int rot,
+                                        uint4& kx_out, uint4& ky_out) {
+    const __half2* vxh = reinterpret_cast<const __half2*>(&vx);
+    const __half2* vyh = reinterpret_cast<const __half2*>(&vy);
+    __half2 ox[4], oy[4];
+    const auto do_pair = [&](int e, float xw0, float xw1, float yw0, float yw1) {
+        const float2 fx = __half22float2(vxh[e]), fy = __half22float2(vyh[e]);
+        float rx[2] = {fx.x * xw0, fx.y * xw1}, ry[2] = {fy.x * yw0, fy.y * yw1};
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            if (d_off + 2 * e + c < rot) {
+                const float2 a = __ldg(hi + 2 * e + c), b = __ldg(lo + 2 * e + c);
+                const float co = a.x * b.x - a.y * b.y, si = a.y * b.x + a.x * b.y;
+                const float kx = rx[c], ky = ry[c];
+                rx[c] = kx * co - ky * si;
+                ry[c] = ky * co + kx * si;
+            }
+        }
+        ox[e] = __floats2half2_rn(rx[0], rx[1]);
+        oy[e] = __floats2half2_rn(ry[0], ry[1]);
+    };
+    do_pair(0, wx0.x, wx0.y, wy0.x, wy0.y);
+    do_pair(1, wx0.z, wx0.w, wy0.z, wy0.w);
+    do_pair(2, wx1.x, wx1.y, wy1.x, wy1.y);
+    do_pair(3, wx1.z, wx1.w, wy1.z, wy1.w);
+    kx_out = *reinterpret_cast<const uint4*>(ox);
+    ky_out = *reinterpret_cast<const uint4*>(oy);
+}
+
 // DIRECT (an fp16 cache whose keys are stored): the cache rows go straight into the tiles, no conversion.
 // TWO_TERM: split decode Q and derived K into hi+lo fp16 pairs (kept for fp16 caches; quantized fp8/nvfp4 use single-term fp16 QK).
 template <int HD, int RG, int NS, bool DEC, bool DIRECT, bool TWO_TERM = DEC, int MIN_BLKS = 1>
@@ -301,7 +364,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
     const bool rot0 = cvt_i < sh.rot, rot1 = cvt_i + 1 < sh.rot;
     int hi_blk = -1;
     float2 hi0 = make_float2(0.f, 0.f), hi1 = make_float2(0.f, 0.f);
-    if (!DIRECT && one) {
+    if (!DIRECT && one && !(HD == 512 && DEC && !TWO_TERM && kt == KvType::F4)) {
         kn_x = make_float2(a.k_norm[cvt_i], a.k_norm[cvt_i + 1]);
         kn_y = make_float2(a.k_norm[cvt_i + H], a.k_norm[cvt_i + H + 1]);
     }
@@ -309,6 +372,53 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
     const auto convert = [&](int tile, int buf) {
         const uint8_t* rv = raw + buf * raw_stage;
         if (one) {   // V as stored; K = rope(V * k_norm): two pairs (cvt_i, cvt_i + HD / 2) an item
+            if constexpr (HD == 512 && DEC && !TWO_TERM) {
+                if (kt == KvType::F4) {
+                    constexpr int kGroups8 = H / 8;
+                    constexpr int kStrideJ = C::kThreads / kGroups8;
+                    const int blk8 = tid / kStrideJ, j0 = tid & (kStrideJ - 1), i = blk8 * 8;
+                    const float4 knx0 = __ldg(reinterpret_cast<const float4*>(a.k_norm + i));
+                    const float4 knx1 = __ldg(reinterpret_cast<const float4*>(a.k_norm + i + 4));
+                    const float4 kny0 = __ldg(reinterpret_cast<const float4*>(a.k_norm + i + H));
+                    const float4 kny1 = __ldg(reinterpret_cast<const float4*>(a.k_norm + i + H + 4));
+                    if (i >= sh.rot) {
+                        for (int j = j0; j < kKeys; j += kStrideJ) {
+                            const uint8_t* row = rv + j * raw_row;
+                            const uint32_t cx = *reinterpret_cast<const uint32_t*>(row + (i >> 1));
+                            const uint32_t cy = *reinterpret_cast<const uint32_t*>(row + 128 + (i >> 1));
+                            const uint32_t sc2 = (uint32_t) row[256 + (i >> 4)] | ((uint32_t) row[272 + (i >> 4)] << 8);
+                            unsigned sx_h2, sy_h2;
+                            nvfp4_sc2_h2(sc2, sx_h2, sy_h2);
+                            const uint4 vx = decode8_nvfp4_h2(cx, sx_h2);
+                            const uint4 vy = decode8_nvfp4_h2(cy, sy_h2);
+                            *reinterpret_cast<uint4*>(Vt + j * C::kLd + i) = vx;
+                            *reinterpret_cast<uint4*>(Vt + j * C::kLd + i + H) = vy;
+                            *reinterpret_cast<uint4*>(Kt + j * C::kLd + i) = mul_kn8_f32(vx, knx0, knx1);
+                            *reinterpret_cast<uint4*>(Kt + j * C::kLd + i + H) = mul_kn8_f32(vy, kny0, kny1);
+                        }
+                    } else {
+                        const float2* hi_row = reinterpret_cast<const float2*>(a.rope.hi) + (size_t) (tile >> 4) * H + i;
+                        const float2* lo_tile = reinterpret_cast<const float2*>(a.rope.lo) + (size_t) ((tile * kKeys) & 255) * H + i;
+                        for (int j = j0; j < kKeys; j += kStrideJ) {
+                            const uint8_t* row = rv + j * raw_row;
+                            const uint32_t cx = *reinterpret_cast<const uint32_t*>(row + (i >> 1));
+                            const uint32_t cy = *reinterpret_cast<const uint32_t*>(row + 128 + (i >> 1));
+                            const uint32_t sc2 = (uint32_t) row[256 + (i >> 4)] | ((uint32_t) row[272 + (i >> 4)] << 8);
+                            unsigned sx_h2, sy_h2;
+                            nvfp4_sc2_h2(sc2, sx_h2, sy_h2);
+                            const uint4 vx = decode8_nvfp4_h2(cx, sx_h2);
+                            const uint4 vy = decode8_nvfp4_h2(cy, sy_h2);
+                            *reinterpret_cast<uint4*>(Vt + j * C::kLd + i) = vx;
+                            *reinterpret_cast<uint4*>(Vt + j * C::kLd + i + H) = vy;
+                            uint4 kx, ky;
+                            rot_kn8(vx, vy, knx0, knx1, kny0, kny1, hi_row, lo_tile + (size_t) j * H, i, sh.rot, kx, ky);
+                            *reinterpret_cast<uint4*>(Kt + j * C::kLd + i) = kx;
+                            *reinterpret_cast<uint4*>(Kt + j * C::kLd + i + H) = ky;
+                        }
+                    }
+                    return;
+                }
+            }
             const int blk = tile >> 4;
             if ((rot0 || rot1) && blk != hi_blk) {
                 const float2* hi = reinterpret_cast<const float2*>(a.rope.hi) + (size_t) blk * H + cvt_i;
