@@ -353,6 +353,23 @@ void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, 
     }
 }
 
+void stq_gu_finish_prep_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
+                               float* const* u_buf, Exl3Act* const* d_act, int b0, int b1) {
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* vec = blob + f.bytes - f.tail;
+    const uint8_t* svh_g = vec + 2 * ne;
+    const uint8_t* svh_u = vec + 2 * (2 * ne + nf);
+    const uint8_t* suh_d = vec + 4 * (ne + nf);
+    const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
+    const int r0 = b0 * kExl3Had, r1 = b1 * kExl3Had;
+    for (int t = 0; t < nt; ++t) {
+        exl3_finish(isa, g_buf[t], svh_g, r0, r1);
+        exl3_finish(isa, u_buf[t], svh_u, r0, r1);
+        for (int r = r0; r < r1; ++r) g_buf[t][r] = swiglu(glu, g_buf[t][r], u_buf[t][r]);
+        stq_prep_blocks(isa, g_buf[t], suh_d, b0, b1, *d_act[t]);
+    }
+}
+
 void stq_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
                    float* const* out, int r0, int r1) {
     r0 = up128(r0);

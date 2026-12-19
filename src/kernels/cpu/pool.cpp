@@ -133,6 +133,7 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     basalt::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
+    fused_blocks_.reset(new FusedBlocks[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
@@ -519,13 +520,10 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
                 const int e = (int) i / pg, part = (int) i % pg;
-                native_gu_range(e, part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_),
-                                part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_));
-                FusedExpert& fe = fused_[(size_t) e];
-                if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    native_quantize(e);
-                    fe.ready.store(1, std::memory_order_release);
-                }
+                const int r0 = part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_);
+                const int r1 = part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_);
+                native_gu_range(e, r0, r1);
+                gu_rows_done(e, r0, r1);
             } else {
                 const int k = (int) i - n * pg, e = k / pd, part = k % pd;
                 const int r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_);
@@ -719,6 +717,20 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
     }
+    // the split_by_groups lists cut rows their own way and keep the whole-expert quantize
+    fused_stq_ = nb > 0 && n_groups_ == 0 && f.n_ff % kExl3Had == 0 && f.n_ff <= kNativeMaxFF &&
+                 f.n_embd % kExl3Had == 0 && f.n_embd <= kExl3MaxN;
+    for (int e = 0; fused_stq_ && e < nb; ++e) {
+        const NativeFmt& jf = jobs[e].fmt ? *jobs[e].fmt : f;
+        fused_stq_ = stq_pair_supported(jf.gu_type) && stq_pair_supported(jf.d_type) && jf.n_ff == f.n_ff &&
+                     jf.n_embd == f.n_embd;
+    }
+    if (fused_stq_)
+        for (int e = 0; e < nb; ++e) {
+            FusedBlocks& fb = fused_blocks_[(size_t) e];
+            fb.blocks_left.store((int) f.n_ff / kExl3Had, std::memory_order_relaxed);
+            for (int b = 0; b < (int) f.n_ff / kExl3Had; ++b) fb.rows_left[b].store(kExl3Had, std::memory_order_relaxed);
+        }
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }
 

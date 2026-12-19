@@ -17,4 +17,9 @@ struct ExpertPool::Exl3PoolBuf {
     std::atomic<uint8_t> u_state[MAXT];
 };
 
+struct alignas(64) ExpertPool::FusedBlocks {
+    std::atomic<int> blocks_left{0};
+    std::atomic<int> rows_left[kNativeMaxFF / kExl3Had];
+};
+
 }  // namespace basalt::kernels::cpu

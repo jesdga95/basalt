@@ -220,6 +220,9 @@ private:
     /// quantization, and the down projection into the job's outputs.
     void native_gu_range(int e, int r0, int r1);
     void native_quantize(int e);
+    /// After gate/up rows [r0, r1) of expert `e`: the task that completes the expert's rows quantizes its intermediate,
+    /// or with `fused_stq_` the task that completes a block's rows finishes that block.
+    void gu_rows_done(int e, int r0, int r1);
     /// A down part that finds its expert's intermediate not yet quantized: prefetch its `bytes` of down rows at `p`
     /// while the gate/up parts finish, stopping early once they have.
     void prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const;
@@ -312,6 +315,11 @@ private:
         std::atomic<int> ready{0};
     };
     std::unique_ptr<FusedExpert[]> fused_;
+    // A batch whose experts are all STQ on both projections, with the same shapes in whole 128-row blocks, finishes an
+    // expert's intermediate a block at a time (`fused_stq_`): per expert the gate/up rows each block still waits for.
+    struct FusedBlocks;
+    std::unique_ptr<FusedBlocks[]> fused_blocks_;
+    bool fused_stq_ = false;
     // split_by_groups: the groups, each worker's, each logical processor's (-1: none), and per group the head of its
     // task list (epoch << 32 | tasks << 16 | next index); the gate/up and down parts per expert in each list
     int n_groups_ = 0;

@@ -134,6 +134,39 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
 }
 
+void ExpertPool::gu_rows_done(int e, int r0, int r1) {
+    if (!fused_stq_) {
+        FusedExpert& fe = fused_[(size_t) e];
+        if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            native_quantize(e);
+            fe.ready.store(1, std::memory_order_release);
+        }
+        return;
+    }
+    // the rows stq_gu_rows_prepped computed: both ends rounded up to 32, so the parts still cover each row once
+    FusedBlocks& fb = fused_blocks_[(size_t) e];
+    r0 = (r0 + 31) & ~31;
+    r1 = (r1 + 31) & ~31;
+    for (int b = r0 / kExl3Had; b * kExl3Had < r1; ++b) {
+        const int rows = (std::min)(r1, (b + 1) * kExl3Had) - (std::max)(r0, b * kExl3Had);
+        // acq_rel: the part that completes a block sees the rows the others wrote
+        if (fb.rows_left[b].fetch_sub(rows, std::memory_order_acq_rel) != rows) continue;
+        const ExpertJobMulti& j = mjobs_[e];
+        SplitBufMulti& sb = split_multi_[(size_t) e];
+        float* gp[MAXT];
+        float* up[MAXT];
+        Exl3Act* da[MAXT];
+        for (int t = 0; t < j.nt; ++t) {
+            gp[t] = sb.ff[t];
+            up[t] = sb.exl3_u[t];
+            da[t] = &exl3_buf_[(size_t) e]->d_act[t];
+        }
+        stq_gu_finish_prep_blocks(exl3_isa(), j.fmt ? *j.fmt : *nfmt_, j.blob, j.nt, gp, up, da, b, b + 1);
+        if (fb.blocks_left.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            fused_[(size_t) e].ready.store(1, std::memory_order_release);
+    }
+}
+
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
