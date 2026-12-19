@@ -32,8 +32,8 @@ def report(name, ok, *details):
 
 def row(odd=False):
     r = {"submitter": "tester", "date": "2026-10-24", "commit": "abc1234", "preset": "community-1", "model": "Qwen3.8-Flash-Next",
-         "gpus": [{"name": "RTX 5090", "vram_gib": 32, "power_w": 400, "pcie": "5.0 x16", "h2d_gbps": 55.3},
-                  {"name": "RTX 5060 Ti", "vram_gib": 16, "power_w": 180, "pcie": "5.0 x8", "h2d_gbps": 27.9}],
+         "gpus": [{"name": "RTX 5090", "vram_gib": 32, "power_w": 400, "pcie": "5.0 x16", "h2d_gbps": 55.3, "sm_mhz": 2910, "mem_mhz": 14001},
+                  {"name": "RTX 5060 Ti", "vram_gib": 16, "power_w": 180, "pcie": "5.0 x8", "h2d_gbps": 27.9, "sm_mhz": 2572, "mem_mhz": 14001}],
          "ram_gib": 64, "cpu": "Test CPU 9, 16 cores", "ram_gbps": 78.2, "os": "Linux", "quant": "NVFP4", "kv": "int8",
          "prefill_16k_tps": 1234.5, "prefill_64k_tps": 2345.6, "decode_tps": 345.7,
          "decode_conv_tps": 400.1, "decode_struct_tps": 500.3, "decode_prose_tps": 300.2,
@@ -213,7 +213,7 @@ with tempfile.TemporaryDirectory() as d:
     variants = [
         ("identical", edit(), True), ("submitter case", edit(submitter="TESTer"), True), ("kv", edit(kv="fp16"), True),
         ("numbers and notes", edit(decode_tps=1.5, prefill_16k_tps=2.5, date="2026-11-01", commit="def5678", notes="n"), True),
-        ("link figures", gpu(0, pcie="4.0 x8", h2d_gbps=1.5), True), ("ram_gbps", edit(ram_gbps=1.5), True),
+        ("link figures", gpu(0, pcie="4.0 x8", h2d_gbps=1.5, sm_mhz=2400, mem_mhz=12000), True), ("ram_gbps", edit(ram_gbps=1.5), True),
         ("cpu missing", drop("cpu", "ram_gbps"), True),
         ("submitter", edit(submitter="other"), False), ("model", edit(model="DeepSeek-V4.1-Flash"), False), ("quant", edit(quant="IQ4_XS"), False),
         ("gpu power", gpu(0, power_w=401), False), ("gpu vram", gpu(1, vram_gib=17), False), ("gpu name", gpu(1, name="RTX 5070"), False),

@@ -22,7 +22,8 @@ from serve.prompt import PromptText
 
 BOS = "<bos>"                           # the template's bos_token: the prompt opens with it
 CHANNEL = "<|channel>"
-HEAD = CHANNEL + "thought\n"            # what opens the model's thinking
+THOUGHT = CHANNEL + "thought"
+HEAD = THOUGHT + "\n"            # what opens the model's thinking
 CLOSE = "<channel|>"
 CALL = "<|tool_call>"
 CALL_END = "<tool_call|>"
@@ -193,23 +194,41 @@ class Gemma4Parser:
         self.sub = "skip"
 
     # ------------------------------------------------------------------ text outside a call
+    @staticmethod
+    def _thought_opening(text: str) -> tuple[int, str] | None:
+        """Return the consumed length and next state, or wait for an incomplete marker."""
+        if text.startswith(HEAD):
+            return len(HEAD), "reasoning"
+        if HEAD.startswith(text):
+            return None
+        if text.startswith(THOUGHT):
+            following = text[len(THOUGHT):]
+            for marker in (CLOSE, CALL, CALL_END):
+                if following.startswith(marker):
+                    # Keep an opening call for the usual content parser to handle.
+                    return len(THOUGHT) + (0 if marker == CALL else len(marker)), "content"
+                if marker.startswith(following):
+                    return None
+        return 0, ""
+
     def _between(self) -> bool:
-        if self.buf.startswith(HEAD):
-            self.buf = self.buf[len(HEAD):]
-            self.state = "reasoning"
-        elif HEAD.startswith(self.buf):
+        opening = self._thought_opening(self.buf)
+        if opening is None:
             return False
-        else:
-            self.state = "content"
+        length, state = opening
+        self.buf, self.state = self.buf[length:], state or "content"
         return True
 
     def _reasoning(self, out: list) -> bool:
         if self.fresh:
-            if self.buf.startswith(HEAD):
-                self.buf = self.buf[len(HEAD):]
-            elif HEAD.startswith(self.buf):
+            opening = self._thought_opening(self.buf)
+            if opening is None:
                 return False
-            self.fresh = False
+            length, state = opening
+            self.buf, self.fresh = self.buf[length:], False
+            if state == "content":
+                self.state = state
+                return True
         end = self.buf.find(CLOSE)
         if end >= 0:
             if end:
@@ -238,12 +257,14 @@ class Gemma4Parser:
         if tag == CALL:
             self.buf, self.state, self.sub = rest[len(CALL):], "call", "name"
             return True
-        if rest.startswith(HEAD):       # a thought channel the model opens in its answer
-            self.buf, self.state, self.fresh = rest[len(HEAD):], "reasoning", False
-            return True
-        if HEAD.startswith(rest):
+        opening = self._thought_opening(rest)
+        if opening is None:
             self.buf = rest
             return False
+        length, state = opening
+        if length:
+            self.buf, self.state, self.fresh = rest[length:], state, False
+            return True
         out.append(Event("content", CHANNEL))     # a channel of another name is text
         self.buf = rest[len(CHANNEL):]
         return True

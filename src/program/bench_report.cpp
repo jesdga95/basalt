@@ -241,7 +241,17 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
                 break;
             }
             g.name = short_card(g.name);
-            crow.gpus.push_back({g.name, g.vram_gib, g.power_enforced_w, pcie_text(g), h2d_of(hw, id)});
+            const std::string norm_id = basalt::program::normalize_bus_id(id);
+            int peak_sm = 0, peak_mem = 0;
+            for (const Result& r : results) {
+                for (const GpuClock& gc : r.gpu_clocks) {
+                    if (gc.bus == norm_id) {
+                        peak_sm = std::max(peak_sm, gc.sm_mhz);
+                        peak_mem = std::max(peak_mem, gc.mem_mhz);
+                    }
+                }
+            }
+            crow.gpus.push_back({g.name, g.vram_gib, g.power_enforced_w, pcie_text(g), h2d_of(hw, id), peak_sm, peak_mem});
             cards.emplace_back(id, g);
         }
         if (gpu_err.empty() && crow.gpus.empty()) gpu_err = "the engine did not report which GPUs it used";

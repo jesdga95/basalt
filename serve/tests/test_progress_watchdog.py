@@ -458,7 +458,7 @@ class BatchReaderTest(unittest.TestCase):
 
         e._take_control = take
         e._control = control
-        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None: 0
+        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None: 0
         e._may_go_solo = lambda *a, **k: False
         e._release_control = lambda: None
         e._hold = lambda slot, size, **k: None

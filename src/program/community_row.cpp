@@ -101,6 +101,8 @@ std::string community_row_text(const CommunityRow& r) {
         t += "      \"power_w\": " + num(g.power_w, 0);
         if (!g.pcie.empty()) t += ",\n      \"pcie\": " + json_quote(g.pcie);
         if (g.h2d_gbps > 0) t += ",\n      \"h2d_gbps\": " + num(g.h2d_gbps, 1);
+        if (g.sm_mhz > 0) t += ",\n      \"sm_mhz\": " + std::to_string(g.sm_mhz);
+        if (g.mem_mhz > 0) t += ",\n      \"mem_mhz\": " + std::to_string(g.mem_mhz);
         t += "\n";
         t += i + 1 < r.gpus.size() ? "    },\n" : "    }\n";
     }

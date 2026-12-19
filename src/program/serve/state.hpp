@@ -5,7 +5,9 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
+#include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -95,6 +97,25 @@ struct DecodeTiming {
     basalt::core::DecodeHostTiming::AdaptStats adapt0;
     int64_t rows{}, first_tokens{};
     double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
+};
+
+// The stay-awake sync's steps over the Runtime's own state (stay_awake_sync.hpp): the predicate's flag, the asleep
+// flag and the guard itself.
+struct StayAwakeSyncSteps {
+    bool& enabled_flag;
+    bool& asleep_flag;
+    basalt::platform::StayAwake& guard;
+    bool enabled() const { return enabled_flag; }
+    bool asleep() const { return asleep_flag; }
+    void write_asleep(bool next) { asleep_flag = next; }
+    bool held() const { return static_cast<bool>(guard); }
+    void release() { guard.release(); }
+    bool acquire() {
+        guard = basalt::platform::StayAwake::acquire("Basalt serving on integrated GPU");
+        return static_cast<bool>(guard);
+    }
+    void granted() { basalt::log::info("basalt serve", "keeping the system and display awake while serving"); }
+    void refused() { basalt::log::warn("basalt serve", "stay-awake request refused: display sleep may stall serving"); }
 };
 
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
@@ -325,6 +346,8 @@ public:
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes.
     void trim_check_pool();
+    /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
+    bool checks_read = false;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
     /// (conv_cache::pool_checkpoints), set by the runtime once it knows that state's bytes (check_bytes).  Shorter
     /// conversations' checkpoints take their own bytes: the chains hold up to check_pool x check_bytes, and at most
@@ -350,6 +373,7 @@ public:
     void set_park_prefault_target(int64_t positions, bool exact, int slot = 0);
     void wake_park_prefault();
     void run_park_prefault();
+    void release_park_heap();
     basalt::core::RefusalEpisodes parking_refusals;
     // park refusals grouped by the check that decided them, plus the two paths that never asked admission:
     // refused= stays the total; these name which gate turned the capture away
@@ -438,6 +462,7 @@ public:
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
         std::optional<DecodeTiming> decode_timing;
+        std::optional<FirstTokenTiming> first_token_timing;   ///< a request's, when this slot writes its first token
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
         // instead of reading its history again (see `slot_source` in the request path).
@@ -619,27 +644,21 @@ public:
                              basalt::platform::StayAwake::supported();
         sync_stay_awake();
     }
+    // the decisions live in stay_awake_sync.hpp over the steps above, so they can be tested without an engine
     void set_asleep(bool next) {
-        if (asleep == next) return;
-        asleep = next;
-        sync_stay_awake();
+        StayAwakeSyncSteps steps{stay_awake_enabled, asleep, stay_awake};
+        serve::set_asleep(steps, next);
     }
     void sync_stay_awake() {
-        if (!stay_awake_enabled) return;
-        if (asleep) {
-            stay_awake.release();
-            return;
-        }
-        if (stay_awake) return;
-        stay_awake = basalt::platform::StayAwake::acquire("Basalt serving on integrated GPU");
-        if (stay_awake)
-            basalt::log::info("basalt serve", "keeping the system and display awake while serving");
-        else
-            basalt::log::warn("basalt serve", "stay-awake request refused: display sleep may stall serving");
+        StayAwakeSyncSteps steps{stay_awake_enabled, asleep, stay_awake};
+        serve::sync_stay_awake(steps);
     }
     int admit_slot{};
     int solo_slot{};
     long long admit_max_new{};
+    // The cells admit_room() backed for the request (n + cap): a respell may grow the prompt not past them, the
+    // read writes K/V up to its length and backs nothing of its own.
+    long long admit_backed{};
     // BGEN ... more=1: the server has another request waiting for admission, so the next round waits for its lines
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};

@@ -1,0 +1,38 @@
+{
+  "submitter": "Octane",
+  "date": "2026-12-19",
+  "commit": "e013a79b3a",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 50.2,
+      "sm_mhz": 2887,
+      "mem_mhz": 13565
+    }
+  ],
+  "ram_gib": 256,
+  "cpu": "13th Gen Intel Core i9-13900KS, 24 cores",
+  "ram_gbps": 85.6,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 25266.7,
+  "prefill_64k_tps": 31423.1,
+  "decode_tps": 897.8,
+  "decode_conv_tps": 520.5,
+  "decode_struct_tps": 1233.6,
+  "decode_prose_tps": 468.7,
+  "accept_conv_pct": 58.8,
+  "accept_struct_pct": 92.3,
+  "accept_prose_pct": 53.4,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

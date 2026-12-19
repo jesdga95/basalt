@@ -114,6 +114,7 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
             return false;
         }
         if (failed != nullptr && writes_beside(src)) return write_beside(src, e, *failed);
+        // no window runs in this write, so nothing trims the checkpoints `src` points at: checks_read is write_beside's
         return disk.write(src, e, [] { basalt::core::progress_beat(); });
     } catch (const std::bad_alloc&) {
         e = "allocation failed";
@@ -170,10 +171,14 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
     for (auto& b : src.live) stop(b);
     for (auto& k : src.kv)
         for (auto& b : k.parts) stop(b);
+    checks_read = true;   // `src` points at the checkpoints: a turn end a window saves waits with its trim
+    const uint64_t bytes = src.bytes();
     const bool ok = disk.write(src, e, tick);
+    checks_read = false;
+    trim_check_pool();   // `src` is not read past this
     if (windows > 0)
         basalt::log::info("basalt batch", "%lld windows (%.0f ms) beside a disk-tier write of %.2f GB", (long long) windows,
-                          window_ms, (double) src.bytes() / 1e9);
+                          window_ms, (double) bytes / 1e9);
     if (failed) e = kBesideFailed;
     return ok && !failed;
 }
@@ -230,6 +235,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         if (dropped)
             basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                               "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
+        release_park_heap();
         if (cover) {
             if (dropped) report_conversations();
             return true;
@@ -247,7 +253,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     size_t cell_peak = session().cells_capture_bytes(positions, conversations->peek_reuse(&session()));
     if (cell_peak == SIZE_MAX) {
-        (void) conversations->take_reuse(&session());
+        conversations->limit_reuse(0);
         cell_peak = session().cells_bytes(positions);
     }
     size_t estimate = session().running_bytes() + cell_peak +
@@ -283,6 +289,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         return true;
     }
     const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit);
+    release_park_heap();
     if (!to_disk && !ram_room && disk_wants) to_disk = true;
     size_t disk_estimate = estimate + (o.conversation_cache_prefault_mib > 0
         ? conversations->segment_pool().bytes() - warm_credit : 0);
@@ -341,6 +348,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     report_conversations();
     for (auto& s : conversations->take_spilled())
         if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), disk_queue_cap());
+    release_park_heap();
     return true;
 }
 
@@ -364,8 +372,10 @@ bool SessionRuntime::park_untiered() {
     const size_t before_slot = conversations->slot_bytes();
     const bool dropped = conversations->drop_untiered_park(target * segment);
     const size_t recycled = pool.bytes() - std::min(pool.bytes(), before_pool);
-    if (dropped && (!pool.bytes() || before_slot - std::min(before_slot, recycled) >= segment))
+    if (dropped && (!pool.bytes() || before_slot - std::min(before_slot, recycled) >= segment)) {
+        (void) conversations->take_freed();
         basalt::platform::release_free_heap();
+    }
     if ((!pool.bytes() || !capture_admit(est - pool.bytes(), floor)) && !capture_admit_shedding(est, floor)) {
         basalt::platform::release_free_heap();
         if (dropped) report_conversations();

@@ -135,6 +135,20 @@ class ControlsTest(unittest.TestCase):
     def render(self, **kw):
         return Qwen4Template().render([{"role": "user", "content": "x"}], **kw)
 
+    def test_varying_the_token_cap_preserves_the_effort_prefix(self):
+        def prompt(effort, cap):
+            messages, tools, kwargs = openai_to_messages({
+                "messages": [{"role": "system", "content": "stable instructions"},
+                             {"role": "user", "content": "question"}],
+                "reasoning_effort": effort, "reasoning_budget_tokens": cap,
+            })
+            return Qwen4Template().render_spans(messages, tools, **kwargs)
+
+        high = prompt("high", 512)
+        self.assertEqual(high, prompt("high", 8192))
+        low = prompt("low", 512)
+        self.assertNotEqual(high[0].split("stable instructions")[0], low[0].split("stable instructions")[0])
+
     def test_the_effort_the_encoder_names(self):
         for effort in ("xhigh", "high", "low", "off"):
             self.assertIn(f"Reasoning effort is set to {effort}.", self.render(reasoning_effort=effort))
