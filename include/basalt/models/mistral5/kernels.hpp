@@ -77,7 +77,8 @@ struct MoeBell {
     uint32_t abort;
 };
 constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
-constexpr int kPeerRows = 64;                ///< rows of a window the card-to-card exchange takes (wider windows use the host)
+constexpr int kPeerRowsBase = 64;            ///< rows of a window the card-to-card exchange always takes
+constexpr int kPeerRows = 128;               ///< the most it takes, when the batch windows are that wide (a wider window uses the host)
 constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
 // ---- the peer card's experts without the host: flags and rows go card to card
 //
