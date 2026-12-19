@@ -7,6 +7,7 @@ import numpy as np
 
 import model_sections as S
 import qwen4moe_spec as Q
+from checkpoint_experts import mxfp8_rows
 from checkpoint_file import (E2M1, E4M3, FP8_BLOCK, SKIP, TYPE_ID, VALUES_PER_JOB, Checkpoint, bounded_imap, f32,
                              fp8_block_dequant)
 from fp8_fp4_codecs import _E4M3_CHUNK, _FP8_ROW_CHUNK, _e4m3_f32_into
@@ -14,7 +15,8 @@ from fp8_fp4_codecs import _E4M3_CHUNK, _FP8_ROW_CHUNK, _e4m3_f32_into
 
 # ------------------------------------------------------------------ every other language-model tensor
 # How each checkpoint tensor becomes a GGUF tensor: (GGUF name, stored type, transform). "MAT" is a projection
-# quantized from BF16 (Q6_K when its rows are whole 256-value blocks and Q6_K is asked for, else Q8_0).
+# quantized from BF16 (Q6_K when its rows are whole 256-value blocks and Q6_K is asked for, else Q8_0); with
+# `mxfp8_as_stored`, a projection the checkpoint stores as MXFP8 keeps its codes and scales as Basalt's MXFP8 (type 46).
 #   id     the values as they are             norm   + 1 (the RMSNorm weights are stored as offsets from 1)
 #   heads  rows in the GGUF value-head order  negexp -exp, in the GGUF value-head order (A from A_log)
 #   conv   [C, 1, K] -> [C, K]                gconv  conv, value-channel rows in the GGUF order
@@ -95,7 +97,8 @@ class Tensor:
 
     def expected_bytes(self) -> int:
         n = int(np.prod(self.ne))
-        return {"F32": 4 * n, "F16": 2 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "Q6_K": n // 256 * 210}[self.type_name]
+        return {"F32": 4 * n, "F16": 2 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "Q6_K": n // 256 * 210,
+                "MXFP8": n // 128 * 132}[self.type_name]
 
 
 def _index(how: str, n: int, first: int, v_heads: int = S.GDN_V_HEADS, k_heads: int = S.GDN_K_HEADS,
@@ -114,9 +117,12 @@ class CheckpointDense:
     `bytes(name)` the stored bytes of a float tensor and `chunks(name, pool)` the streamed bytes of a quantized one.
     `where` and `bytes` are what model_sections.Dense reads."""
 
-    def __init__(self, ck: Checkpoint, q6k: bool = True, require_complete: bool = True):
+    def __init__(self, ck: Checkpoint, q6k: bool = True, require_complete: bool = True, mxfp8_as_stored: bool = False):
+        """`mxfp8_as_stored`: a projection the checkpoint stores as MXFP8 (E4M3 codes, one UE8M0 scale per 32
+        values) is written as Basalt's MXFP8 blocks (type 46) from those codes and scales, byte for byte; the others
+        stay Q6_K/Q8_0."""
         tc = ck.text
-        self.ck, self.q6k = ck, q6k
+        self.ck, self.q6k, self.mxfp8 = ck, q6k, mxfp8_as_stored
         self.gdn = (int(tc["linear_num_key_heads"]), int(tc["linear_num_value_heads"]), int(tc["linear_key_head_dim"]))
         if int(tc["linear_value_head_dim"]) != self.gdn[2] or self.gdn[1] % self.gdn[0]:
             raise S.ConvertError("the GDN heads: key and value heads must share a width, value heads a multiple of key heads")
@@ -154,9 +160,17 @@ class CheckpointDense:
                 ne = [shape[1] * 2, shape[0]] if qsrc is not None and qsrc["kind"] == "nvfp4" \
                     else list(reversed(shape))
             if ty == "MAT":
-                ty = self._mat_type(k, ne)
+                ty = self._mat_type(k, ne, qsrc)
             if ty in ("Q8_0", "Q6_K") and (len(ne) != 2 or ne[0] % 32):
                 raise S.ConvertError(f"{k}: rows of {ne[0]} values cannot be {ty}")
+            if ty == "MXFP8":
+                if len(ne) != 2 or ne[0] % 128:
+                    raise S.ConvertError(f"{k}: rows of {ne[0]} values are not whole 128-value MXFP8 blocks")
+                if transform == "vcols" and self.gdn[2] % 128:
+                    raise S.ConvertError(f"{k}: the GDN head is {self.gdn[2]} wide; MXFP8 columns move in whole "
+                                         "128-value blocks")
+                if transform not in ("id", "vrows", "zrows", "vcols"):
+                    raise S.ConvertError(f"{k}: MXFP8 as stored does not take the {transform} transform")
             self._add(name, ty, k, transform, ne, None, qsrc, how)
         if unknown:
             raise S.ConvertError("checkpoint tensors with no GGUF counterpart: " + ", ".join(unknown[:8])
@@ -165,8 +179,11 @@ class CheckpointDense:
             self._check_complete(tc)
         self.where = {n: (None, t, ck.t[t.src][0]) for n, t in self.tensors.items()}
 
-    def _mat_type(self, key, ne) -> str:
-        """The type a projection `key` of GGUF shape `ne` is stored as."""
+    def _mat_type(self, key, ne, qsrc=None) -> str:
+        """The type a projection `key` of GGUF shape `ne` is stored as: MXFP8 as the checkpoint stores it (with
+        `mxfp8_as_stored`), else Q6_K or Q8_0."""
+        if self.mxfp8 and qsrc is not None and qsrc["kind"] == "mxfp8":
+            return "MXFP8"
         return "Q6_K" if self.q6k and ne[0] % S.Q6K_BLOCK == 0 else "Q8_0"
 
     def _source(self, name, dt, shape, f32=False):
@@ -310,8 +327,11 @@ class CheckpointDense:
         first = self.gdn_first if t.how == "vrows" else 0
         src = t.qsrc if t.qsrc is not None else {"kind": "bf16", "path": str(self.ck.t[t.src][0]),
                                                  "off": self.ck.t[t.src][1]}
+        # MXFP8 with vcols: the GGUF order of the 128-value blocks, once per tensor
+        order = mxfp8_block_order(ne0, self.gdn[1], self.gdn[0], self.gdn[2]) \
+            if t.type_name == "MXFP8" and kind == "cols" else None
         for r in range(0, ne1, step):
-            yield (src, ne0, ne1, r, min(step, ne1 - r), kind, first, t.type_name, self.gdn)
+            yield (src, ne0, ne1, r, min(step, ne1 - r), kind, first, t.type_name, self.gdn, order)
 
     def chunks(self, name, pool, depth: int = 64):
         for b in bounded_imap(pool, _mat_job, self.jobs(name), depth):
@@ -649,12 +669,47 @@ def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:
     raise S.ConvertError(f"unknown checkpoint form {kind}")
 
 
+def mxfp8_block_order(ne0: int, v_heads: int, k_heads: int, head: int) -> np.ndarray:
+    """The checkpoint's 128-value block of each of the GGUF's ne0 / 128 column blocks for the vcols transform: the GDN
+    value heads move as whole blocks, so a head must be whole 128-value blocks."""
+    if head % 128 or ne0 % 128:
+        raise S.ConvertError(f"MXFP8 columns move in 128-value blocks; a GDN head of {head} or a row of {ne0} "
+                             "is not whole blocks")
+    g = S.gdn_index(ne0, 0, v_heads, k_heads, head).reshape(-1, 128)
+    if (g[:, 0] % 128).any() or not np.array_equal(g, g[:, :1] + np.arange(128)):
+        raise S.ConvertError("the GDN column order does not move whole 128-value blocks")
+    return g[:, 0] // 128
+
+
+def _mx8_job(src, ne0, ne1, idx, order) -> bytes | str:
+    """Rows `idx` of an MXFP8 checkpoint matrix [ne1, ne0] as Basalt's MXFP8 blocks (type 46): per 128 values the 4
+    UE8M0 scales of its 32-value sub-blocks, then its 128 E4M3 codes, the checkpoint's bytes as they are (with vcols,
+    the 128-value blocks in the GGUF `order` from mxfp8_block_order). Refuses a NaN scale (0xFF) and a NaN code."""
+    if src["kind"] != "mxfp8":
+        return f"MXFP8 as stored reads an MXFP8 checkpoint matrix, not {src['kind']}"
+    (cp, co), (sp, so) = src["codes"], src["scales"]
+    codes = np.ascontiguousarray(np.memmap(cp, np.uint8, "r", offset=co, shape=(ne1, ne0))[idx])
+    scales = np.ascontiguousarray(np.memmap(sp, np.uint8, "r", offset=so, shape=(ne1, ne0 // 32))[idx])
+    if (scales == 0xFF).any():
+        return "an E8M0 scale is NaN (0xFF)"
+    if ((codes & 0x7F) == 0x7F).any():
+        return "an E4M3 code is NaN (0x7F / 0xFF)"
+    if order is not None:
+        rows = codes.shape[0]
+        codes = codes.reshape(rows, -1, 128)[:, order].reshape(rows, ne0)
+        scales = scales.reshape(rows, -1, 4)[:, order].reshape(rows, ne0 // 32)
+    return mxfp8_rows(codes, scales).tobytes()
+
+
 def _mat_job(args):
-    """Rows [row0, row0 + rows) of a matrix [ne1, ne0] (rows or columns in the GGUF order) as Q6_K or Q8_0."""
-    src, ne0, ne1, row0, rows, kind, first, ty, (k_heads, v_heads, head) = args
+    """Rows [row0, row0 + rows) of a matrix [ne1, ne0] (rows or columns in the GGUF order) as Q6_K or Q8_0, or as
+    MXFP8 copied from the checkpoint's MXFP8 codes and scales."""
+    src, ne0, ne1, row0, rows, kind, first, ty, (k_heads, v_heads, head), order = args
     idx = np.arange(row0, row0 + rows)
     if kind == "rows":
         idx = S.gdn_index(ne1, first, v_heads, k_heads, head)[idx]
+    if ty == "MXFP8":
+        return _mx8_job(src, ne0, ne1, idx, order)
     x = _source_rows(src, ne0, ne1, idx)
     if kind == "cols":
         x = x[:, S.gdn_index(ne0, 0, v_heads, k_heads, head)]

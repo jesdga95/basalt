@@ -92,7 +92,8 @@ def from_checkpoint(a) -> None:
             dsrc, dcfg = Path(a.drafter) / "model.safetensors", Path(a.drafter) / "config.json"
             if not dsrc.is_file() or not dcfg.is_file():
                 die(f"{a.drafter}: expected model.safetensors and config.json")
-        dense_src = C.CheckpointDense(ck, q6k)
+        mx8_dense = bool(getattr(a, "dense_mxfp8_as_stored", False))
+        dense_src = C.CheckpointDense(ck, q6k, mxfp8_as_stored=mx8_dense)
         dense_i8 = C.DenseInt8(dense_src, a.dense_i8_scale) if a.dense_i8 else None
         # --dense-i8 only: the int8 copy is the only one; the projections it stands in for leave gguf
         dropped = set(dense_i8.replaced) if a.dense_i8 == "only" else set()
@@ -156,7 +157,7 @@ def from_checkpoint(a) -> None:
             for n, info in dense_src.tensors.items():
                 if n in dropped:
                     continue
-                if info.type_name in ("Q8_0", "Q6_K"):
+                if info.type_name in ("Q8_0", "Q6_K", "MXFP8"):
                     parts.append(Stream(info.expected_bytes(), dense_src.chunks(n, pool)))
                 else:
                     parts.append(dense_src.bytes(n).tobytes())
@@ -276,7 +277,9 @@ def from_checkpoint(a) -> None:
                             "repack": "codes and scales unchanged, nibbles moved into 64-value blocks"
                             if not experts.quantized else experts.repack_text(),
                             "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
-                "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
+                "dense": {"projections": ("MXFP8 (type 46) as the checkpoint stores it where it stores MXFP8, else "
+                                          if mx8_dense else "")
+                                         + ("Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0"),
                           **DENSE_METHODS, "from": {f: srcs.count(f) for f in sorted(set(srcs))},
                           "transforms": {k: C.METHODS[k] for k in used}},
                 "sections_from": None if base is None else {

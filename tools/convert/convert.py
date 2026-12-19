@@ -662,6 +662,11 @@ def main():
     ap.add_argument("--checkpoint", metavar="DIR",
                     help="an NVFP4, FP4-Local, or ERNIE-5.5 safetensors checkpoint: with --sections-from, the language model is read from it; "
                          "with --requant-dense-q6k, the BF16 projections; alone, a whole qwen35, inkling2, or ernie55 pack")
+    ap.add_argument("--dense-mxfp8-as-stored", action="store_true",
+                    help="qwen4 --checkpoint and --out: the projections the checkpoint stores as MXFP8 (E4M3 codes, "
+                         "one UE8M0 scale per 32 values) keep their codes and scales, byte for byte, as MXFP8 blocks "
+                         "(type 46); the BF16 ones (the shared experts) are Q6_K or Q8_0 as without it (Q8_0 with "
+                         "--dense-q8-0). Not with --dense-i8")
     ap.add_argument("--dense-q8-0", action="store_true",
                     help="with --sections-from and --checkpoint or --exl3: Q8_0 projections instead of Q6_K")
     ap.add_argument("--stream-shards", action="store_true",
@@ -699,6 +704,12 @@ def main():
     global _PART_CUT
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)
+    if a.dense_mxfp8_as_stored and a.dense_i8:
+        ap.error("--dense-mxfp8-as-stored does not go with --dense-i8")
+    if a.dense_mxfp8_as_stored and not (a.checkpoint and a.out and not (a.splice or a.into or a.exl3)
+                                        and Path(a.checkpoint).is_dir()
+                                        and checkpoint_model_type(Path(a.checkpoint)) in Q4.TEXT_TYPES):
+        ap.error("--dense-mxfp8-as-stored goes with a qwen4 --checkpoint and --out")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
