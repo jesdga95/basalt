@@ -114,6 +114,22 @@ private:
         template <class U> NoInit(const NoInit<U>&) noexcept {}
         template <class U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
         template <class U, class... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+        // A block of at least one huge page starts on a huge page boundary and asks for huge pages, where the system gives them
+        // on request, so the copy of a conversation's cells into fresh memory faults 2 MiB at a time, not 4 KiB: the base page
+        // faults were most of its time. Allocation and release choose by the same answer (fixed for the process).
+        static constexpr size_t huge_bytes = size_t(2) << 20;
+        static bool huge(size_t n) { return n * sizeof(T) >= huge_bytes && platform::hugepages_on_request(); }
+        T* allocate(size_t n) {
+            if (!huge(n)) return std::allocator<T>::allocate(n);
+            void* p = platform::alloc_aligned(n * sizeof(T), huge_bytes);
+            if (!p) throw std::bad_alloc();
+            platform::advise_hugepages(p, n * sizeof(T));
+            return static_cast<T*>(p);
+        }
+        void deallocate(T* p, size_t n) {
+            if (!huge(n)) std::allocator<T>::deallocate(p, n);
+            else platform::free_aligned(p);
+        }
     };
     using Segment = std::vector<uint8_t, NoInit<uint8_t>>;
     friend class ConversationSegmentPool;
