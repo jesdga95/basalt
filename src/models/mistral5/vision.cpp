@@ -445,10 +445,12 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     // there is done
     auto fetch_pinned = [&](int l) {
         const int b = l & 1;
-        if (l >= 2) cudaStreamWaitEvent(cs, freed[b], 0);
-        ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[b], m.host + m.g_bytes + (uint64_t) l * m.ls.bytes, m.ls.bytes,
-                                           cudaMemcpyHostToDevice, cs), "streaming a layer", err);
-        cudaEventRecord(ready[b], cs);
+        const bool wait_ok = l < 2 || cuda_ok(cudaStreamWaitEvent(cs, freed[b], 0), "stream wait", err);
+        const bool copy_ok = cuda_ok(cudaMemcpyAsync(r.layer[b], m.host + m.g_bytes + (uint64_t) l * m.ls.bytes, m.ls.bytes,
+                                                     cudaMemcpyHostToDevice, cs), "copying a layer", err);
+        // record ready[b] even if the wait or copy failed, so a compute wait on it cannot hang
+        const bool ready_ok = cuda_ok(cudaEventRecord(ready[b], cs), "event", err);
+        ok = ok && wait_ok && copy_ok && ready_ok;
     };
     // streaming mode: layer l from its staging buffer b = l & 1 to r.layer[b] on the copy stream; record both events
     // right after the copy is enqueued so a compute wait on ready[b] or a host-buffer reuse wait on copied[b] cannot hang
@@ -492,10 +494,7 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         if (m.stream && ok && m.layers > 1) ok = read_layer(1, hbuf[1]) && enqueue_layer_copy(1);
         for (int l = 0; ok && l < m.layers; ++l) {
             const int b = l & 1;
-            if (m.stream)
-                ok = cuda_ok(cudaStreamWaitEvent(s, ready[b], 0), "waiting for a layer", err);
-            else
-                cudaStreamWaitEvent(s, ready[b], 0);
+            ok = cuda_ok(cudaStreamWaitEvent(s, ready[b], 0), "waiting for a layer", err);
             if (!ok) break;
             const uint8_t* L = r.layer[b];
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
@@ -542,7 +541,8 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                     if (ok) ok = enqueue_layer_copy(nl);
                 }
             } else {
-                cudaEventRecord(freed[b], s);
+                const bool freed_ok = cuda_ok(cudaEventRecord(freed[b], s), "event", err);
+                ok = ok && freed_ok;
                 if (ok && l + 2 < m.layers) fetch_pinned(l + 2);
             }
         }
