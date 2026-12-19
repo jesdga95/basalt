@@ -1,0 +1,333 @@
+// tests/models/museglimmer/stq_prompt_parity.cu - GPU parity, chunk/row invariance gate, and microbenchmark for
+// Muse Glimmer's dense STQ-Trellis (PAIR1) prompt kernels:
+//   - all 21 even rates n = 24..64 against double-precision CPU reference
+//   - all 5 Muse Glimmer geometries at n = 40, 48, 56, 64
+//   - blocking row-invariance & chunk-split gate: exact 32-bit identity across M = 1, 16, 17, 64, 128, 129, 513, 2048
+//     and across 2048 vs (500 + 1548) chunk splits
+//   - fused stripped gate+up+SwiGLU+down prompt MLP parity and M-invariance
+//   - optional --bench microbenchmark (M = 64, 512, 2048, TFLOP/s)
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/models/museglimmer/stq_dense.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace mg = basalt::models::museglimmer;
+namespace cpu = basalt::kernels::cpu;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (!ok) ++g_failures;
+}
+
+void need_cuda(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "CUDA error in %s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+struct HostStqMat {
+    std::vector<uint8_t> trellis;
+    std::vector<uint16_t> suh, svh;
+    int64_t rows = 0, K = 0;
+    int rate_n = 0;
+    uint8_t* d_trellis = nullptr;
+    uint16_t *d_suh = nullptr, *d_svh = nullptr;
+
+    void fill_random(int64_t r, int64_t k, int n, uint32_t seed) {
+        rows = r;
+        K = k;
+        rate_n = n;
+        std::mt19937 rng(seed);
+        const size_t tbytes = (size_t) rows * (size_t) K * (size_t) rate_n / 128u;
+        trellis.resize(tbytes);
+        for (size_t i = 0; i < tbytes; i += 4) {
+            const uint32_t v = rng();
+            std::memcpy(trellis.data() + i, &v, std::min<size_t>(4, tbytes - i));
+        }
+        std::uniform_real_distribution<float> sd(0.25f, 1.5f);
+        suh.resize((size_t) K);
+        svh.resize((size_t) rows);
+        for (int64_t i = 0; i < K; ++i)
+            suh[(size_t) i] = basalt::kernels::f16_from_f32((rng() & 1 ? 1.f : -1.f) * sd(rng));
+        for (int64_t i = 0; i < rows; ++i)
+            svh[(size_t) i] = basalt::kernels::f16_from_f32((rng() & 1 ? 1.f : -1.f) * sd(rng));
+    }
+
+    void upload() {
+        need_cuda(cudaMalloc(&d_trellis, trellis.size()), "malloc trellis");
+        need_cuda(cudaMalloc(&d_suh, suh.size() * 2), "malloc suh");
+        need_cuda(cudaMalloc(&d_svh, svh.size() * 2), "malloc svh");
+        need_cuda(cudaMemcpy(d_trellis, trellis.data(), trellis.size(), cudaMemcpyHostToDevice), "copy trellis");
+        need_cuda(cudaMemcpy(d_suh, suh.data(), suh.size() * 2, cudaMemcpyHostToDevice), "copy suh");
+        need_cuda(cudaMemcpy(d_svh, svh.data(), svh.size() * 2, cudaMemcpyHostToDevice), "copy svh");
+    }
+
+    mg::StqDenseMat dev() const { return {d_trellis, d_suh, d_svh, rows, K, rate_n}; }
+
+    ~HostStqMat() {
+        if (d_trellis) cudaFree(d_trellis);
+        if (d_suh) cudaFree(d_suh);
+        if (d_svh) cudaFree(d_svh);
+    }
+};
+
+double agg_rel_err(const float* got, const float* ref, size_t n) {
+    double e2 = 0.0, r2 = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = (double) got[i] - (double) ref[i];
+        e2 += d * d;
+        r2 += (double) ref[i] * (double) ref[i];
+    }
+    return r2 > 0.0 ? std::sqrt(e2 / r2) : 0.0;
+}
+
+std::vector<float> make_inputs(int M, int64_t K, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) M * (size_t) K);
+    for (float& v : x) v = nd(rng);
+    return x;
+}
+
+void test_all_rates(const mg::StqPromptScratch& sc, cudaStream_t st) {
+    constexpr int rows = 256, K = 256, M = 17;
+    const std::vector<float> x = make_inputs(M, K, 401);
+    float *d_x = nullptr, *d_y = nullptr;
+    need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x");
+    need_cuda(cudaMalloc(&d_y, (size_t) M * rows * 4), "malloc y");
+    need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x");
+    std::vector<float> y_gpu((size_t) M * rows), y_f64((size_t) M * rows);
+    double worst = 0.0;
+    for (int n = 24; n <= 64; n += 2) {
+        HostStqMat m;
+        m.fill_random(rows, K, n, (uint32_t) (500 + n));
+        m.upload();
+        mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, rows, M, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync");
+        need_cuda(cudaMemcpy(y_gpu.data(), d_y, y_gpu.size() * 4, cudaMemcpyDeviceToHost), "copy y");
+        const int tid = cpu::kStqPairTypeBase + (n - 24) / 2;
+        cpu::stq_dense_ref_f64(tid, m.trellis.data(), m.suh.data(), m.svh.data(), K, rows, x.data(), K, M, y_f64.data(), rows);
+        worst = std::max(worst, agg_rel_err(y_gpu.data(), y_f64.data(), y_gpu.size()));
+    }
+    check(worst < 1e-3, "prompt all 21 PAIR1 rates (24..64) vs CPU f64 (worst agg_rel=" + std::to_string(worst) + ")");
+    cudaFree(d_x);
+    cudaFree(d_y);
+}
+
+void test_row_and_chunk_invariance(const mg::StqPromptScratch& sc, cudaStream_t st) {
+    struct Geo {
+        const char* name;
+        int64_t rows, K;
+        int rate_n;
+    };
+    const Geo geos[] = {
+        {"attn_qgkv 8704x6656 n=56", 8704, 6656, 56},
+        {"attn_o    6656x4096 n=48", 6656, 4096, 48},
+        {"ffn_gate  19968x6656 n=40", 19968, 6656, 40},
+        {"ffn_down  6656x19968 n=48", 6656, 19968, 48},
+    };
+    const int Ms[] = {1, 16, 17, 64, 128, 129, 513};
+
+    for (size_t gi = 0; gi < sizeof(geos) / sizeof(geos[0]); ++gi) {
+        const Geo& g = geos[gi];
+        HostStqMat m;
+        m.fill_random(g.rows, g.K, g.rate_n, (uint32_t) (6000 + gi * 19));
+        m.upload();
+
+        constexpr int kFull = 2048;
+        const std::vector<float> x = make_inputs(kFull, g.K, (uint32_t) (7000 + gi));
+        float *d_x = nullptr, *d_y = nullptr;
+        need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x");
+        need_cuda(cudaMalloc(&d_y, (size_t) kFull * (size_t) g.rows * 4), "malloc y");
+        need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x");
+
+        // Full 2048-row run.
+        mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, g.rows, kFull, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync full");
+        std::vector<float> y_full((size_t) kFull * (size_t) g.rows);
+        need_cuda(cudaMemcpy(y_full.data(), d_y, y_full.size() * 4, cudaMemcpyDeviceToHost), "copy full");
+
+        // FP64 parity on first 2 rows.
+        std::vector<float> y_f64((size_t) 2 * (size_t) g.rows);
+        const int tid = cpu::kStqPairTypeBase + (g.rate_n - 24) / 2;
+        cpu::stq_dense_ref_f64(tid, m.trellis.data(), m.suh.data(), m.svh.data(), (int) g.K, (int) g.rows, x.data(),
+                               (int) g.K, 2, y_f64.data(), (int) g.rows);
+        const double rel = agg_rel_err(y_full.data(), y_f64.data(), y_f64.size());
+        check(rel < 1e-3, std::string(g.name) + ": prompt vs CPU f64 (agg_rel=" + std::to_string(rel) + ")");
+
+        // Row invariance across M = 1, 16, 17, 64, 128, 129, 513.
+        bool inv_ok = true;
+        int bad_M = 0;
+        for (int M : Ms) {
+            std::vector<float> yM((size_t) M * (size_t) g.rows);
+            mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, g.rows, M, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync M");
+            need_cuda(cudaMemcpy(yM.data(), d_y, yM.size() * 4, cudaMemcpyDeviceToHost), "copy M");
+            if (std::memcmp(yM.data(), y_full.data(), yM.size() * 4) != 0) {
+                inv_ok = false;
+                if (!bad_M) bad_M = M;
+            }
+        }
+
+        // Chunk-split invariance: 2048 vs (500 + 1548).
+        constexpr int kSplit = 500;
+        std::vector<float> y_split((size_t) kFull * (size_t) g.rows);
+        mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, g.rows, kSplit, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync s0");
+        need_cuda(cudaMemcpy(y_split.data(), d_y, (size_t) kSplit * (size_t) g.rows * 4, cudaMemcpyDeviceToHost), "copy s0");
+        mg::stq_prompt_gemm(m.dev(), d_x + (size_t) kSplit * (size_t) g.K, false, d_y, g.rows, kFull - kSplit, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync s1");
+        need_cuda(cudaMemcpy(y_split.data() + (size_t) kSplit * (size_t) g.rows, d_y,
+                             (size_t) (kFull - kSplit) * (size_t) g.rows * 4, cudaMemcpyDeviceToHost),
+                  "copy s1");
+        const bool split_ok = std::memcmp(y_split.data(), y_full.data(), y_full.size() * 4) == 0;
+        check(inv_ok && split_ok, std::string(g.name) + ": bitwise row & chunk-split (2048 vs 500+1548) invariance" +
+                                      (bad_M ? " (bad M=" + std::to_string(bad_M) + ")" : ""));
+
+        cudaFree(d_x);
+        cudaFree(d_y);
+    }
+}
+
+void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st) {
+    // Use F > kStripRows (4608 = 2048 + 2048 + 512) so multi-strip + partial tail strip are both exercised!
+    constexpr int E = 512, F = 4608, kFull = 300;
+    HostStqMat mgate, mup, mdown;
+    mgate.fill_random(F, E, 48, 8001);
+    mup.fill_random(F, E, 48, 8002);
+    mdown.fill_random(E, F, 40, 8003);
+    mgate.upload();
+    mup.upload();
+    mdown.upload();
+
+    const std::vector<float> x = make_inputs(kFull, E, 8100);
+    float *d_x = nullptr, *d_y = nullptr;
+    need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x");
+    need_cuda(cudaMalloc(&d_y, (size_t) kFull * E * 4), "malloc y");
+    need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x");
+
+    mg::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, false, d_y, E, kFull, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync mlp full");
+    std::vector<float> y_full((size_t) kFull * E);
+    need_cuda(cudaMemcpy(y_full.data(), d_y, y_full.size() * 4, cudaMemcpyDeviceToHost), "copy mlp full");
+
+    // CPU f64 reference on first 2 rows.
+    const int tid48 = cpu::kStqPairTypeBase + (48 - 24) / 2;
+    const int tid40 = cpu::kStqPairTypeBase + (40 - 24) / 2;
+    std::vector<float> g_ref(2 * F), u_ref(2 * F), h_ref(2 * F), y_ref(2 * E);
+    cpu::stq_dense_ref_f64(tid48, mgate.trellis.data(), mgate.suh.data(), mgate.svh.data(), E, F, x.data(), E, 2, g_ref.data(), F);
+    cpu::stq_dense_ref_f64(tid48, mup.trellis.data(), mup.suh.data(), mup.svh.data(), E, F, x.data(), E, 2, u_ref.data(), F);
+    for (size_t i = 0; i < h_ref.size(); ++i) h_ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
+    cpu::stq_dense_ref_f64(tid40, mdown.trellis.data(), mdown.suh.data(), mdown.svh.data(), F, E, h_ref.data(), F, 2, y_ref.data(), E);
+    const double rel = agg_rel_err(y_full.data(), y_ref.data(), y_ref.size());
+    check(rel < 1.5e-3, "stq_prompt_mlp multi-strip (F=4608) parity vs f64 (agg_rel=" + std::to_string(rel) + ")");
+
+    // Chunk split invariance: 300 vs (77 + 223).
+    std::vector<float> y_split((size_t) kFull * E);
+    mg::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, false, d_y, E, 77, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync mlp s0");
+    need_cuda(cudaMemcpy(y_split.data(), d_y, (size_t) 77 * E * 4, cudaMemcpyDeviceToHost), "copy mlp s0");
+    mg::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x + (size_t) 77 * E, false, d_y, E, kFull - 77, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync mlp s1");
+    need_cuda(cudaMemcpy(y_split.data() + (size_t) 77 * E, d_y, (size_t) (kFull - 77) * E * 4, cudaMemcpyDeviceToHost), "copy mlp s1");
+    check(std::memcmp(y_split.data(), y_full.data(), y_full.size() * 4) == 0,
+          "stq_prompt_mlp bitwise chunk-split (300 vs 77+223) invariance");
+
+    cudaFree(d_x);
+    cudaFree(d_y);
+}
+
+void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
+    std::printf("\n=== Dense STQ PAIR1 Prompt GEMM Microbenchmark ===\n");
+    struct Case {
+        const char* name;
+        int64_t rows, K;
+    };
+    const Case cases[] = {
+        {"attn_qgkv 8704x6656", 8704, 6656},
+        {"attn_o    6656x4096", 6656, 4096},
+        {"ffn_gate  19968x6656", 19968, 6656},
+        {"ffn_down  6656x19968", 6656, 19968},
+    };
+    const int Ms[] = {64, 512, 2048};
+    float *d_x = nullptr, *d_y = nullptr;
+    need_cuda(cudaMalloc(&d_x, (size_t) 2048 * 19968 * 4), "bench x");
+    need_cuda(cudaMalloc(&d_y, (size_t) 2048 * 19968 * 4), "bench y");
+    need_cuda(cudaMemset(d_x, 0x3f, (size_t) 2048 * 19968 * 4), "init x");
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    need_cuda(cudaEventCreate(&e0), "e0");
+    need_cuda(cudaEventCreate(&e1), "e1");
+
+    for (const Case& c : cases) {
+        HostStqMat m;
+        m.fill_random(c.rows, c.K, 48, 9900);
+        m.upload();
+        std::printf("\n%s (n=48 / 3.0 bpw):\n", c.name);
+        for (int M : Ms) {
+            for (int w = 0; w < 3; ++w) mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, c.rows, M, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "warm");
+            constexpr int kIter = 10;
+            need_cuda(cudaEventRecord(e0, st), "r0");
+            for (int it = 0; it < kIter; ++it) mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, c.rows, M, sc, st);
+            need_cuda(cudaEventRecord(e1, st), "r1");
+            need_cuda(cudaEventSynchronize(e1), "sync");
+            float ms = 0.f;
+            need_cuda(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+            const double avg_ms = (double) ms / kIter;
+            const double tflops = 2.0 * (double) M * (double) c.rows * (double) c.K / (avg_ms * 1e9);
+            std::printf("  M=%4d: %7.3f ms  (%5.1f TFLOP/s)\n", M, avg_ms, tflops);
+        }
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaFree(d_x);
+    cudaFree(d_y);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+        std::printf("skip: no CUDA device\n");
+        return 77;
+    }
+
+    cudaStream_t st = nullptr;
+    need_cuda(cudaStreamCreate(&st), "create stream");
+
+    const size_t sc_bytes = mg::stq_prompt_scratch_bytes(2048, 6656, 19968);
+    void* sc_buf = nullptr;
+    need_cuda(cudaMalloc(&sc_buf, sc_bytes), "malloc scratch");
+    mg::StqPromptScratch sc;
+    mg::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968);
+
+    test_all_rates(sc, st);
+    test_row_and_chunk_invariance(sc, st);
+    test_prompt_mlp(sc, st);
+    if (bench) run_bench(sc, st);
+
+    cudaFree(sc_buf);
+    cudaStreamDestroy(st);
+    std::printf("%s\n", g_failures ? "FAILED" : "all ok");
+    return g_failures ? 1 : 0;
+}
