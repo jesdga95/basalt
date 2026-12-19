@@ -24,6 +24,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
+        if (prompt_->borrowing_homes() && !prompt_end(err)) return false;
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
@@ -162,8 +163,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
-        if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+        if ((t0 > 0 && !settle(at, err)) || !prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) {
+            if (prompt_->borrowing_homes()) prompt_end(err);
+            return {model::Status::Error, "mistral5: " + err};
+        }
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
@@ -173,6 +176,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             r.progress(t0);
         }
     }
+    // A stop can return the session to the scheduler without a decode window.
+    if (prompt_->borrowing_homes() && !prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
     if (done == r.n_tokens) stale_ = false;
@@ -247,12 +252,14 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     bool windows = false;
     for (int t0 = 0; t0 < n_rows;) {
         int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
-        if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err))
+        if ((t0 > 0 && !settle(pos + t0, err)) || !prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err)) {
+            if (prompt_->borrowing_homes()) prompt_end(err);
             return {model::Status::Error, "mistral5: " + err};
+        }
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;
     }
+    if (prompt_->borrowing_homes() && !prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
     stale_ = false;

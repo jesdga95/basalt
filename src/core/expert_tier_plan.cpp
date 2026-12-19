@@ -182,6 +182,54 @@ void ExpertTier::shrink() {
     ext_per_layer_ = 0;
 }
 
+ExpertTier::HomeLoan::~HomeLoan() {
+    if (host_) cudaFreeHost(host_);   // teardown after a failed stream
+}
+
+bool ExpertTier::HomeLoan::take(ExpertTier& tier, uint64_t bytes, uint64_t budget, cudaStream_t st, std::string& err) {
+    if (base_) {
+        err = "expert homes already borrowed";
+        return false;
+    }
+    auto& cache = tier.cache_;
+    if (!bytes || !tier.homes_.main || tier.tier_failed_ || !cache.valid() || bytes > (uint64_t) cache.bytes()) return true;
+    // Include the entire last blob even if only its first bytes will be overwritten.
+    const auto* offsets = cache.slot_offsets();
+    if (!offsets) return true;
+    bytes = *std::lower_bound(offsets, offsets + cache.slots() + 1, bytes);
+    if (bytes > budget) return true;
+    uint8_t* host = nullptr;
+    cudaError_t status = cudaHostAlloc((void**) &host, bytes, cudaHostAllocDefault);
+    if (status == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        return true;
+    }
+    uint8_t* base = cache.device_slot(0);
+    if (status == cudaSuccess) status = cudaMemcpyAsync(host, base, bytes, cudaMemcpyDeviceToHost, st);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(st);
+    if (status != cudaSuccess) {
+        if (host) cudaFreeHost(host);
+        err = std::string("cannot save expert homes: ") + cudaGetErrorString(status);
+        return false;
+    }
+    base_ = base;
+    host_ = host;
+    bytes_ = bytes;
+    return true;
+}
+
+bool ExpertTier::HomeLoan::restore(cudaStream_t st, std::string& err) {
+    if (!base_) return true;
+    if (cudaMemcpyAsync(base_, host_, bytes_, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess || cudaFreeHost(host_) != cudaSuccess) {
+        err = "cannot restore the expert homes after the prompt";
+        return false;
+    }
+    host_ = base_ = nullptr;
+    bytes_ = 0;
+    return true;
+}
+
 void ExpertTier::lend_all() {
     shrink();
     if (lent_per_layer_ > 0 || !cache_.valid() || homes_.main > 0) return;

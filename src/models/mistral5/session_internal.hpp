@@ -21,6 +21,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <limits>
 #include <map>
 #include <set>
@@ -61,8 +62,19 @@ struct Work {
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };
 
-/// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
+// A bump allocator over a region (null: counting only), 256-byte aligned pieces.
+struct Bump {
+    uint8_t* base = nullptr;
+    uint64_t at = 0;
+    void* operator()(size_t bytes) {
+        alignas(16) static uint8_t mark[16];
+        void* p = base ? (void*) (base + at) : (void*) mark;
+        at += (std::max<size_t>(bytes, 16) + 255) & ~(size_t) 255;
+        return p;
+    }
+};
+
+void work_layout(Work& w, const Geometry& g, int R, int64_t context, Bump& arena);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {

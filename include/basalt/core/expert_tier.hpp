@@ -368,6 +368,27 @@ public:
     int peer_homes() const { return homes_.peer; }
     /// Main card homes per layer (the same in every layer).
     int main_card_homes() const { return homes_.main; }
+    /// Exclusive scratch in the settled tier's fixed homes. No swaps or decode until restore succeeds.
+    /// A capacity miss leaves data() null. saved() redirects overlapping experts to their pinned copy.
+    class HomeLoan {
+    public:
+        HomeLoan() = default;
+        HomeLoan(const HomeLoan&) = delete;
+        HomeLoan& operator=(const HomeLoan&) = delete;
+        ~HomeLoan();
+        bool take(ExpertTier& tier, uint64_t bytes, uint64_t budget, cudaStream_t st, std::string& err);
+        uint8_t* data() const { return base_; }
+        uint64_t size() const { return bytes_; }
+        const uint8_t* saved(const uint8_t* dev) const {
+            const uintptr_t offset = (uintptr_t) dev - (uintptr_t) base_;
+            return dev && offset < bytes_ ? host_ + offset : nullptr;
+        }
+        bool restore(cudaStream_t st, std::string& err);
+
+    private:
+        uint8_t *base_ = nullptr, *host_ = nullptr;
+        uint64_t bytes_ = 0;
+    };
     /// The tables `locate` and `host_blob` answer from: each [layer * n_expert + e]'s card slot (or -1) and pinned RAM slot
     /// (or -1), and whether the tier failed. A model that keeps its own view of the places compares them with the copy
     /// it took when it last rebuilt that view.

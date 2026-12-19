@@ -77,6 +77,7 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    bool borrowing_homes() const { return loan_.data() != nullptr; }
     Work& work() { return *w_; }
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
@@ -108,10 +109,12 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
-    cudaError_t alloc_all();
+    uint64_t layout(int rows, uint8_t* base);
+    bool borrow_homes(int rows, std::string& err);
+    bool restore_homes(cudaStream_t st, std::string& err);
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
-    uint64_t work_bytes(int R) const;
+    core::ExpertTier::HomeLoan loan_;
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;

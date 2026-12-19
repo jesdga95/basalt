@@ -87,8 +87,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
-  cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
-  returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
+  cached copies until decode starts. When even a 512-row chunk cannot fit beside fixed expert homes, the engine
+  temporarily saves whole GPU slots in page-locked RAM and uses their space for the prompt. It stages those experts
+  from the saved copy and restores them to the same addresses before decode. This can take several GiB of RAM above
+  the RAM reserve. If neither tier has room, the engine logs a warning and reads the rest in slower decode windows.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.

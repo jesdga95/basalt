@@ -178,6 +178,28 @@ int main() {
     {
         core::ExpertTier tier(make_spec(0, /*keep_homes=*/true, "grow-homes"));
         CHECK(open_with_ext(tier, 0, /*keep_homes=*/true));
+        tier.settle();
+        const auto owners = tier.residency_table();
+        core::ExpertTier::HomeLoan loan;
+        const uint64_t bytes = aligned * (kBaseTarget + 1);
+        CHECK(loan.take(tier, bytes - 1, bytes - 1, nullptr, err) && !loan.data());
+        CHECK(loan.take(tier, one_each * kBaseTarget + 1, UINT64_MAX, nullptr, err) && !loan.data());
+        CHECK(loan.take(tier, bytes - 1, bytes, nullptr, err) && loan.data());
+        CHECK(loan.size() == bytes);
+        CHECK(cudaMemset(loan.data(), 0xa5, bytes) == cudaSuccess);
+        int saved = 0;
+        for (int l = 0; l < kLayers; ++l)
+            for (int e = 0; e < kExperts; ++e)
+                if (const auto* p = loan.saved(tier.locate(l, e).dev)) {
+                    CHECK(std::memcmp(p, data.data() + (l * kExperts + e) * blob, blob) == 0);
+                    ++saved;
+                }
+        CHECK(saved == kBaseTarget + 1);
+        CHECK(loan.restore(nullptr, err) && !loan.data());
+        CHECK(tier.residency_table() == owners);
+        int restored = 0;
+        CHECK(verify_all_resident(tier, 0, data, blob, restored));
+        CHECK(restored == tier.slots());
         const int64_t full_slots = tier.slots();
         CHECK(full_slots == kLayers * kTotalTarget);
         // Set a small claim_cap_ via begin_token(1) before shrink/grow to verify bulk restore does not hit claim_cap_.
@@ -232,6 +254,8 @@ int main() {
     {
         core::ExpertTier tier(make_spec(0, /*keep_homes=*/false, "grow-copies"));
         CHECK(open_with_ext(tier, 0, /*keep_homes=*/false));
+        core::ExpertTier::HomeLoan loan;
+        CHECK(loan.take(tier, aligned, aligned, nullptr, err) && !loan.data());
         const int64_t full_slots = tier.slots();
         CHECK(full_slots == kLayers * kTotalTarget);
         tier.shrink();

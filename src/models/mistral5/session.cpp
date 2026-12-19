@@ -108,18 +108,6 @@ void lay_own(Own& o, const Geometry& g, A&& a) {
     o.pick = (int32_t*) a(4 * 32);
 }
 
-// A bump allocator over a region (null: counting only), 256-byte aligned pieces.
-struct Bump {
-    uint8_t* base = nullptr;
-    uint64_t at = 0;
-    void* operator()(size_t bytes) {
-        alignas(16) static uint8_t mark[16];
-        void* p = base ? (void*) (base + at) : (void*) mark;
-        at += (std::max<size_t>(bytes, 16) + 255) & ~(size_t) 255;
-        return p;
-    }
-};
-
 // The MTP chain's scratch (one row), shared by the sessions.
 template <class A>
 void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
@@ -154,20 +142,8 @@ size_t lp_floats(const Geometry& g) {
 
 }  // namespace
 
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes) {
-    bool ok = true;
-    uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
-    lay_work(w, g, R, context, [&](size_t b) -> void* {
-        if (!bufs) {
-            sum += core::cuda_malloc_bytes(std::max<size_t>(b, 16));
-            return mark;
-        }
-        return core::device_take(*bufs, b, ok);
-    });
-    if (bytes) *bytes = sum;
-    // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.
-    return ok;
+void work_layout(Work& w, const Geometry& g, int R, int64_t context, Bump& arena) {
+    lay_work(w, g, R, context, arena);
 }
 
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
