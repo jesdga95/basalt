@@ -144,6 +144,27 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
         lw.dflash = {};
         model = make_model(g, lw, o, err);
         if (!model) return false;
+        if (!split && o.kv_fp4 && model->kv8.k) {
+            // The stage's context is shrunk to one chunk above, but a prompt chunk converts every cell before it into
+            // the stage model's int8 copy (prompt_cells), so that copy holds the whole context, not one chunk.
+            const size_t cells = (size_t) main.o.max_context * g.n_kv * g.head_dim;
+            void* p = nullptr;
+            if (cudaMalloc(&p, (size_t) main.o.max_context * kv_cell_bytes(g, 1)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "CUDA" + std::to_string(dev) + ": out of device memory for the NVFP4 cache's prompt copy";
+                return false;
+            }
+            for (void*& owned_p : model->owned)
+                if (owned_p == model->kv8.k) {
+                    owned_p = p;
+                    break;
+                }
+            cudaFree(model->kv8.k);
+            model->kv8.k = (int8_t*) p;
+            model->kv8.v = model->kv8.k + cells;
+            model->kv8.ks = (uint16_t*) (model->kv8.v + cells);
+            model->kv8.vs = model->kv8.ks + cells / 64;
+        }
         model->home = main.home;   // products plan as the card that holds layer 0, not as this stage's parent
         model->w.dflash.window = bd.window;
         model->w.dflash.target_layers = bd.target_layers.empty() ? targets : bd.target_layers;

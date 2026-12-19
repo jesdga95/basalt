@@ -103,6 +103,10 @@ and fp16's 12,246; struct decode is 789 tok/s against 811 and 830.
 
 `gpu-mode peer` and `gpu-mode split` give the tokens of one card, greedy, at 65,536 context on conversation, struct, prose and a
 16,672-token prompt (`tools/gpu_identity.py` against `--gpu 0`): the second card runs the main card's kernels on the same rows.
+With `--kv nvfp4` a cell is 1,152 B in its own layout (512 bytes of K's E2M1 codes, 512 of V's and a 64-byte
+E4M3 scale block each), and the prompt split hands cells back in that layout. The byte-for-byte state and
+greedy-token match in that layout is checked with both cards on one GPU, where the same copies run between
+two sessions; a two-card split run with `--kv nvfp4` is not yet measured.
 
 ## Context past 262,144
 
