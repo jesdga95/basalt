@@ -118,10 +118,14 @@ namespace {
 // memory.  The device aliases of a host VMM range are read by more than the card that made it: a layer split's later
 // stage with experts out of VRAM stages its PCIe groups out of the experts' RAM copy with a copy kernel on its own
 // card, and a card left out of the access list faults on that read (an illegal memory access that ends the engine).
-std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, bool all_devices) {
+std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, bool all_devices, int peer) {
     std::vector<CUmemAccessDesc> a = {{host, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
                                       {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
-    if (!all_devices) return a;
+    if (!all_devices) {
+        if (peer >= 0 && peer != dev && host_mappable(peer))
+            a.push_back({{CU_MEM_LOCATION_TYPE_DEVICE, peer}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE});
+        return a;
+    }
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return a; }
     for (int d = 0; d < count; ++d)
@@ -131,7 +135,10 @@ std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, boo
 }
 }  // namespace
 
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices, int* driver_error,
+                    int peer, std::vector<int>* readers) {
+    if (readers) readers->clear();
+    if (driver_error) *driver_error = 0;
     mapped = 0;
     const Fns& v = fns();
     CUmemAllocationProp prop{};
@@ -142,12 +149,13 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
     size_t n = (bytes + g - 1) / g * g;
     CUdeviceptr p = 0;
     const auto refused = [&](const char* op, CUresult error, uint64_t off) {
+        if (driver_error) *driver_error = (int) error;
         basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
                           op, off / 1073741824.0, n / 1073741824.0, dev, error_name(error), (int) error);
     };
     CUresult error = v.reserve(&p, n, 0, 0, 0);
     if (error != CUDA_SUCCESS) { refused("reserve", error, 0); return nullptr; }
-    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, all_devices);
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, all_devices, peer);
     uint64_t off = 0;
     for (; off < n;) {
         const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, n - off);
@@ -171,6 +179,10 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
         v.address_free(p, n);
         return nullptr;
     }
+    // Record only permissions installed on every piece. The decode path never needs a driver query.
+    if (readers)
+        for (const auto& entry : access)
+            if (entry.location.type == CU_MEM_LOCATION_TYPE_DEVICE) readers->push_back(entry.location.id);
     mapped = n;
     return reinterpret_cast<uint8_t*>(p);
 }

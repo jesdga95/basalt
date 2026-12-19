@@ -191,6 +191,9 @@ def style_line(line: str, colors: dict[str, str], *, has_erase: bool = False) ->
         if (len(label) < LABEL_WIDTH and len(label) + len(pad) == LABEL_WIDTH + 1) or (
             label in ("planning", "starting") and pad == " "
         ):
+            if label == "ram" and text.startswith(("Measured peak for pinned expert RAM: ", "Pinned expert layers: ")):
+                if not text.endswith(" 0.00 GiB"):
+                    return prefix + _wrap(label, "ok", colors) + pad + text
             role = "ok" if label in ("ready", "loaded") else "label"
             if label == "loaded" and "  " in text:
                 head, sep, split = text.partition("  ")
