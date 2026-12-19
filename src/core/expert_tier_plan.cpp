@@ -505,7 +505,8 @@ bool ExpertTier::lend(uint64_t bytes) {
 // The slots a prompt borrowed come back at the size planned at the start, or as many as the card holds above the tier's
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
-bool ExpertTier::reclaim(std::string& err, bool restore_lent, uint64_t held_by_caches) {
+bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, uint64_t held_by_caches) {
+    if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
     // this arena directly, so reclaiming down to modules_ + free_floor_ keeps expert slots alive without starving CUDA
@@ -570,6 +571,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, uint64_t held_by_c
         ? fit_tiered_slots(free_b, reclaim_room, free_floor_, want)
         : core::policy::reclaim_slots(free_b, reclaim_room, free_floor_, one_each_, want);
     if (n < 1) {
+        if (no_room) *no_room = true;
         err = s_.name + ": the VRAM expert tier cannot take back any of its " + std::to_string(want) + " slots per layer (" +
               std::to_string(free_b >> 20) + " MiB free)";
         return false;

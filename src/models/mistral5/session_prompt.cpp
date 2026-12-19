@@ -3,6 +3,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -96,6 +97,19 @@ int Session::chunk_from() const {
     return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
 }
 
+// The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
+// conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
+// beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
+uint64_t Session::prompt_room_wanted(int64_t tokens) {
+    if (tokens <= chunk_from() || prompt_->began()) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return m_.tier()->closed_wanted(free_b);
+}
+
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
 // windows of kRows rows (each window's rows kept before the next one).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -172,7 +186,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
     if (lend) {
         std::string rerr;
-        if (!tier->reclaim(rerr, true, m_.caches_held())) return {model::Status::Error, "mistral5: " + rerr};
+        if (!tier->reclaim(rerr, true, nullptr, m_.caches_held())) return {model::Status::Error, "mistral5: " + rerr};
         tier->grow();
         if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + rerr};
