@@ -131,6 +131,10 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
+// the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global
+// layer's
+constexpr int64_t kWarmKeys = 8192;
+
 void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
@@ -148,6 +152,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.q_out = x.qp;
         p.kv = kv_segs(l);
         p.tree = tree ? x.tree : nullptr;
+        p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.kv_type();
