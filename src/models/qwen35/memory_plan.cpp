@@ -77,8 +77,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     const bool moe = is_moe(gg);
-    dense::Options o = run_options(gg, ask.context, req.sessions, req.spec, req.draft, req.vision, ask.kv, req.kv_resident,
-                                   req.diag_mtp_drafter);
+    dense::Options o = run_options(gg, ask.context, req.sessions, req.spec, req.draft, req.vision, req.vision_stream, ask.kv,
+                                   req.kv_resident, req.diag_mtp_drafter);
     o.kv_pool = o.kv_resident == 0;
     o.kv_floor = o.kv_pool ? req.kv_floor : 0;
     dense::BlockDrafter bd;

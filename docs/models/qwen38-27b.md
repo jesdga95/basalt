@@ -183,7 +183,9 @@ cold, three runs each: about 0.37 ms per layer the 5060 Ti runs. ms per window, 
 ## Images and video
 
 `--vision dynamic`: the encoder's weights wait in page-locked RAM and go to the card for each request's pictures. Video works as
-for Flash-Next ([video](../running.md#video)); frames decode on the CPU.
+for Flash-Next ([video](../running.md#video)); frames decode on the CPU. By default the encoder weights are staged in
+page-locked RAM; `--vision-stream` streams them from the pack's `vision/mmproj` section into the borrowed region during an
+encode instead.
 
 ## Limits
 

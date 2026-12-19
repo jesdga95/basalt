@@ -445,15 +445,22 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     if (req.vision) {
         size_t before = 0, after = 0, total_b = 0;
         basalt::core::gpu_mem_info(&before, &total_b);
-        if (!vis_.stage(pack_.vision, g.n_embd, err)) return fail("vision: " + err);
+        if (!vis_.stage(pack_.vision, g.n_embd, err, req.vision_stream)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total_b);
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, kCardSpare / 4);
         vis_.set_lender({[this](uint64_t bytes, std::string& e) { return lend_room(bytes, e); }, [this] { refill(); }});
-        basalt::log::info("basalt inkling2", "image encoder: %.2f GiB staged in page-locked RAM, 0 GiB of the card kept for it (its "
-                          "kernels' %.0f MiB inside the card's spare; a request's pictures borrow up to %.2f GiB of expert memory "
-                          "and give it back)",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
-                          (double) vis_.region_bytes() / (double) kGiB);
+        if (req.vision_stream)
+            basalt::log::info("basalt inkling2", "image encoder: %.2f GiB of weights streamed from the model file, 0 GiB of the card "
+                              "kept for it (its kernels' %.0f MiB inside the card's spare; a request's pictures borrow up to %.2f GiB "
+                              "of expert memory and give it back)",
+                              (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
+                              (double) vis_.region_bytes() / (double) kGiB);
+        else
+            basalt::log::info("basalt inkling2", "image encoder: %.2f GiB staged in page-locked RAM, 0 GiB of the card kept for it (its "
+                              "kernels' %.0f MiB inside the card's spare; a request's pictures borrow up to %.2f GiB of expert memory "
+                              "and give it back)",
+                              (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
+                              (double) vis_.region_bytes() / (double) kGiB);
     }
 
     // the context: every session reaches the whole --max-context, its full visits' cells backed from the card's KV pool as

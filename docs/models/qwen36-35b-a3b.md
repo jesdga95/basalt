@@ -20,6 +20,13 @@ The `qwen35moe` architecture: 40 layers (30 gated delta-net, 10 gated attention)
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state from the
   KV pool while it holds a conversation ([running](../running.md#concurrent-requests)).
 
+## Images and video
+
+The `qwen35moe` stack reads images and video through the shared Qwen3.5-family vision tower with `--vision dynamic`
+([vision](../running.md#vision---vision)); video works as for Flash-Next ([video](../running.md#video)) and frames decode on
+the CPU. By default the encoder weights wait in page-locked RAM; `--vision-stream` streams them from the pack's
+`vision/mmproj` section during each encode instead.
+
 ## Drafting
 
 On by default with the pack's MTP drafter (`--spec` default 8; `--spec 0` turns it off). Draft steps run as CUDA graphs, and the draft head scores a reduced candidate vocabulary. Output is bitwise identical to plain decoding.
