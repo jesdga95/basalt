@@ -87,7 +87,7 @@ int stage_metadata_cases() {
     // stage with fd = -1 succeeds only if it reads no weight bytes and needs no CUDA device
     ImageEncoder enc;
     std::string err;
-    require(enc.stage(pack, -1, err), "metadata-only stage succeeds with no readable fd");
+    require(enc.stage(pack, -1, /*stream=*/true, err), "metadata-only stage succeeds with no readable fd");
     require(err.empty(), "stage leaves err empty on success");
     require(enc.staged(), "staged after metadata stage");
     require(enc.weights_bytes() == 4016128, "weights_bytes counts aligned globals + 2 layers");
@@ -97,7 +97,7 @@ int stage_metadata_cases() {
         Pack one = synth_pack(1);
         ImageEncoder e;
         std::string er;
-        require(e.stage(one, -1, er), "one-layer pack stages structurally");
+        require(e.stage(one, -1, /*stream=*/true, er), "one-layer pack stages structurally");
         require(e.staged(), "staged after a one-layer metadata stage");
         require(e.weights_bytes() == 2703360, "weights_bytes of a one-layer pack is globals + one layer");
     }
@@ -107,7 +107,7 @@ int stage_metadata_cases() {
         p.tensors.erase("v.merger");
         ImageEncoder e;
         std::string er;
-        const bool ok = e.stage(p, -1, er);
+        const bool ok = e.stage(p, -1, /*stream=*/true, er);
         require(!ok && !e.staged() && er.find("v.merger") != std::string::npos,
                 "missing tensor fails naming v.merger");
     }
@@ -116,7 +116,7 @@ int stage_metadata_cases() {
         p.tensors["v.ln_pre"].type = kTypeBF16;
         ImageEncoder e;
         std::string er;
-        const bool ok = e.stage(p, -1, er);
+        const bool ok = e.stage(p, -1, /*stream=*/true, er);
         require(!ok && !e.staged() && er.find("v.ln_pre") != std::string::npos,
                 "wrong type fails naming v.ln_pre");
     }
@@ -125,7 +125,7 @@ int stage_metadata_cases() {
         p.tensors["v.blk.1.ffn_down"].bytes -= 2;
         ImageEncoder e;
         std::string er;
-        const bool ok = e.stage(p, -1, er);
+        const bool ok = e.stage(p, -1, /*stream=*/true, er);
         require(!ok && !e.staged() && er.find("v.blk.1.ffn_down") != std::string::npos,
                 "wrong byte count fails naming v.blk.1.ffn_down");
     }

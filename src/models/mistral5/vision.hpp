@@ -34,8 +34,9 @@ ImagePlan plan_image(int w, int h, int image_size);
 /// 0-255 values, then (v / 255 - mean) / std with the CLIP statistics.
 void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>& planar);
 
-/// --vision: the encoder's BF16 weights stay in the model file; an encode streams them a layer at a time through
-/// transient pinned staging and takes its work buffers for the picture, then gives them back.
+/// --vision: the encoder's BF16 weights are staged once, pinned in page-locked RAM by default or with --vision-stream
+/// left in the model file and streamed a layer at a time through transient pinned staging; an encode takes its work
+/// buffers for the picture, then gives them back.
 class ImageEncoder {
 public:
     ImageEncoder();
@@ -43,9 +44,13 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Validates the pack's v.* tensors and records `fd` and their file offsets; allocates nothing and reads no bytes.
-    bool stage(const Pack& pack, int fd, std::string& err);
+    /// Validates the pack's v.* tensors and records `fd` and their file offsets.  `stream == false` pins all the
+    /// weights in page-locked RAM at stage and reads them from `fd` (the original path); `stream == true` allocates
+    /// nothing and reads no bytes, validating the tensors and recording their offsets only, and streams them from the
+    /// model file during run().
+    bool stage(const Pack& pack, int fd, bool stream, std::string& err);
     bool staged() const { return impl_ != nullptr; }
+    /// The encoder's total weight bytes, in both modes.
     uint64_t weights_bytes() const;
     /// The device bytes an encode of the largest picture takes.
     uint64_t region_bytes() const;

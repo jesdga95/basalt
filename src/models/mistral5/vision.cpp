@@ -1,6 +1,6 @@
 // src/models/mistral5/vision.cpp - Mistral 5 image input: the release's preprocessing (mistral_common's image encoder)
-// and the image encoder on the card, its products on cuBLAS (BF16 in, fp32 out), its weights streamed a layer at a time
-// from the model file through transient pinned staging.
+// and the image encoder on the card, its products on cuBLAS (BF16 in, fp32 out), its weights staged in page-locked RAM
+// (or, with --vision-stream, streamed a layer at a time from the model file through transient pinned staging).
 #include "models/mistral5/vision.hpp"
 
 #include "basalt/kernels/dense_ops.hpp"
@@ -145,7 +145,13 @@ struct ImageEncoder::Impl {
     std::vector<LayerSpans> layer_spans;
     int fd = -1;
     uint64_t weight_bytes = 0;
+    bool stream = false;
+    uint8_t* host = nullptr;   // page-locked (pinned mode): globals then every layer's slices
+    uint64_t host_bytes = 0;
 
+    ~Impl() {
+        if (host) cudaFreeHost(host);
+    }
     int max_patches() const {
         const int side = (image - 1) / kCell + 1;
         return side * side * 4;
@@ -194,9 +200,10 @@ uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->weight_byte
 
 uint64_t ImageEncoder::region_bytes() const { return impl_ ? impl_->carve(nullptr, impl_->max_patches()).bytes : 0; }
 
-bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
+bool ImageEncoder::stage(const Pack& pack, int fd, bool stream, std::string& err) {
     const Geometry& g = pack.geo;
     auto m = std::make_unique<Impl>();
+    m->stream = stream;
     m->W = g.v_width;
     m->F = g.v_ff;
     m->heads = g.v_heads;
@@ -250,7 +257,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     ls.bytes = o;
     m->weight_bytes = m->g_bytes + (uint64_t) m->layers * ls.bytes;
     m->fd = fd;
-    // metadata only: validate every tensor's presence, type and byte count and record its file span
+    // validate every tensor's presence, type and byte count and record its file span (streaming records them only)
     auto want = [&](const std::string& name, int type, uint64_t bytes, Impl::Span& span) {
         const TensorRef* t = pack.find(name);
         if (!t || t->type != type || t->bytes != bytes) {
@@ -273,6 +280,48 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
             !want(b + "attn_norm", kTypeF32, (uint64_t) W * 4, sp.attn_norm) ||
             !want(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, sp.ffn_norm))
             return false;
+    }
+    if (!stream) {
+        // the original path: pin every weight in page-locked RAM and read it once from the model file
+        m->host_bytes = m->weight_bytes;
+        if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
+            return false;
+        auto read_span = [&](const std::string& name, const Impl::Span& sp, uint8_t* dst) {
+            if (!platform::pread_all(fd, dst, sp.bytes, sp.offset)) {
+                err = "reading " + name + " failed";
+                return false;
+            }
+            return true;
+        };
+        uint8_t* h = m->host;
+        if (!read_span("v.patch_embd", m->global_spans[Impl::kGPatch], h + m->g_patch) ||
+            !read_span("v.ln_pre", m->global_spans[Impl::kGLnPre], h + m->g_ln_pre) ||
+            !read_span("v.pre_proj_norm", m->global_spans[Impl::kGPreProj], h + m->g_pre_proj) ||
+            !read_span("v.merger", m->global_spans[Impl::kGMerger], h + m->g_merger) ||
+            !read_span("v.adapter_in", m->global_spans[Impl::kGAdIn], h + m->g_ad_in) ||
+            !read_span("v.adapter_out", m->global_spans[Impl::kGAdOut], h + m->g_ad_out))
+            return false;
+        // widen the patch embedding to fp32 in place, from the end, exactly as the old stage did
+        const uint64_t count = m->global_spans[Impl::kGPatch].bytes / 2;
+        uint8_t* pd = h + m->g_patch;
+        const uint16_t* src = (const uint16_t*) pd;
+        float* d = (float*) pd;
+        for (uint64_t i = count; i-- > 0;) {
+            const uint32_t u = (uint32_t) src[i] << 16;
+            std::memcpy(d + i, &u, 4);
+        }
+        for (int l = 0; l < m->layers; ++l) {
+            uint8_t* base = h + m->g_bytes + (uint64_t) l * ls.bytes;
+            const std::string b = "v.blk." + std::to_string(l) + ".";
+            const Impl::LayerSpans& sp = m->layer_spans[(size_t) l];
+            if (!read_span(b + "attn_qkv", sp.qkv, base + ls.qkv) ||
+                !read_span(b + "attn_out", sp.out, base + ls.out) ||
+                !read_span(b + "ffn_gate_up", sp.gate_up, base + ls.gate_up) ||
+                !read_span(b + "ffn_down", sp.down, base + ls.down) ||
+                !read_span(b + "attn_norm", sp.attn_norm, base + ls.attn_norm) ||
+                !read_span(b + "ffn_norm", sp.ffn_norm, base + ls.ffn_norm))
+                return false;
+        }
     }
     impl_ = std::move(m);
     return true;
@@ -328,15 +377,18 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     cublasHandle_t blas = nullptr;
     uint8_t* hstage = nullptr;
     const uint64_t stage_bytes = std::max(m.g_bytes, m.ls.bytes);
-    bool ok = cuda_ok(cudaHostAlloc((void**) &hstage, 2 * stage_bytes, cudaHostAllocDefault),
-                      "pinning the encoder's staging", err) &&
-              cuda_ok(cudaMalloc((void**) &base, r.bytes), "the encoder's buffers", err) &&
+    // pinned mode copies from the page-locked weights staged in m.host; streaming mode stages two layers' worth at a
+    // time from the model file into the transient hstage instead (m.host is null)
+    bool ok = !m.stream ||
+              cuda_ok(cudaHostAlloc((void**) &hstage, 2 * stage_bytes, cudaHostAllocDefault),
+                      "pinning the encoder's staging", err);
+    ok = ok && cuda_ok(cudaMalloc((void**) &base, r.bytes), "the encoder's buffers", err) &&
               cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream", err) &&
               cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream", err);
     for (int i = 0; ok && i < 2; ++i)
         ok = cuda_ok(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming), "event", err) &&
              cuda_ok(cudaEventCreateWithFlags(&freed[i], cudaEventDisableTiming), "event", err) &&
-             cuda_ok(cudaEventCreateWithFlags(&copied[i], cudaEventDisableTiming), "event", err);
+             (!m.stream || cuda_ok(cudaEventCreateWithFlags(&copied[i], cudaEventDisableTiming), "event", err));
     ok = ok && blas_ok(cublasCreate(&blas), "cublasCreate", err);
     uint8_t* hbuf[2] = {hstage, hstage ? hstage + stage_bytes : nullptr};
     if (ok) {
@@ -389,8 +441,17 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                read_span(b + "attn_norm", sp.attn_norm, dst + m.ls.attn_norm) &&
                read_span(b + "ffn_norm", sp.ffn_norm, dst + m.ls.ffn_norm);
     };
-    // layer l from its staging buffer b = l & 1 to r.layer[b] on the copy stream; record both events right
-    // after the copy is enqueued so a compute wait on ready[b] or a host-buffer reuse wait on copied[b] cannot hang
+    // pinned mode: layer l from the page-locked weights to r.layer[b] on the copy stream, once the layer before it
+    // there is done
+    auto fetch_pinned = [&](int l) {
+        const int b = l & 1;
+        if (l >= 2) cudaStreamWaitEvent(cs, freed[b], 0);
+        ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[b], m.host + m.g_bytes + (uint64_t) l * m.ls.bytes, m.ls.bytes,
+                                           cudaMemcpyHostToDevice, cs), "streaming a layer", err);
+        cudaEventRecord(ready[b], cs);
+    };
+    // streaming mode: layer l from its staging buffer b = l & 1 to r.layer[b] on the copy stream; record both events
+    // right after the copy is enqueued so a compute wait on ready[b] or a host-buffer reuse wait on copied[b] cannot hang
     auto enqueue_layer_copy = [&](int l) {
         const int b = l & 1;
         const bool copied_ok = cuda_ok(cudaMemcpyAsync(r.layer[b], hbuf[b], m.ls.bytes, cudaMemcpyHostToDevice, cs),
@@ -401,11 +462,18 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         return copied_ok && copied_event_ok && ready_event_ok;
     };
     try {
-        if (ok) ok = read_globals(hbuf[0]);
+        if (ok && m.stream) ok = read_globals(hbuf[0]);
         if (ok) {
-            ok = cuda_ok(cudaMemcpyAsync(r.globals, hbuf[0], m.g_bytes, cudaMemcpyHostToDevice, s),
-                         "the encoder's weights", err) &&
-                 cuda_ok(cudaStreamSynchronize(s), "the encoder's weights", err);
+            if (m.stream) {
+                ok = cuda_ok(cudaMemcpyAsync(r.globals, hbuf[0], m.g_bytes, cudaMemcpyHostToDevice, s),
+                             "the encoder's weights", err) &&
+                     cuda_ok(cudaStreamSynchronize(s), "the encoder's weights", err);
+            } else {
+                ok = cuda_ok(cudaMemcpyAsync(r.globals, m.host, m.g_bytes, cudaMemcpyHostToDevice, s),
+                             "the encoder's weights", err);
+                if (m.layers > 0) fetch_pinned(0);
+                if (m.layers > 1) fetch_pinned(1);
+            }
         }
         if (ok) {
             // the patches: planar in the big buffer's second half, its rows in the first
@@ -419,12 +487,15 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                                "the patch embedding", err);
             if (ok) kernels::rms_norm_rows(pl, (const float*) (r.globals + m.g_ln_pre), r.x, n, W, m.eps, s);
         }
-        // pre-read layers 0 and 1; only a layer whose read succeeded gets its copy and events
-        if (ok && m.layers > 0) ok = read_layer(0, hbuf[0]) && enqueue_layer_copy(0);
-        if (ok && m.layers > 1) ok = read_layer(1, hbuf[1]) && enqueue_layer_copy(1);
+        // streaming mode: pre-read layers 0 and 1; only a layer whose read succeeded gets its copy and events
+        if (m.stream && ok && m.layers > 0) ok = read_layer(0, hbuf[0]) && enqueue_layer_copy(0);
+        if (m.stream && ok && m.layers > 1) ok = read_layer(1, hbuf[1]) && enqueue_layer_copy(1);
         for (int l = 0; ok && l < m.layers; ++l) {
             const int b = l & 1;
-            ok = cuda_ok(cudaStreamWaitEvent(s, ready[b], 0), "waiting for a layer", err);
+            if (m.stream)
+                ok = cuda_ok(cudaStreamWaitEvent(s, ready[b], 0), "waiting for a layer", err);
+            else
+                cudaStreamWaitEvent(s, ready[b], 0);
             if (!ok) break;
             const uint8_t* L = r.layer[b];
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
@@ -461,13 +532,18 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 v_swiglu(gu, rc, F, act, s);
                 if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             }
-            if (!cuda_ok(cudaEventRecord(freed[b], s), "recording an encoder event", err)) ok = false;
-            if (ok && l + 2 < m.layers) {
-                const int nl = l + 2;
-                ok = cuda_ok(cudaEventSynchronize(copied[b]), "waiting for a layer copy", err);
-                if (ok) ok = read_layer(nl, hbuf[b]);
-                if (ok) ok = cuda_ok(cudaStreamWaitEvent(cs, freed[b], 0), "streaming a layer", err);
-                if (ok) ok = enqueue_layer_copy(nl);
+            if (m.stream) {
+                if (!cuda_ok(cudaEventRecord(freed[b], s), "recording an encoder event", err)) ok = false;
+                if (ok && l + 2 < m.layers) {
+                    const int nl = l + 2;
+                    ok = cuda_ok(cudaEventSynchronize(copied[b]), "waiting for a layer copy", err);
+                    if (ok) ok = read_layer(nl, hbuf[b]);
+                    if (ok) ok = cuda_ok(cudaStreamWaitEvent(cs, freed[b], 0), "streaming a layer", err);
+                    if (ok) ok = enqueue_layer_copy(nl);
+                }
+            } else {
+                cudaEventRecord(freed[b], s);
+                if (ok && l + 2 < m.layers) fetch_pinned(l + 2);
             }
         }
         if (ok) {
