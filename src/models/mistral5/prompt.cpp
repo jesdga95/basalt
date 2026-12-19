@@ -358,7 +358,10 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
     core::ExpertTier* tier = m_.tier();
-    if (!tier->reclaim(err, true)) return false;
+    // A full card keeps the copies lent: they refill later, as in Session::take_back. Decode windows still read the
+    // experts from RAM, so a failed take-back is not fatal.
+    std::string r;
+    if (!tier->reclaim(r, true)) basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
     tier->grow();
     if (!m_.experts()->prompt_begin(st, err)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
