@@ -85,6 +85,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         hold = ToolMarkupHold(armed=bool(declared) and isinstance(parser, OutputParser) and not force)
         markup_retried = None                          # the retry's report for the done line
         parser_done = False                            # the retry finished the parser early
+        deferred_evs = []                              # final parser events held until logprobs flush
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking
@@ -318,7 +319,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     answered = True
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
-                                    for item in lp_channels.token(lp, state0, parser.state, evs):
+                                    for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=len(hold.text)):
                                         yield "logprobs", item
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
@@ -467,8 +468,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             # a block cut off, a block inside a code fence the reply left open).  Read the rest of the
                             # output here, as the end would: a whole call there goes out as one; a reply that ends in
                             # markup that is no call is written again, once, in place of it.
-                            for ev in cut(parser.finish()):
-                                yield "event", ev
+                            deferred_evs = cut(parser.finish())
                             parser_done = True
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
                             if dead is not None:
@@ -479,9 +479,18 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                                         + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
                                                         parse_special=True)
                                 if room_left - len(extra) >= TOOL_RETRY_MIN_ROOM:
-                                    for ev in hold.split(dead[0]):   # its prose before that block goes out as it is
-                                        yield "event", ev
+                                    retry_evs = deferred_evs + hold.split(dead[0])
                                     dropped = hold.drop()
+                                    if lp_channels is not None:
+                                        if retry_evs:
+                                            lp_channels.drop_tail(len(dropped))
+                                            for item in lp_channels.finish(retry_evs):
+                                                yield "logprobs", item
+                                        lp_channels.pending.clear()
+                                        lp_channels.frame.clear()
+                                    for ev in retry_evs:
+                                        yield "event", ev
+                                    deferred_evs = []
                                     hold.armed = False          # one retry: its own reply goes out as it is written
                                     markup_retried = {"reason": kind, "chars": len(dropped), "names": names[:3]}
                                     print(f"[server] the reply ended in tool-call markup that is no call ({kind}"
@@ -527,7 +536,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                 answered = True
                             if lp_channels is not None:       # written by the server: no entry of its own
-                                for item in lp_channels.token(None, state0, parser.state, evs):
+                                for item in lp_channels.token(None, state0, parser.state, evs, held_chars=len(hold.text)):
                                     yield "logprobs", item
                             self._note(n, evs, st, rate)
                             for ev in evs:
@@ -579,11 +588,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             if emb:
                 Path(emb).unlink(missing_ok=True)
         if parser_done:
-            last_evs = []
+            last_evs = deferred_evs
         elif finish == "length" and isinstance(parser, OutputParser):
             last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
         else:
             last_evs = cut(parser.finish())
+        last_evs = last_evs + hold.release()
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
         if lp_channels is not None:
@@ -592,8 +602,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             for item in lp_channels.finish(last_evs):
                 yield "logprobs", item
         for ev in last_evs:
-            yield "event", ev
-        for ev in hold.release():                          # the reply's own end: nothing held back any more
             yield "event", ev
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string
