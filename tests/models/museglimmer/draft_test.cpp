@@ -19,6 +19,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 using namespace basalt;
 
@@ -114,6 +115,14 @@ int main(int argc, char** argv) {
     check(marked, "a lone block offers 15 tree nodes, each marked by the chance 2");
     check(tn[0] > 0 && tids[0][0] == want_ids[0], "the tree's first node is the path's first draft");
     check(tn[1] == tn[0] && std::memcmp(tids[0], tids[1], sizeof tids[0]) == 0, "the same anchor drafts the same tree bit for bit");
+    // A picture has no logits of its own, but its rows are context for the next draft, just like prompt tokens.
+    constexpr int rows = 32;
+    std::vector<float> picture((size_t) rows * started.model->desc().n_embd);
+    for (size_t i = 0; i < picture.size(); ++i) picture[i] = (float) ((int) (i % 17) - 8) / 4;
+    need(ss[0]->prefill_embeddings(picture.data(), rows, 5, {}), "picture");
+    need(ss[0]->draft_begin(next[0], 5 + rows, 15), "draft after picture");
+    need(ss[0]->draft_end(tids[0], tconf[0], 15, tn[0], {}), "draft_end after picture");
+    check(tn[0] == 15, "the drafter can start immediately after a picture");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

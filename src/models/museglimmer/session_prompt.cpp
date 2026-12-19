@@ -153,6 +153,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }
+        if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);
         if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.image_token);
         t0 += n;
