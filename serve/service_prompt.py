@@ -45,11 +45,11 @@ class ServicePrompt:
     def effort_tiers(self) -> tuple[list[str], str | None]:
         """(supported efforts, default effort) of this model, read from what its template does with each. Every client
         tier (`EFFORT_TIERS`, highest first) and `none` takes the request's path (`effort_kwargs`, `thinking_kwargs`,
-        `render_text`) on a probe conversation; tiers that render the same prompt are one level, listed under the
-        highest client tier that reaches it (`minimal` is thinking off, so not a level, where the template has no such
-        level), a tier the template refuses is not listed, and `none` comes last. The default is the level a request naming no effort
-        renders as (the server's `--reasoning-effort` when set): `none` when it is thinking off, `None` for a model
-        with no effort levels."""
+        `render_text`) on a probe conversation; tiers that render the same prompt are one level, named by the dialect's
+        resolved tier name where it is a client tier (else the highest client tier that reaches it). `minimal` is
+        thinking off, so not a level, where the template has no such level; a tier the template refuses is not listed,
+        and `none` comes last. The default is the level a request naming no effort renders as (the server's
+        `--reasoning-effort` when set): `none` when it is thinking off, `None` for a model with no effort levels."""
         if not self.dialect.caps["supports_reasoning_effort"]:
             return ["none"], None
         key = (self.template, self.dialect, self.reasoning_effort)
@@ -64,11 +64,14 @@ class ServicePrompt:
                 return kwargs, self.render_text(probe, None, kwargs)[0]
             except ValueError:
                 return kwargs, None
-        levels: dict[str, str] = {}                  # rendered prompt -> the highest client tier that reaches it
+        levels: dict[str, str] = {}                  # rendered prompt -> the dialect's own tier name (highest first)
         for tier in EFFORT_TIERS:
             kwargs, rendered = request(tier)
             if rendered is not None and kwargs.get("enable_thinking") is not False:
-                levels.setdefault(rendered, tier)
+                eff = kwargs.get("reasoning_effort")
+                native = self.dialect.effort_level(eff) if eff not in (None, "") else tier
+                label = native if isinstance(native, str) and native in EFFORT_TIERS else tier
+                levels.setdefault(rendered, label)
         kwargs, rendered = request(None)
         default = "none" if kwargs.get("enable_thinking") is False else levels.get(rendered)
         # a template whose `none` still thinks (`none_effort`) and renders what a listed tier renders, as Mistral 5's does (it has no
@@ -130,12 +133,15 @@ class ServicePrompt:
         start = len(prompt)
         return prompt + lead, list(plain) + [(start, start + len(lead))], list(cuts) + ([start] if start else [])
 
-    def thinking_on(self, kwargs: dict) -> bool:
+    def thinking_on(self, kwargs: dict, force=None) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
         its own `none` level (Inkling 2): there the level turns thinking down and the model still opens a short block,
-        so banning the block as well changes the reply (a call turn opens as text and ends, #980)."""
+        so banning the block as well changes the reply (a call turn opens as text and ends, #980). When a forced tool
+        call is already prefilled onto the prompt with thinking off, the reply starts inside that call, not thinking."""
         if kwargs.get("enable_thinking", True) is not False:
             return True
+        if force:
+            return False
         return self.dialect.none_effort
 
     def minimal_off(self, kwargs: dict) -> dict:
@@ -258,7 +264,7 @@ class ServicePrompt:
         prompt.max_new = max_new
         if self.fit_max_tokens and not unset:
             prompt.asked_max_new = max_new
-        return prompt, self.thinking_on(kwargs), max_new
+        return prompt, self.thinking_on(kwargs, force), max_new
 
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
@@ -284,7 +290,7 @@ class ServicePrompt:
         if not media and getattr(self.engine, "takes_text", False):
             return self._prepare_text(messages, tools, kwargs, max_new, force)
         ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
-        return self._fit(ids, kwargs, max_new)
+        return self._fit(ids, kwargs, max_new, force=force)
 
     def _prompt_ids(self, messages, tools, kwargs, force, image_access, media):
         images = [item["source"] for item in media if item["type"] == "image"]
@@ -323,7 +329,7 @@ class ServicePrompt:
             _refuse_images("the prompt and its images do not match")
         return out
 
-    def _fit(self, ids, kwargs, max_new):
+    def _fit(self, ids, kwargs, max_new, force=None):
         """(ids, thinking, max_new) with the answer cap settled against the context."""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -343,7 +349,7 @@ class ServicePrompt:
                 raise overflow_error(len(ids), max_new, ctx)
             log_shortening(max_new, room, len(ids), ctx)
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
-        return ids, self.thinking_on(kwargs), max_new
+        return ids, self.thinking_on(kwargs, force), max_new
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:

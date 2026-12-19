@@ -60,7 +60,9 @@ models are configured. With one model configured, a request may leave `model` ou
 (beside `meta.n_ctx`) and the reasoning effort tiers its template takes as `reasoning.supported_efforts`, the two fields following
 OpenRouter's /models shape: the tiers run highest first and `none` (thinking off) last, so a client already parsing OpenRouter's
 listing reads the row as is. The tiers are read from the model's own template: client tiers it renders the same are one level,
-named by the highest of them (a Qwen4 row lists `max`, `high`, `low`, `none`; its `medium` runs as `high`), and `minimal` is listed only
+named by the dialect's own tier name where it is a client tier (a Qwen4 row lists `xhigh`, `high`, `low`, `none`, a Muse
+Glimmer 1.5 row lists `xhigh`, `high`, `medium`, `low`, `none`, and an ERNIE 5.5 row lists `high`, `medium`, `low`,
+`none`; aliased tiers like `max` or Qwen4's `medium` are still accepted on requests), and `minimal` is listed only
 where the template has that level. `reasoning.default_effort` is the level a request naming no effort gets, one of the listed tiers
 (`--reasoning-effort` when set, else the template's own default), `none` when thinking is off by default and `null` for a model with
 no effort levels, whose only tier is `none`. The KV cache formats the model takes for `kv` are the row's `kv` object: `supported` lists them

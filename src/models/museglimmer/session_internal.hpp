@@ -165,8 +165,12 @@ public:
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
 
-    int cell_format() const { return 3; }   // fp16
-    size_t cell_bytes() const { return (size_t) kv_cell_bytes(m_.kv_type(), g_.n_kv, g_.hd); }
+    /// The parked cells' format (ConversationKv::format: 3 fp16, 1 E4M3, 4 scaled int8, 5 NVFP4) and a global layer's cell bytes
+    int cell_format() const {
+        const KvType t = m_.kv_type();
+        return t == KvType::N4 ? 5 : t == KvType::I8 ? 4 : t == KvType::F8 ? 1 : 3;
+    }
+    size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;

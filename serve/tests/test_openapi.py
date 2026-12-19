@@ -86,6 +86,13 @@ class Spec(unittest.TestCase):
                 self.assertEqual(tag.get("crossorigin"), "anonymous")
                 self.assertRegex(tag.get("integrity", ""), r"^sha384-[A-Za-z0-9+/]{64}$")
 
+    def test_chat_reasoning_budget_has_no_request_default(self):
+        chat = openapi.spec()["components"]["schemas"]["ChatRequest"]
+        budget = chat["properties"]["reasoning_budget_tokens"]
+        self.assertEqual(budget["type"], "integer")
+        self.assertNotIn("reasoning_budget_tokens", chat["required"])
+        self.assertNotIn("default", budget)  # sending zero would opt out of the answer reserve
+
     def test_the_schemas_hold_what_the_server_accepts(self):
         # #2613's review: a text part matches two of ContentPart's branches, a completion names its prompt, and a
         # chat tool names its function inside "function"

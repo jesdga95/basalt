@@ -26,6 +26,20 @@ uint64_t beside(uint64_t packed) { return kRoom - packed; }
 }
 
 int run_resident_pack_room_test() {
+    using basalt::platform::kBoundHostRegistration;
+    using basalt::platform::kRamHardFloor;
+    if constexpr (kBoundHostRegistration) {
+        check(top_up_reserve(gib(2)) == plan_reserve(gib(2)) + gib(2) + kRamHardFloor,
+              "a Windows top-up leaves the plan's reserve, the guard's line again and the load-check floor");
+        check(top_up_reserve(0) == kRamHardFloor, "a guard that is off still leaves the load-check floor");
+        check(top_up_reserve(UINT64_MAX / 2) == UINT64_MAX &&
+              ram_tier_room(gib(55), top_up_reserve(UINT64_MAX / 2), false) == 0,
+              "a large top-up reserve cannot wrap around and admit RAM");
+    } else {
+        check(top_up_reserve(gib(2)) == plan_reserve(gib(2)), "off Windows the top-up keeps the plan's reserve");
+        check(top_up_reserve(0) == 0, "off Windows a guard that is off leaves nothing");
+    }
+
     // A budget with the places' size beside it keeps every expert it was given: the places come out of the RAM room,
     // never out of the budget, so the copy does not lose an expert the user asked for.
     check(ram_tier_pack_bytes(gib(39), kRoom, kSpares, kPlace) == gib(39), "a budget below the places keeps its experts whole");

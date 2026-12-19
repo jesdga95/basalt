@@ -4,6 +4,12 @@
 
 get_filename_component(BASALT_CMAKE_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
+# Link the MSVC C/C++ runtime statically so Windows executables start on a clean machine without a separate
+# Visual C++ Redistributable install (matching static cudart and runtime-loaded cuBLAS).
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # Ninja matches /showIncludes byte for byte. With a UTF-8 console and a different system code page, CMake can
 # decode cl's localized prefix in the latter and write a prefix Ninja never sees. Keep CMake's conversion for a
 # legacy console: only take the raw prefix if it round-trips as UTF-8.
