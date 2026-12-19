@@ -174,8 +174,8 @@ struct CommonOptions {
     /// the model file with --vision-stream); each ENC command borrows expert-cache slots, encodes in them and refills
     /// them.
     bool vision_in_engine = false;
-    /// --vision-stream: Mistral 5 only: stream the image encoder's weights from the model file instead of pinning them
-    /// in RAM.  A no-op without --vision.
+    /// --vision-stream: Mistral 5 and Qwen4-Exp models only: stream the image encoder's weights from the model file
+    /// instead of pinning them in RAM.  A no-op without --vision.
     bool vision_stream = false;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host

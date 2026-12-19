@@ -436,7 +436,7 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | --- | --- | --- | --- |
 | `off` | none | none | |
 | GPU number | sidecar `bin/basalt-vision` on that card | a slice of its expert cache | GPU encode |
-| `dynamic` | inside the engine, on the main GPU | none at rest; by default the encoder weights are staged in page-locked RAM (3.1 GiB for Mistral 5, and the Qwen4-Exp projector for Qwen4-35B-A3B and Qwen3.8-Flash-Next), and `--vision-stream` streams them from the model file through small transient host pinned RAM staging (~0.2 GiB for Mistral 5) during an encode | GPU encode |
+| `dynamic` | inside the engine, on the main GPU | none at rest; by default the encoder weights are staged in page-locked RAM (3.1 GiB for Mistral 5; ~0.8 GiB for the Qwen4-Exp projector on Qwen4-35B-A3B and Qwen3.8-Flash-Next), and `--vision-stream` streams them from the model file through small transient host pinned RAM staging (~0.2 GiB for Mistral 5) during an encode | GPU encode |
 | `cpu` | sidecar on the CPU | none | much slower |
 
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
