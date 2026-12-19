@@ -12,7 +12,7 @@
 namespace basalt::prefill::mxfp8 {
 
 constexpr int kBlockTokens = 128;
-
+constexpr int kBlockTokensW4 = 64;
 /// Bytes of activation planes for `rows` rows of `cols` values (cols a multiple of 128): E4M3 codes [rows][cols],
 /// then UE8M0 block scales [rows][cols / 32] (padded to 16 bytes).
 size_t act_bytes(int64_t rows, int64_t cols);
@@ -20,6 +20,10 @@ size_t act_bytes(int64_t rows, int64_t cols);
 /// Plans 128-row GEMM blocks per expert into blk_off[0..n] (n <= 1024).
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream);
 inline int64_t max_blocks(int64_t rows, int n) { return (rows + kBlockTokens - 1) / kBlockTokens + n; }
+
+/// Plans 64-row GEMM blocks per expert for the MXFP4-weight (W4A8) product into blk_off[0..n] (n <= 1024).
+void plan_blocks_w4(const int32_t* bounds, int n, int32_t* blk_off, void* stream);
+inline int64_t max_blocks_w4(int64_t rows, int n) { return (rows + kBlockTokensW4 - 1) / kBlockTokensW4 + n; }
 
 /// Quantizes `rows` FP32 rows (`ld` floats apart) into MXFP8 activation planes (E4M3 codes + UE8M0 per-32 scales).
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
