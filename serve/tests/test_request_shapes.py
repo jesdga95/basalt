@@ -384,6 +384,9 @@ class GpuChoice(unittest.TestCase):
         e.lines.put("ENC OK 32 4 8 8\n")
         self.assertEqual(e.encode_images([(r"C:\Program Files\in.png", r"C:\Program Files\out.sve")], register=True), ["OK 32 4 8 8"])
         self.assertEqual(sent[-1], r'ENCM "C:\\Program Files\\in.png" "C:\\Program Files\\out.sve"')
+        e.lines.put("ENC OK 2 4 8 8 0.5,1.5\n")
+        self.assertEqual(e.encode_video(r"C:\Program Files\in.vid", r"C:\Program Files\out.part", "fps=4"), "OK 2 4 8 8 0.5,1.5")
+        self.assertEqual(sent[-1], r'ENCV "C:\\Program Files\\in.vid" "C:\\Program Files\\out.part" fps=4')
         e.lines.put("ENC ERR cannot read the image /x\n")
         with self.assertRaisesRegex(ValueError, "cannot read the image /x"):
             e.encode_images([("/x", "/x.sve")])

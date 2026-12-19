@@ -88,14 +88,21 @@ void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64
     std::vector<int32_t> p3;
     text_positions(p3, n, pos, 0);
     cudaMemcpyAsync(b.pos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s);
-    kernels::RopeSpec rope = block_rope(bd);
-    for (size_t l = 0; l < bd.layers.size(); ++l) {
-        const BlockDrafter::Layer& D = bd.layers[l];
-        gemm(m, D.k, b.k, n, s);
-        gemm(m, D.v, b.v, n, s);
-        kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, D.k_norm, bd.eps, rope, b.pos, n, 0, bd.n_kv, nullptr,
-                                 st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap);
-    }
+    struct ChunkOps {   // the chunk's products of the keys and values (chunk_act's activations)
+        Model& m;
+        const BlockDrafter& bd;
+        cudaStream_t s;
+        spec::dflash2::LayerVecs layer(int l) const {
+            const BlockDrafter::Layer& D = bd.layers[(size_t) l];
+            return {D.attn_norm, D.ffn_norm, D.q_norm, D.k_norm, D.base_a, D.base_f};
+        }
+        void kv(int l, const void*, float* k, float* v, int rows) {
+            gemm(m, bd.layers[(size_t) l].k, k, rows, s);
+            gemm(m, bd.layers[(size_t) l].v, v, rows, s);
+        }
+    } ops{m, bd, s};
+    spec::dflash2::context_layers(ops, (int) bd.layers.size(), block_shape(m, bd), nullptr, b.k, b.v, b.pos, n, st.dk.data(),
+                                  st.dv.data(), pos, st.dctx_cap, s);
 }
 
 bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& err, const int32_t* pos3) {
@@ -182,16 +189,13 @@ bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::strin
     bool all_wg = on_wg(bd.layers[0].k.type);
     for (const BlockDrafter::Layer& D : bd.layers)
         all_wg = all_wg && D.k.type == bd.layers[0].k.type && D.v.type == bd.layers[0].k.type;
-    const kernels::RopeSpec rope = block_rope(bd);
     auto run_body = [&]() {
         kernels::PdlScope pdl(true, true);
         const void* xq = wnorm(m, st.dacc, bd.hidden_norm, all_wg ? nullptr : b.xn, bd.layers[0].k.type, H, n, bd.eps, s);
-        for (size_t l = 0; l < bd.layers.size(); ++l) {
-            const BlockDrafter::Layer& D = bd.layers[l];
-            prod_group(m, all_wg ? nullptr : b.xn, xq, D.k.type, {{&D.k, b.bk}, {&D.v, b.bv}}, n, s);
-            kernels::attn_qk_prepare(nullptr, b.bk, b.bv, nullptr, D.k_norm, bd.eps, rope, b.bpos, n, 0, bd.n_kv, nullptr,
-                                     st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap, b.pos0);
-        }
+        BlockOps ops{m, bd, s};
+        ops.kx = all_wg ? nullptr : b.xn;
+        spec::dflash2::context_layers(ops, (int) bd.layers.size(), block_shape(m, bd), xq, b.bk, b.bv, b.bpos, n,
+                                      st.dk.data(), st.dv.data(), pos, st.dctx_cap, s, b.pos0);
     };
     cudaGraphExec_t& ge = st.bctx_wg[n];
     if (ge) {

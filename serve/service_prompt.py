@@ -313,7 +313,7 @@ class ServicePrompt:
             if t == pad and (start is None or (j > 0 and ids[j - 1] == start)):
                 if k == len(counts):                    # more markers than images
                     _refuse_images("the prompt and its images do not match")
-                out += [pad] * counts[k]
+                out += self.dialect.image_ids(self.tok, pad, counts[k])
                 k += 1
             elif t == pad:
                 out += literal
