@@ -228,6 +228,13 @@ void test_open_parameters() {
     CHECK(closed && !pre(closed, head + par("mode", "x") + par("extra", "1")));
     auto declared = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]})");
     CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
+    // a parameter whose value is an object with "properties": {} is how generators write "any object" (#3492): it takes
+    // keys, while an object with declared properties stays closed
+    auto free_obj = tool(R"({"type":"object","properties":{"cfg":{"type":"object","properties":{},"required":[]},
+        "fixed":{"type":"object","properties":{"a":{"type":"integer"}}}},"required":["cfg"]})");
+    CHECK(free_obj && call_ok(free_obj, head + par("cfg", R"({"values": ["Car", "Truck"]})") + tail));
+    CHECK(free_obj && call_ok(free_obj, head + par("cfg", "{}") + tail));
+    CHECK(free_obj && !pre(free_obj, head + par("cfg", "{}") + "<parameter=fixed>\n" + R"({"b")"));
 }
 
 // DeepSeek-V4.1's template writes a call with no parameter as `invoke name="N">\n` + no parameter line + `\n</invoke>`.
