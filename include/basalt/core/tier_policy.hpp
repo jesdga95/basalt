@@ -496,6 +496,13 @@ inline uint64_t kv_floor_credit(uint64_t floor_bytes, uint64_t one_conv, uint64_
 /// anything goes). The plan caps its slots at the count, so fewer than it means the card could not hold it.
 inline bool holds_exact(int64_t asked, int64_t base, int64_t ext) { return asked <= 0 || base + ext >= asked; }
 
+/// The bytes of slot state a start keeps free beside the tier, `slot` bytes for each of `slots` slots. A tier that learns
+/// lends its slots to the state of a slot that starts later, so it keeps one slot's; a frozen tier cannot give anything up
+/// afterwards, so it keeps every slot's, or the slots past the first few that fit would all wait.
+inline uint64_t slot_state_room(uint64_t slot, int slots, bool frozen) {
+    return slot * (uint64_t) (frozen && slots > 1 ? slots : 1);
+}
+
 /// Slots per layer a lent arena opens again with: all `lent` when they fit above the reserve, else what fits above the
 /// tier's own room and the reserve.
 inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, uint64_t one_each, int64_t lent) {
