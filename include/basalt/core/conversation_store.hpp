@@ -180,6 +180,25 @@ public:
     /// stays in RAM.  Each refusal is said once, until it ends.
     bool fits(uint64_t bytes, uint64_t queue_cap) const;
 
+    /// Which check of fits() and put() would refuse an image of `bytes`, first one failing.  Asking it counts no
+    /// refusal and says no line: a caller that drops a conversation for want of room asks it so the line it says
+    /// names the check the store said nothing about.
+    enum class PutRoom {
+        Ok,          ///< every check passes: the image would be written
+        Closed,      ///< the store is not open
+        Budget,      ///< larger than the whole disk budget (--conversation-cache-disk-mib)
+        QueueCap,    ///< larger than the RAM one write may hold (--conversation-cache-disk-queue-mib)
+        Volume,      ///< its files would leave less than the volume's floor free
+        QueueFull,   ///< the images already waiting for the writer fill that RAM
+    };
+    /// Which check would refuse an image of `bytes` behind `queue_cap`: the questions fits() and put() ask between
+    /// them, asked without a counter or a log line.
+    PutRoom put_room(uint64_t bytes, uint64_t queue_cap) const;
+    /// A PutRoom as the phrase to name it by in a log line.
+    static const char* room_text(PutRoom room);
+    /// Bytes free on the volume the folder is on, before the floor fits() keeps out of it.
+    uint64_t volume_free() const;
+
 private:
     friend struct ConversationStoreFixture;   // loses the read buffers for the test of a read that has none
     struct Entry;
@@ -225,6 +244,9 @@ private:
     /// Whether `queue_cap` holds an image of `bytes` at all.  One larger is not written, which is said once until a
     /// conversation is written again.
     bool within_queue(uint64_t bytes, uint64_t queue_cap) const;
+    /// Whether a volume with `free_bytes` free takes an image of `bytes` behind `queued` bytes of images and still
+    /// keeps the floor free.  The term fits() counts a refusal at, asked here without the counting.
+    static bool within_volume(uint64_t bytes, uint64_t queued, uint64_t free_bytes);
 
     std::string dir_;
     mutable std::atomic<bool> full_said_{false};   ///< fits() said the volume is full, once until it has room again
