@@ -158,6 +158,7 @@ void fixture(const std::string& clip) {
                      std::to_string(got[1]) + "," + std::to_string(got[2]) + ")");
     Video bad;
     check(!read_video(clip + ".missing", VideoOptions{}, bad, err) && !err.empty(), "a missing file is refused with a reason");
+    check(read_video(clip, VideoOptions{}, v, err) && v.groups() == 3 && err.empty(), "the clip decodes after a refusal left its reason");
     uploads(clip);
 }
 
