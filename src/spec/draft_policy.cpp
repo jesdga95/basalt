@@ -2,6 +2,8 @@
 #include "basalt/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 
 namespace basalt::spec {
 namespace {
@@ -50,12 +52,24 @@ constexpr double kPlainSure = 1.5;
 
 DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share)
     : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
+    if (const char* dk = std::getenv("BASALT_TAIJI_DYN_K"); dk != nullptr && dk[0] != '\0') {
+        dyn_k_mode_ = std::atoi(dk);
+    }
+    double slope = 0.098;
+    if (const char* sl = std::getenv("BASALT_TAIJI_DYN_K_SLOPE"); sl != nullptr && sl[0] != '\0') {
+        slope = std::clamp(std::strtod(sl, nullptr), 0.02, 0.50);
+    }
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
-    for (int t = 2; t <= kMaxT; ++t) {
-        const double res = 1.0 + kResidentRow * (double) (t - 1);
-        shape_[t] = (1.0 - w) * res + w * kShape[t];
+    if (dyn_k_mode_ > 0) {
+        stale_rounds_ = 512;
+        for (int t = 2; t <= kMaxT; ++t) shape_[t] = 1.0 + slope * (double) (t - 1);
+    } else {
+        for (int t = 2; t <= kMaxT; ++t) {
+            const double res = 1.0 + kResidentRow * (double) (t - 1);
+            shape_[t] = (1.0 - w) * res + w * kShape[t];
+        }
     }
 }
 
@@ -93,7 +107,7 @@ double DraftPolicy::lookup_rate(int match) const {
     return (ok_[b] + kPriorN * kPriorQ[b]) / (ok_[b] + bad_[b] + kPriorN);
 }
 
-bool DraftPolicy::recent(int t) const { return base_n_[t] > 0 && round_ - seen_[t] <= kStale; }
+bool DraftPolicy::recent(int t) const { return base_n_[t] > 0 && round_ - seen_[t] <= stale_rounds_; }
 
 double DraftPolicy::base(int t) const {
     if (recent(t)) return base_[t];
@@ -166,10 +180,11 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
+    const double cost_factor = (sfx_skip_credit_ > 0.0 && t == 1) ? (1.0 - sfx_skip_credit_) : 1.0;
     for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
         qi *= q;
         e += qi;
-        const double r = e / cost_ms(k + 1);
+        const double r = e / (cost_ms(k + 1) * cost_factor);
         if (r > best) { best = r; best_t = k + 1; }
     }
     if (best_t > 0 && best > base * (1.0 + margin_)) {
@@ -192,8 +207,12 @@ int DraftPolicy::window(const float* chance, int n) const {
     const int most = std::clamp(n + 1, 1, max_t_);
     double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
     int best_t = 1;
+    // Fast pain-streak contraction when dyn_k_mode_ == 1: consecutive zero-accepted rounds dampen tail optimism immediately.
+    const double pain_damp = (dyn_k_mode_ == 1 && pain_streak_ >= 2)
+                                 ? std::pow(0.90, (double) std::min(pain_streak_ - 1, 3))
+                                 : 1.0;
     for (int t = 2; t <= most; ++t) {
-        all *= chance_rate(chance[t - 2]);
+        all *= chance_rate(chance[t - 2]) * (t >= 3 ? pain_damp : 1.0);
         e += all;
         const double r = e / cost_ms(t);
         if (r > best) { best = r; best_t = t; }
@@ -232,6 +251,10 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
 }
 
 void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms) {
+    if (t > 1) {
+        if (accepted == 0) ++pain_streak_;
+        else pain_streak_ = 0;
+    }
     observe_chances(chance, t, accepted);
     observe(false, t, accepted, 0, round_ms);
 }

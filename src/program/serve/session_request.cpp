@@ -14,6 +14,7 @@ void SessionRequest::decode_state_begin() {
     sbuf_.assign((size_t) max_window(), 0);
     if (rt_.sfx && (!in_slot || solo_req))
         rt_.sfx->sync(ids32.data(), ids32.size());
+    pain_ledger_.reset();
 }
 
 void SessionRequest::decode_stats_begin() {
@@ -51,10 +52,16 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
-    const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
+    const auto& cfg = v9_cfg();
+    const int ov_min = cfg.sfx_v9 > 0 ? 6 : basalt::spec::SuffixDrafter::LONG_ORDER;
+    const float ov_conf = cfg.sfx_v9 > 0 ? 0.90f : 0.85f;
+    const bool allow_override = sfx_match >= ov_min && (is_tree || n_draft_ == 0 || conf_[0] < ov_conf);
     if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
+    if (cfg.sfx_v9 > 0 && n_draft_ == 0) rt_.policy->set_sfx_skip_credit(0.18);
+    else rt_.policy->set_sfx_skip_credit(0.0);
     const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
                                                     : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+    rt_.policy->set_sfx_skip_credit(0.0);
     if (pk.lookup) {
         T = std::min(pk.t, most);
         from_sfx = true;
@@ -63,8 +70,54 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
 
 void SessionRequest::fill_drafts(int T, bool from_sfx) {
     for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
-    own_drafts_ = !from_sfx;
+    own_drafts_ = !from_sfx && !hybrid_drafts_;
     grammar_mutated_ = false;
+}
+
+void SessionRequest::apply_pain_ledger(int& T, bool from_sfx, std::vector<int32_t>& win, const std::vector<int32_t>& cons) {
+    const auto& cfg = v9_cfg();
+    if (cfg.pain_ledger <= 0 || first_window || ppl != nullptr || T <= 1 || is_tree_draft()) return;
+    const int most = (int) std::min<int64_t>({(int64_t) max_window(), most_rows(), (int64_t) win.size()});
+    const size_t cn = cons.size();
+    int32_t t3 = (cn >= 2) ? cons[cn - 2] : 0;
+    int32_t t2 = (cn >= 1) ? cons[cn - 1] : 0;
+    int32_t t1 = win[0];
+    bool has3 = (cn >= 2);
+    bool has2 = (cn >= 1);
+    for (int i = 0; i < T - 1; ++i) {
+        int32_t truth = 0;
+        if (pain_ledger_.lookup(t3, t2, t1, has3, has2, win[(size_t) i + 1], cfg.pain_min_hits3, cfg.pain_min_hits2, truth)) {
+            win[(size_t) i + 1] = truth;
+            pain_ledger_.note_intercept();
+            own_drafts_ = false;
+            int new_T = i + 2;
+            if (rt_.sfx && new_T < most) {
+                int mlen = 0;
+                const int ext = rt_.sfx->propose_after(win.data() + 1, (size_t) (i + 1), most - new_T,
+                                                       win.data() + new_T, &mlen);
+                if (ext > 0 && mlen >= 4) new_T += ext;
+            }
+            T = std::min(new_T, most);
+            (void) from_sfx;
+            return;
+        }
+        t3 = t2; t2 = t1; t1 = win[(size_t) i + 1];
+        has3 = has2; has2 = true;
+    }
+}
+
+void SessionRequest::observe_pain_reject(int T, int a, const std::vector<int32_t>& win, const std::vector<int32_t>& out,
+                                         const std::vector<int32_t>& cons) {
+    if (v9_cfg().pain_ledger <= 0 || first_window || ppl != nullptr || T <= 1 || a >= T - 1) return;
+    const size_t cn = cons.size();
+    const size_t tot = cn + (size_t) a + 1;
+    auto at = [&](size_t idx) -> int32_t { return idx < cn ? cons[idx] : win[idx - cn]; };
+    const int32_t t1 = at(tot - 1);
+    const bool has2 = tot >= 2;
+    const bool has3 = tot >= 3;
+    const int32_t t2 = has2 ? at(tot - 2) : 0;
+    const int32_t t3 = has3 ? at(tot - 3) : 0;
+    pain_ledger_.observe(t3, t2, t1, has3, has2, win[(size_t) a + 1], out[(size_t) a]);
 }
 
 int SessionRequest::grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const {

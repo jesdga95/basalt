@@ -82,6 +82,7 @@ public:
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
+    void set_sfx_skip_credit(double frac) { sfx_skip_credit_ = frac; }
 
 private:
     static constexpr int kChanceBins = 9;
@@ -99,6 +100,10 @@ private:
     int max_t_;
     double margin_;
     bool timed_;
+    int dyn_k_mode_ = 0;       // 0=stock, 1=calibrated slope+pain_streak, 2=calibrated slope only
+    long stale_rounds_ = 64;
+    int pain_streak_ = 0;      // consecutive zero-accepted neural windows
+    double sfx_skip_credit_ = 0.0;
     std::array<double, kMaxT + 1> shape_{};
     double scale_ = 0.0;                                   // round ms = scale x base(size)
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it

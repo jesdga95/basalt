@@ -35,6 +35,7 @@
 #include "basalt/program/tokenizer.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
+#include "basalt/spec/taiji_reject_ledger.hpp"
 
 #include <cuda_runtime.h>
 
@@ -499,6 +500,7 @@ public:
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
+        std::unique_ptr<basalt::spec::TaijiRejectLedger> pain_ledger;
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE

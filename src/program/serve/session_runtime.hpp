@@ -209,6 +209,29 @@ public:
     int64_t most_rows() const;
     void lookup_window(int& T, bool& from_sfx, int& sfx_match);
     void fill_drafts(int T, bool from_sfx);
+    void apply_pain_ledger(int& T, bool from_sfx, std::vector<int32_t>& win, const std::vector<int32_t>& cons);
+    void observe_pain_reject(int T, int a, const std::vector<int32_t>& win, const std::vector<int32_t>& out,
+                             const std::vector<int32_t>& cons);
+    struct TaijiV9Cfg {
+        int sfx_v9 = 0;
+        int sfx_skip_match = 8;
+        int sfx_skip_k = 5;
+        int pain_ledger = 0;
+        int pain_min_hits3 = 1;
+        int pain_min_hits2 = 2;
+        TaijiV9Cfg() {
+            if (const char* v = std::getenv("BASALT_TAIJI_SFX_V9"); v && v[0]) sfx_v9 = std::atoi(v);
+            if (const char* v = std::getenv("BASALT_TAIJI_SFX_SKIP_MATCH"); v && v[0]) sfx_skip_match = std::clamp(std::atoi(v), 4, 32);
+            if (const char* v = std::getenv("BASALT_TAIJI_SFX_SKIP_K"); v && v[0]) sfx_skip_k = std::clamp(std::atoi(v), 2, 7);
+            if (const char* v = std::getenv("BASALT_TAIJI_PAIN_LEDGER"); v && v[0]) pain_ledger = std::atoi(v);
+            if (const char* v = std::getenv("BASALT_TAIJI_PAIN_MIN_HITS3"); v && v[0]) pain_min_hits3 = std::clamp(std::atoi(v), 1, 5);
+            if (const char* v = std::getenv("BASALT_TAIJI_PAIN_MIN_HITS2"); v && v[0]) pain_min_hits2 = std::clamp(std::atoi(v), 1, 5);
+        }
+    };
+    static const TaijiV9Cfg& v9_cfg() {
+        static const TaijiV9Cfg cfg;
+        return cfg;
+    }
     bool window_held() const { return false; }
     bool is_tree_draft() const { return n_draft_ > 0 && conf_[0] > 1.5f; }
     int grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const;
@@ -257,8 +280,13 @@ public:
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (basalt::spec::SuffixDrafter::replaces_launch(pre_match, pre_k, max_window(),
-                                                            rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
+            const auto& cfg = v9_cfg();
+            const bool skip_ok = cfg.sfx_v9 > 0
+                ? (!grammar_window && pre_match >= cfg.sfx_skip_match && pre_k >= std::min(cfg.sfx_skip_k, max_window() - 1) &&
+                   rt_.policy->lookup_rate(pre_match) >= 0.85)
+                : basalt::spec::SuffixDrafter::replaces_launch(pre_match, pre_k, max_window(),
+                                                               rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window);
+            if (skip_ok) {
                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
                     std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
                 }
@@ -361,6 +389,7 @@ private:
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
     std::vector<int32_t> drafts_, sbuf_;
+    basalt::spec::TaijiRejectLedger pain_ledger_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;

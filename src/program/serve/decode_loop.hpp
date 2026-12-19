@@ -70,6 +70,7 @@ Flow Request::decode_loop(B& b) {
         if (p + T > runtime_.o.max_context) break;
         window[0] = x;
         if constexpr (kSpec) b.fill_drafts(T, from_sfx);
+        if constexpr (kSpec) b.apply_pain_ledger(T, from_sfx, window, consumed);
         bool from_grammar = false;
         int n_neural = from_sfx ? 0 : (T - 1);
         if constexpr (kSpec) {
@@ -142,6 +143,7 @@ Flow Request::decode_loop(B& b) {
             if constexpr (kSpec) b.relax_note_forced(a);
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
+            b.observe_pain_reject(T, a, window, outv, consumed);
         }
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
         if (script_guard.on && ppl == nullptr && runtime_.script_vocab) {

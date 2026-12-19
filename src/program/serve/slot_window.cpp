@@ -54,10 +54,16 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
-        const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+        const int sfx_v9 = [] { const char* v = std::getenv("BASALT_TAIJI_SFX_V9"); return (v && v[0]) ? std::atoi(v) : 0; }();
+        const int ov_min = sfx_v9 > 0 ? 6 : basalt::spec::SuffixDrafter::LONG_ORDER;
+        const float ov_conf = sfx_v9 > 0 ? 0.90f : 0.85f;
+        const bool allow_override = lone_round && w.match >= ov_min && (is_tree || sl.n_dr == 0 || sl.dprob[0] < ov_conf);
         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
+            if (sfx_v9 > 0 && sl.n_dr == 0) bpolicy->set_sfx_skip_credit(0.18);
+            else bpolicy->set_sfx_skip_credit(0.0);
             const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
                                                            : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+            bpolicy->set_sfx_skip_credit(0.0);
             if (pk.lookup) {
                 w.T = std::min(pk.t, most);
                 w.from_sfx = true;
@@ -307,7 +313,13 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
         // what leaves the neural drafts behind them
         const bool grammar_window = sl.guard != nullptr && sl.guard->on();
-        if (basalt::spec::SuffixDrafter::replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
+        static const int sfx_v9 = [] { const char* v = std::getenv("BASALT_TAIJI_SFX_V9"); return (v && v[0]) ? std::atoi(v) : 0; }();
+        static const int sfx_skip_match = [] { const char* v = std::getenv("BASALT_TAIJI_SFX_SKIP_MATCH"); return (v && v[0]) ? std::clamp(std::atoi(v), 4, 32) : 8; }();
+        static const int sfx_skip_k = [] { const char* v = std::getenv("BASALT_TAIJI_SFX_SKIP_K"); return (v && v[0]) ? std::clamp(std::atoi(v), 2, 7) : 5; }();
+        const bool skip_ok = sfx_v9 > 0
+            ? (!grammar_window && m >= sfx_skip_match && k >= std::min(sfx_skip_k, s.max_window() - 1) && bpolicy->lookup_rate(m) >= 0.85)
+            : basalt::spec::SuffixDrafter::replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window);
+        if (skip_ok) {
             w.want = 0;
             w.sfx_skip = m;
             w.sfx_skip_k = k;
