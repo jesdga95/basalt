@@ -284,6 +284,16 @@ inline void run_prompt_prefill_bench() {
         std::printf("PREFILL BENCH   weights=%.0f B act=%.0f B total=%.0f B  weight_floor@448GBps=%.1f us\n",
                     weight_bytes, act_bytes, total_bytes, weight_bytes / 448.0 / 1e3);
         {
+            std::vector<int> hist(kNE, 0);
+            for (int i = 0; i < rows * kK; ++i) ++hist[(size_t) ids_h[(size_t) i]];
+            int64_t blocks = 0;
+            for (int c : hist) blocks += (c + mx::kBlockTokensW4 - 1) / mx::kBlockTokensW4;
+            const double logical_weight_bytes = (double) blocks * kBlobBytes;
+            std::printf("PREFILL BENCH   blocks=%lld logical_weights=%.0f B (%.2fx unique) logical_weight_bw=%.1f GB/s\n",
+                        (long long) blocks, logical_weight_bytes, (double) blocks / covered[si],
+                        logical_weight_bytes / (product_us[si] * 1e3));
+        }
+        {
             const size_t xh_bytes = mx::act_bytes((int64_t) pairs, kF);
             std::vector<uint8_t> xh_h(xh_bytes);
             std::vector<float> out_h((size_t) pairs * kH);
