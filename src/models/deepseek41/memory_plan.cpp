@@ -17,6 +17,10 @@ namespace basalt::models::deepseek41 {
 
 void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
+    if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX) {
+        p.reason = "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count";
+        return;
+    }
     if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer) {
         p.reason = "deepseek41: the dry run covers one card and gpu-mode peer";
         return;
@@ -66,8 +70,14 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve = (uint64_t) reserve.mib << 20;
     // load(): every dense tensor to the card, one allocation each; the token embedding and the Engram table stay in the file
     for (const auto& [name, t] : m.pack_.tensors) c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t));
-    if (req.ple_io == "ram" && m.pack_.engram.present) p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
+    if (m.pack_.engram.present)
+        p.host.ple = req.ple_io == "ram" ? m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes
+                                         : ngram::PleReader::cache_index_bytes((uint32_t) req.ple_row_cache);
+    if (p.host.ple_mode == "direct" && p.host.ple > platform::ram_budget(nullptr, /*pinned=*/false)) {
+        p.reason = "deepseek41: not enough RAM for --ple-row-cache";
+        return;
+    }
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
     // resolve_context(): the caches of a full context against what the weights leave
     std::vector<int> ratios;
@@ -119,6 +129,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
     platform::HostMemory hm;
     t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
+    if (p.host.ple_mode == "direct") t.host_available -= std::min(t.host_available, p.host.ple);
     t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
     t.host_buffers = p.host.ple;
     t.ram_reserve = platform::ram_reserve();

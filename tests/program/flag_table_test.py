@@ -52,6 +52,12 @@ CASES = [
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
+    ("deepseek41", [], None, "engram_cache_rows=1048576"),
+    ("deepseek41", ["--ple-row-cache", "0"], None, "engram_cache_rows=0"),
+    ("deepseek41", ["--ple-row-cache", "4194304"], None, "engram_cache_rows=4194304"),
+    ("deepseek41", ["--ple-row-cache", "-1"], 2, "--ple-row-cache must fit"),
+    ("deepseek41", ["--ple-row-cache", "4294967296"], 2, "--ple-row-cache must fit"),
+    ("-", ["--ple-row-cache", "0"], 2, "unknown argument: --ple-row-cache"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
