@@ -26,6 +26,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace basalt::models::gemma4 {
 namespace {
@@ -47,6 +48,7 @@ struct MmaArgs {
     KvSegs kv;
     float* out = nullptr;
     int tiles_per_seg = 1;
+    int max_chunks = kMaxChunks;
 };
 
 void check(const char* what) {
@@ -175,7 +177,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
         kmin = INT32_MAX;
         kmax = -1;
         for (int r = first; r <= last; ++r) {
-            const Split sp = split_of(a.pos[r], W);
+            const Split sp = split_of(a.pos[r], W, a.max_chunks);
             if (ch < sp.chunks) {
                 const int lo = (int) (sp.lo + ch * sp.len);
                 const int hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
@@ -190,7 +192,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             const int row = first + rr / G;
             rhead[e] = h * G + (rr % G);
             if (row <= last) {
-                const Split sp = split_of(a.pos[row], W);
+                const Split sp = split_of(a.pos[row], W, a.max_chunks);
                 rok[e] = ch < sp.chunks;
                 rrow[e] = row;
                 if (rok[e]) {
@@ -246,18 +248,34 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             }
         }
 
-    const auto stage_raw = [&](int tile, int buf) {
-        const int per_row = raw_row / 16, per_mat = kKeys * per_row, n = per_mat * (one ? 1 : 2);
+    const int cap_i = (int) cache.cap;
+    const int64_t k_stride = cache.cs ? cache.cs : (int64_t) sh.n_kv * raw_row;
+    const int64_t v_stride = cache.vcs ? cache.vcs : (int64_t) sh.n_kv * raw_row;
+    const uint8_t* k_hbase = static_cast<const uint8_t*>(cache.k) + (int64_t) h * raw_row;
+    const uint8_t* v_hbase = static_cast<const uint8_t*>(cache.v) + (int64_t) h * raw_row;
+
+    const auto stage_raw_pr = [&](int tile, int buf, auto pr_tag) {
+        constexpr int PR = decltype(pr_tag)::value;
+        constexpr int per_mat = kKeys * PR;
+        constexpr int raw_r = PR * 16;
+        const int n = one ? per_mat : 2 * per_mat;
+        uint8_t* dst_base = raw + buf * raw_stage;
         for (int i = tid; i < n; i += C::kThreads) {
-            const int which = i / per_mat, rem = i - which * per_mat, j = rem / per_row, c = rem - j * per_row;
+            const int which = one ? 0 : (i >= per_mat);
+            const int rem = which ? i - per_mat : i;
+            const int j = rem / PR, c = rem - j * PR;
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
-            const void* base = which == 0 && !one ? cache.v : cache.k;
-            const uint8_t* src = static_cast<const uint8_t*>(base) +
-                                 kv_row_off(which == 0 && !one ? cache.vcs : cache.cs,
-                                            ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, raw_row) + 16 * c;
-            cp16(raw + buf * raw_stage + which * per_mat * 16 + j * raw_row + 16 * c, src, ok);
+            const int64_t cell = ok ? (W > 0 ? (int64_t) (key % cap_i) : (int64_t) key) : 0;
+            const bool use_v = which == 0 && !one;
+            const uint8_t* src = (use_v ? v_hbase : k_hbase) + cell * (use_v ? v_stride : k_stride) + 16 * c;
+            cp16(dst_base + which * per_mat * 16 + j * raw_r + 16 * c, src, ok);
         }
+    };
+    const auto stage_raw = [&](int tile, int buf) {
+        if (kt == KvType::F4) stage_raw_pr(tile, buf, std::integral_constant<int, HD == 256 ? 9 : 18>{});
+        else if (kt == KvType::F8) stage_raw_pr(tile, buf, std::integral_constant<int, HD == 256 ? 16 : 32>{});
+        else stage_raw_pr(tile, buf, std::integral_constant<int, HD == 256 ? 32 : 64>{});
     };
     const auto stage_tiles = [&](int tile, int buf) {   // DIRECT
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
@@ -266,47 +284,73 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
+            const int64_t cell = ok ? (W > 0 ? (int64_t) (key % cap_i) : (int64_t) key) : 0;
             const __half* src = reinterpret_cast<const __half*>(
-                static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                kv_row_off(isv ? cache.vcs : cache.cs, ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, HD * 2)) + 8 * c;
+                (isv ? v_hbase : k_hbase) + cell * (isv ? v_stride : k_stride)) + 8 * c;
             cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
         }
     };
+
+    constexpr int H = HD / 2;
+    constexpr int kPairs = HD / 4;
+    static_assert(C::kThreads % kPairs == 0);
+    const int cvt_i = (tid & (kPairs - 1)) * 2;
+    const int cvt_j0 = tid / kPairs;
+    constexpr int cvt_dj = C::kThreads / kPairs;
+    float2 kn_x = make_float2(0.f, 0.f), kn_y = make_float2(0.f, 0.f);
+    const bool rot0 = cvt_i < sh.rot, rot1 = cvt_i + 1 < sh.rot;
+    int hi_blk = -1;
+    float2 hi0 = make_float2(0.f, 0.f), hi1 = make_float2(0.f, 0.f);
+    if (!DIRECT && one) {
+        kn_x = make_float2(a.k_norm[cvt_i], a.k_norm[cvt_i + 1]);
+        kn_y = make_float2(a.k_norm[cvt_i + H], a.k_norm[cvt_i + H + 1]);
+    }
+
     const auto convert = [&](int tile, int buf) {
         const uint8_t* rv = raw + buf * raw_stage;
-        if (one) {   // V as stored; K = rope(V * k_norm): two pairs (i, i + HD / 2) an item
-            constexpr int H = HD / 2;
-            for (int it = tid; it < kKeys * HD / 4; it += C::kThreads) {
-                const int j = it / (HD / 4), i = (it - j * (HD / 4)) * 2;
+        if (one) {   // V as stored; K = rope(V * k_norm): two pairs (cvt_i, cvt_i + HD / 2) an item
+            const int blk = tile >> 4;
+            if ((rot0 || rot1) && blk != hi_blk) {
+                const float2* hi = reinterpret_cast<const float2*>(a.rope.hi) + (size_t) blk * H + cvt_i;
+                if (rot0) hi0 = hi[0];
+                if (rot1) hi1 = hi[1];
+                hi_blk = blk;
+            }
+            const float2* lo_base = reinterpret_cast<const float2*>(a.rope.lo) + (size_t) ((tile * kKeys) & 255) * H + cvt_i;
+            for (int j = cvt_j0; j < kKeys; j += cvt_dj) {
                 const uint8_t* row = rv + j * raw_row;
                 float x[2], y[2];
-                raw_pair(row, HD, i, kt, x[0], x[1]);
-                raw_pair(row, HD, i + H, kt, y[0], y[1]);
-                *reinterpret_cast<__half2*>(Vt + j * C::kLd + i) = __floats2half2_rn(x[0], x[1]);
-                *reinterpret_cast<__half2*>(Vt + j * C::kLd + i + H) = __floats2half2_rn(y[0], y[1]);
-                const int pos = (int) (tile * kKeys + j);
-                const float2* lo = reinterpret_cast<const float2*>(a.rope.lo) + (size_t) (pos & 255) * H;
-                const float2* hi = reinterpret_cast<const float2*>(a.rope.hi) + (size_t) (pos >> 8) * H;
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    const float kx = x[c] * a.k_norm[i + c], ky = y[c] * a.k_norm[i + H + c];
-                    if (i + c < sh.rot) {
-                        const float2 p = hi[i + c], q = lo[i + c];
-                        const float co = p.x * q.x - p.y * q.y, si = p.y * q.x + p.x * q.y;
-                        x[c] = kx * co - ky * si;
-                        y[c] = ky * co + kx * si;
-                    } else {
-                        x[c] = kx;
-                        y[c] = ky;
-                    }
+                raw_pair(row, HD, cvt_i, kt, x[0], x[1]);
+                raw_pair(row, HD, cvt_i + H, kt, y[0], y[1]);
+                *reinterpret_cast<__half2*>(Vt + j * C::kLd + cvt_i) = __floats2half2_rn(x[0], x[1]);
+                *reinterpret_cast<__half2*>(Vt + j * C::kLd + cvt_i + H) = __floats2half2_rn(y[0], y[1]);
+                const float kx0 = x[0] * kn_x.x, ky0 = y[0] * kn_y.x;
+                const float kx1 = x[1] * kn_x.y, ky1 = y[1] * kn_y.y;
+                if (rot0) {
+                    const float2 q0 = lo_base[(size_t) j * H];
+                    const float co = hi0.x * q0.x - hi0.y * q0.y, si = hi0.y * q0.x + hi0.x * q0.y;
+                    x[0] = kx0 * co - ky0 * si;
+                    y[0] = ky0 * co + kx0 * si;
+                } else {
+                    x[0] = kx0;
+                    y[0] = ky0;
+                }
+                if (rot1) {
+                    const float2 q1 = lo_base[(size_t) j * H + 1];
+                    const float co = hi1.x * q1.x - hi1.y * q1.y, si = hi1.y * q1.x + hi1.x * q1.y;
+                    x[1] = kx1 * co - ky1 * si;
+                    y[1] = ky1 * co + kx1 * si;
+                } else {
+                    x[1] = kx1;
+                    y[1] = ky1;
                 }
                 const __half2 kx2 = __floats2half2_rn(x[0], x[1]), ky2 = __floats2half2_rn(y[0], y[1]);
-                *reinterpret_cast<__half2*>(Kt + j * C::kLd + i) = kx2;
-                *reinterpret_cast<__half2*>(Kt + j * C::kLd + i + H) = ky2;
+                *reinterpret_cast<__half2*>(Kt + j * C::kLd + cvt_i) = kx2;
+                *reinterpret_cast<__half2*>(Kt + j * C::kLd + cvt_i + H) = ky2;
                 if (klo) {
                     const float2 hx = __half22float2(kx2), hy = __half22float2(ky2);
-                    *reinterpret_cast<__half2*>(Kl + j * C::kLd + i) = __floats2half2_rn(x[0] - hx.x, x[1] - hx.y);
-                    *reinterpret_cast<__half2*>(Kl + j * C::kLd + i + H) = __floats2half2_rn(y[0] - hy.x, y[1] - hy.y);
+                    *reinterpret_cast<__half2*>(Kl + j * C::kLd + cvt_i) = __floats2half2_rn(x[0] - hx.x, x[1] - hx.y);
+                    *reinterpret_cast<__half2*>(Kl + j * C::kLd + cvt_i + H) = __floats2half2_rn(y[0] - hy.x, y[1] - hy.y);
                 }
             }
         } else {     // V and K as stored, 8 values an item
@@ -352,9 +396,11 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             Kt = reinterpret_cast<__half*>(sm) + buf * 2 * kKeys * C::kLd;
             Vt = Kt + kKeys * C::kLd;
         } else {
+            if (tile < t1) {
+                stage_raw(tile + 1, buf ^ 1);
+                cp_commit();
+            }
             convert(tile, buf);
-            if (tile < t1) stage_raw(tile + 1, buf ^ 1);
-            cp_commit();
             __syncthreads();
         }
         // this slice's partial scores of the group's 16 rows against the tile's keys
@@ -503,11 +549,12 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     check("attn_prompt");
 }
 
-void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
+void attn_chunks(const Attn& d, int rows, int max_chunks, cudaStream_t st) {
     check_shape(d.sh);
     MmaArgs a;
     a.q = d.q, a.pos = d.pos, a.k_norm = d.k_norm, a.rope = d.rope, a.sh = d.sh, a.kv_type = d.kv_type, a.kv = d.kv;
     a.out = d.scratch;
+    a.max_chunks = max_chunks;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     const int n_seg = d.kv.at.n > 0 ? d.kv.at.n : 1;
     int max_seg_rows = rows;
@@ -517,7 +564,7 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     }
     const int G = d.sh.n_head / d.sh.n_kv;
     const int need_rows = max_seg_rows * G;
-    const int chunks = (int) chunk_bound(keys);
+    const int chunks = (int) chunk_bound(keys, max_chunks);
     const auto go = [&](auto launch_fn, int rg) {
         const int P = (16 * rg) / G;
         a.tiles_per_seg = (max_seg_rows + P - 1) / P;

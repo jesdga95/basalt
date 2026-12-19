@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
 // ---- decode attention: the chunks on the tensor cores (attn_mma.cu), then their merge
 
 // grid (row * n_head): the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed once.
-__global__ void __launch_bounds__(128) attn_merge_kernel(Attn a, int rows) {
+__global__ void __launch_bounds__(128) attn_merge_kernel(Attn a, int rows, int max_chunks) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     __shared__ float wt[kMaxChunks];
@@ -208,7 +208,7 @@ __global__ void __launch_bounds__(128) attn_merge_kernel(Attn a, int rows) {
     const int hd = sh.hd;
     const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head;
     if (r >= rows) return;
-    const Split sp = split_of(a.pos[r], sh.window);
+    const Split sp = split_of(a.pos[r], sh.window, max_chunks);
     const float* part = a.scratch + ((size_t) r * sh.n_head + head) * kMaxChunks * (hd + 2);
     if (threadIdx.x == 0) {
         float M = -INFINITY;
@@ -342,8 +342,9 @@ void attn_decode(const Attn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(a.sh);
     cudaStream_t st = (cudaStream_t) stream;
-    attn_chunks(a, rows, st);
-    bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(128), 0, st, a, rows);
+    const int mc = a.sh.window > 0 ? 64 : dec_max_chunks(a.sh.n_kv);
+    attn_chunks(a, rows, mc, st);
+    bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(128), 0, st, a, rows, mc);
     check("attn_merge");
 }
 
