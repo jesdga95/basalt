@@ -228,7 +228,7 @@ bool PeerExperts::preload_kernels(std::string& err) {
         L.gate_softcap = f.gate_softcap;
         L.up_softcap = f.up_softcap;
         L.gelu = f.gelu;
-        if (f.relu2_cap > 0.f) basalt::kernels::native_expert_gateless(L, f.relu2_cap);
+        if (f.relu2) basalt::kernels::native_expert_gateless(L, f.relu2_cap);
         if (is_exl3_family(f.gu_type)) continue;   // the v8 launcher loads its own images on its first launch; native_expert_grouped would warm the non-v8 ones
         bool seen = false;
         for (const auto& o : preloaded) seen = seen || same_kernels(o, L);

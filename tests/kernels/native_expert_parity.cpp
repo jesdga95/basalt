@@ -8,7 +8,7 @@
 //     build/native_expert_parity --synthetic nvfp4/nvfp4      NVFP4: the CPU tier and the GPU's generic kernels
 //     build/native_expert_parity --experts FILE [layer ...]   NVFP4 experts of a pack's experts.bin or a .basalt
 //     build/native_expert_parity --gemma4                     Gemma 4's NVFP4 and MXFP8 GELU experts, CPU and GPU
-//     build/native_expert_parity --nemotronh                  Nemotron-H's ungated relu2 experts (NVFP4, IQ4_XS/IQ4_NL)
+//     build/native_expert_parity --nemotronh                  Nemotron-H's gateless relu2 experts (NVFP4, IQ4_XS/IQ4_NL)
 //     build/native_expert_parity --gateless                   a gateless squared-ReLU MXFP4 expert, CPU and GPU
 //
 // (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
                              "       native_expert_parity --mxfp4 [GU]   (MXFP4 down at the deepseek41 geometry, CPU tier only)\n"
                              "       native_expert_parity --experts experts.bin|MODEL.basalt [layer ...]   (NVFP4)\n"
                              "       native_expert_parity --gemma4   (NVFP4 and MXFP8 GELU experts at Gemma 4's geometry)\n"
-                             "       native_expert_parity --nemotronh   (ungated relu2 experts at Nemotron 3 Super's geometry)\n"
+                             "       native_expert_parity --nemotronh   (gateless relu2 experts at Nemotron 3 Super's geometry)\n"
                              "       native_expert_parity --q5_1-min\n"
                              "       native_expert_parity --q8k-quant\n"
                              "       native_expert_parity --bf16-embd\n"

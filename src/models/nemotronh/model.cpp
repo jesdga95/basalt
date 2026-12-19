@@ -117,7 +117,8 @@ bool NemotronModel::check_expert_layouts(std::string& err) {
                   std::to_string(g.n_ff_exp) + ") have no grouped kernel for the card";
             return false;
         }
-        const kernels::NativeExpertLayout L = kernels::native_expert_layout_ungated(e.gu_type, e.d_type, W, g.n_ff_exp);
+        kernels::NativeExpertLayout L = kernels::native_expert_layout(e.gu_type, e.d_type, W, g.n_ff_exp);
+        kernels::native_expert_gateless(L, 0.0f);
         // the blob may be padded to whole blocks and 16 bytes (the NVFP4 packs are): the rows and the tail are the layout's
         if (e.blob_bytes != L.bytes && e.blob_bytes != kernels::native_expert_stride(e.gu_type, L.bytes)) {
             err = "nemotronh: layer " + std::to_string(l) + "'s expert blob is " + std::to_string(e.blob_bytes) + " bytes; its " +
@@ -148,7 +149,7 @@ core::ExpertTierSpec NemotronModel::tier_spec() const {
         L.d_type = e.d_type;
         L.offset = e.offset;
         L.blob_bytes = e.blob_bytes;
-        L.ungated = true;
+        L.relu2 = true;
         s.layers.push_back(L);
     }
     s.path = path_;

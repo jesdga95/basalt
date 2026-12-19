@@ -659,8 +659,9 @@ int check_nemotronh(cudaStream_t s) {
             ++failures;
             continue;
         }
-        cpu::native_fmt_ungated(f);
-        K::NativeExpertLayout L = K::native_expert_layout_ungated(up_type, d_type, NE, NF);
+        cpu::native_fmt_gateless(f, 0.f);
+        K::NativeExpertLayout L = K::native_expert_layout(up_type, d_type, NE, NF);
+        K::native_expert_gateless(L, 0.f);
         if (L.bytes != f.bytes || L.up_off != f.up_off || L.down_off != f.down_off || L.d_row != f.d_row || !L.relu2) {
             std::printf("nemotronh %s: gpu layout %zu B differs from the CPU's %zu B  FAIL\n", name, L.bytes, f.bytes);
             ++failures;

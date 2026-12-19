@@ -78,19 +78,6 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
     }
 }
 
-// The ungated expert's activation, then the q8_1 blocks: h = relu(u)^2 of the up rows, which sit in `gate`.
-__global__ void __launch_bounds__(256) ungated_relu2_q8_1_entries_kernel(const float* __restrict__ gate,
-                                                                 const int32_t* __restrict__ grp_start,
-                                                                 const int32_t* __restrict__ n_groups, int n_ff,
-                                                                 block_q8_1* __restrict__ hq) {
-    const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
-    for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
-         i += (long long) gridDim.x * blockDim.x) {
-        const float u = fmaxf(gate[i], 0.0f);
-        q8_1_store(__fmul_rn(u, u), hq, i);
-    }
-}
-
 // ---------------------------------------------------------------- dequant (dequantize.cuh)
 template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
 template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }

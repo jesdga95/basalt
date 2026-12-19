@@ -398,7 +398,7 @@ void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob) {
         int flo = 0, fhi = 0, dlo = 0, dhi = 0;
         group_rows(g, n_groups_, (int) f.n_ff, flo, fhi);
         group_rows(g, n_groups_, (int) f.n_embd, dlo, dhi);
-        if (f.relu2_cap <= 0.f) add(g, blob + (size_t) flo * f.gu_row, (uint64_t) (fhi - flo) * f.gu_row);   // gateless: no gate rows
+        if (!f.relu2) add(g, blob + (size_t) flo * f.gu_row, (uint64_t) (fhi - flo) * f.gu_row);   // gateless: no gate rows
         add(g, blob + f.up_off + (size_t) flo * f.up_row, (uint64_t) (fhi - flo) * f.up_row);
         add(g, blob + f.down_off + (size_t) dlo * f.d_row, (uint64_t) (dhi - dlo) * f.d_row);
     }

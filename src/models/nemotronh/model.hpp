@@ -1,6 +1,6 @@
 // src/models/nemotronh/model.hpp - a loaded nemotronh pack: the dense tensors on the GPU, the routed experts in the shared
 // expert tier (core/expert_tier.hpp), computed at the experts' width (the latent width when the model has one) with the
-// ungated relu^2 activation. Loads through open_pack + the shared loader.
+// gateless relu^2 activation. Loads through open_pack + the shared loader.
 #pragma once
 
 #include "basalt/model/adapter.hpp"

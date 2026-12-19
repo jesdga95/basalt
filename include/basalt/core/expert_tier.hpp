@@ -51,8 +51,8 @@ struct ExpertTierSpec {
         float gate_softcap = 0;   ///< > 0: SiTU-GLU softcap on gate (cg * tanh(g/cg) * sigmoid(g))
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
         bool gelu = false;        ///< the GELU gate (tanh form) in place of the SwiGLU
-        bool ungated = false;     ///< not gated: a blob is [up | down] and h = relu(u)^2 (kernels::cpu::native_fmt_ungated)
-        float relu2 = 0;          ///< > 0: gateless experts, blob [up | down], h = relu(c tanh(u / c))^2 with c = relu2
+        bool relu2 = false;       ///< gateless experts: a blob is [up | down] and h = relu(u)^2 (kernels::cpu::native_fmt_gateless)
+        float relu2_cap = 0;      ///< > 0 (with relu2): h = relu(c tanh(u / c))^2 with c = relu2_cap
         /// v8: optional per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform.
         std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{};
         std::vector<uint64_t> expert_offset{}, expert_bytes{};

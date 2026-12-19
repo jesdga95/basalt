@@ -67,22 +67,19 @@ struct NativeExpertLayout {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     /// The gated activation is GELU in its tanh form, h = gelu_tanh(g) up, instead of SiLU (not with the limit or the caps).
     bool gelu = false;
-    /// Not gated: the blob is [up | down], the up rows in the gate rows' place, and h = relu(u)^2 (Nemotron-H's experts).
+    /// No gate rows (native_expert_gateless): the blob is [up rows | down rows] and h = relu(u)^2, or relu(c tanh(u / c))^2
+    /// with c = relu2_cap when that is > 0 (not with the other activations).
     bool relu2 = false;
-    /// > 0: no gate rows (native_expert_gateless): the blob is [up rows | down rows] and h = relu(c tanh(u / c))^2 with
-    /// c = relu2_cap (not with the other activations).
     float relu2_cap = 0.0f;
 };
 /// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
-/// relu(cap tanh(u / cap))^2.
+/// relu(cap tanh(u / cap))^2, or relu(u)^2 for cap 0 (NVFP4: the tail {s_up, s_up, s_down, 0}).
 void native_expert_gateless(NativeExpertLayout& L, float cap);
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.
 /// `up_type`: the up rows' type (-1: gu_type).
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.0f,
                                         int up_type = -1);
-/// The layout of an expert that is not gated: [up | down] blobs (NVFP4: the tail {s_up, s_up, s_down, 0}), `relu2` set.
-NativeExpertLayout native_expert_layout_ungated(int up_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// Whether `native_expert_grouped` has kernels for this gate/up and down type pair at these dimensions, and the
 /// prompt path's dequantizer takes both (checked for every layer at startup, before anything is allocated).  A layer
 /// whose up type differs (`up_type`, -1: the same) is covered only for the mixes the kernels are built for.
