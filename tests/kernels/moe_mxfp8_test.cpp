@@ -77,12 +77,13 @@ void fill_mxfp4(uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed) {
     }
 }
 
-// The MXFP4-weight product: experts of [256 x 512] with 0, 67, 96, 97, 191 and 271 rows (0-row, 96/97 block
-// boundary, 191 just short of two full blocks and a tail past two blocks) gathered from 91 tokens and scattered,
-// against double precision over the stored activation codes and E2M1 codes; and a row alone the same bits.
+// The MXFP4-weight product: experts of [256 x 512] with 0, 56, 67, 96, 97, 191 and 271 rows (0-row, 56-row
+// warp_m=1 LiveMT=1 path, 96/97 block boundary, 191 just short of two full blocks and a tail past two blocks) gathered
+// from 91 tokens and scattered, against double precision over the stored activation codes and E2M1 codes; and a row
+// alone the same bits. The non-GATHER instantiation (ids = null, the down product's) runs the same pairs too.
 int mxfp4_section() {
     const int R = 256, C = 512, tokens = 91;
-    const int counts[] = {0, 67, 96, 97, 191, 271};
+    const int counts[] = {0, 56, 67, 96, 97, 191, 271};
     const int n = (int) (sizeof(counts) / sizeof(counts[0]));
     int pairs = 0;
     for (int c : counts) pairs += c;
@@ -210,8 +211,43 @@ int mxfp4_section() {
     std::printf("moe_mxfp8 MXFP4 weights, squared-ReLU planes: %lld of %lld codes a step off, %lld further, %lld scales differ\n",
                 (long long) code_off, (long long) n_codes, (long long) code_far, (long long) scale_off_n);
     const bool relu2_ok = code_far == 0 && code_off * 10000 <= n_codes && scale_off_n * 1000 <= (int64_t) pairs * (R / 32);
-    for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk, dh}) cudaFree(q);
-    return worst < 2e-5 && same && relu2_ok ? 0 : 1;
+    // The non-GATHER instantiation (ids = null, the down product's): the same pair rows quantized into pair-indexed
+    // activation planes, scattered to the same outputs, checked against double precision.
+    void* da_n;
+    ck(cudaMalloc(&da_n, mx::act_bytes(pairs, C)), "malloc");
+    mx::quantize_rows(dx, dids, pairs, C, C, da_n, nullptr);
+    std::vector<uint8_t> han(mx::act_bytes(pairs, C));
+    ck(cudaMemcpy(han.data(), da_n, han.size(), cudaMemcpyDeviceToHost), "copy");
+    p.act = da_n;
+    p.act_rows = pairs;
+    p.ids = nullptr;
+    p.blocks = mx::max_blocks_w4(pairs, n);
+    ck(cudaMemset(dout, 0, (size_t) pairs * R * 4), "memset");
+    mx::run(p, nullptr);
+    ck(cudaDeviceSynchronize(), "mxfp4 product (no gather)");
+    std::vector<float> houtn((size_t) pairs * R);
+    ck(cudaMemcpy(houtn.data(), dout, houtn.size() * 4, cudaMemcpyDeviceToHost), "copy");
+    const size_t nsoff = ((size_t) pairs * C + 15) & ~(size_t) 15;
+    double worst_n = 0.0;
+    for (int j = 0; j < n; ++j)
+        for (int i = hb[j]; i < hb[j + 1]; ++i)
+            for (int r = 0; r < R; ++r) {
+                const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + j * stride) + (size_t) r * (C / 32);
+                double sum = 0.0;
+                for (int b = 0; b < C / 32; ++b) {
+                    double part = 0.0;
+                    for (int k = 0; k < 32; ++k) {
+                        const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
+                        part += e4m3_d(han[(size_t) i * C + b * 32 + k]) * e2m1_d(c);
+                    }
+                    sum += part * ue8m0_d(han[nsoff + (size_t) i * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                }
+                const double got = houtn[(size_t) hdst[i] * R + r];
+                worst_n = std::max(worst_n, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
+            }
+    std::printf("moe_mxfp8 MXFP4 weights, non-GATHER: max_rel=%.3e\n", worst_n);
+    for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk, dh, da_n}) cudaFree(q);
+    return worst < 2e-5 && worst_n < 2e-5 && same && relu2_ok ? 0 : 1;
 }
 
 // The MXFP4 product at Mistral 5 Nano's shapes: 8,192 tokens x 10 experts over 512 experts, up [4096 x 768] and down
