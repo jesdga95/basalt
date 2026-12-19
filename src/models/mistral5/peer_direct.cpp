@@ -1,6 +1,8 @@
 // src/models/mistral5/peer_direct.cpp - see peer_direct.hpp.
 #include "models/mistral5/peer_direct.hpp"
 
+#include "basalt/core/memcpy_batch.hpp"
+
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -326,6 +328,19 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
                 return nullptr;
             }
             (void) cudaGetLastError();
+        }
+        bool link_ok = false;
+        {
+            core::OnDevice on(p.main_dev);
+            link_ok = core::peer_copy_verified(s.dev, nullptr);
+        }
+        if (link_ok) {
+            core::OnDevice on(s.dev);
+            link_ok = core::peer_copy_verified(p.main_dev, nullptr);
+        }
+        if (!link_ok) {
+            why = "peer copy check failed between cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev);
+            return nullptr;
         }
     }
     const size_t tab_n = (size_t) p.n_moe * p.E;
