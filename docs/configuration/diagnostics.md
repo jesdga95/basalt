@@ -201,7 +201,8 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 
 On a terminal, the [server log](../running.md#the-console-log) highlights loading, prompt reading and generation.
 Green marks `ready`, `loaded` and `end=stop`. Yellow marks warnings and `end=length`. Red marks errors.
-Redirected output stays plain, as does output with `TERM=dumb`.
+Redirected output stays plain, as does output with `TERM=dumb` or a nonempty `NO_COLOR`.
+Pass `--log-colors {auto,on,off}` (CLI or config) or set `BASALT_LOG_COLORS` (`auto`, `on`, or `off`) to override the default `auto` mode; `--log-colors` takes precedence over `BASALT_LOG_COLORS`. `on` always wraps the console stream in ANSI colors even when redirected or with `TERM=dumb` or `NO_COLOR`; `off` disables color. The browser's log buffer stays plain.
 
 ## Environment variables
 
@@ -209,7 +210,8 @@ Redirected output stays plain, as does output with `TERM=dumb`.
 | --- | --- |
 | `CUDA_VISIBLE_DEVICES` | Narrows the cards the engine sees; `gpu` numbers count within its list ([GPUs](gpus.md)). |
 | `CUBLAS_WORKSPACE_CONFIG` | When unset, adapters that supply their own cuBLAS workspaces (currently `qwen4exp`) set `:16:8` for the default pool. An explicit value takes precedence; other adapters leave it unchanged. |
-| `NO_COLOR` | Set to any nonempty value (such as `1`) to disable all [console colors](#console-colors) in the server. |
+| `NO_COLOR` | Set to any nonempty value (such as `1`) to disable [console colors](#console-colors) in the server when using `auto` mode. |
+| `BASALT_LOG_COLORS` | [Console color](#console-colors) mode when `--log-colors` is not passed: `auto` (default, also when unset or empty), `on`, or `off`. Any other nonempty value fails at startup when selected. |
 | `BASALT_I8_RASTER` | The int8 prompt GEMM's raster group in token tiles: `0` tokens fastest, N that many tiles a group. Unset: tokens fastest below 64 MB of L2, 4 tiles above. |
 | `BASALT_QSA_UNION_CAP` | Qwen4-35B-A3B and Flash-Next prompt reads: cap of the sparse-attention union kernel in blocks, 1 up to its limit. For sweeps; the output is deterministic for a cap. |
 | `BASALT_QSA_DUMP` | Path: append each prompt chunk's sparse-attention selection to this file, to compare with another implementation. |

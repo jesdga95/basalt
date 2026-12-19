@@ -557,6 +557,9 @@ debug.doc = {type = "switch", default = "off", text = "One log line per request,
 request-lines.flag = {action = "switch"}
 request-lines.help = "echo the engine's per-request summary on stdout, for a supervisor that only sees this output"
 request-lines.doc = {type = "switch", default = "off", text = "Echo the per-request summary on stdout."}
+log-colors.flag = {value = "MODE", choices = ["auto", "on", "off"]}
+log-colors.help = "console log colors: auto (terminal only), on (always), or off (never); overrides BASALT_LOG_COLORS (default auto)"
+log-colors.doc = {type = "auto, on, or off", default = "`auto`", text = "ANSI colors in the server console log: `auto` colors a terminal unless `TERM=dumb` or `NO_COLOR` is set, `on` always colors, and `off` turns colors off. Overrides `BASALT_LOG_COLORS`."}
 lazy.flag = {action = "switch"}
 lazy.help = "start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays"
 lazy.doc = {type = "switch", default = "off", text = "Start unloaded; load on the first request. Drops a sidecar encoder."}
