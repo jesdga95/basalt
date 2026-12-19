@@ -644,6 +644,9 @@ min-free-vram-mib.doc = {type = "integer", default = "off", text = "Load an unlo
 reasoning-effort.flag = {type = "lower", choices = ["none", "low", "medium", "high", "xhigh", "max"], scope = "entry"}
 reasoning-effort.help = "default reasoning effort for requests that name none (no effort, thinking switch or budget); unset, the model's template decides"
 reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max`", default = "unset (the template's default)", text = "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."}
+effort-position.flag = {choices = ["start", "end"], default = "start", scope = "entry"}
+effort-position.help = "where a non-default reasoning_effort is placed on templates that support it: start (default, top of prompt) or end (a short system turn right before the answer, keeping the cached prefix when effort changes)"
+effort-position.doc = {type = "`start` or `end`", default = "`start`", text = "Where a non-default `reasoning_effort` goes on templates that support a trailing effort turn (e.g. Qwen3.8-Flash-Next): `start` renders at the top of the prompt; `end` puts it in a short system turn right before the answer and passes `--tail-role-token` so changing the effort keeps the cached prefix. See [sampling](sampling.md#thinking)."}
 reasoning-budget-tokens.flag = {value = "N", type = "budget", scope = "entry"}
 reasoning-budget-tokens.help = "default thinking budget for requests that leave reasoning_budget_tokens out (0 = none): at the budget the thinking is closed and the answer starts, so set it below the request's max_tokens"
 reasoning-budget-tokens.doc = {type = "integer", default = "`0`", text = "Thinking budget for requests that name none. A request's own value wins."}

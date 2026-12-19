@@ -105,6 +105,10 @@ them, and decode speed stays within a few percent.
 - **Budget close:** `--reasoning-wrap-up bare` closes thinking with the model's closing marker when a budget is reached.
   The default, `model`, uses the model's wrap-up sentence when it defines one and there is room for it. In a config file use
   `"reasoning-wrap-up": "bare"` under `engine` or in a model entry.
+- **Effort position:** `--effort-position end` (or `"effort-position": "end"` under `engine` or in a model entry; default
+  `start`) places a non-default `reasoning_effort` in a short system turn right before the answer on templates that support it
+  (such as Qwen3.8-Flash-Next) and passes `--tail-role-token` to the engine so changing the effort keeps the cached prefix.
+  Models whose dialect does not define a trailing effort turn (such as Qwen4) warn and keep the effort at the start.
 
 ## Answer now
 

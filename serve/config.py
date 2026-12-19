@@ -63,6 +63,33 @@ def grammar_words(known: set[str] | None) -> list[str]:
     return ["--grammar", "on"] if known is not None and "--grammar" in known else []
 
 
+def effort_end_words(position, dialect, known, margs: list[str], files: dict,
+                     mock_engine: bool = False) -> tuple[list[str], bool, str | None]:
+    """(engine_words, effort_end, warning) for `--effort-position`. With `"end"` on a dialect that has a trailing
+    effort turn, adds `--tail-role-token ID` (unless already in `margs`) so the engine checkpoints before the
+    effort turn; warns and leaves effort at the top when the dialect, engine or tokenizer cannot support it."""
+    if position != "end":
+        return [], False, None
+    if not dialect.effort_turn:
+        return [], False, (f"effort-position end is not supported by the {dialect.name or 'model'} dialect; "
+                           "effort stays at the top")
+    if mock_engine:
+        return [], True, None
+    if known is None or "--tail-role-token" not in known:
+        return [], False, "effort-position end needs an engine with --tail-role-token; effort stays at the top"
+    if any(w == "--tail-role-token" or w.startswith("--tail-role-token=") for w in margs):
+        return [], True, None
+    role = None
+    if "vocab.json" in files:
+        try:
+            role = json.loads(files["vocab.json"].decode("utf-8")).get("system")
+        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+            role = None
+    if isinstance(role, bool) or not isinstance(role, int) or role < 0:
+        return [], False, "effort-position end needs a single 'system' token in vocab.json; effort stays at the top"
+    return ["--tail-role-token", str(role)], True, None
+
+
 def split_engine_extras(extras: list[str]) -> list[str]:
     """The unknown command-line words, which go to the engine as typed: it parses its own flags and their values.
     A `--flag=VALUE` word is split in two, as the engine has no `=` form. ValueError for a leading word that is not
