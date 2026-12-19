@@ -142,18 +142,21 @@ def settings_checks(argv: list[str]) -> list[Check]:
     if not checks:
         checks = [("model", True, f"model: {m.model}") for m, *_rest in settings if m.model]
     a = settings[0][0]
-    try:
-        check_listener(a.host, a.port, "--port")
-    except ValueError as e:
-        checks.append(("port", False, str(e)))
-    except OSError as e:
-        if serves_basalt(a.host, a.port):           # a Basalt server already runs there: the port is in the right hands
-            checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
-        else:
-            checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
-                                          "or give another with --port N"))
+    if a.listen_fd is not None:                         # the socket is passed in at start: no port to bind
+        checks.append(("port", True, f"--listen-fd {a.listen_fd}: the socket is passed in, no port is bound"))
     else:
-        checks.append(("port", True, f"port {a.port} on {a.host} is free"))
+        try:
+            check_listener(a.host, a.port, "--port")
+        except ValueError as e:
+            checks.append(("port", False, str(e)))
+        except OSError as e:
+            if serves_basalt(a.host, a.port):           # a Basalt server already runs there: the port is in the right hands
+                checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
+            else:
+                checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
+                                              "or give another with --port N"))
+        else:
+            checks.append(("port", True, f"port {a.port} on {a.host} is free"))
     try:
         web_host = check_web_listener(a)
     except ValueError as e:

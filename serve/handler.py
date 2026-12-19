@@ -913,10 +913,44 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None) -> ThreadingHTTPServer:
+def listen_socket(fd: int) -> socket.socket:
+    """The listening TCP socket already open on descriptor `fd` (--listen-fd), as systemd socket activation passes
+    one. ValueError when the descriptor holds something else."""
+    if fd < 0:
+        raise ValueError(f"--listen-fd {fd}: not a socket")
+    try:
+        sock = socket.socket(fileno=fd)
+    except OSError as e:
+        raise ValueError(f"--listen-fd {fd}: not a socket ({e.strerror or e})") from None
+    why = ""
+    try:
+        listening = (sock.family in (socket.AF_INET, socket.AF_INET6) and sock.type == socket.SOCK_STREAM
+                     and sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+    except OSError as e:                # a state that can't be read is refused, never assumed
+        listening, why = False, f" ({e.strerror or e})"
+    if not listening:
+        sock.detach()
+        raise ValueError(f"--listen-fd {fd}: not a listening TCP socket{why}")
+    sock.set_inheritable(False)     # systemd passes it inheritable; no process the server starts may hold the API's socket
+    return sock
+
+
+def _server(address, handler, sock: socket.socket | None) -> Server:
+    """A Server bound to `address`, or on `sock` when one is given (bound and listening already)."""
+    if sock is None:
+        return Server(address, handler)
+    httpd = Server(address, handler, bind_and_activate=False)
+    httpd.socket.close()
+    httpd.socket, httpd.server_address = sock, sock.getsockname()
+    return httpd
+
+
+def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None,
+          sock: socket.socket | None = None) -> ThreadingHTTPServer:
     """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
     `web_host`/`web_port`, the client APIs on `host`/`port`; the API-side server is returned, its `.web` holding the
-    page-side one, and both end with it. Without `web_port`: one socket."""
+    page-side one, and both end with it. Without `web_port`: one socket. `sock` (--listen-fd), when given, is the
+    API-side socket in place of binding `host`:`port`."""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared
     split = web_port is not None
@@ -927,12 +961,12 @@ def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0
     if router.services:                                 # with models still to register, they start it
         router.start_telemetry()
     if not split:
-        httpd = Server((host, port), make_handler(router))
+        httpd = _server((host, port), make_handler(router), sock)
         httpd.ui_state = UIState(router)
     else:
         # the API on an address of its own is named to the page; on any address or the page's, the page uses its own host
         api_host = None if host in ("0.0.0.0", "", "::") or host == web_host else url_host(host)
-        httpd = Server((host, port), make_handler(router, surface="api", web_port=web_port))
+        httpd = _server((host, port), make_handler(router, surface="api", web_port=web_port), sock)
         try:
             web = Server((web_host, web_port), make_handler(router, surface="web",
                                                             api_script=api_origin_script(api_host, port)))
