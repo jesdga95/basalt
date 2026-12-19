@@ -172,7 +172,8 @@ public:
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
+                                     const model::PrefillCallbacks&) override;
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -290,6 +291,7 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;
+    const std::function<bool()>* stop_ = nullptr;   // the read in hand's stop test (prefill_chunk only)
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

@@ -5,6 +5,7 @@
 #include "models/mistral5/prompt_peer.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -218,6 +219,8 @@ void PromptPath::free_all(bool peer) {
     hold_ = false;
 }
 
+int PromptPath::pass_limit() const { return kPassChunks; }
+
 void PromptPath::use(int s) {
     w_->streams = pass_streams_[(size_t) s];
     w_->io = pass_io_[(size_t) s];
@@ -273,10 +276,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
+    // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
+    uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
     for (int round = 0;; ++round) {
-        const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
+        const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             return fail_read("cannot query free memory for the prompt path");
         }
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
@@ -285,6 +290,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need);
+        if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
+            extra = 0;
+            round = -1;
+            continue;
+        }
         if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
@@ -301,12 +311,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         tier->settle();
         most = most_off();
     }
-    // Keep the single-chunk row boundaries. Changing the width can change the products' rounding.
-    // Use only the remaining room for extra streams, without another lend or a smaller chunk.
+    // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
+    // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
-    if (most > 0 && rows_ < want) {
+    if (most > 0 && rows > rows_) {
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             return fail_read("cannot query free memory for prompt passes");
         }
         const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;

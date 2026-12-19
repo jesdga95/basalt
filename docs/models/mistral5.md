@@ -60,10 +60,12 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. When a full chunk cannot fit, smaller chunks can share a pass. Each layer whose experts are not
+  of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
+  streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer whose experts are not
   all on one peer card stages them once for the pass while each chunk keeps its own residual streams and positions;
   with two or more peer cards, a layer whose experts all have homes on one Blackwell peer can compute its prompt
-  experts and their combine on that card. Older peers stage their layers on the main card.
+  experts and their combine on that card. Older peers stage their layers on the main card. A final tail of up to 320 rows
+  with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
@@ -105,13 +107,16 @@ The v15 Mistral format: `[SYSTEM_PROMPT]`, the tools as JSON in `[AVAILABLE_TOOL
 `[MODEL_SETTINGS]` before the first user turn, `[INST]` user turns, the reply's reasoning between `[THINK]` and `[/THINK]`,
 tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS]`. Earlier replies keep their reasoning.
 Consecutive user messages are one `[INST]` turn and consecutive assistant messages one reply, their texts a blank line
-apart.
+apart. A user turn of text and then one picture is rendered with the picture first.
 
 - Reasoning effort: `low`, `high` (the default) and `max`. `minimal` is `low`, `medium` is `high`, `xhigh` is `max`. The
   model always reasons first; `none` asks for `low`.
 - Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` leaves the tools out of the prompt.
+- Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
+  and `json_object` the schema of any object or array, as the release's tokenizer does. The grammar holds the reply to the
+  format as before.
 - Stops: `</s>` ends a reply. Sampling options are the server's (`temperature`, `top_p`, `min_p`, `seed`, penalties, `logit_bias`,
   `stop`); greedy is `temperature` 0.
 
