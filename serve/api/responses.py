@@ -690,7 +690,7 @@ class Assembler:
         self.item = item
         self._chunks.clear()
         self._call_idx = None
-        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call"):
+        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call", "tool_search_call"):
             item["logprobs"] = []
             if item["type"] != "reasoning":
                 self._call_idx = len(self.calls)
