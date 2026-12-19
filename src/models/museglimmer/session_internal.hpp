@@ -101,6 +101,11 @@ public:
     /// context (their cost was the gap to undrafted rounds), and a slot's rings start again from the first window that
     /// commits once it drafts (note_commit), the block reading the context from there.
     static bool no_context(const model::BatchView& v) { return v.n >= kOneRowSlots && v.w.rows == v.n; }
+    /// Two to kFullWindowSlots running slots each draft and verify their whole window's share of the rows: two slots' full
+    /// windows outrun the confident rule's two to four drafts a slot (measured: two slots +13% together, three +3%, four
+    /// and eight 5-8% below it). A lone slot keeps its own window.
+    bool full_draft_windows(int slots) const override { return slots >= 2 && slots <= kFullWindowSlots; }
+    static constexpr int kFullWindowSlots = 3;
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)
