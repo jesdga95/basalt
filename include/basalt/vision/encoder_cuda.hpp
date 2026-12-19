@@ -21,7 +21,10 @@ public:
     CudaEncoder& operator=(const CudaEncoder&) = delete;
 
     /// Uploads the weights of `mp` to the current device and sizes the buffers for `max_tokens` merged tokens.
-    bool init(const Mmproj& mp, int max_tokens, std::string& err);
+    /// `stream=false` stages the full weight image in host RAM as today; `stream=true` allocates no host image and
+    /// fills the device arena from the source model file at `init` (generic Qwen3-VL tower only; other tower layouts
+    /// are refused).
+    bool init(const Mmproj& mp, int max_tokens, std::string& err, bool stream = false);
 
     /// The lent-memory form of `init`: `stage` copies the weights into one host image (page-locked when `pinned`, so
     /// the upload runs at link speed), `create` makes the stream and product handle on the current device, and
@@ -30,7 +33,10 @@ public:
     /// stream and forgets the region; the encoder can attach to another region (or this one again) afterwards.
     /// When `pinned` is requested and the driver refuses page-locked memory, `stage` logs a warning and falls back to
     /// pageable host memory.
-    bool stage(const Mmproj& mp, bool pinned, std::string& err);
+    /// `stream=false` stages the full weight image in host RAM as today; `stream=true` allocates no host image and
+    /// fills the device arena from the source model file at `attach` (generic Qwen3-VL tower only; other tower
+    /// layouts are refused).
+    bool stage(const Mmproj& mp, bool pinned, std::string& err, bool stream = false);
     bool create(std::string& err);
     size_t weights_bytes() const;
     /// Whether the staged weight image is page-locked (false when the driver refused pinning and the image is pageable).

@@ -1,7 +1,9 @@
 // src/vision/encoder_cuda.cu - see basalt/vision/encoder_cuda.hpp.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
 #include <cublas_v2.h>
@@ -136,6 +138,13 @@ struct CudaEncoder::Impl {
     size_t o_wpatch = 0, o_wpatch2 = 0, o_bpatch = 0, o_pos = 0, o_postw = 0, o_postb = 0, o_bm0 = 0, o_bm2 = 0, o_wm0 = 0, o_wm2 = 0, o_newline = 0;
     size_t o_wpatch16 = 0, o_cls = 0;
     std::vector<LayerOff> LO;
+    // streaming weight source (generic tower): no host image; the arena is filled from the source file at attach
+    bool stream_ = false;
+    core::FileRange source_range_;
+    int source_fd_ = -1;
+    struct Seg { size_t dst; uint64_t src; size_t bytes; };
+    std::vector<Seg> segs_;
+    struct PatchOp { bool valid = false; uint64_t sum0 = 0, sum1 = 0, inter0 = 0, inter1 = 0; size_t each_bytes = 0; } patch_op_;
     // placement
     uint8_t* arena = nullptr;
     size_t arena_size = 0;
@@ -162,6 +171,10 @@ struct CudaEncoder::Impl {
 
     void fail(const std::string& s) { err = s; }
     ~Impl() {
+        if (source_fd_ >= 0) {
+            platform::close_fd(source_fd_);
+            source_fd_ = -1;
+        }
         const basalt::core::OnDevice od(device);
         if (stream) (void) cudaStreamSynchronize(stream);
         if (own) {
@@ -283,11 +296,20 @@ struct CudaEncoder::Impl {
         return true;
     }
 
-    bool stage(const Mmproj& m, bool pinned, std::string& e) {
+    bool stage(const Mmproj& m, bool pinned, std::string& e, bool streaming) {
+        segs_.clear();
+        patch_op_ = {};
+        if (source_fd_ >= 0) { platform::close_fd(source_fd_); source_fd_ = -1; }
+        source_range_ = {};
+        stream_ = false;
         const Hparams& h = m.hp();
         cls = m.find("v.class_embd") != nullptr;
         pool = m.find("mm.input_projection.weight") != nullptr;
         K = pool ? h.merge : 2;
+        if (streaming && (cls || pool || m.projector() == "hy_v4_flash")) {
+            e = "vision streaming is not supported for this vision tower";
+            return false;
+        }
         if (pool && (K < 2 || h.rope_theta <= 0.f)) {
             e = "unexpected projector hyper-parameters";
             return false;
@@ -308,6 +330,7 @@ struct CudaEncoder::Impl {
         if (cls) return stage_cls(m, pinned, e);
         if (pool) return stage_pool(m, pinned, e);
         hy4 = m.projector() == "hy_v4_flash";
+        stream_ = streaming;
         if (hy4) {
             const TensorRef* pt = m.find("v.position_embd.weight");
             const int64_t rows = pt && pt->ne.size() == 2 && pt->ne[0] == E ? pt->ne[1] : 0;
@@ -341,6 +364,66 @@ struct CudaEncoder::Impl {
             y.wup = take((size_t) F * E * 2); y.wdown = take((size_t) E * F * 2);
         }
         wbytes = cur;
+        release_image();
+        if (stream_) {
+            source_range_ = m.range();
+            source_fd_ = platform::open_fd_utf8(source_range_.path);
+            if (source_fd_ < 0) {
+                e = "cannot open " + source_range_.path;
+                source_range_ = {};
+                stream_ = false;
+                return false;
+            }
+            std::string er;
+            bool ok = true;
+            auto seg = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
+                const auto* t = m.need(n, type, count, er);
+                if (!t) { ok = false; return; }
+                segs_.push_back(Seg{off, t->file_offset, (size_t) count * esize});
+            };
+            auto f32s = [&](size_t off, const std::string& n, int64_t c) { seg(off, n, 0, c, 4); };
+            auto b16s = [&](size_t off, const std::string& n, int64_t c) { seg(off, n, 30, c, 2); };
+            const auto* w0 = m.need("v.patch_embd.weight", 0, (int64_t) E * 768, er);
+            const auto* w1 = m.need("v.patch_embd.weight.1", 0, (int64_t) E * 768, er);
+            if (w0 && w1) {
+                patch_op_.valid = true;
+                patch_op_.sum0 = patch_op_.inter0 = w0->file_offset;
+                patch_op_.sum1 = patch_op_.inter1 = w1->file_offset;
+                patch_op_.each_bytes = (size_t) E * 768 * 4;
+            } else ok = false;
+            f32s(o_bpatch, "v.patch_embd.bias", E);
+            f32s(o_pos, "v.position_embd.weight", (int64_t) E * 2304);
+            f32s(o_postw, "v.post_ln.weight", E);
+            f32s(o_postb, "v.post_ln.bias", E);
+            f32s(o_bm0, "mm.0.bias", 4 * E);
+            f32s(o_bm2, "mm.2.bias", proj);
+            b16s(o_wm0, "mm.0.weight", (int64_t) 4 * E * 4 * E);
+            b16s(o_wm2, "mm.2.weight", (int64_t) 4 * E * proj);
+            for (int l = 0; ok && l < layers; ++l) {
+                const std::string p = "v.blk." + std::to_string(l) + ".";
+                const LayerOff& y = LO[l];
+                f32s(y.ln1w, p + "ln1.weight", E); f32s(y.ln1b, p + "ln1.bias", E);
+                f32s(y.ln2w, p + "ln2.weight", E); f32s(y.ln2b, p + "ln2.bias", E);
+                f32s(y.bo, p + "attn_out.bias", E);
+                f32s(y.bup, p + "ffn_up.bias", F); f32s(y.bdown, p + "ffn_down.bias", E);
+                f32s(y.bqkv, p + "attn_qkv.bias", 3 * E);
+                b16s(y.wqkv, p + "attn_qkv.weight", (int64_t) 3 * E * E);
+                b16s(y.wo, p + "attn_out.weight", (int64_t) E * E);
+                b16s(y.wup, p + "ffn_up.weight", (int64_t) F * E);
+                b16s(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
+            }
+            if (!ok) {
+                e = er;
+                segs_.clear();
+                patch_op_ = {};
+                platform::close_fd(source_fd_);
+                source_fd_ = -1;
+                source_range_ = {};
+                stream_ = false;
+                return false;
+            }
+            return true;
+        }
         if (!alloc_image(pinned, e)) return false;
         std::memset(image, 0, wbytes);
         std::string er;
@@ -564,8 +647,105 @@ struct CudaEncoder::Impl {
         return max_tokens > 0 && max_tokens <= INT_MAX / (K * K) ? dev_weights() + work((size_t) max_tokens * K * K).total() : 0;
     }
 
+    // Fills the device arena's weight image from the source model file through transient pinned staging.  The
+    // weight-image region is zeroed first so the layout's padding gaps stay zero; every copy is checked and the
+    // staging buffers and events are freed on every return path.
+    bool fill_stream_arena(std::string& e) {
+        if (!stream_ || source_fd_ < 0 || !arena) { e = "the encoder weights are not staged"; return false; }
+        constexpr size_t kChunk = 16ull << 20;
+        struct Staging {
+            Impl* self;
+            uint8_t* buf[2] = {nullptr, nullptr};
+            cudaEvent_t ev[2] = {nullptr, nullptr};
+            ~Staging() {
+                if (self->stream) {
+                    (void) cudaStreamSynchronize(self->stream);
+                    (void) cudaGetLastError();
+                }
+                for (int i = 0; i < 2; ++i) {
+                    if (ev[i]) (void) cudaEventDestroy(ev[i]);
+                    if (buf[i]) (void) cudaFreeHost(buf[i]);
+                }
+            }
+        } st{this};
+        auto cu = [&](cudaError_t r, const char* what) -> bool {
+            if (r == cudaSuccess) return true;
+            e = std::string(what) + ": " + cudaGetErrorString(r);
+            err = e;
+            return false;
+        };
+        for (int b = 0; b < 2; ++b)
+            if (!cu(cudaHostAlloc((void**) &st.buf[b], kChunk, cudaHostAllocDefault), "cudaHostAlloc"))
+                return false;
+        for (int b = 0; b < 2; ++b)
+            if (!cu(cudaEventCreateWithFlags(&st.ev[b], cudaEventDisableTiming), "cudaEventCreateWithFlags"))
+                return false;
+        if (!cu(cudaMemsetAsync(arena, 0, dev_weights(), stream), "cudaMemsetAsync")) return false;
+        bool pending[2] = {false, false};
+        int b = 0;
+        for (const Seg& seg : segs_) {
+            for (size_t off = 0; off < seg.bytes; off += kChunk) {
+                const size_t n = std::min(kChunk, seg.bytes - off);
+                if (pending[b]) {
+                    if (!cu(cudaEventSynchronize(st.ev[b]), "cudaEventSynchronize")) return false;
+                    pending[b] = false;
+                }
+                if (!platform::pread_all(source_fd_, st.buf[b], n, seg.src + off)) {
+                    e = "cannot read the encoder weights at offset " + std::to_string(seg.src + off) + " from " + source_range_.path;
+                    err = e;
+                    return false;
+                }
+                if (!cu(cudaMemcpyAsync(arena + seg.dst + off, st.buf[b], n, cudaMemcpyHostToDevice, stream), "cudaMemcpyAsync"))
+                    return false;
+                if (!cu(cudaEventRecord(st.ev[b], stream), "cudaEventRecord")) return false;
+                pending[b] = true;
+                b ^= 1;
+            }
+        }
+        if (patch_op_.valid) {
+            for (int i = 0; i < 2; ++i)
+                if (pending[i]) {
+                    if (!cu(cudaEventSynchronize(st.ev[i]), "cudaEventSynchronize")) return false;
+                    pending[i] = false;
+                }
+            const size_t each = patch_op_.each_bytes;
+            if (each == 0 || each != (size_t) E * 768 * sizeof(float)) {
+                e = "invalid patch-embedding transform size";
+                err = e;
+                return false;
+            }
+            const size_t nfloat = each / sizeof(float);
+            std::vector<float> w0(nfloat), w1(nfloat), sumv(nfloat), interv(nfloat * 2);
+            auto read_failed = [&](uint64_t off) {
+                e = "cannot read the encoder weights at offset " + std::to_string(off) + " from " + source_range_.path;
+                err = e;
+                return false;
+            };
+            if (!platform::pread_all(source_fd_, w0.data(), each, patch_op_.sum0)) return read_failed(patch_op_.sum0);
+            if (!platform::pread_all(source_fd_, w1.data(), each, patch_op_.sum1)) return read_failed(patch_op_.sum1);
+            for (size_t i = 0; i < nfloat; ++i) sumv[i] = w0[i] + w1[i];
+            if (patch_op_.inter0 != patch_op_.sum0 && !platform::pread_all(source_fd_, w0.data(), each, patch_op_.inter0))
+                return read_failed(patch_op_.inter0);
+            if (patch_op_.inter1 != patch_op_.sum1 && !platform::pread_all(source_fd_, w1.data(), each, patch_op_.inter1))
+                return read_failed(patch_op_.inter1);
+            // a video group's taps apart: per channel, tap 0's 256 weights then tap 1's
+            for (size_t e_i = 0; e_i < (size_t) E; ++e_i)
+                for (size_t c = 0; c < 3; ++c) {
+                    std::memcpy(interv.data() + e_i * 1536 + c * 512, w0.data() + e_i * 768 + c * 256, 256 * sizeof(float));
+                    std::memcpy(interv.data() + e_i * 1536 + c * 512 + 256, w1.data() + e_i * 768 + c * 256, 256 * sizeof(float));
+                }
+            if (!cu(cudaMemcpyAsync(arena + o_wpatch, sumv.data(), each, cudaMemcpyHostToDevice, stream), "cudaMemcpyAsync"))
+                return false;
+            if (!cu(cudaMemcpyAsync(arena + o_wpatch2, interv.data(), each * 2, cudaMemcpyHostToDevice, stream), "cudaMemcpyAsync"))
+                return false;
+        }
+        if (!cu(cudaStreamSynchronize(stream), "cudaStreamSynchronize")) return false;
+        if (!cu(cudaGetLastError(), "cudaGetLastError")) return false;
+        return true;
+    }
+
     bool attach(void* base, size_t bytes, int max_tokens, std::string& e) {
-        if (!image) { e = "the encoder weights are not staged"; return false; }
+        if (!stream_ && !image) { e = "the encoder weights are not staged"; return false; }
         if (max_tokens <= 0 || max_tokens > INT_MAX / (K * K)) { e = "invalid max_tokens"; return false; }
         if (!create(e)) return false;
         const int new_nmax = max_tokens * K * K;
@@ -618,7 +798,11 @@ struct CudaEncoder::Impl {
         d_out = (float*) next(w.out);
         uint8_t* ws = next(w.blas);
         CB(cublasSetWorkspace(blas, ws, w.blas));
-        CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
+        if (stream_) {
+            if (!fill_stream_arena(e)) return false;
+        } else {
+            CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
+        }
         // the padding columns of q, k, v stay zero for good: the kernels write columns 0..71 only
         if (DP != D) {
             CK(cudaMemsetAsync(qh, 0, (size_t) H * nmax * DP * sizeof(__half), stream));
@@ -638,7 +822,7 @@ struct CudaEncoder::Impl {
         nmax = 0;
     }
 
-    bool init(const Mmproj& m, int max_tokens, std::string& e) {
+    bool init(const Mmproj& m, int max_tokens, std::string& e, bool streaming) {
         if (max_tokens <= 0 || max_tokens > INT_MAX / (K * K)) { e = "invalid max_tokens"; return false; }
         if (own) {
             const basalt::core::OnDevice od(device);
@@ -646,7 +830,7 @@ struct CudaEncoder::Impl {
             cudaFree(own);
             own = nullptr;
         }
-        if (!stage(m, false, e)) return false;
+        if (!stage(m, false, e, streaming)) return false;
         if (!create(e)) { release_image(); return false; }
         const basalt::core::OnDevice od(device);
         void* base = nullptr;
@@ -901,8 +1085,8 @@ struct CudaEncoder::Impl {
 CudaEncoder::CudaEncoder() : impl_(new Impl) {}
 CudaEncoder::~CudaEncoder() = default;
 
-bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err) {
-    if (impl_->init(mp, max_tokens, err)) return true;
+bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err, bool stream) {
+    if (impl_->init(mp, max_tokens, err, stream)) return true;
     if (err.empty()) err = impl_->err;
     return false;
 }
@@ -920,7 +1104,9 @@ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const
     return impl_->run_cls(img, out, tap);
 }
 
-bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
+bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err, bool stream) {
+    return impl_->stage(mp, pinned, err, stream);
+}
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 bool CudaEncoder::weights_pinned() const { return impl_->image_pinned; }
