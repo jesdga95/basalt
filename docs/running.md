@@ -375,9 +375,11 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - `--vram-reserve-mib` below 256 is raised to 256 on Windows and WSL2 (128 on Linux), and the start log says so: less free VRAM makes the driver page GPU memory.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
-  the driver's tracking of the pages they pin (`RAM floor ...` in the start log). Flash-Next's copy and top-up also leave 2 GiB beside the reserve
-  for the host memory the engine takes after they read the free RAM (CUDA graphs, the first request), so the free RAM settles
-  above the guard, not on it. When some experts stay in the file, the
+  the driver's tracking of the pages they pin (`RAM floor ...` in the start log). Flash-Next's copy leaves 2 GiB beside the reserve
+  for the host memory the engine takes after it reads the free RAM (CUDA graphs, the first request), so the free RAM settles
+  above the guard, not on it. On Windows, where a top-up past the pin allowance is locked as ordinary memory and copied
+  through CUDA staging, the top-up leaves that allowance too, plus the load-check watchdog's 1 GiB floor and the reserve
+  again; other platforms keep the plan's reserve alone. When some experts stay in the file, the
   tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
   those experts, at least 4 GiB, and never more than the RAM the experts are short of. Programs left idle beside a small reserve may be swapped out.
 - While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
