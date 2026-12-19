@@ -53,6 +53,7 @@ Prompt chunks round differently from decoded rows; a read of up to 16 tokens run
 
 - **`--kv fp16` (default):** keys and values as fp16; a full layer whose keys are its values stores the normed values once.
 - **`--kv fp8`:** E4M3 codes with a unit scale (keys and values are normed, so they fit without a scale).
+- **`--kv nvfp4` (opt-in):** E2M1 codes with an E4M3 scale per 16 values; sliding-window layers apply an orthonormal 256-point Walsh-Hadamard transform to `Q` and `K` before quantization, full layers store normed `V` once and derive `K` during attention. Uses roughly half the KV bytes of `--kv fp8` and a quarter of `--kv fp16` (about 2.8 KiB/token vs 5.0 and 10.0 KiB/token on 26B A4B).
 
 ## Against the reference
 
@@ -66,6 +67,14 @@ at the default `--quality-max-context`.
 | 12B, FP8 | 410, 208,899 | 0.0126 ± 0.0006 | 97.34 ± 0.08% | 1.0138 |
 | 26B A4B, NVFP4 experts, FP8 attention and MLP | 410, 216,477 | 0.0293 ± 0.0015 | 96.25 ± 0.12% | 1.0284 |
 | 31B, NVFP4 MLP, FP8 attention | 410, 203,794 | 0.0319 ± 0.0014 | 96.34 ± 0.11% | 1.0338 |
+
+Paired KV-cache comparison on the 26B A4B pack (same 410 conversations, 216,477 assistant rows, 2,000 conversation-bootstrap resamples, pinned expert tier of 80 of 128 experts per layer):
+
+| KV cache | KLD mean | Top-1 | PPL ratio | Paired KLD delta vs `fp16` |
+| --- | ---: | ---: | ---: | ---: |
+| `--kv fp16` | 0.0292 ± 0.0014 | 96.26 ± 0.12% | 1.0283 ± 0.0014 | baseline |
+| `--kv fp8` | 0.0322 ± 0.0015 | 96.08 ± 0.12% | 1.0321 ± 0.0015 | +0.0030 ± 0.0002 |
+| `--kv nvfp4` | 0.0543 ± 0.0022 | 94.76 ± 0.15% | 1.0596 ± 0.0023 | +0.0251 ± 0.0009 |
 
 For scale, Unsloth's UD-Q4_K_M GGUF of the 26B A4B (llama.cpp) scores 0.0146 ± 0.0008 and 97.40 ± 0.08% over all 417
 conversations (220,423 rows): it includes the 7 long ones, so it is not the same row set.
