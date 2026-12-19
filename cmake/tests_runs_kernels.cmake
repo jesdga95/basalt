@@ -257,6 +257,11 @@ if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME program_import_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/program_import_test.py)
   set_tests_properties(program_import_test PROPERTIES TIMEOUT 60)
+  # the build identification: release tag, development commit, tracked dirty state and fallbacks without Git metadata
+  basalt_cpu_test(NAME build_info_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/build_info_test.py
+                          ${CMAKE_COMMAND} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_stamp.cmake)
+  set_tests_properties(build_info_test PROPERTIES TIMEOUT 60)
   # protocol lines written from several threads each arrive whole on stdout
   add_executable(protocol_test tests/core/protocol_test.cpp)
   target_include_directories(protocol_test PRIVATE include)
