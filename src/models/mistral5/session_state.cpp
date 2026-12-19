@@ -1,6 +1,7 @@
 // src/models/mistral5/session_state.cpp - a Mistral 5 session's memory from the model's KV pool (continuous.md): its cells
 // (one range, or separate index and prefix ranges) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
+#include "models/mistral5/cell_image.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -12,14 +13,8 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <type_traits>
 
 namespace basalt::models::mistral5 {
-
-namespace {
-constexpr int kCellFormat = 0x4d35;   // interleaved cells
-constexpr int kSplitFormat = 0x4d36;  // indices followed by layer-major K/V
-}
 
 size_t Session::pages_for(int64_t positions) const {
     const int64_t tail = positions - m_.resident();
@@ -205,63 +200,26 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     return {};
 }
 
-// A split image holds the indices, then each layer's packed rows independent of the page and split boundaries.
-template <class Buffer>
-bool Session::transfer_cells(Buffer& buf, int64_t positions) {
-    constexpr bool save = !std::is_const_v<Buffer>;
-    size_t offset = 0;
-    const auto device = [&](uint8_t* base, size_t bytes, size_t row, int64_t stride) {
-        const bool ok = buf.visit(offset, bytes, [&](auto* p, size_t n, size_t at) {
-            return core::cells_copy(const_cast<uint8_t*>(p), base, at - offset, n, row, stride, save);
-        });
-        offset += bytes;
-        return ok;
-    };
-    if (!page_bytes_) return device(cells_, (size_t) positions * cs_, 1, 0);
-    if (!device(cells_, (size_t) positions * caches_.front().index_cs, 1, 0)) return false;
-    const size_t layers = caches_.size() + (mtp_cache_.pages ? 1 : 0);
-    for (size_t i = 0; i < layers; ++i) {
-        const auto& c = i == caches_.size() ? mtp_cache_ : caches_[i];
-        const size_t rb = kv_row_bytes(c.fmt);
-        if (!device(c.kv, (size_t) std::min(positions, m_.resident()) * rb, rb, c.cs)) return false;
-        for (size_t j = 0; j < pages_for(positions); ++j) {
-            uint8_t* page = mapped_[j] + layer_offset((int) i);
-            const size_t bytes = std::min<size_t>(kKvPage, (size_t) (positions - m_.resident()) - j * kKvPage) * rb;
-            if (!buf.visit(offset, bytes, [&](auto* p, size_t n, size_t at) {
-                    if constexpr (save) std::memcpy(p, page + (at - offset), n);
-                    else std::memcpy(page + (at - offset), p, n);
-                    return true;
-                })) return false;
-            offset += bytes;
-        }
-    }
-    return true;
-}
+CellImage Session::cell_image() const { return {cells_, cs_, caches_, mtp_cache_, mapped_}; }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    kv.clear();
-    core::ConversationKv k;
-    k.format = (page_bytes_ ? kSplitFormat : kCellFormat);
-    k.page_size = 1;
-    k.cells = positions;
-    k.head_dim = cs_;
-    k.k.resize_for_overwrite((size_t) positions * (size_t) cs_);
-    if (!transfer_cells(k.k, positions))
+    const auto image = cell_image();
+    image.allocate(kv, positions);
+    if (!image.transfer(kv, positions))
         return {model::Status::Error, "mistral5: reading the cells back failed"};
-    kv.push_back(std::move(k));
     return {};
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
-    if (kv.size() != 1 || kv[0].format != (page_bytes_ ? kSplitFormat : kCellFormat) || kv[0].cells != positions || kv[0].head_dim != cs_ ||
-        kv[0].k.size() < (size_t) positions * (size_t) cs_)
+    const auto image = cell_image();
+    if (!image.matches(kv, positions))
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (!transfer_cells(kv[0].k, positions))
+    if (!image.transfer(kv, positions))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
     return {};
 }

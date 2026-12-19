@@ -34,6 +34,8 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
 
+struct CellImage;
+
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
     uint8_t* kv_stage = nullptr;   // one sparse layer's mapped rows during prompt processing
@@ -273,7 +275,7 @@ private:
     void trim_tail(int64_t positions);
     size_t pages_for(int64_t positions) const;
     size_t layer_offset(int layer) const;
-    template <class Buffer> bool transfer_cells(Buffer& buf, int64_t positions);
+    CellImage cell_image() const;
     int64_t cs_ = 0;                          // the cell stride
     uint8_t* cells_ = nullptr;                // base of interleaved cells, or the index range if split
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
