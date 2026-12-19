@@ -92,6 +92,11 @@ public:
     void drafter_tap(int j, const float* x, int rows);
 
     int batch_rows() const override { return sh_->R; }
+    /// From kOneRowSlots running slots a round takes one row a slot, no drafts: the drafter's passes (a block of 16 rows
+    /// and the head over each of them) cost more than the drafts a slot's share of the rows can take (measured: the slots'
+    /// aggregate at 16 and 32 drafted is about two thirds of undrafted, at 8 about the same).
+    int round_rows(int slots) const override { return slots >= kOneRowSlots ? slots : batch_rows(); }
+    static constexpr int kOneRowSlots = 16;
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)
@@ -138,6 +143,9 @@ public:
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    // batch_draft.cpp: the blocks of several sessions of this model in passes through the shared scratch
+    model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                              int count) override;
 
     // ---- conversations: the global layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
@@ -199,6 +207,9 @@ private:
     void split_main_body(int rows, int head, int64_t full_keys, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0);
     bool split_sync() const;
+    // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
+    // scratch's rows hold
+    model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
 
     MuseGlimmerModel& m_;
     const Geometry& g_;
