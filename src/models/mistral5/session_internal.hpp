@@ -152,6 +152,8 @@ public:
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    std::vector<CardKv> kv_by_card() const override;
+    std::vector<CardKv> kv_unmapped_by_card() const override;
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
