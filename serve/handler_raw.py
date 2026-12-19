@@ -43,14 +43,14 @@ class RawRoutes:
             raise ValueError("grammar_schema: a JSON object, or a string holding one")
         return {"kind": "json_schema", "schema": schema}
 
-    def _explicit_grammar(self, req, own: dict | None) -> dict | None:
+    def _explicit_grammar(self, req, own: dict | None, tools=None) -> dict | None:
         """A chat request's grammar for the engine: its own `grammar` / `grammar_schema` when it has one, in
         place of what its response format asks for; else `own`, the grammar its tools and response format
         ask for (Service.grammar_for). A request cannot hold tools and a grammar of its own."""
         explicit = self._request_grammar(req)
         if explicit is None:
             return own
-        if isinstance(own, dict) and own.get("kind") == "tools":
+        if tools or (isinstance(own, dict) and own.get("kind") == "tools"):
             raise ValueError("grammar, grammar_schema: a request cannot hold both tools and a grammar")
         return explicit
 
