@@ -108,7 +108,7 @@ is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 ## Quality
 
 Against Meta's BF16 model over [quality suite v2](../precision/quality-suite.md) (417 conversations, 322,164 assistant
-rows, `--kv int8`, decode): mean KLD 0.0484, top-1 agreement 93.17%; the prompt path's rows and the per-kind numbers are on
+rows, `--kv int8`, decode): mean KLD 0.0493, top-1 agreement 93.09%; the prompt path's rows and the per-kind numbers are on
 the [precision](../precision/museglimmer.md) page.
 
 ## Speed

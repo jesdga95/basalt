@@ -14,7 +14,7 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
   release's recipe), the attention projections' with per-token scales; the embedding stays A16 and the prompt path runs no
   head. Reading the attention's projections in 4 bits costs 0.008 KLD on the rows after a prompt and reads a 16K prompt about
   half again as fast ([guide](../models/museglimmer.md#arithmetic)).
-- **Against the BF16 model** over quality suite v2 (`--kv int8`, decode): mean KLD 0.0484, top-1 93.17%
+- **Against the BF16 model** over quality suite v2 (`--kv int8`, decode): mean KLD 0.0493, top-1 93.09%
   ([below](#quality-suite)).
 - **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
   request gives the same tokens; a split over several cards gives one card's.
@@ -73,13 +73,13 @@ each row scored through decode. Error bars are the conversation bootstrap's.
 
 | | rows | mean KLD | top-1 |
 | --- | ---: | ---: | ---: |
-| chat | 176,421 | 0.0581 | 91.80% |
-| code | 57,777 | 0.0252 | 96.25% |
-| long | 7,007 | 0.0417 | 94.82% |
-| multi | 55,328 | 0.0599 | 92.02% |
-| reason | 17,720 | 0.0106 | 97.77% |
-| tools | 7,911 | 0.0105 | 97.65% |
-| all | 322,164 | 0.0484 +- 0.0012 | 93.17 +- 0.16% |
+| chat | 176,421 | 0.0587 | 91.74% |
+| code | 57,777 | 0.0267 | 96.15% |
+| long | 7,007 | 0.0456 | 94.38% |
+| multi | 55,328 | 0.0607 | 91.98% |
+| reason | 17,720 | 0.0116 | 97.57% |
+| tools | 7,911 | 0.0106 | 97.62% |
+| all | 322,164 | 0.0493 +- 0.0012 | 93.09 +- 0.16% |
 
-PPL ratio 1.070 +- 0.002. The reference is in the
+PPL ratio 1.071 +- 0.002. The reference is in the
 [quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main).
