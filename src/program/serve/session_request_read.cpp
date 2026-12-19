@@ -133,10 +133,16 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
-    const int fw = rt_.session().prompt_fold_window();
-    if (fw > 1 && to > at && n - 1 - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
+    int fw = rt_.session().prompt_fold_window();
+    const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
+    if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests
+        bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
+        for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
+        if (!company || !batch) fw = 1;   // only a request that reads in a batch slot folds
+    }
+    const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
+    if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
-        const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
         if (batch && (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
                                                       runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
             batch_first = true;
