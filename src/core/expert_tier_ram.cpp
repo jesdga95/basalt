@@ -4,7 +4,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
-#include "basalt/kernels/cpu/expert.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -204,7 +204,7 @@ bool ExpertTier::attach(std::string& err) {
 
 bool ExpertTier::init_sparse_down(std::string& err) {
     (void) err;
-    if (!kernels::cpu::cpu_features().usable()) return true;
+    if (!kernels::cpu::cpu_avx512_ok()) return true;
     if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return true;
     if (n_layers_ <= 0 || s_.n_embd <= 0 || s_.n_ff <= 0 || (s_.n_embd % 64) != 0 || (s_.n_ff % 32) != 0) return true;
     for (int l = 0; l < n_layers_; ++l) {

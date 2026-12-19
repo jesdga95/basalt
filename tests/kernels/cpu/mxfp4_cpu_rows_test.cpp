@@ -308,6 +308,9 @@ int check_dispatch() {
 }
 
 int check_relu2_and_sparse() {
+    if constexpr (basalt::platform::kArm64) {
+        return 0;
+    } else {
     if (!cpu::cpu_avx512_ok()) return 0;
     constexpr int H = 1024, FF = 2048, T = 8;
     constexpr float cap = 7.0f;
@@ -452,6 +455,7 @@ int check_relu2_and_sparse() {
     std::printf("  AVX512    sparse_down (%dx%d, 82%% zero): vs_f64 abs=%.3e rel=%.3e | vs_q8 abs=%.3e rel=%.3e | batch_diff=%.1e %s\n",
                 H, FF, sp_abs_f64, sp_rel_f64, sp_abs_q8, sp_rel_q8, sp_batch_diff, bad_sp ? "FAIL" : "ok");
     return bad + bad_sp;
+    }
 }
 
 void run_bench() {
@@ -536,6 +540,7 @@ void run_bench() {
             }
         }
     }
+    if constexpr (!basalt::platform::kArm64) {
     if (cpu::cpu_avx512_ok()) {
         constexpr int H = 1024, FF = 2048, n_exp = 128;
         const size_t up_row = ggml_row_size(GGML_TYPE_MXFP4, H);
@@ -615,6 +620,7 @@ void run_bench() {
             bench_m5("down_dense_q8", 2, nt, nthr);
             bench_m5("down_sparse_f32", 3, nt, nthr);
         }
+    }
     }
 }
 
