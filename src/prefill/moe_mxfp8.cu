@@ -34,14 +34,14 @@ constexpr int kSmemBytes = kNS * (kAStage + kBStage);   // 70656 B (< 99 KiB)
 constexpr int kB4Block = 17;
 constexpr int kB4Row = 4 * kB4Block;                      // 68 B a row a stage
 constexpr int kB4Stage = kBR * kB4Row;                    // 8704 B
-constexpr int kTileTokensW4 = 32;
+constexpr int kTileTokensW4 = 48;
 constexpr int kBlockTilesW4 = 2;
-constexpr int kBT4 = kBlockTilesW4 * kTileTokensW4;      // 64 tokens per CTA
-constexpr int kACodeBytes4 = kBT4 * kBK;                 // 8192 B
-constexpr int kAScaleBytes4 = kBT4 * 4;                  // 256 B (1 uint32_t = 4 UE8M0 per row)
+constexpr int kBT4 = kBlockTilesW4 * kTileTokensW4;      // 96 tokens per CTA
+constexpr int kACodeBytes4 = kBT4 * kBK;                 // 12288 B
+constexpr int kAScaleBytes4 = kBT4 * 4;                  // 384 B (1 uint32_t = 4 UE8M0 per row)
 constexpr int kAStage4 = kACodeBytes4 + kAScaleBytes4;
 constexpr int kNS4 = 2;
-constexpr int kSmemBytes4 = kNS4 * (kAStage4 + kB4Stage);   // 34304 B
+constexpr int kSmemBytes4 = kNS4 * (kAStage4 + kB4Stage);   // 42752 B
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -433,8 +433,15 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 step.template operator()<3>();
             };
             if constexpr (W4) {
-                if (mt_live[1]) compute.template operator()<MT>();
-                else compute.template operator()<1>();
+                if (MT == 1) compute.template operator()<1>();
+                else if constexpr (MT == 2) {
+                    if (mt_live[1]) compute.template operator()<2>();
+                    else compute.template operator()<1>();
+                } else {
+                    if (mt_live[2]) compute.template operator()<MT>();
+                    else if (mt_live[1]) compute.template operator()<2>();
+                    else compute.template operator()<1>();
+                }
             } else {
                 compute.template operator()<MT>();
             }
