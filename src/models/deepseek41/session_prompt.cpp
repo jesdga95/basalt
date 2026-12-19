@@ -66,7 +66,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
                 }
             }
-            if (split_) prefill_->open_split_shares(plan_tokens);
+            if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             prefill_->progress = r.progress;
             prefill_->live = r.live;
             prefill_->stop = r.stop;
@@ -238,7 +238,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
         }
     }
-    if (split_) prefill_->open_split_shares(n_rows);
+    if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
     tap_features();
     if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
     kv_valid_ = (int64_t) hist_.size();

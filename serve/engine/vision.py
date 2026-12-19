@@ -81,9 +81,10 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
 
 
 def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
-    """Whether the model in the file `path` has no such flag; `group` is the flag and its values."""
+    """Whether the model refuses the flag. Trailing help exits after parsing the group, before GPU planning."""
+    # Keep dry-run mode even if an incomplete group consumes the help argument as its value.
     try:
-        run = subprocess.run([engine_bin, "--model", path, *group, "--gpu-plan"], capture_output=True, text=True,
+        run = subprocess.run([engine_bin, "--model", path, "--gpu-plan", *group, "--help"], capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return False

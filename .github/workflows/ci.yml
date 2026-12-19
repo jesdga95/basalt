@@ -117,7 +117,9 @@ jobs:
       - name: Python tests
         run: python -m pytest -n auto --dist worksteal -q
       - name: Web UI tests
-        run: node serve/tests/test_web_logs.cjs
+        run: |
+          node serve/tests/test_web_logs.cjs
+          node serve/tests/test_web_monitor.cjs
 
   build-test:
     needs: changes
