@@ -152,9 +152,9 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
             const float a = values[pair], z = values[pair + ROT / 2];
             y = d < ROT / 2 ? a * c - z * sn : a * sn + z * c;
         }
-        pooled[std::size_t(b) * ps + d] = y;
+        qsa_store_pooled<ID>(pooled + std::size_t(b) * ps, ps, d, y);
         if (pos == 0) dead[d] = y;
-        else pooled[std::size_t(b + 1) * ps + d] = dd;
+        else qsa_store_pooled<ID>(pooled + std::size_t(b + 1) * ps, ps, d, dd);
         if (d == 0 && pos != 0) *block_pos = rope_pos;
     }
     __syncthreads();
@@ -545,7 +545,7 @@ bool qsa_dec_fused_supported(const QsaShapes& s) {
 void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const RopeScaling& scaling, void* stream) {
     if (n <= 0) return;
     if (!Q4_NS::qsa_dec_fused_supported(s) || rope_scaling_invalid(scaling) != nullptr ||
-        (a.idx_raw != nullptr && a.part != 1 && a.pooled_stride < s.idx_dim)) {
+        (a.idx_raw != nullptr && a.part != 1 && a.pooled_stride < s.idx_dim && !qsa_pooled_fp16(s.idx_dim, a.pooled_stride))) {
         basalt::log::error("basalt", "qsa_dec_kv_post: unsupported geometry, scaling or pooled row stride");
         std::exit(1);
     }

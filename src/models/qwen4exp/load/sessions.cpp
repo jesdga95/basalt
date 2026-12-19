@@ -300,6 +300,9 @@ int sessions(Context& context) {
                                  "%.2f GiB of pinned RAM",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && basalt::kernels::qsa_pooled_fp16(
+                g.idx_key_dim, ss.qsa_states[ss.qsa_primary()].idx_pooled_stride))
+            basalt::log::info("basalt generate", "QSA pooled index FP16 (experimental), tail and queries FP32");
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt path or

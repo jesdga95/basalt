@@ -1,8 +1,13 @@
 #pragma once
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
+#include <cuda_runtime_api.h>
 
 namespace basalt::kernels {
+
+/// Restore a checkpoint's FP32 spare key into the already-offset pooled row.
+/// Stride is in 32-bit words, including for a packed FP16 row.
+cudaError_t qsa_restore_spare(float* dst, const float* dead, int dim, int stride, void* stream);
 
 // Configure before session construction/capture. Disabled independently of the
 // native QSA norm/gate switch; existing captures retain their selected kernels.
@@ -48,7 +53,7 @@ struct QsaCommitLayer {
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     int32_t* block_pos = nullptr;
     int max_cells = 0;
-    int pooled_stride = 0;   ///< floats from a pooled row to the next
+    int pooled_stride = 0;   ///< 32-bit words from a pooled row to the next
 };
 struct QsaCommitLayers {
     QsaCommitLayer layer[kQsaCommitMaxLayers];

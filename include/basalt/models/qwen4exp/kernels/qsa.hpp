@@ -73,17 +73,11 @@
 // page_size 1, 4 and 512 with a permuted page table and requires the attention output to be IDENTICAL, so the
 // granule cannot leak into the result.
 //
-// INDEXER KEYS: FP32, not fp16 and not the plan's INT8.  These carry no tolerance anywhere in the contract:
-// the capture format makes `indexer_ids` an EXACT key, because a different selected cell is a
-// different attention input.  The key is a pooled MEAN of four raw keys followed by a norm and a rotation, so
-// an fp16 store perturbs every score by ~2^-11 relative, and the selection boundary is exactly where that
-// matters.  The cost of fp32 is 512 B per block per layer = 128 B/token/layer = 1.5 KiB/token over the 12 QSA
-// layers, i.e. 50 MiB at 32K: cheap next to a correctness contract.  The plan's INT8 indexer key is a Phase 3
-// optimisation and it has to be justified by a measured selection-flip rate against this baseline.
-//
-// The RAW tail is fp32 for the same reason and because it is only `idx_block - 1` rows.
+// Index keys default to FP32. Compact streamed keys round only completed rows and their stored spare.
+// The raw tail and the scoring-time dead row remain FP32.
 #pragma once
 
+#include "basalt/models/qwen4exp/kernels/qsa_pool_layout.hpp"
 #include <cstdint>
 
 namespace basalt::kernels {
@@ -213,7 +207,7 @@ struct QsaIndexerBuffers {
     float* tail = nullptr;
     float* dead = nullptr;
     float* pooled = nullptr;
-    int64_t pooled_stride = 0;   ///< floats from a pooled row to the next (idx_dim: contiguous)
+    int64_t pooled_stride = 0;   ///< 32-bit words per pooled row (see qsa_pooled_fp16)
     int32_t* block_pos = nullptr;
 };
 

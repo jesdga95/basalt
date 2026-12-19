@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "basalt/core/diag.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -515,9 +516,46 @@ void elastic_backing() {
 }
 }
 
+static void compact_index() {
+    ModelGeometry g;
+    g.n_head = 16;
+    qsa_set_kv_resident(20480);
+    qsa_set_kv_fp4(true);
+    const auto full = qsa_state_bytes(g, 1048576, false);
+    const auto short_full = qsa_state_bytes(g, 20480, false);
+    diagnostics().exp["qsa_index_fp16"] = 1;
+    check(full - qsa_state_bytes(g, 1048576, false) == (262144 + 2) * 256, "one compact layer saves 64 MiB plus two rows");
+    check(short_full == qsa_state_bytes(g, 20480, false), "fully resident state stays FP32");
+    diagnostics().exp.erase("qsa_index_fp16");
+    qsa_set_kv_fp4(false);
+    qsa_set_kv_resident(0);
+
+    Fixture f(kKvQ4,1);
+    f.state.kv_fp4=true;
+    f.state.idx_pooled_stride=64;
+    f.fill(3);
+    std::string err;
+    ConversationKv a,b;
+    check(conversation_kv_save(a,f.state,f.g,65,true,err), "compact snapshot");
+    check(a.pooled.size()==17*256, "compact snapshot includes spare");
+    f.fill(5);
+    check(conversation_kv_restore(a,f.state,f.g,65,true,err), "compact restore");
+    check(conversation_kv_save(b,f.state,f.g,65,true,err) && equal(a,b), "compact snapshot roundtrip");
+    // Even a zero-length copy must validate both formats before it can return success.
+    Fixture peer(kKvQ4,1);
+    check(!qsa_state_copy_cells(peer.state,f.state,f.g,0,0,{},err), "reject a mixed index copy");
+    peer.state.idx_pooled_stride=64;
+    check(qsa_state_copy_cells(peer.state,f.state,f.g,0,0,{},err), "matching compact copy formats");
+    peer.state.kv_fp4=false;
+    check(!qsa_state_copy_cells(peer.state,f.state,f.g,0,0,{},err), "reject a mixed KV copy");
+    f.state.idx_pooled_stride=128;
+    check(!conversation_kv_restore(a,f.state,f.g,65,true,err), "reject compact snapshot in FP32");
+}
+
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
+    compact_index();
     elastic_backing();
     ring_pages();
     grouped_streams(false);

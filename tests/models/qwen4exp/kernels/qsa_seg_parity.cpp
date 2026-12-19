@@ -631,6 +631,62 @@ int main(int argc, char** argv) {
                         nseg, R, "nvfp4", ps, pg);
         }
     }
+    // Packed commit only. Reuse the slot allocations after the FP32 runs, with
+    // a guard row on each side of B's half-sized pool. Keep A's solo commit FP32.
+    {
+        const int stride = ID / 2, rows = MAX_CELLS / 4 + 1;
+        const Window w{4, 18, 0, {5, 1, 7, 2}, {0, 8, 12, 17}, {8, 4, 5, 1}};
+        std::vector<int> start(NSLOT, 0);
+        start[1] = MAX_CELLS - 4; start[7] = 1023; start[2] = 43;
+        stage(w, start, false);
+        auto keep = down(cpos, NSLOT * CB);
+        keep[7 * CB + 4] = -1;   // reject the last block completion
+        keep[2 * CB] = -1;       // restore the snapshot but reject the entire segment
+        up(cpos, keep);
+        for (int l = 0; l < NL; ++l) {
+            std::vector<k::QsaSegSlot> h;
+            for (int i = 0; i < NSLOT; ++i) {
+                Slot &a = A[l][i], &b = B[l][i];
+                rnd(a.snap, TS, 1.f); rnd(a.tail, TS, 1.f); rnd(a.dead, ID, 1.f);
+                cpy(b.snap, a.snap, TS); cpy(b.tail, a.tail, TS); cpy(b.dead, a.dead, ID); cpy(b.bpos, a.bpos, 1);
+                ck(cudaMemset(a.pooled, 0, (size_t) rows * ID * sizeof(float)), "solo index");
+                ck(cudaMemset(b.pooled, 0xa5, (size_t) (rows + 2) * stride * sizeof(float)), "packed guards");
+                auto sl = seg_slot(b);
+                sl.pooled += stride; sl.pooled_stride = stride;
+                ck(cudaMemset(sl.pooled, 0, (size_t) rows * stride * sizeof(float)), "packed index");
+                h.push_back(sl);
+            }
+            up(d_slots[l], h);
+        }
+        for (int j = 0; j < w.S; ++j) commit_solo(w, j);
+        commit_seg(w);
+        ck(cudaStreamSynchronize(cs), "packed commit_seg");
+        size_t tot = 0;
+        for (int l = 0; l < NL; ++l) {
+            for (int i = 0; i < NSLOT; ++i) {
+                const Slot &a = A[l][i], &b = B[l][i];
+                const auto fp32 = down(a.pooled, (size_t) rows * ID);
+                const auto bits = down(reinterpret_cast<const uint16_t*>(b.pooled), (size_t) (rows + 2) * ID);
+                std::vector<uint16_t> expected(bits.size(), 0xa5a5);
+                std::transform(fp32.begin(), fp32.end(), expected.begin() + ID, f16);
+                size_t diff = 0;
+                for (size_t d = 0; d < bits.size(); ++d) diff += bits[d] != expected[d];
+                // Count completed blocks plus their spare so a skipped commit cannot pass vacuously.
+                int written = 0;
+                for (int r = 0; r < rows; ++r) {
+                    const auto first = bits.begin() + (r + 1) * ID;
+                    written += std::any_of(first, first + ID, [](uint16_t v) { return v != 0; });
+                }
+                diff += written != (i == 5 ? 3 : (i == 1 || i == 7 ? 2 : 0));
+                diff += bad(a.tail, b.tail, TS) + bad(a.snap, b.snap, TS) + bad(a.dead, b.dead, ID) + bad(a.bpos, b.bpos, 1);
+                if (diff) std::printf("  packed commit_seg layer %d slot %d: %zu differ\n", l, i, diff);
+                tot += diff;
+            }
+        }
+        if (tot) ++g_fail;
+        std::printf("FP16 index commit_seg (2 layers, 4 segments, partial rejection and guard rows): %s\n",
+                    tot ? "FAIL" : "bitwise");
+    }
     std::printf("%s\n", g_fail ? "qsa_seg_parity: FAIL" : "qsa_seg_parity: OK (bitwise)");
     return g_fail ? 1 : 0;
 }

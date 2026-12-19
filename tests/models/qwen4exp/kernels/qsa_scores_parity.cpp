@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -71,6 +72,19 @@ int main(int argc, char** argv) {
     float *d_pooled = dalloc<float>(pooled.size()), *d_dead = dalloc<float>(dead.size());
     up(d_pooled, pooled);
     up(d_dead, dead);
+    // Compare the compact A3B index to precisely the same keys expanded on the host. The query and dead key stay FP32.
+    std::vector<__half> half_keys(pooled.size());
+    std::vector<float> rounded(pooled.size());
+    for (size_t i = 0; i < pooled.size(); ++i) {
+        half_keys[i] = __float2half_rn(pooled[i]);
+        rounded[i] = __half2float(half_keys[i]);
+    }
+    float* d_half = dalloc<float>(pooled.size() / 2);
+    ck(cudaMemcpy(d_half, half_keys.data(), half_keys.size() * sizeof(__half), cudaMemcpyHostToDevice), "packed keys");
+    float* d_rounded = dalloc<float>(rounded.size());
+    up(d_rounded, rounded);
+    k::QsaShapes a3b = S_;
+    a3b.n_head = 16;
     float* d_q = dalloc<float>((size_t) 16 * IQ * ID);
     int32_t* d_steps = dalloc<int32_t>(16 * k::kStepCount);
     float *d_a = dalloc<float>((size_t) 16 * MAXB), *d_b = dalloc<float>((size_t) 16 * MAXB);
@@ -128,6 +142,48 @@ int main(int argc, char** argv) {
         g_fail += !ok;
         std::printf("%-30s decode vs reference: %s; vs CPU double: max |d| %.3g, max rel %.3g  %s\n", c.label,
                     same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
+
+        // Compare both register specializations, warp fallback and BF16 MMA to an FP32-storage reference.
+        const size_t n = (size_t) c.nq * MAXB;
+        auto clear = [&](float* out) { ck(cudaMemsetAsync(out, 0, n * sizeof(float), st), "zero scores"); };
+        auto compare = [&](const char* name) {
+            ck(cudaStreamSynchronize(st), "packed scores");
+            const auto a = down(d_a, n), b = down(d_b, n);
+            if (std::memcmp(a.data(), b.data(), n * sizeof(float)) != 0) {
+                std::fprintf(stderr, "%s: packed %s differs from expanded keys\n", c.label, name);
+                ++g_fail;
+            }
+        };
+        clear(d_b);
+        k::qsa_block_scores(d_rounded, ID, d_dead, d_q, d_steps, c.nq, MAXB, a3b, d_b, st, active, false);
+        clear(d_a);
+        k::qsa_block_scores(d_half, ID / 2, d_dead, d_q, d_steps, c.nq, MAXB, a3b, d_a, st, -1, true);
+        compare("decode");
+        clear(d_a);
+        k::qsa_block_scores(d_half, ID / 2, d_dead, d_q, d_steps, c.nq, MAXB, a3b, d_a, st, active, false);
+        compare("fallback");
+        if (k::qsa_block_scores_bf16_ready(a3b)) {
+            clear(d_a);
+            clear(d_b);
+            const bool ran = k::qsa_block_scores_bf16(d_rounded, ID, d_dead, d_q, d_steps, c.nq, MAXB, a3b, d_b, st, active)
+                          && k::qsa_block_scores_bf16(d_half, ID / 2, d_dead, d_q, d_steps, c.nq, MAXB, a3b, d_a, st, active);
+            g_fail += !ran;
+            compare("BF16 MMA");
+        }
+    }
+    std::printf("packed scores vs expanded keys: decode, fallback, BF16 MMA %s\n",
+                k::qsa_block_scores_bf16_ready(a3b) ? "enabled" : "unavailable");
+
+    {   // No FP32-only path may launch with compressed rows, even with sufficient scratch.
+        const auto bytes = k::qsa_two_pass_scratch_bytes(8, MAXB);
+        char* scratch = dalloc<char>(bytes);
+        if (k::qsa_block_scores_tc(d_half, ID / 2, d_dead, d_q, d_steps, 8, MAXB, a3b, d_a, st, MAXB) ||
+            k::qsa_two_pass_keys(d_half, ID / 2, MAXB, 8, MAXB, scratch, bytes, st) ||
+            k::qsa_block_scores_two_pass(d_half, ID / 2, d_dead, d_q, d_steps, 8, 8, MAXB, a3b, d_a, scratch, bytes, st, MAXB)) {
+            std::fprintf(stderr, "FP32-only scorer accepted packed keys\n");
+            ++g_fail;
+        }
+        ck(cudaFree(scratch), "free scratch");
     }
 
     {   // width invariance: a query's scores in a window of 1..8 rows are its scores alone (the window kernels differ by
@@ -221,6 +277,23 @@ int main(int argc, char** argv) {
         }
         g_fail += !same;
         std::printf("%-30s segment vs reference: %s  %s\n", "6 rows on 2 slots", same ? "bitwise" : "DIFFERS", same ? "ok" : "FAIL");
+        // One compact slot and one ordinary slot in the same launch. Only the first slot changes.
+        slots[0].pooled = d_half;
+        slots[0].pooled_stride = ID / 2;
+        ck(cudaMemcpy(d_slots, slots, sizeof slots, cudaMemcpyHostToDevice), "mixed slots");
+        ck(cudaMemset(d_a, 0, (size_t) nq * MAXB * sizeof(float)), "z");
+        ck(cudaMemset(d_b, 0, (size_t) nq * MAXB * sizeof(float)), "z");
+        k::qsa_block_scores_seg(tab, d_q, d_steps, nq, MAXB, a3b, d_a, st, true);
+        k::qsa_block_scores(d_rounded, ID, d_dead, d_q, d_steps, 3, MAXB, a3b, d_b, st, MAXB, false);
+        ck(cudaStreamSynchronize(st), "mixed slots");
+        const auto mixed = down(d_a, (size_t) nq * MAXB), expanded = down(d_b, 3 * MAXB);
+        const bool mixed_ok = std::memcmp(mixed.data(), expanded.data(), 3 * MAXB * sizeof(float)) == 0 &&
+                              std::memcmp(mixed.data() + 3 * MAXB, got.data() + 3 * MAXB, 3 * MAXB * sizeof(float)) == 0;
+        g_fail += !mixed_ok;
+        std::printf("%-30s segment vs reference: %s\n", "FP16 and FP32 slots", mixed_ok ? "bitwise" : "DIFFERS");
+        slots[0].pooled = d_pooled;
+        slots[0].pooled_stride = ID;
+        ck(cudaMemcpy(d_slots, slots, sizeof slots, cudaMemcpyHostToDevice), "restore slots");
         {
             const size_t flush_n = 256u << 20;
             char* flush = dalloc<char>(flush_n);
@@ -333,6 +406,21 @@ int main(int argc, char** argv) {
         for (auto& x : kh) x = nd(rng);
         float* d_k = dalloc<float>(kh.size());
         up(d_k, kh);
+        // Streamed A3B stores one layer contiguously. Interleaved strides would select the FP32 reader.
+        const int64_t half_stride = ID / 2;
+        if (!k::qsa_pooled_fp16(ID, half_stride) || k::qsa_pooled_fp16(ID, ID)) return 1;
+        const size_t count = (size_t) mb * ID;
+        half_keys.resize(count);
+        rounded.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            half_keys[i] = __float2half_rn(kh[i]);
+            rounded[i] = __half2float(half_keys[i]);
+        }
+        float* compact = dalloc<float>(count / 2);
+        float* expanded = dalloc<float>(count);
+        ck(cudaMemcpy(compact, half_keys.data(), count * sizeof(__half), cudaMemcpyHostToDevice), "streamed keys");
+        up(expanded, rounded);
+        float* check = dalloc<float>((size_t) 8 * mb);
         float* d_s = dalloc<float>((size_t) 8 * mb);
         std::vector<float> q((size_t) 8 * IQ * ID);
         for (auto& x : q) x = nd(rng);
@@ -355,6 +443,30 @@ int main(int argc, char** argv) {
                                           [&] { k::qsa_block_scores(d_k, ps, d_dead, d_q, d_steps, nq, mb, S_, d_s, st, -1, true); });
                 std::printf("bench scores %d rows, %6lld cells, keys %-5s: %7.2f us/call, keys %.1f MB = %.0f GB/s\n", nq,
                             (long long) ctx, cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
+            }
+            if (nq != 1 && nq != 4 && nq != 8) continue;
+            const size_t size = (size_t) nq * mb * sizeof(float);
+            const auto score = [&](bool half) {
+                k::qsa_block_scores(half ? compact : expanded, half ? half_stride : ID, d_dead, d_q, d_steps,
+                                    nq, mb, a3b, half ? check : d_s, st, -1, true);
+            };
+            ck(cudaMemsetAsync(d_s, 0, size, st), "clear expanded");
+            ck(cudaMemsetAsync(check, 0, size, st), "clear compact");
+            score(false);
+            score(true);
+            ck(cudaStreamSynchronize(st), "streamed scores");
+            const auto a = down(d_s, (size_t) nq * mb), b = down(check, (size_t) nq * mb);
+            if (std::memcmp(a.data(), b.data(), size) != 0) {
+                std::fprintf(stderr, "streamed score mismatch at %lld cells, %d rows\n", (long long) ctx, nq);
+                ++g_fail;
+                continue;
+            }
+            for (bool half : {false, true, true, false}) {
+                const double key_bytes = (ctx / R) * k::qsa_pooled_row_bytes(ID, half ? half_stride : ID);
+                score(half);
+                const double us = time_us(st, iters, flush, flush_n, [&] { score(half); });
+                std::printf("bench streamed FP%d %d rows, %6lld cells, cold: %7.2f us/call, %.1f GB/s\n",
+                            half ? 16 : 32, nq, (long long) ctx, us, key_bytes / us / 1e3);
             }
         }
     }

@@ -165,6 +165,25 @@ bin/basalt-bench --model models/Qwen4-35B-A3B-NVFP4.basalt --quality /mnt/storag
 
 The pack SHA-256 is `82d6bdee6ec49ecf56ba38c55265d698d0954070ca8089c368820c14bfdd9371`; the raw logs and per-row output remain under `/mnt/storage/kld/qwen4-kv-20261209/` on the measurement machine.
 
+### Pooled QSA index precision
+
+On one GPU with streamed NVFP4 KV, `--exp qsa_index_fp16=1` rounds pooled index keys to FP16. Queries and the
+live tail stay FP32. At 1,048,576 tokens the ten layers save 671,093,760 bytes per slot. Rounding can change
+block selection and generated text. The default keeps FP32 keys.
+
+The NVFP4 pack (SHA-256 `09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0`) against the
+[BF16 reference](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/e14d1967ab5158458babf2b79c894667b6df20f5/qwen4-35b-a3b)
+over all 417 conversations and 205,459 assistant rows, with one standard error from 2,000 conversation bootstrap samples:
+
+| Pooled keys | Mean KLD | Top-1 agreement (%) | PPL ratio |
+|---|---:|---:|---:|
+| FP32 | 0.078035 ± 0.004070 | 93.364613 ± 0.265071 | 1.053673 ± 0.002946 |
+| FP16 | 0.078032 ± 0.004070 | 93.365586 ± 0.264903 | 1.053647 ± 0.002947 |
+
+Only seven conversations reach sparse selection. Across their 4,011 assistant rows beyond 2,051 input tokens,
+the builds disagree on 215 top tokens. The paired change from FP32 to FP16 is −0.000118 ± 0.002046 KLD
+and +0.0499 ± 0.2651 percentage points of top-1 agreement with BF16. The longest conversation has 32,128 tokens.
+
 ### Written conversations in transformers
 
 Teacher-forced over 28 written conversations (chat, code and reasoning turns, thinking off, rendered with Qwen's encoder), the

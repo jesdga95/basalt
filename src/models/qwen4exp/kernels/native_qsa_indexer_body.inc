@@ -69,9 +69,9 @@ __device__ __forceinline__ void append_one(const float* __restrict__ raw, const 
         const float a = values[pair], z = values[pair + ROT / 2];
         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
     }
-    pooled[std::size_t(b) * ps + d] = y;
+    qsa_store_pooled<D>(pooled + std::size_t(b) * ps, ps, d, y);
     if (pos == 0) dead[d] = y;
-    else pooled[std::size_t(b + 1) * ps + d] = dead[d];
+    else qsa_store_pooled<D>(pooled + std::size_t(b + 1) * ps, ps, d, dead[d]);
     if (d == 0 && pos != 0) *block_pos = rope_pos;
 }
 template <bool TAB>
@@ -162,7 +162,7 @@ __device__ __forceinline__ float norm_scale(float mean, float* partials, int d) 
 // cell 0 of a sequence: the spare (every gather index names cell 0), written to pooled[0] and dead
 template <bool TAB>
 __global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
-                             float* __restrict__ dead, float* __restrict__ pooled, float theta_scale,
+                             float* __restrict__ dead, float* __restrict__ pooled, int ps, float theta_scale,
                              float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
                              const int32_t* __restrict__ mtab, RopeTab rt) {
     const int d = threadIdx.x;
@@ -183,7 +183,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
     if (d >= D) return;
     const float y = pooled_value<TAB>(values, d, 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                  mtab, true, rt);
-    pooled[d] = y;
+    qsa_store_pooled<D>(pooled, ps, d, y);
     dead[d] = y;
 }
 template <bool TAB>
@@ -214,10 +214,11 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
     __syncthreads();
     if (d >= D) return;
     const int rope_pos = pos_base + R * (int) b;
-    pooled[std::size_t(b) * ps + d] = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
-                                                  ext_factor, mscale, mtab, false, rt);
+    const float y = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+                                      ext_factor, mscale, mtab, false, rt);
+    qsa_store_pooled<D>(pooled + std::size_t(b) * ps, ps, d, y);
     if (b == last_block) {
-        pooled[std::size_t(b + 1) * ps + d] = dead[d];
+        qsa_store_pooled<D>(pooled + std::size_t(b + 1) * ps, ps, d, dead[d]);
         if (d == 0) *block_pos = rope_pos;
     }
 }
@@ -230,6 +231,10 @@ __global__ void append_tail(const float* __restrict__ raw, int64_t n, int64_t p0
     if (cell < p0) return;
     tail[s * D + d] = __half2float(__float2half_rn(raw[(cell - p0) * D + d]));
 }
+bool valid_stride(int64_t stride) {
+    return (stride >= D && stride <= INT32_MAX) || qsa_pooled_fp16(D, stride);
+}
+
 struct Span { const void* p; std::size_t n; };
 void validate(Span s) {
     const auto p = reinterpret_cast<std::uintptr_t>(s.p);
@@ -252,7 +257,7 @@ std::string batch_reject(int64_t n, int64_t p0, int32_t pos_base, float epsilon,
     };
     if (!stream) return "no stream";
     if (s.idx_dim != D) return pair("indexer key width is not this copy's", s.idx_dim, D);
-    if (pooled_stride < D || pooled_stride > INT32_MAX) return pair("pooled row stride outside [key width, int32]", pooled_stride, D);
+    if (!valid_stride(pooled_stride)) return pair("unsupported pooled row stride", pooled_stride, D);
     if (s.idx_block != R) return pair("indexer block is not this copy's", s.idx_block, R);
     if (s.n_rot != ROT) return pair("rotated dims are not this copy's", s.n_rot, ROT);
     if (p0 < 0) return pair("negative batch start", p0, 0);
@@ -275,13 +280,14 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
                                const float* gamma, float epsilon, const QsaIndexerBuffers& b,
                                const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
                                const int32_t* rope_pos_device) {
-    if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT || b.pooled_stride < D || b.pooled_stride > INT32_MAX ||
+    if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT || !valid_stride(b.pooled_stride) ||
         max_cells < 1 || max_cells > INT32_MAX || pos_base < 0 || pos_base % R ||
         int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
         rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer requires fixed geometry, aligned position base, positive capacity/epsilon, valid frequency/scaling and explicit stream");
+    const std::size_t row_words = qsa_pooled_row_bytes(D, b.pooled_stride) / sizeof(float);
     const Span spans[] = {{raw,D*4},{relative_pos_device,4},{gamma,D*4},{b.tail,(R-1)*D*4},
-        {b.dead,D*4},{b.pooled,(std::size_t(max_cells/R)*std::size_t(b.pooled_stride)+D)*4},{b.block_pos,4}};
+        {b.dead,D*4},{b.pooled,(std::size_t(max_cells/R)*std::size_t(b.pooled_stride)+row_words)*4},{b.block_pos,4}};
     for (const auto& span : spans) validate(span);
     for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
         if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
@@ -306,7 +312,7 @@ void native_qsa_indexer_commit_layers(const QsaCommitLayers& a, const QsaShapes&
         s.n_rot != ROT || !std::isfinite(a.epsilon) || a.epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer commit: bad geometry, layer count or parameters");
     for (int l = 0; l < a.n_layers; ++l)
-        if (a.layer[l].pooled_stride < D) throw std::invalid_argument("native QSA indexer commit: a layer's pooled row stride is below the key width");
+        if (!valid_stride(a.layer[l].pooled_stride)) throw std::invalid_argument("native QSA indexer commit: unsupported pooled row stride");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
@@ -353,10 +359,10 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const RopeTab rt = rope_table_for(scaling);
     if (p0 == 0) {
         if (rt.cos != nullptr)
-            append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+            append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, int(b.pooled_stride), theta_scale,
                                                       fsf, cl, ch, ef, ms, mtab, rt);
         else
-            append_first<false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+            append_first<false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, int(b.pooled_stride), theta_scale,
                                                        fsf, cl, ch, ef, ms, mtab, rt);
     }
     // completed blocks: those whose last cell (4b+3) lies in [p0, p0 + n)

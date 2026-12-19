@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
+#include "qsa_pooled_store.cuh"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cmath>
@@ -55,6 +56,23 @@ static_assert(kShapeCount == 3, "each shape runs a copy of this file's code belo
 #undef Q4_SHAPE
 // Qwen4-35B-A3B's indexer width is Flash-Next's: it runs that copy
 static_assert(kA3b.idx_dim == kFlash.idx_dim, "the copy kA3bShape dispatches to has its indexer width");
+
+namespace {
+__global__ void restore_spare_fp16(float* row, const float* dead) {
+    qsa_store_pooled<kA3b.idx_dim>(row, kA3b.idx_dim / 2, threadIdx.x, dead[threadIdx.x]);
+}
+}  // namespace
+
+cudaError_t qsa_restore_spare(float* dst, const float* dead, int dim, int stride, void* stream) {
+    if (!dst || !dead || dim <= 0) return cudaErrorInvalidValue;
+    const auto cs = static_cast<cudaStream_t>(stream);
+    if (qsa_pooled_fp16(dim, stride)) {
+        restore_spare_fp16<<<1, kA3b.idx_dim, 0, cs>>>(dst, dead);
+        return cudaGetLastError();
+    }
+    if (stride < dim) return cudaErrorInvalidValue;
+    return cudaMemcpyAsync(dst, dead, std::size_t(dim) * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+}
 
 // the entry points, to the active shape's copy
 void native_qsa_indexer_warm() { q4_flash::warm(); }   // both copies are this file's

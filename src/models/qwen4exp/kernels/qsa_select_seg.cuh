@@ -70,7 +70,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
-            const float4 k4 = *reinterpret_cast<const float4*>((b == n_bid ? s_dead[qi] : s_pooled[qi] + b * s_ps[qi]) + lane * 4);
+            const float4 k4 = read_key(s_pooled[qi], s_ps[qi], s_dead[qi], b, n_bid, lane);
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll
@@ -127,7 +127,7 @@ __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_gr
 // lane through shared memory (cp.async), for a launch whose CTAs share the SMs' key reads with another CTA row. Per
 // (block, query) the sums are block_scores_kernel's bit for bit. CTA row y takes the call's queries [y NQ, y NQ + NQ),
 // so a launch of gridDim.y rows scores up to gridDim.y NQ queries.
-template <int NQ, int D>
+template <int NQ, int D, typename Key4 = float4>
 __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(const float* __restrict__ pooled, int64_t ps,
                                                                               const float* __restrict__ dead,
                                                                               const float* __restrict__ q_idx,
@@ -221,10 +221,10 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
         }
         cp_async_wait<0>();
     } else {
-        float4 kp = *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4);
+        Key4 kp = reinterpret_cast<const Key4*>(pooled + b * ps)[lane];
         for (; b <= lim; b += wstride) {
-            const float4 cur = kp;
-            if (b + wstride <= lim) kp = *reinterpret_cast<const float4*>(pooled + (b + wstride) * ps + lane * 4);
+            const float4 cur = key_dims(kp);
+            if (b + wstride <= lim) kp = reinterpret_cast<const Key4*>(pooled + (b + wstride) * ps)[lane];
             score(cur);
         }
     }

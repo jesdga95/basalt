@@ -179,6 +179,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
     // layers, cut by the shares once the weights' sizes are known (layer_plan).
     const bool split_mode = o.gpus.mode == basalt::program::GpuMode::Split;
+    // Peer prompt stages carve FP32 scratch indexes. Do not mix them with compact session indexes.
+    if (o.gpus.mode != basalt::program::GpuMode::One && basalt::core::exp_flag("qsa_index_fp16") == 1)
+        return fatal_start_error("--exp qsa_index_fp16=1 requires one GPU");
     if (dense_pack && o.gpus.mode != basalt::program::GpuMode::One)
         return fatal_start_error(o.model + " is a dense model: it runs on one GPU (--gpu-mode peer places experts, and layer split is not built for it yet)");
     // --diag-main-card-bits (the bitwise A/B against one card): a split card divides its kernels' work as the main card

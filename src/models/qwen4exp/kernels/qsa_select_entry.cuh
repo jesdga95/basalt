@@ -31,7 +31,8 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
         qsa_block_scores_wide(pooled, pooled_stride, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
         return;
     }
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 || pooled_stride < IDX_DIM) {
+    const bool packed = qsa_pooled_fp16(s.idx_dim, pooled_stride);
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 || (!packed && pooled_stride < IDX_DIM)) {
         basalt::log::error("basalt", "qsa_block_scores: unsupported indexer geometry or pooled row stride");
         core::end_engine(1);
     }
@@ -52,7 +53,13 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
             launch_pdl(kernel, grid, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
                        (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         };
-        if (nq == 1) go(block_scores_rg_kernel<1, 0>, g);
+        // Packed lanes load eight bytes. Use the register path instead of the 16-byte async copy ring.
+        if (packed) {
+            const unsigned rows = (unsigned) ((nq + 3) / 4);
+            if (nq == 1) go(block_scores_rg_kernel<1, 0, uint2>, g);
+            else if (nq <= 2) go(block_scores_rg_kernel<2, 0, uint2>, g);
+            else go(block_scores_rg_kernel<4, 0, uint2>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows));
+        } else if (nq == 1) go(block_scores_rg_kernel<1, 0>, g);
         else if (nq <= 2) go(block_scores_rg_kernel<2, 0>, g);
         else if (nq <= 4) go(block_scores_rg_kernel<4, 0>, g);
         else {   // rows of four queries side by side, the grid's CTAs split between them, reading the same key rows: each
@@ -125,7 +132,7 @@ bool tc_device_ok() {
 bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT || pooled_stride < IDX_DIM) return false;
     if (!tc_device_ok()) return false;
     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
@@ -146,7 +153,8 @@ bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess) {
+        if (cudaFuncSetAttribute(block_scores_bf16_kernel<float4>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess ||
+            cudaFuncSetAttribute(block_scores_bf16_kernel<uint2>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -158,20 +166,10 @@ bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
 bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * BF_QT) return false;
-    if (!tc_device_ok()) return false;
-    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
+    const bool packed = qsa_pooled_fp16(s.idx_dim, pooled_stride);
+    if ((!packed && pooled_stride < IDX_DIM) || nq > 65535 * BF_QT || !qsa_block_scores_bf16_ready(s)) return false;
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return false;
-    if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
-            cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        attr[dev].store(true, std::memory_order_release);
-    }
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     int sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
@@ -180,7 +178,8 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
     if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
-    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
+    const auto kernel = packed ? block_scores_bf16_kernel<uint2> : block_scores_bf16_kernel<float4>;
+    kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
         pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
