@@ -310,6 +310,13 @@ for (const f of ["index.html"]) {
   ctx.BTBar.init(bar, "console");
   ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: {}, models: [] });
   assert.ok(bar.innerHTML.includes(">Console<") && bar.innerHTML.includes(">Requests<"), bar.innerHTML);
+  assert.ok(!bar.innerHTML.includes('class="ver"'));
+  for (const version of ["0.8.0", "v0.8.0"]) {
+    ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: { version }, models: [] });
+    assert.ok(bar.innerHTML.includes('class="ver" title="Basalt engine v0.8.0">v0.8.0</span>'));
+  }
+  ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: {}, models: [] });
+  assert.ok(!bar.innerHTML.includes('class="ver"'));
   ctx.BTI18N.setLang("es");
   assert.ok(!bar.innerHTML.includes(">Console<"), "the bar redrew on the language signal");
   assert.ok(bar.innerHTML.includes(`>${ctx.BTI18N.t("topbar.console")}<`) && bar.innerHTML.includes(`aria-label="${ctx.BTI18N.t("topbar.menu")}"`), bar.innerHTML);

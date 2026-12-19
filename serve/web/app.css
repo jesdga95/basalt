@@ -61,6 +61,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .brand { display: flex; align-items: center; gap: 11px; flex: none; }
 .brand img { width: 28px; height: 28px; display: block; }
 .wordmark { font: 700 22px/1 var(--font-sans); letter-spacing: -.035em; }
+.top .ver { font: 500 12px/1 var(--font-mono); color: var(--fg-3); background: var(--raised); border: 1px solid var(--line); border-radius: 5px; padding: 3px 7px; letter-spacing: 0; }
 .top .sep { width: 1px; height: 20px; background: var(--line); flex: none; }
 .top .nav { display: flex; gap: 20px; align-items: center; flex: none; }
 .top .nav a { font: 500 14px/1 var(--font-sans); color: var(--fg-3); padding: 8px 0; }
