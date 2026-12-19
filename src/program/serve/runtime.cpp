@@ -571,6 +571,7 @@ uint64_t state_bytes(const ConvCheckpoint& c) {
 }  // namespace
 
 void Runtime::trim_check_pool() {
+    if (checks_read) return;
     for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
         std::vector<std::vector<ConvCheckpoint>*> chains{&checks};
         if (solo_out != nullptr) chains.push_back(&solo_out->checks);
