@@ -257,6 +257,11 @@ public:
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
     /// when all of them would not free that much (or without partial_lend). reclaim() maps them again (refilled with restore).
     bool lend(uint64_t bytes);
+    /// During an external loan, even the free VRAM can already be promised. Borrow scratch entirely from the
+    /// remaining copies and restore only up to the saved segmented arena boundary when the scratch is released.
+    int64_t mapped_base() const { return cache_.mapped_bytes(); }
+    bool lend_bytes(uint64_t bytes);
+    bool reclaim_to(int64_t boundary, std::string& err);
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
     bool replan(int64_t mib, std::string& err);

@@ -335,6 +335,19 @@ int main() {
             // a part lent, then all of it (a prompt that needs more): reclaim opens the whole arena, which lends in parts again
             core::gpu_mem_info(&free_b, &total_b);
             CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
+            const int64_t remaining = tier.slots();
+            CHECK(remaining > 0 && remaining < full);
+            // Scratch inside an external loan must neither spend the grant nor reclaim it at the end.
+            const int64_t boundary = tier.mapped_base();
+            CHECK(!tier.lend_bytes((uint64_t) boundary));
+            CHECK(tier.mapped_base() == boundary && tier.slots() == remaining);
+            CHECK(tier.lend_bytes(spec.lend_segment));
+            CHECK(tier.mapped_base() < boundary && tier.slots() < remaining);
+            CHECK(!tier.reclaim_to(-1, err));
+            err.clear();
+            CHECK(tier.reclaim_to(boundary, err));
+            CHECK(tier.mapped_base() == boundary && tier.slots() == remaining);
+            CHECK(bytes_right());
             tier.lend_all();
             CHECK(tier.slots() == 0 && !tier.partial_lend());
             CHECK(tier.reclaim(err));
