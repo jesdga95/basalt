@@ -10,20 +10,23 @@ constexpr int F = (int) Format::Nvfp4, CH = 256, ST = 4, MW = 1;
 
 const Kernel& nvfp4(int nt) {
     static const Kernel k1 = make_kernel<F, 64, 1, CH, ST, 1, MW>(), k2 = make_kernel<F, 64, 1, CH, ST, 2, MW>(),
-                        k4 = make_kernel<F, 64, 1, CH, ST, 4, MW>(), k8 = make_kernel<F, 64, 1, CH, ST, 8, MW>();
+                        k4 = make_kernel<F, 64, 1, CH, ST, 4, MW, 1, true>(), k8 = make_kernel<F, 64, 1, CH, ST, 8, MW, 1, true>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
 // windows of up to 16 rows: RS_W rows a block, MW_W row tiles a warp, so a warp's activation loads serve MW_W tiles of
-// weights (the loads, not the products, set a card's power at these widths); the same sums in the same order
+// weights (the loads, not the products, set a card's power at these widths), the weights staged by tensor copies; the
+// same sums in the same order
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
 const Kernel& nvfp4_wide(int nt) {
-    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W>(), k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W>();
+    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
+                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>();
     return nt > 1 ? k2 : k1;
 }
 
 const Kernel& nvfp4_swiglu_wide(int nt) {
-    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W>(), k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W>();
+    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
+                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1, true>();
     return nt > 1 ? k2 : k1;
 }
 

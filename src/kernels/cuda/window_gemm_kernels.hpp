@@ -17,12 +17,13 @@ const Kernel& nvfp4_swiglu(int nt);
 const Kernel& nvfp4_wide(int nt);
 const Kernel& nvfp4_swiglu_wide(int nt);
 
-template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1> Kernel make_kernel() {
+template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;
     Kernel k;
-    k.fn = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS>;
+    if constexpr (TM) k.fn_tm = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS, true>;
+    else k.fn = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS>;
     k.threads = C::kThreads * CS / MW;
-    k.smem = C::kSmem;
+    k.smem = TM ? ST * NM * (RS * C::CB + (CH / 64) * 512) + 1024 : C::kSmem;
     k.rs = RS;
     k.ch = CH;
     k.nm = NM;
