@@ -104,6 +104,10 @@ struct BatchScratch {
     const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
+    uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
+    int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
+    int32_t* picks_h = nullptr;           // pinned [kBatchCap]
+    kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
     model::BatchShared shared;
@@ -181,6 +185,9 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    bool batch_draw_together(const model::BatchView& v) override;
+    bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
+    bool batch_draw_rows(const model::BatchView& v);
     bool batch_end(std::optional<cudaError_t> synced) override;
 
 private:
