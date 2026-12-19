@@ -23,13 +23,6 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
 }
 
-// What the rings hold once rows pos .. pos + n - 1 are committed: a jump past the last row, a rewind below the first or
-// a new conversation leave only these.
-void note_commit(DraftState& ds, int64_t pos, int n) {
-    if (pos == 0 || pos > ds.end || pos < ds.from) ds.from = pos;
-    ds.end = pos + n;
-}
-
 // The context of n rows (dacc: their projected taps) into the session's rings at pos ..
 void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
                  float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s) {
