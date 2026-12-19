@@ -18,6 +18,7 @@
 #include <cstring>
 #include <string>
 
+#include "basalt/kernels/fp8_tma/common.cuh"
 #include "basalt/kernels/i8p.cuh"
 #include "basalt/log.hpp"
 
@@ -79,19 +80,6 @@ __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, 
         v = make_float2(__fadd_rn(prev.x, v.x), __fadd_rn(prev.y, v.y));
     }
     *o = v;
-}
-// a quad's 4 x 4 words transposed: lane q's word j becomes lane j's word q
-__device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
-#pragma unroll
-    for (int x = 2; x >= 1; x >>= 1)
-#pragma unroll
-        for (int a = 0; a < 4; ++a) {
-            if (a & x) continue;
-            const bool hi = (q & x) != 0;
-            const unsigned got = __shfl_xor_sync(0xffffffffu, hi ? w[a] : w[a | x], x);
-            if (hi) w[a] = got;
-            else w[a | x] = got;
-        }
 }
 
 // The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, ST stages (NInfer's Fp8A8TmaMmaSchedule).
@@ -355,7 +343,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                                 const __nv_bfloat162 b = __floats2bfloat162_rn(v[j + i].x, v[j + i].y);
                                 w[i] = *reinterpret_cast<const unsigned*>(&b);
                             }
-                            quad_transpose(w, q);
+                            basalt::kernels::fp8_tma::quad_transpose(w, q);
                             const int r = rw + (j + q) * 8;
                             if (tk >= p.ntok || r >= sg.rows) continue;
                             *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) =

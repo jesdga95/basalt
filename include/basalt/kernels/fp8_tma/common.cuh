@@ -248,6 +248,21 @@ __device__ __forceinline__ float warp_max(float x, unsigned mask = kFullWarpMask
     return x;
 }
 
+// A quad's 4 x 4 words transposed (lane q's word j becomes lane j's word q): the epilogues of the int8 and MXFP8 TMA
+// products turn a quad's mma accumulators into 16-byte runs of one output row with it.
+__device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
+#pragma unroll
+    for (int x = 2; x >= 1; x >>= 1)
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            if (a & x) continue;
+            const bool hi = (q & x) != 0;
+            const unsigned got = __shfl_xor_sync(kFullWarpMask, hi ? w[a] : w[a | x], x);
+            if (hi) w[a] = got;
+            else w[a | x] = got;
+        }
+}
+
 template <int BlockSize>
 __device__ __forceinline__ float block_reduce_sum(float x, float* sums) {
     static_assert(BlockSize >= kWarpSize && BlockSize <= 1024);
