@@ -3,6 +3,7 @@
 streamed, the tool results of a follow-up turn in the prompt, tool_choice, and the effort mapping."""
 import json
 import unittest
+import urllib.error
 import urllib.request
 
 from serve.engine.mock import MockEngine
@@ -158,6 +159,56 @@ class Effort(Base):
         self.serve(ANSWER)
         with self.assertRaises(Exception):
             self.post({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": 5})
+
+
+class Format(Base):
+    """A JSON response format's schema in the prompt's settings, on each route that renders a request."""
+    USER = [{"role": "user", "content": "x"}]
+    SCHEMA = {"type": "object", "properties": {"z": {"type": "string"}, "a": {"type": "number"}},
+              "required": ["z", "a"], "additionalProperties": False}
+    CHAT = {"response_format": {"type": "json_schema", "json_schema": {"name": "w", "schema": SCHEMA}}}
+    RESPONSES = {"text": {"format": {"type": "json_schema", "name": "w", "schema": SCHEMA}}}
+    ANTHROPIC = {"output_config": {"format": {"type": "json_schema", "schema": SCHEMA}}}
+    WANT = {"json_schema": SCHEMA, "reasoning_effort": "high"}
+
+    def to(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps({"model": "m5", **body}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode())
+
+    @staticmethod
+    def settings(prompt):
+        return json.loads(prompt.split("[MODEL_SETTINGS]")[1].split("[/MODEL_SETTINGS]")[0])
+
+    def test_the_schema_is_in_the_settings_on_each_route(self):
+        self.serve('{"z": "x", "a": 1}')
+        for path, body in (("/v1/chat/completions", {"messages": self.USER, "max_tokens": 50, **self.CHAT}),
+                           ("/v1/responses", {"input": "x", **self.RESPONSES}),
+                           ("/v1/messages", {"messages": self.USER, "max_tokens": 50, **self.ANTHROPIC})):
+            with self.subTest(path=path):
+                self.engine.last_prompt = None
+                self.to(path, body)
+                self.assertEqual(self.settings(self.prompt()), self.WANT)
+        rendered = self.to("/apply-template", {"messages": self.USER, **self.CHAT})["prompt"]
+        self.assertEqual(self.settings(rendered), self.WANT)
+
+    def test_the_token_count_is_the_prompt_with_its_schema(self):
+        self.serve('{"z": "x", "a": 1}')
+        count = self.to("/v1/messages/count_tokens", {"messages": self.USER, **self.ANTHROPIC})["input_tokens"]
+        self.assertGreater(count, self.to("/v1/messages/count_tokens", {"messages": self.USER})["input_tokens"])
+        self.to("/v1/messages", {"messages": self.USER, "max_tokens": 50, **self.ANTHROPIC})
+        self.assertEqual(count, len(self.engine.last_prompt))
+
+    def test_an_invalid_format_is_refused_where_it_is_rendered(self):
+        self.serve("x")
+        bad = {"type": "json_schema"}                    # no schema: a 400 on the chat route and on /v1/messages
+        for path, body in (("/apply-template", {"messages": self.USER, "response_format": bad}),
+                           ("/v1/messages/count_tokens", {"messages": self.USER, "output_config": {"format": bad}})):
+            with self.subTest(path=path):
+                with self.assertRaises(urllib.error.HTTPError) as e:
+                    self.to(path, body)
+                self.assertEqual(e.exception.code, 400)
 
 
 class Prompt(unittest.TestCase):
