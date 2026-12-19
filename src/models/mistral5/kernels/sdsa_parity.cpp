@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <string>
@@ -371,6 +372,45 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"tail_partial_82000_ties_r1", 1, 2048, 82000, 82000, 2, 0, false},
         {"random_200000_r2", 2, 2048, 200000, 200000, 0, 0, false},
         {"random_200000_topk3000_r1", 1, 3000, 200000, 200000, 0, 0, false},
+        // 128 rows: one block a row, the select with two sweeps. Modes 4 to 8: a threshold bin (a quarter of an octave) of about 5800
+        // equal keys (fits in shared memory), of about 6250 equal keys (does not: the four sweep path), of about 5000 and of about
+        // 7000 distinct keys, and the 5000 distinct with 300 keys above the bin.
+        {"two_random_r128_20000", 128, 2048, 20000, 20000, 0, 0, false},
+        {"two_random_r128_70000", 128, 2048, 70000, 70000, 0, 0, false},
+        {"two_unaligned3_r128_30000", 128, 2048, 30000, 29997, 0, 3, false},
+        {"two_boundary_tie_r128_70000", 128, 2048, 70000, 70000, 2, 0, false},
+        {"two_bin_5800_ties_r128", 128, 2048, 70000, 70000, 4, 0, false},
+        {"two_bin_6250_ties_fallback", 128, 2048, 70000, 70000, 5, 0, false},
+        {"two_bin_5000_distinct_r128", 128, 2048, 70000, 70000, 6, 0, false},
+        {"two_bin_7000_distinct_fallbk", 128, 2048, 70000, 70000, 7, 0, false},
+        {"two_bin_5000_above300_r128", 128, 2048, 70000, 70000, 8, 0, false},
+        {"two_all_zeros_r128", 128, 2048, 70000, 70000, 1, 0, false},
+        {"two_neg_signed_zero_r128", 128, 2048, 30000, 30000, 3, 0, false},
+        {"two_topk3000_r128", 128, 3000, 70000, 70000, 0, 0, false},
+        {"two_topk5000_fallback_r128", 128, 5000, 70000, 70000, 0, 0, false},
+        {"two_n_8500_r128", 128, 2048, 9000, 8500, 0, 0, false},
+        // Whole tiles of 4096 keys, and whole tiles and one more group of four keys.
+        {"two_whole_tiles_r128", 128, 2048, 12288, 12288, 9, 0, false},
+        {"two_tiles_and_four_r128", 128, 2048, 12292, 8196, 9, 0, false},
+        // Mode 9: keys with an exponential tail, the shape of real indexer scores (a threshold bin of one to two thousand keys).
+        {"two_exponential_r128_70000", 128, 2048, 70000, 70000, 9, 0, false},
+        {"two_exponential_unaligned3", 128, 2048, 30000, 29997, 9, 3, false},
+        {"two_exponential_topk3000_r128", 128, 3000, 70000, 70000, 9, 0, false},
+        {"two_exponential_r128_150000", 128, 2048, 150000, 150000, 9, 0, false},
+        // 16 to 32 rows deep: few enough rows for the select to split each into chunks of more than 8192 keys (on a device of 80 to
+        // 170 multiprocessors), each chunk a block's two sweep select, with the merge of the chunks after it. Ties, an all equal
+        // chunk (no room for the bin), a bin that fits, keys with an exponential tail, a short last chunk, an unaligned start.
+        {"chunk_random_r32_150000", 32, 2048, 150000, 150000, 0, 0, false},
+        {"chunk_exponential_r32_150000", 32, 2048, 150000, 150000, 9, 0, false},
+        {"chunk_boundary_tie_r32_150000", 32, 2048, 150000, 150000, 2, 0, false},
+        {"chunk_all_zeros_r32_150000", 32, 2048, 150000, 150000, 1, 0, false},
+        {"chunk_bin_5800_ties_r32", 32, 2048, 150000, 150000, 4, 0, false},
+        {"chunk_bin_6250_ties_r32", 32, 2048, 150000, 150000, 5, 0, false},
+        {"chunk_exponential_partial_r32", 32, 2048, 150000, 90001, 9, 0, false},
+        {"chunk_exponential_unaligned3", 32, 2048, 150000, 149997, 9, 3, false},
+        {"chunk_exponential_topk3000_r32", 32, 3000, 150000, 150000, 9, 0, false},
+        {"chunk_exponential_r16_400000", 16, 2048, 400000, 400000, 9, 0, false},
+        {"chunk_boundary_tie_r16_400000", 16, 2048, 400000, 400000, 2, 0, false},
     };
     for (const Case& c : cases) {
         const int64_t ld = c.max_keys + 4;
@@ -388,6 +428,20 @@ void test_idx_topk_parity(cudaStream_t st) {
                 for (int64_t i = 0; i < c.n_keys; ++i) row[i] = -1.f;
                 for (int i = 0; i < 600; ++i) row[(i * 13) % c.n_keys] = 5.f;
                 for (int i = 0; i < 4000; ++i) row[(i * 7 + 3) % c.n_keys] = std::max(row[(i * 7 + 3) % c.n_keys], 2.f);
+            } else if (c.mode == 9) {
+                std::exponential_distribution<float> expo(1.0f);
+                for (int64_t i = 0; i < c.n_keys; ++i) row[i] = expo(rng);
+            } else if (c.mode == 4 || c.mode == 5) {   // a wide bin of equal keys, 600 keys above it
+                const int members = c.mode == 4 ? 5800 : 6300;
+                for (int64_t i = 0; i < c.n_keys; ++i) row[i] = -1.f;
+                for (int i = 0; i < 600; ++i) row[(i * 13) % c.n_keys] = 5.f;
+                for (int i = 0; i < members; ++i) row[(i * 7 + 3) % c.n_keys] = std::max(row[(i * 7 + 3) % c.n_keys], 2.f);
+            } else if (c.mode >= 6 && c.mode <= 8) {   // distinct keys in the bin [2.0, 2.4); the rest -1; mode 8 adds 300 above it
+                const int every = c.mode == 7 ? 10 : 14;
+                for (int64_t i = 0; i < c.n_keys; ++i)
+                    row[i] = rng() % every == 0 ? 2.0f + 0.4f * (float) (rng() & 0xFFFF) / 65536.f : -1.f;
+                if (c.mode == 8)
+                    for (int i = 0; i < 300; ++i) row[rng() % c.n_keys] = 8.0f + (float) (rng() & 0xFFFF) / 65536.f;
             } else {
                 for (int64_t i = 0; i < c.n_keys; ++i) {
                     const int m = (int) (rng() % 5);
@@ -458,6 +512,60 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
                     (unsigned long long) fnv64(reinterpret_cast<const float*>(got.data()), got.size()));
         for (void* q : {(void*) d_sc, (void*) d_pos, (void*) d_sel, d_scr}) cudaFree(q);
     }
+}
+
+// The select of a prompt read: one block a row over rows of deep scores, many rows at once.
+void bench_idx_topk_wide(cudaStream_t st) {
+    constexpr int kTop = 2048;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    ck(cudaEventCreate(&ev0), "ev0");
+    ck(cudaEventCreate(&ev1), "ev1");
+    struct Shape { int rows; int64_t depth; };
+    // Uniform keys put a tenth of a row in the threshold bin (too many for the two sweep select: it falls back to four sweeps);
+    // keys with an exponential tail, like real scores, put one to two thousand there. Half of the keys exact zeros, and all keys
+    // equal, are the rows with the most keys in one bin.
+    const Shape deep[] = {Shape{128, 98304}, Shape{83, 200000}, Shape{64, 262144}, Shape{41, 400000}, Shape{32, 400000}, Shape{32, 300000}};
+    const Shape few[] = {Shape{128, 98304}, Shape{32, 400000}};
+    const char* const kind_name[] = {"uniform", "exponential", "half_zeros", "all_equal"};
+    for (const int kind : {0, 1, 2, 3})
+    // The shapes are what a prompt read at that depth sends: a pass is as many rows as the scores' scratch holds, so at 200,000 keys
+    // and more few rows (a select of chunks, not of whole rows, on a device of 80 to 170 multiprocessors).
+    for (const Shape sh : (kind < 2 ? std::vector<Shape>(std::begin(deep), std::end(deep)) : std::vector<Shape>(std::begin(few), std::end(few)))) {
+        std::vector<float> h_sc;
+        if (kind == 0) {
+            h_sc = rnd((size_t) sh.rows * sh.depth, -10.f, 10.f, 811);
+        } else {
+            std::mt19937 rng(811);
+            std::exponential_distribution<float> expo(1.0f);
+            h_sc.resize((size_t) sh.rows * sh.depth);
+            for (float& v : h_sc) v = kind == 1 ? expo(rng) : kind == 2 ? ((rng() & 1u) ? expo(rng) : 0.0f) : 1.0f;
+        }
+        float* d_sc = dev(h_sc);
+        int32_t* d_sel = zeros<int32_t>((size_t) sh.rows * kTop);
+        void* d_scr = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(sh.rows, kTop, sh.depth), 256));
+        int32_t* d_pos = dev(std::vector<int32_t>((size_t) sh.rows, (int32_t) (sh.depth - 1)));
+        std::vector<float> t_us;
+        for (int i = 0; i < 23; ++i) {
+            ck(cudaEventRecord(ev0, st), "ev0");
+            idx_topk(d_sc, sh.depth, d_pos, sh.rows, kTop, sh.depth, d_sel, d_scr, st);
+            ck(cudaEventRecord(ev1, st), "ev1");
+            ck(cudaEventSynchronize(ev1), "sync");
+            float ms = 0.f;
+            ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
+            if (i >= 3) t_us.push_back(ms * 1000.f);
+        }
+        std::sort(t_us.begin(), t_us.end());
+        const double us = t_us[t_us.size() / 2];
+        std::printf("BENCH idx_topk wide %-11s rows=%-4d depth=%-6lld %9.1f us median of 20  (%6.1f GB/s of scores, each read once)\n",
+                    kind_name[kind], sh.rows, (long long) sh.depth, us,
+                    (double) sh.rows * (double) sh.depth * 4.0 / (us * 1e3));
+        cudaFree(d_sc);
+        cudaFree(d_sel);
+        cudaFree(d_scr);
+        cudaFree(d_pos);
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
 }
 
 // The select over deep score rows (the chunk and merge launches together), scores as a score call leaves them.
@@ -771,20 +879,32 @@ void run_microbenches(cudaStream_t st) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i)
+    bool do_bench = false, topk_only = false;   // --topk: only the selects (their tests, and with --bench their benches)
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        if (std::strcmp(argv[i], "--topk") == 0) topk_only = true;
+    }
 
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "cudaStreamCreate");
-    test_idx_scores_parity(st);
-    test_idx_scores_depth(st, do_bench);
-    test_idx_topk_parity(st);
-    test_idx_topk_mixed_depth(st);
-    test_attend_and_q8_parity(st);
-    if (do_bench) {
-        run_microbenches(st);
-        bench_idx_topk_depth(st);
+    if (topk_only) {
+        test_idx_topk_parity(st);
+        test_idx_topk_mixed_depth(st);
+        if (do_bench) {
+            bench_idx_topk_depth(st);
+            bench_idx_topk_wide(st);
+        }
+    } else {
+        test_idx_scores_parity(st);
+        test_idx_scores_depth(st, do_bench);
+        test_idx_topk_parity(st);
+        test_idx_topk_mixed_depth(st);
+        test_attend_and_q8_parity(st);
+        if (do_bench) {
+            run_microbenches(st);
+            bench_idx_topk_depth(st);
+            bench_idx_topk_wide(st);
+        }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
 
