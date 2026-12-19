@@ -7,8 +7,8 @@
 // A prompt block takes the query heads of one key/value head over a run of positions: its rows are (head, position)
 // pairs, head-major, in groups of 16, a warp a group. A decode block takes one chunk of one row's keys for the query heads
 // of one key/value head: one group of 16 rows, the heads first (the rest padding), its result the chunk's unnormalized
-// output with its max and sum. Keys stream in tiles of kKeys on a fixed grid of positions, the cache rows of the next tile
-// loading while the current one is computed. The softmax is online, in fp32, base 2. A prompt row's output is multiplied
+// output with its max and sum. Keys stream in tiles (16 keys in decode, 48 in a prompt) on a fixed grid of positions,
+// the cache rows of the next tile loading while the current one is computed. The softmax is online, in fp32, base 2. A prompt row's output is multiplied
 // by sigmoid of its gate as it is stored.
 #include "attn_split.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -46,11 +46,12 @@ void check(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
-constexpr int kKeys = 16;                  // keys a tile
+constexpr int kDecKeys = 16;               // keys a tile: decode's chunks
+constexpr int kPromptKeys = 48;            // a prompt's (fewer barriers a key; a decode row's bits do not depend on it)
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr int HD = kHeadDim;
 
-template <int RG>
+template <int RG, int kKeys>
 struct Cfg {
     static constexpr int kThreads = RG * 32;
     static constexpr int kLd = HD + 8;               // a tile row in halves, padded: ldmatrix without bank conflicts
@@ -100,9 +101,10 @@ __device__ __forceinline__ float quad_sum(float v) {
 // KF: the cache format (KvType). An fp16 cache's rows go straight into the tiles (cp.async), a tile ahead; an E4M3 or
 // int8 one's raw rows are staged two tiles ahead and converted to fp16 tiles one tile ahead, so a tile costs one barrier
 // either way.
-template <int RG, bool DEC, int KF>
-__global__ void __launch_bounds__(Cfg<RG>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
-    using C = Cfg<RG>;
+template <int RG, bool DEC, int KF, int kKeys = DEC ? kDecKeys : kPromptKeys>
+__global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
+    using C = Cfg<RG, kKeys>;
+    constexpr int NK = kKeys / 8;              // a tile's 8-key score tiles
     constexpr int KS = HD / 16, NT = HD / 8;   // 16-dim steps and 8-dim output tiles
     extern __shared__ __align__(16) uint8_t sm[];
     bk::pdl_wait();
@@ -266,24 +268,26 @@ __global__ void __launch_bounds__(Cfg<RG>::kThreads, 1) attn_mma_kernel(MmaArgs 
         cp_commit();
         const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
         const __half* Vt = Kt + kKeys * C::kLd;
-        float s[2][4] = {};
+        float s[NK][4] = {};
 #pragma unroll
-        for (int ks = 0; ks < KS; ++ks) {
-            unsigned b0, b1, b2, b3;
-            ldsm_x4(b0, b1, b2, b3, Kt + ((lane & 7) + ((lane >> 4) << 3)) * C::kLd + ks * 16 + ((lane >> 3) & 1) * 8);
-            mma16816(s[0], qf[ks], b0, b1);
-            mma16816(s[1], qf[ks], b2, b3);
-            if constexpr (DEC) {
-                mma16816(s[0], ql[ks], b0, b1);
-                mma16816(s[1], ql[ks], b2, b3);
+        for (int kb = 0; kb < NK / 2; ++kb)
+#pragma unroll
+            for (int ks = 0; ks < KS; ++ks) {
+                unsigned b0, b1, b2, b3;
+                ldsm_x4(b0, b1, b2, b3, Kt + (kb * 16 + (lane & 7) + ((lane >> 4) << 3)) * C::kLd + ks * 16 + ((lane >> 3) & 1) * 8);
+                mma16816(s[2 * kb], qf[ks], b0, b1);
+                mma16816(s[2 * kb + 1], qf[ks], b2, b3);
+                if constexpr (DEC) {
+                    mma16816(s[2 * kb], ql[ks], b0, b1);
+                    mma16816(s[2 * kb + 1], ql[ks], b2, b3);
+                }
             }
-        }
-        float p[2][2][2];   // [row e][n-tile][key]
+        float p[2][NK][2];   // [row e][n-tile][key]
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-            float v[2][2], mx = -INFINITY;
+            float v[NK][2], mx = -INFINITY;
 #pragma unroll
-            for (int nt = 0; nt < 2; ++nt)
+            for (int nt = 0; nt < NK; ++nt)
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
                     const int key = tile * kKeys + nt * 8 + 2 * t + c;
@@ -296,7 +300,7 @@ __global__ void __launch_bounds__(Cfg<RG>::kThreads, 1) attn_mma_kernel(MmaArgs 
             const float corr = mn == -INFINITY ? 1.f : exp2f(m[e] - mn);
             float sum = 0.f;
 #pragma unroll
-            for (int nt = 0; nt < 2; ++nt)
+            for (int nt = 0; nt < NK; ++nt)
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
                     p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : exp2f(v[nt][c] - mn);
@@ -310,14 +314,17 @@ __global__ void __launch_bounds__(Cfg<RG>::kThreads, 1) attn_mma_kernel(MmaArgs 
                 o[dt][2 * e + 1] *= corr;
             }
         }
-        const unsigned pa[4] = {pack_h2(p[0][0][0], p[0][0][1]), pack_h2(p[1][0][0], p[1][0][1]), pack_h2(p[0][1][0], p[0][1][1]),
-                                pack_h2(p[1][1][0], p[1][1][1])};
 #pragma unroll
-        for (int dt = 0; dt < NT; dt += 2) {
-            unsigned b0, b1, b2, b3;
-            ldsm_x4_t(b0, b1, b2, b3, Vt + ((lane & 7) + ((lane >> 3) & 1) * 8) * C::kLd + dt * 8 + (lane >> 4) * 8);
-            mma16816(o[dt], pa, b0, b1);
-            mma16816(o[dt + 1], pa, b2, b3);
+        for (int kb = 0; kb < NK / 2; ++kb) {   // 16 keys a step
+            const unsigned pa[4] = {pack_h2(p[0][2 * kb][0], p[0][2 * kb][1]), pack_h2(p[1][2 * kb][0], p[1][2 * kb][1]),
+                                    pack_h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), pack_h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
+#pragma unroll
+            for (int dt = 0; dt < NT; dt += 2) {
+                unsigned b0, b1, b2, b3;
+                ldsm_x4_t(b0, b1, b2, b3, Vt + (kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * C::kLd + dt * 8 + (lane >> 4) * 8);
+                mma16816(o[dt], pa, b0, b1);
+                mma16816(o[dt + 1], pa, b2, b3);
+            }
         }
     }
 #pragma unroll
@@ -351,7 +358,7 @@ __global__ void __launch_bounds__(Cfg<RG>::kThreads, 1) attn_mma_kernel(MmaArgs 
 
 template <int RG, bool DEC>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
-    using C = Cfg<RG>;
+    using C = Cfg<RG, DEC ? kDecKeys : kPromptKeys>;
     const auto kernel = a.kv_type == KvType::F8   ? attn_mma_kernel<RG, DEC, (int) KvType::F8>
                         : a.kv_type == KvType::I8 ? attn_mma_kernel<RG, DEC, (int) KvType::I8>
                                                   : attn_mma_kernel<RG, DEC, (int) KvType::F16>;
@@ -376,9 +383,9 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.kv.c[0] = p.kv;
     a.kv_type = p.kv_type;
     const int G = p.sh.n_head / p.sh.n_kv;
-    constexpr int kBlockRows = 16 * 8;   // rows of a block: 8 warps of 16
+    constexpr int kWarps = 8, kBlockRows = 16 * kWarps;   // rows of a block: 8 warps of 16
     const dim3 grid((unsigned) ((rows + kBlockRows / G - 1) / (kBlockRows / G)), (unsigned) p.sh.n_kv);
-    launch<8, false>(a, rows, grid, (cudaStream_t) stream);
+    launch<kWarps, false>(a, rows, grid, (cudaStream_t) stream);
     check("attn_prompt");
 }
 
