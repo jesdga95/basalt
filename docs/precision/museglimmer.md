@@ -90,13 +90,43 @@ PPL ratio 1.071 +- 0.002. With `--kv nvfp4` the same rows score mean KLD 0.0538 
 
 ## STQ packs
 
-Dense STQ-Trellis (`PAIR1`) packs quantize the 52 layers' attention and MLP projections per matrix between 1.50 and 4.00
-bpw (`rate_n = 24..64`, type IDs `192..212` in the `stq` section) while keeping the token embedding, output head, norms,
-vision tower and DFlash 2 drafter unchanged:
+Community [dense STQ-Trellis (`PAIR1`) packs](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt)
+quantize all 260 attention and MLP projections across the 52 layers directly from `meta-models/Muse-Glimmer-1.5-30B` BF16
+between 1.50 and 4.00 bpw (`rate_n = 24..64`, type IDs `192..212` in the `stq` section, allocating `0.50 bpw` more to
+attention than MLP on average) while keeping the token embedding, output head, norms, vision tower and DFlash 2 drafter
+unchanged:
 
 - **Decode (`T = 1..64`):** trellis weights are decoded on the fly against Hadamard-128 rotated FP16 activations using
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding. Outputs preserve exact 32-bit row identity across
   batch and window widths (`T = 1..64`), CUDA graph capture/replay, `--spec 16` verification, and `--gpu-mode split`.
 - **Prompt (`M = 1..kChunk`):** attention and MLP projections default to block-scaled MXFP8 (`mxf8f6f4`, FP32
   accumulation) with row-invariant chunk splits (independent of chunk boundaries or split card cuts).
-- **Quality suite & rate maps:** `t.d.`
+
+Measured over the full [quality suite v2](quality-suite.md) (`417` conversations, `322,164` assistant rows, same BF16
+reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main),
+`--quality-max-context 36864 --kv fp16 --spec 0`, `2000` paired bootstrap resamples):
+
+| Pack | Avg bpw | Text weights | KLD mean | KLD median | Top-1 | PPL ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| Published `NVFP4` pack (`--kv fp16`) | ~4.5 | 14.59 GiB | 0.0491 | 0.0026 | 93.10% | 1.0707 |
+| `Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt` | 3.59 | 11.93 GiB | 0.0353 | 0.0012 | 94.27% | 1.0386 |
+| `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt` | 3.09 | 10.47 GiB | 0.0638 | 0.0022 | 92.43% | 1.0689 |
+| `Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt` | 2.59 | 9.00 GiB | 0.1201 | 0.0050 | 89.61% | 1.1404 |
+| `Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt` | 2.09 | 7.54 GiB | 0.2489 | 0.0132 | 84.90% | 1.3121 |
+
+Per-domain mean KLD / top-1 across the six domains:
+
+| Domain | `STQ 3.50-Attn4.00` | Published `NVFP4` | `STQ 3.00-Attn3.50` | `STQ 2.50-Attn3.00` | `STQ 2.00-Attn2.50` |
+|---|---:|---:|---:|---:|---:|
+| `chat` (176,421) | 0.0438 / 92.96% | 0.0584 / 91.77% | 0.0797 / 90.71% | 0.1491 / 87.27% | 0.3064 / 81.70% |
+| `code` (57,777) | 0.0182 / 96.84% | 0.0271 / 96.10% | 0.0325 / 95.88% | 0.0614 / 94.28% | 0.1316 / 91.43% |
+| `long` (7,007) | 0.0270 / 95.93% | 0.0458 / 94.45% | 0.0450 / 94.98% | 0.0807 / 93.19% | 0.1649 / 89.75% |
+| `multi` (55,328) | 0.0404 / 93.67% | 0.0604 / 91.98% | 0.0721 / 91.55% | 0.1389 / 88.36% | 0.2905 / 83.01% |
+| `reason` (17,720) | 0.0054 / 98.37% | 0.0114 / 97.55% | 0.0107 / 97.77% | 0.0209 / 96.91% | 0.0485 / 95.06% |
+| `tools` (7,911) | 0.0076 / 98.33% | 0.0108 / 97.59% | 0.0142 / 97.52% | 0.0269 / 96.69% | 0.0545 / 94.89% |
+
+In paired bootstrap (`B = 2000`), `3.50bpw-Attn4.00` improves on the published `NVFP4` pack across all six domains
+(`ΔKLD = -0.0138 +- 0.0004`, `-28.2%`, `Δtop-1 = +1.17 +- 0.05 pp`) in `2.66 GiB` less text weight VRAM, while
+`3.00bpw-Attn3.50` beats `NVFP4` on `long`, `reason`, and overall PPL ratio (`1.0689` vs. `1.0707`) at `4.12 GiB` less
+text VRAM. Switching KV cache from `--kv fp16` to `--kv int8` changes KLD by `+0.0002 +- 0.0000` (`Δtop-1 = -0.02 +-
+0.01 pp`) across all 417 conversations.
