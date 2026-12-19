@@ -60,6 +60,7 @@ struct ExpertTierSpec {
     std::string area;   ///< log area, "basalt <model>"
     std::string name;   ///< the model's name in refusals
     int n_layers = 0, n_expert = 0, top_k = 0;
+    int peer_layers = 0;   ///< > 0: only layers [0, peer_layers) receive peer homes (e.g., exclude main-only MTP layer)
     int n_embd = 0;     ///< width of an expert's input (the layer's input, or the latent a model projects it to)
     int n_ff = 0;       ///< width of an expert's hidden layer
     std::vector<Layer> layers;
@@ -352,12 +353,15 @@ public:
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
     core::PeerExperts* peer_for(int layer) const {
-        return peers_.empty() ? nullptr : peers_[(size_t) layer_card_[(size_t) layer]].get();
+        if (peers_.empty() || layer < 0 || layer >= (int) layer_card_.size() || layer_card_[(size_t) layer] < 0) return nullptr;
+        return peers_[(size_t) layer_card_[(size_t) layer]].get();
     }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
     /// Index into `peers()` for `layer`, or -1 without peers.
-    int peer_card_index(int layer) const { return peers_.empty() ? -1 : layer_card_[(size_t) layer]; }
+    int peer_card_index(int layer) const {
+        return (peers_.empty() || layer < 0 || layer >= (int) layer_card_.size()) ? -1 : layer_card_[(size_t) layer];
+    }
     /// Measured PCIe/SM rates for `layer`'s peer card, or null when no peer owns `layer`.
     const prefill::ShareRates* share_rates_for(int layer) const {
         return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
@@ -379,7 +383,8 @@ public:
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
     prefill::PeerShare* share_for(int layer) const {
-        return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
+        if (shares_.empty() || layer < 0 || layer >= (int) layer_card_.size() || layer_card_[(size_t) layer] < 0) return nullptr;
+        return shares_[(size_t) layer_card_[(size_t) layer]].get();
     }
     /// Releases any temporary peer-side prompt reduction buffers across all second cards.
     void release_peer_reduce();

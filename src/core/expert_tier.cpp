@@ -171,7 +171,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // The second cards (model::PeerHooks): each owns a block of layers and holds that block's second-card homes, so every
     // layer has one. They open here, before the prompt buffers and the RAM reading below, so the RAM tier sees their host
     // buffers; a card that would hold nothing is refused there, not left idle.
-    layer_card_.assign((size_t) n_layers_, 0);
+    layer_card_.assign((size_t) n_layers_, -1);
     peer_rows_ = h_rows;
     main_homes_ = main_homes;
     peer_compact_ = false;
@@ -655,7 +655,8 @@ uint64_t ExpertTier::peer_room(size_t card) const { return peers_[card - 1]->roo
 model::PeerSpec ExpertTier::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Blocks;
-    for (int l = 0; l < n_layers_; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
+    const int peer_n = (s_.peer_layers > 0 && s_.peer_layers < n_layers_) ? s_.peer_layers : n_layers_;
+    for (int l = 0; l < peer_n; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
     s.block_most = n_expert_;
     uint64_t prefill_keep = 0;
     if (s_.peer_prefill_reserve_bytes > 0 && !peers_.empty()) {
