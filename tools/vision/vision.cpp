@@ -121,7 +121,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens") max_tokens = std::atoi(next().c_str());
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
-    if (model.empty()) {
+    if (model.empty() || (stream && !gpu)) {
+        if (stream && !gpu) std::fprintf(stderr, "--stream needs --gpu\n");
         std::fprintf(stderr, "%s", kUsage);
         return 2;
     }
