@@ -52,6 +52,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& 
     ds->ids = (int32_t*) a(kRows * 4);
     ds->conf = (float*) a(kRows * 4);
     ds->tree = (bk::DraftTree*) a(sizeof(bk::DraftTree));
+    ds->tree_scale = (float*) a(2 * kTreeNodes * 4);
 }
 
 }  // namespace
@@ -181,6 +182,11 @@ bool Session::init(std::string& err) {
          cudaEventCreateWithFlags(&ds_->tree_go, cudaEventDisableTiming) != cudaSuccess ||
          cudaEventCreateWithFlags(&ds_->tree_done, cudaEventDisableTiming) != cudaSuccess))
         ok = false;
+    if (ds_ && ok) {
+        float sc[2 * kTreeNodes];
+        std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
+        if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
+    }
     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
         pool_draft_rings(g_, fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
