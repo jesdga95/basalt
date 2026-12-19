@@ -20,6 +20,7 @@ struct TensorRef {
     std::vector<int64_t> ne;         ///< ggml order: ne[0] is the contiguous axis
     const void* data = nullptr;
     size_t bytes = 0;
+    uint64_t file_offset = 0;        ///< absolute byte offset of the tensor's data in its source file/part
     int64_t elems() const { int64_t n = 1; for (int64_t d : ne) n *= d; return n; }
 };
 
@@ -47,6 +48,8 @@ public:
     void release();
 
     const Hparams& hp() const { return hp_; }
+    /// The byte range the projector was opened from (the source of each tensor's `file_offset`).
+    const core::FileRange& range() const { return range_; }
     /// The `projector` the file was opened as (the name its model asked for).
     const std::string& projector() const { return projector_; }
     /// A tensor by name; null when absent.
@@ -59,6 +62,7 @@ private:
     platform::MappedFile mapping_;   ///< the file's view, when `map_` is one
     bool mapped_ = false;   ///< `map_` is a file mapping (else allocated memory the file was read into)
     size_t size_ = 0;
+    core::FileRange range_;
     Hparams hp_;
     std::string projector_;
     std::map<std::string, TensorRef> tensors_;

@@ -74,6 +74,8 @@
 "                       for the encoder and give them back refilled\n"
 "  --vision-external    --serve takes images whose embeddings come from basalt-vision --model FILE\n"
 "                       (GENI requests)\n"
+"  --vision-stream      stream the image encoder's weights from the model file at encode time\n"
+"                       (small transient staging) instead of staging them in page-locked RAM at startup\n"
 "  --no-prompt-skip     a model that stops far prompt rows short runs them through every layer: slower\n"
 "                       reads, the same math from the last prompt token on, another batch shape's rounding\n"
 "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"

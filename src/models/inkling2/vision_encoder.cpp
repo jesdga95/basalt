@@ -18,11 +18,11 @@ ImageEncoder::~ImageEncoder() = default;
 size_t ImageEncoder::weights_bytes() const { return enc_ ? enc_->weights_bytes() : 0; }
 size_t ImageEncoder::region_bytes() const { return enc_ ? enc_->arena_bytes(kMaxCells) : 0; }
 
-bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string& err) {
+bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string& err, bool stream) {
     if (section.empty() || section.bytes == 0) { err = "--vision needs the pack's vision/mmproj section"; return false; }
     vision::Mmproj mp;
     auto e = std::make_unique<vision::CudaEncoder>();
-    if (!mp.open(section, err, kProjector) || !e->stage(mp, true, err) || !e->create(err)) return false;
+    if (!mp.open(section, err, kProjector) || !e->stage(mp, true, err, stream) || !e->create(err)) return false;
     if (mp.hp().proj != n_embd) { err = "the vision projector's width differs from the model's"; return false; }
     mp.release();
     enc_ = std::move(e);

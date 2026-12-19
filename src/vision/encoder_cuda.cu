@@ -1,6 +1,8 @@
 // src/vision/encoder_cuda.cu - see basalt/vision/encoder_cuda.hpp.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
 #include <cublas_v2.h>
@@ -15,6 +17,7 @@
 #include <cstring>
 
 #include "basalt/vision/preprocess.hpp"
+#include "encoder_cuda_stream.hpp"
 #include "hy4_weights.hpp"
 #include "vision_kernels.cuh"
 
@@ -134,6 +137,10 @@ struct CudaEncoder::Impl {
     size_t o_wpatch = 0, o_wpatch2 = 0, o_bpatch = 0, o_pos = 0, o_postw = 0, o_postb = 0, o_bm0 = 0, o_bm2 = 0, o_wm0 = 0, o_wm2 = 0, o_newline = 0;
     size_t o_wpatch16 = 0, o_cls = 0;
     std::vector<LayerOff> LO;
+    // streaming weight source: no persistent host image; the arena is filled from the source file at attach, or for
+    // the pooled tower's layers during an encode
+    bool stream_ = false;
+    enc_stream::Recipe recipe_;
     // placement
     uint8_t* arena = nullptr;
     size_t arena_size = 0;
@@ -159,7 +166,42 @@ struct CudaEncoder::Impl {
     };
 
     void fail(const std::string& s) { err = s; }
+    void reset_recipe() { recipe_.reset(); stream_ = false; }
+    bool open_stream_source(const Mmproj& m, std::string& e) { return recipe_.open(m, e); }
+    bool add_raw(const Mmproj& m, size_t dst, const std::string& n, uint32_t type, int64_t count, size_t esize,
+                 std::string& er, int layer = -1) {
+        return recipe_.add_raw(m, image, stream_, dst, n, type, count, esize, er, layer);
+    }
+    bool add_f32_bf16(const Mmproj& m, size_t dst, const std::string& n, int64_t count, std::string& er) {
+        return recipe_.add_f32_bf16(m, image, stream_, dst, n, count, er);
+    }
+    bool add_f32_sum(const Mmproj& m, size_t dst, const std::string& a, const std::string& b, int64_t count, std::string& er) {
+        return recipe_.add_f32_sum(m, image, stream_, dst, a, b, count, er);
+    }
+    bool alloc_image(bool pinned, std::string& e) {
+        if (pinned) {
+            int img_dev = -1;
+            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
+            else { (void) cudaGetLastError(); image_device = -1; }
+            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
+                (void) cudaGetLastError();
+                image = nullptr;
+                image_device = -1;
+                e = "cannot pin the encoder weights";
+                return false;
+            }
+            image_pinned = true;
+        } else {
+            image = (uint8_t*) std::malloc(wbytes);
+            image_pinned = false;
+            image_device = -1;
+            if (!image) { e = "out of memory"; return false; }
+        }
+        std::memset(image, 0, wbytes);
+        return true;
+    }
     ~Impl() {
+        recipe_.reset();
         const basalt::core::OnDevice od(device);
         if (stream) (void) cudaStreamSynchronize(stream);
         if (own) {
@@ -254,7 +296,8 @@ struct CudaEncoder::Impl {
         return true;
     }
 
-    bool stage(const Mmproj& m, bool pinned, std::string& e) {
+    bool stage(const Mmproj& m, bool pinned, std::string& e, bool streaming) {
+        reset_recipe();
         const Hparams& h = m.hp();
         cls = m.find("v.class_embd") != nullptr;
         pool = m.find("mm.input_projection.weight") != nullptr;
@@ -276,8 +319,8 @@ struct CudaEncoder::Impl {
             e = "unexpected projector hyper-parameters";
             return false;
         }
-        if (cls) return stage_cls(m, pinned, e);
-        if (pool) return stage_pool(m, pinned, e);
+        if (cls) return stage_cls(m, pinned, e, streaming);
+        if (pool) return stage_pool(m, pinned, e, streaming);
         hy4 = m.projector() == "hy_v4_flash";
         if (hy4) {
             const TensorRef* pt = m.find("v.position_embd.weight");
@@ -313,68 +356,67 @@ struct CudaEncoder::Impl {
         }
         wbytes = cur;
         release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                image = nullptr;
-                image_device = -1;
-                e = "cannot pin the encoder weights";
+        if (streaming) {
+            stream_ = true;
+            if (!open_stream_source(m, e)) {
+                stream_ = false;
                 return false;
             }
-            image_pinned = true;
-        } else {
-            image = (uint8_t*) std::malloc(wbytes);
-            image_pinned = false;
-            image_device = -1;
-            if (!image) { e = "out of memory"; return false; }
+        } else if (!alloc_image(pinned, e)) {
+            return false;
         }
-        std::memset(image, 0, wbytes);
         std::string er;
         bool ok = true;
-        auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
-            const auto* t = m.need(n, type, count, er);
-            if (!t) { ok = false; return; }
-            std::memcpy(image + off, t->data, (size_t) count * esize);
-        };
-        auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
-        auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
         if (hy4) {
-            f32(o_wpatch, "v.patch_embd.weight", (int64_t) E * 768);
-            f32(o_newline, "v.image_newline", proj);
+            ok = ok && add_raw(m, o_wpatch, "v.patch_embd.weight", 0, (int64_t) E * 768, 4, er);
+            ok = ok && add_raw(m, o_newline, "v.image_newline", 0, proj, 4, er);
         } else {
             const auto* w0 = m.need("v.patch_embd.weight", 0, (int64_t) E * 768, er);
-            const auto* w1 = m.need("v.patch_embd.weight.1", 0, (int64_t) E * 768, er);
+            const auto* w1 = w0 ? m.need("v.patch_embd.weight.1", 0, (int64_t) E * 768, er) : nullptr;
             if (w0 && w1) {
-                float* w = (float*) (image + o_wpatch);
-                for (size_t i = 0; i < (size_t) E * 768; ++i) w[i] = ((const float*) w0->data)[i] + ((const float*) w1->data)[i];
-                // a video group's taps apart: per channel, tap 0's 256 weights then tap 1's
-                float* w2 = (float*) (image + o_wpatch2);
-                for (size_t e = 0; e < (size_t) E; ++e)
-                    for (size_t c = 0; c < 3; ++c) {
-                        std::memcpy(w2 + e * 1536 + c * 512, (const float*) w0->data + e * 768 + c * 256, 256 * sizeof(float));
-                        std::memcpy(w2 + e * 1536 + c * 512 + 256, (const float*) w1->data + e * 768 + c * 256, 256 * sizeof(float));
-                    }
+                if (stream_) {
+                    recipe_.patch.valid = true;
+                    recipe_.patch.dst_sum = o_wpatch;
+                    recipe_.patch.dst_inter = o_wpatch2;
+                    recipe_.patch.sum0 = recipe_.patch.inter0 = w0->file_offset;
+                    recipe_.patch.sum1 = recipe_.patch.inter1 = w1->file_offset;
+                    recipe_.patch.each_bytes = (size_t) E * 768 * 4;
+                } else {
+                    enc_stream::patch_sum_interleave((const float*) w0->data, (const float*) w1->data, E,
+                                         (float*) (image + o_wpatch), (float*) (image + o_wpatch2));
+                }
             } else ok = false;
         }
-        f32(o_bpatch, "v.patch_embd.bias", E);
-        f32(o_pos, "v.position_embd.weight", hy4 ? (int64_t) E * edge * edge : (int64_t) E * 2304);
-        if (hy4) {
-            f32(o_postw, "mm.pre_norm.weight", E);
-        } else {
-            f32(o_postw, "v.post_ln.weight", E);
-            f32(o_postb, "v.post_ln.bias", E);
+        if (ok) ok = add_raw(m, o_bpatch, "v.patch_embd.bias", 0, E, 4, er);
+        if (ok) ok = add_raw(m, o_pos, "v.position_embd.weight", 0, hy4 ? (int64_t) E * edge * edge : (int64_t) E * 2304, 4, er);
+        if (ok) {
+            if (hy4) ok = add_raw(m, o_postw, "mm.pre_norm.weight", 0, E, 4, er);
+            else {
+                ok = add_raw(m, o_postw, "v.post_ln.weight", 0, E, 4, er);
+                if (ok) ok = add_raw(m, o_postb, "v.post_ln.bias", 0, E, 4, er);
+            }
         }
-        f32(o_bm0, "mm.0.bias", 4 * E);
-        f32(o_bm2, "mm.2.bias", proj);
-        if (hy4) {   // F32 convolutions in the file: the merge product's columns in merge order, bf16
-            if (!hy4::merge_matrix(m, E, (uint16_t*) (image + o_wm0), er) || !hy4::out_matrix(m, E, proj, (uint16_t*) (image + o_wm2), er)) ok = false;
-        } else {
-            b16(o_wm0, "mm.0.weight", (int64_t) 4 * E * 4 * E);
-            b16(o_wm2, "mm.2.weight", (int64_t) 4 * E * proj);
+        if (ok) ok = add_raw(m, o_bm0, "mm.0.bias", 0, 4 * E, 4, er);
+        if (ok) ok = add_raw(m, o_bm2, "mm.2.bias", 0, proj, 4, er);
+        if (ok) {
+            if (hy4) {   // F32 convolutions in the file: the merge product's columns in merge order, bf16
+                const auto* t = m.need("mm.0.weight", 0, (int64_t) 4 * E * 4 * E, er);
+                if (!t) ok = false;
+                else if (stream_) recipe_.hy4_merge = enc_stream::Hy4MergeOp{true, o_wm0, t->file_offset, E};
+                else enc_stream::hy4_merge_rows((const float*) t->data, (uint16_t*) (image + o_wm0), E, (size_t) 4 * E);
+                if (ok) {
+                    const auto* u = m.need("mm.2.weight", 0, (int64_t) 4 * E * proj, er);
+                    if (!u) ok = false;
+                    else if (stream_) recipe_.hy4_out = enc_stream::Hy4OutOp{true, o_wm2, u->file_offset, (size_t) 4 * E * proj};
+                    else enc_stream::hy4_out_convert((const float*) u->data, (uint16_t*) (image + o_wm2), (size_t) 4 * E * proj);
+                }
+            } else {
+                ok = add_raw(m, o_wm0, "mm.0.weight", 30, (int64_t) 4 * E * 4 * E, 2, er);
+                if (ok) ok = add_raw(m, o_wm2, "mm.2.weight", 30, (int64_t) 4 * E * proj, 2, er);
+            }
         }
+        auto f32 = [&](size_t off, const std::string& n, int64_t c) { if (ok) ok = add_raw(m, off, n, 0, c, 4, er); };
+        auto b16 = [&](size_t off, const std::string& n, int64_t c) { if (ok) ok = add_raw(m, off, n, 30, c, 2, er); };
         for (int l = 0; ok && l < layers; ++l) {
             const std::string p = "v.blk." + std::to_string(l) + ".";
             const LayerOff& y = LO[l];
@@ -395,13 +437,18 @@ struct CudaEncoder::Impl {
             b16(y.wo, p + "attn_out.weight", (int64_t) E * E);
             b16(y.wup, p + "ffn_up.weight", (int64_t) F * E); b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
         }
-        if (!ok) { e = er; release_image(); return false; }
+        if (!ok) {
+            e = er;
+            if (stream_) reset_recipe();
+            else release_image();
+            return false;
+        }
         return true;
     }
 
     // The class-token tower's weight image: the patch product and every matrix bf16 (the file's F32 patch convolution holds
     // bf16 values), the class token and its position summed, the merge products' missing biases as zeros.
-    bool stage_cls(const Mmproj& m, bool pinned, std::string& e) {
+    bool stage_cls(const Mmproj& m, bool pinned, std::string& e, bool streaming) {
         const Hparams& h = m.hp();
         const TensorRef* pt = m.find("v.position_embd.weight");
         const int64_t rows = pt && pt->ne.size() == 2 && pt->ne[0] == E ? pt->ne[1] : 0;
@@ -434,51 +481,26 @@ struct CudaEncoder::Impl {
         }
         wbytes = cur;
         release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                image = nullptr;
-                image_device = -1;
-                e = "cannot pin the encoder weights";
+        if (streaming) {
+            stream_ = true;
+            if (!open_stream_source(m, e)) {
+                stream_ = false;
                 return false;
             }
-            image_pinned = true;
-        } else {
-            image = (uint8_t*) std::malloc(wbytes);
-            image_pinned = false;
-            image_device = -1;
-            if (!image) { e = "out of memory"; return false; }
+        } else if (!alloc_image(pinned, e)) {
+            return false;
         }
-        std::memset(image, 0, wbytes);   // the merge products' biases stay zero
-        std::string er;
+        std::string er;   // the image is zeroed: the merge products' biases stay zero
         bool ok = true;
-        auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
-            const auto* t = m.need(n, type, count, er);
-            if (!t) { ok = false; return; }
-            std::memcpy(image + off, t->data, (size_t) count * esize);
-        };
-        auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
-        auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
-        if (const auto* w = m.need("v.patch_embd.weight", 0, (int64_t) E * PV, er)) {   // [E][3][patch][patch]: channel, row, column
-            uint16_t* d = (uint16_t*) (image + o_wpatch16);
-            for (int64_t i = 0; i < (int64_t) E * PV; ++i) d[i] = hy4::bf16_of(((const float*) w->data)[i]);
-        } else ok = false;
-        f32(o_pos, "v.position_embd.weight", (int64_t) E * edge * edge);
-        {
-            const auto* a = m.need("v.class_embd", 0, E, er);
-            const auto* b = m.need("v.class_position_embd.weight", 0, E, er);
-            if (a && b) {
-                float* d = (float*) (image + o_cls);
-                for (int i = 0; i < E; ++i) d[i] = ((const float*) a->data)[i] + ((const float*) b->data)[i];
-            } else ok = false;
-        }
-        f32(o_postw, "v.pre_ln.weight", E);
-        f32(o_postb, "v.pre_ln.bias", E);
-        b16(o_wm0, "mm.1.weight", (int64_t) 4 * E * 4 * E);
-        b16(o_wm2, "mm.2.weight", (int64_t) 4 * E * proj);
+        auto f32 = [&](size_t off, const std::string& n, int64_t c) { if (ok) ok = add_raw(m, off, n, 0, c, 4, er); };
+        auto b16 = [&](size_t off, const std::string& n, int64_t c) { if (ok) ok = add_raw(m, off, n, 30, c, 2, er); };
+        if (ok) ok = add_f32_bf16(m, o_wpatch16, "v.patch_embd.weight", (int64_t) E * PV, er);
+        if (ok) ok = add_raw(m, o_pos, "v.position_embd.weight", 0, (int64_t) E * edge * edge, 4, er);
+        if (ok) ok = add_f32_sum(m, o_cls, "v.class_embd", "v.class_position_embd.weight", E, er);
+        if (ok) ok = add_raw(m, o_postw, "v.pre_ln.weight", 0, E, 4, er);
+        if (ok) ok = add_raw(m, o_postb, "v.pre_ln.bias", 0, E, 4, er);
+        if (ok) ok = add_raw(m, o_wm0, "mm.1.weight", 30, (int64_t) 4 * E * 4 * E, 2, er);
+        if (ok) ok = add_raw(m, o_wm2, "mm.2.weight", 30, (int64_t) 4 * E * proj, 2, er);
         for (int l = 0; ok && l < layers; ++l) {
             const std::string p = "v.blk." + std::to_string(l) + ".";
             const LayerOff& y = LO[l];
@@ -495,13 +517,18 @@ struct CudaEncoder::Impl {
             f32(y.bup, p + "ffn_up.bias", F); f32(y.bdown, p + "ffn_down.bias", E);
             b16(y.wup, p + "ffn_up.weight", (int64_t) F * E); b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
         }
-        if (!ok) { e = er; release_image(); return false; }
+        if (!ok) {
+            e = er;
+            if (stream_) reset_recipe();
+            else release_image();
+            return false;
+        }
         return true;
     }
 
     // The pooled tower's weight image: the patch product and every matrix bf16 (the file's F32 patch convolution holds bf16
     // values), q, k and v one product, the gate and up products one, the norms and the position tables F32.
-    bool stage_pool(const Mmproj& m, bool pinned, std::string& e) {
+    bool stage_pool(const Mmproj& m, bool, std::string& e, bool streaming) {
         const Hparams& h = m.hp();
         const TensorRef* pt = m.find("v.position_embd.weight");
         tables = pt && pt->ne.size() == 3 && pt->ne[0] == E && pt->ne[2] == 2 ? (int) pt->ne[1] : 0;
@@ -529,59 +556,51 @@ struct CudaEncoder::Impl {
             y.wup = take((size_t) 2 * F * E * 2); y.wdown = take((size_t) E * F * 2);
         }
         layer_bytes = (cur - o_layers) / (size_t) layers;
-        pinned = true;   // the layers stream from here
         wbytes = cur;
         release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                image = nullptr;
-                image_device = -1;
-                e = "cannot pin the encoder weights";
+        if (streaming) {
+            stream_ = true;
+            if (!open_stream_source(m, e)) {
+                stream_ = false;
                 return false;
             }
-            image_pinned = true;
-        } else {
-            image = (uint8_t*) std::malloc(wbytes);
-            image_pinned = false;
-            image_device = -1;
-            if (!image) { e = "out of memory"; return false; }
+        } else if (!alloc_image(true, e)) {
+            return false;
         }
-        std::memset(image, 0, wbytes);
         std::string er;
         bool ok = true;
-        auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
-            const auto* t = m.need(n, type, count, er);
-            if (!t) { ok = false; return; }
-            std::memcpy(image + off, t->data, (size_t) count * esize);
-        };
-        auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
-        auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
-        if (const auto* w = m.need("v.patch_embd.weight", 0, (int64_t) E * PV, er)) {   // [E][3][patch][patch]: channel, row, column
-            uint16_t* d = (uint16_t*) (image + o_wpatch16);
-            for (int64_t i = 0; i < (int64_t) E * PV; ++i) d[i] = hy4::bf16_of(((const float*) w->data)[i]);
-        } else ok = false;
-        f32(o_pos, "v.position_embd.weight", (int64_t) 2 * tables * E);
-        f32(o_stdb, "v.std_bias", E);
-        f32(o_stds, "v.std_scale", E);
-        b16(o_wm2, "mm.input_projection.weight", (int64_t) E * proj);
+        if (ok) ok = add_f32_bf16(m, o_wpatch16, "v.patch_embd.weight", (int64_t) E * PV, er);
+        if (ok) ok = add_raw(m, o_pos, "v.position_embd.weight", 0, (int64_t) 2 * tables * E, 4, er);
+        if (ok) ok = add_raw(m, o_stdb, "v.std_bias", 0, E, 4, er);
+        if (ok) ok = add_raw(m, o_stds, "v.std_scale", 0, E, 4, er);
+        if (ok) ok = add_raw(m, o_wm2, "mm.input_projection.weight", 30, (int64_t) E * proj, 2, er);
         for (int l = 0; ok && l < layers; ++l) {
             const std::string p = "v.blk." + std::to_string(l) + ".";
             const LayerOff& y = LO[l];
-            f32(y.ln1w, p + "ln1.weight", E); f32(y.apost, p + "attn_post_norm.weight", E);
-            f32(y.ln2w, p + "ln2.weight", E); f32(y.fpost, p + "ffn_post_norm.weight", E);
-            f32(y.qn, p + "attn_q_norm.weight", D); f32(y.kn, p + "attn_k_norm.weight", D);
+            const size_t base = (size_t) y.ln1w;
+            // Streaming pooled layers are recorded relative to their slot's start so `run_pool` can fill either slot.
+            auto lf = [&](size_t off, const std::string& n, int64_t c) {
+                if (ok) ok = add_raw(m, stream_ ? off - base : off, n, 0, c, 4, er, stream_ ? l : -1);
+            };
+            auto lb = [&](size_t off, const std::string& n, int64_t c) {
+                if (ok) ok = add_raw(m, stream_ ? off - base : off, n, 30, c, 2, er, stream_ ? l : -1);
+            };
+            lf(y.ln1w, p + "ln1.weight", E); lf(y.apost, p + "attn_post_norm.weight", E);
+            lf(y.ln2w, p + "ln2.weight", E); lf(y.fpost, p + "ffn_post_norm.weight", E);
+            lf(y.qn, p + "attn_q_norm.weight", D); lf(y.kn, p + "attn_k_norm.weight", D);
             static const char* const qkv[3] = {"attn_q", "attn_k", "attn_v"};
-            for (int i = 0; i < 3; ++i) b16(y.wqkv + (size_t) i * E * E * 2, p + qkv[i] + ".weight", (int64_t) E * E);
-            b16(y.wo, p + "attn_out.weight", (int64_t) E * E);
-            b16(y.wup, p + "ffn_gate.weight", (int64_t) F * E);
-            b16(y.wup + (size_t) F * E * 2, p + "ffn_up.weight", (int64_t) F * E);
-            b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
+            for (int i = 0; i < 3; ++i) lb(y.wqkv + (size_t) i * E * E * 2, p + qkv[i] + ".weight", (int64_t) E * E);
+            lb(y.wo, p + "attn_out.weight", (int64_t) E * E);
+            lb(y.wup, p + "ffn_gate.weight", (int64_t) F * E);
+            lb(y.wup + (size_t) F * E * 2, p + "ffn_up.weight", (int64_t) F * E);
+            lb(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
         }
-        if (!ok) { e = er; release_image(); return false; }
+        if (!ok) {
+            e = er;
+            if (stream_) reset_recipe();
+            else release_image();
+            return false;
+        }
         return true;
     }
 
@@ -590,7 +609,7 @@ struct CudaEncoder::Impl {
     }
 
     bool attach(void* base, size_t bytes, int max_tokens, std::string& e) {
-        if (!image) { e = "the encoder weights are not staged"; return false; }
+        if (!stream_ && !image) { e = "the encoder weights are not staged"; return false; }
         if (max_tokens <= 0 || max_tokens > INT_MAX / (K * K)) { e = "invalid max_tokens"; return false; }
         if (!create(e)) return false;
         const int new_nmax = max_tokens * K * K;
@@ -643,7 +662,12 @@ struct CudaEncoder::Impl {
         d_out = (float*) next(w.out);
         uint8_t* ws = next(w.blas);
         CB(cublasSetWorkspace(blas, ws, w.blas));
-        CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
+        if (stream_) {
+            if (recipe_.fd < 0) { e = "the encoder weights are not staged"; return false; }
+            if (!recipe_.fill(arena, dev_weights(), E, stream, e)) { err = e; return false; }
+        } else {
+            CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
+        }
         // the padding columns of q, k, v stay zero for good: the kernels write columns 0..71 only
         if (DP != D) {
             CK(cudaMemsetAsync(qh, 0, (size_t) H * nmax * DP * sizeof(__half), stream));
@@ -663,7 +687,7 @@ struct CudaEncoder::Impl {
         nmax = 0;
     }
 
-    bool init(const Mmproj& m, int max_tokens, std::string& e) {
+    bool init(const Mmproj& m, int max_tokens, std::string& e, bool streaming) {
         if (max_tokens <= 0 || max_tokens > INT_MAX / (K * K)) { e = "invalid max_tokens"; return false; }
         if (own) {
             const basalt::core::OnDevice od(device);
@@ -671,7 +695,7 @@ struct CudaEncoder::Impl {
             cudaFree(own);
             own = nullptr;
         }
-        if (!stage(m, false, e)) return false;
+        if (!stage(m, false, e, streaming)) return false;
         if (!create(e)) { release_image(); return false; }
         const basalt::core::OnDevice od(device);
         void* base = nullptr;
@@ -882,12 +906,25 @@ struct CudaEncoder::Impl {
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         launch_rope_pool(rope, n, gx, K, theta, stream);
         const float scale_log2 = 1.4426950408889634f;   // unscaled scores
-        // layer l into slot l % 2 once the layer before it there is spent
+        // Streaming pooled-tower layers: two transient page-locked layer buffers (one per slot) refilled from the
+        // source file as the layers run. The buffers and events live for this encode only.
+        enc_stream::PoolLayerStaging layer_stage;
+        layer_stage.stream = stream;
+        layer_stage.copy_stream = copy_stream;
+        if (stream_) {
+            std::string layer_err;
+            if (!layer_stage.open(layer_bytes, layer_err)) {
+                fail(layer_err);
+                return false;
+            }
+        }
+        std::string layer_err;
         auto issue = [&](int l) {
             const int sl = l & 1;
-            CK(cudaStreamWaitEvent(copy_stream, done[sl], 0));
-            CK(cudaMemcpyAsync(L[sl].ln1w, image + o_layers + (size_t) l * layer_bytes, layer_bytes, cudaMemcpyHostToDevice, copy_stream));
-            CK(cudaEventRecord(copied[sl], copy_stream));
+            if (!layer_stage.issue(l, sl, L[sl].ln1w, recipe_, layer_bytes, image, o_layers, stream_, copied, done, layer_err)) {
+                fail(layer_err);
+                return false;
+            }
             return true;
         };
         for (int l = 0; l < std::min(layers, 2); ++l)
@@ -926,8 +963,8 @@ struct CudaEncoder::Impl {
 CudaEncoder::CudaEncoder() : impl_(new Impl) {}
 CudaEncoder::~CudaEncoder() = default;
 
-bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err) {
-    if (impl_->init(mp, max_tokens, err)) return true;
+bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err, bool stream) {
+    if (impl_->init(mp, max_tokens, err, stream)) return true;
     if (err.empty()) err = impl_->err;
     return false;
 }
@@ -945,7 +982,9 @@ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const
     return impl_->run_cls(img, out, tap);
 }
 
-bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
+bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err, bool stream) {
+    return impl_->stage(mp, pinned, err, stream);
+}
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }

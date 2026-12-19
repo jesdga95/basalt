@@ -55,6 +55,16 @@ struct Slices {
     uint64_t ln1w, ln1b, ln2w, ln2b, qkv, qkv_b, out, out_b, up, up_b, down, down_b, bytes;
 };
 
+// A weight-image segment for the streaming path: destination offset in its image (globals image, or layer-local), source
+// offset in the pack file, source bytes, whether BF16 values widen to FP32 at the destination, and the layer (-1: globals).
+struct Seg {
+    uint64_t dst, src, bytes;
+    bool widen;
+    int layer;
+};
+bool fill_globals_stream(const ImageEncoder::Impl& m, uint8_t* dst, std::string& err);
+bool fill_layer_stream(const ImageEncoder::Impl& m, int layer, uint8_t* host, std::string& err);
+
 struct ImageEncoder::Impl {
     Geometry g;
     Slices ls{};
@@ -62,8 +72,11 @@ struct ImageEncoder::Impl {
     uint64_t g_patch = 0, g_pos = 0, g_pre_w = 0, g_pre_b = 0, g_post_w = 0, g_post_b = 0, g_fc1 = 0, g_fc2 = 0, g_proj = 0,
              g_bytes = 0;
     std::vector<float> up_scale;   // each layer's fc1 tensor scale
-    uint8_t* host = nullptr;       // page-locked: globals, then every layer
+    uint8_t* host = nullptr;       // page-locked: globals, then every layer (null when streaming)
     uint64_t host_bytes = 0;
+    bool streaming = false;
+    int source_fd = -1;            // borrowed pack descriptor, used by the streaming path
+    std::vector<Seg> segs;
     float inv_freq[24] = {};
 
     basalt::vision::RegionLender lender;
@@ -165,11 +178,100 @@ struct ImageEncoder::Impl {
         }
         region_patches = n;
         const Region r = carve(base, n);
-        return cuda_ok(cudaMemcpyAsync(r.globals, host, g_bytes, cudaMemcpyHostToDevice, s), "the encoder's weights", err) &&
-               cuda_ok(cudaMemcpyAsync(r.inv, inv_freq, sizeof inv_freq, cudaMemcpyHostToDevice, s), "the encoder's tables", err) &&
+        if (streaming) {
+            if (!fill_globals_stream(*this, r.globals, err)) return false;
+        } else if (!cuda_ok(cudaMemcpyAsync(r.globals, host, g_bytes, cudaMemcpyHostToDevice, s), "the encoder's weights", err)) {
+            return false;
+        }
+        return cuda_ok(cudaMemcpyAsync(r.inv, inv_freq, sizeof inv_freq, cudaMemcpyHostToDevice, s), "the encoder's tables", err) &&
                cuda_ok(cudaStreamSynchronize(s), "the encoder's weights", err);
     }
 };
+
+bool fill_layer_stream(const ImageEncoder::Impl& m, int layer, uint8_t* host, std::string& err) {
+    for (const Seg& seg : m.segs) {
+        if (seg.layer != layer) continue;
+        uint8_t* p = host + seg.dst;
+        if (!platform::pread_all(m.source_fd, p, seg.bytes, seg.src)) {
+            err = "reading the encoder's weights at offset " + std::to_string(seg.src) + " failed";
+            return false;
+        }
+        if (seg.widen) {
+            uint16_t* src = (uint16_t*) p;
+            float* out = (float*) p;
+            for (size_t i = seg.bytes / 2; i-- > 0;) {
+                const uint16_t v = src[i];
+                out[i] = bf16f(v);
+            }
+        }
+    }
+    return true;
+}
+
+bool fill_globals_stream(const ImageEncoder::Impl& m, uint8_t* dst, std::string& err) {
+    constexpr size_t kChunk = 16ull << 20;
+    struct Staging {
+        cudaStream_t s;
+        uint8_t* buf[2] = {nullptr, nullptr};
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        ~Staging() {
+            if (s) {
+                (void) cudaStreamSynchronize(s);
+                (void) cudaGetLastError();
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (ev[i]) (void) cudaEventDestroy(ev[i]);
+                if (buf[i]) (void) cudaFreeHost(buf[i]);
+            }
+        }
+    } st{m.s};
+    auto cu = [&](cudaError_t r, const char* what) { return cuda_ok(r, what, err); };
+    for (int b = 0; b < 2; ++b)
+        if (!cu(cudaHostAlloc((void**) &st.buf[b], kChunk, cudaHostAllocDefault), "pinning the encoder's weights")) return false;
+    for (int b = 0; b < 2; ++b)
+        if (!cu(cudaEventCreateWithFlags(&st.ev[b], cudaEventDisableTiming), "event")) return false;
+    if (!cu(cudaMemsetAsync(dst, 0, m.g_bytes, m.s), "the encoder's weights")) return false;
+    bool pending[2] = {false, false};
+    int b = 0;
+    auto read_failed = [&](uint64_t off) {
+        err = "reading the encoder's weights at offset " + std::to_string(off) + " failed";
+        return false;
+    };
+    for (const Seg& seg : m.segs) {
+        if (seg.layer >= 0) continue;
+        for (size_t off = 0; off < seg.bytes;) {
+            const size_t n_src = seg.widen ? std::min<size_t>(kChunk / 2, seg.bytes - off) : std::min<size_t>(kChunk, seg.bytes - off);
+            if (seg.widen && (n_src < 2 || (n_src & 1))) {
+                err = "invalid encoder weight width";
+                return false;
+            }
+            if (pending[b]) {
+                if (!cu(cudaEventSynchronize(st.ev[b]), "the encoder's weights")) return false;
+                pending[b] = false;
+            }
+            if (!platform::pread_all(m.source_fd, st.buf[b], n_src, seg.src + off)) return read_failed(seg.src + off);
+            if (seg.widen) {
+                uint16_t* src = (uint16_t*) st.buf[b];
+                float* out = (float*) st.buf[b];
+                for (size_t i = n_src / 2; i-- > 0;) {
+                    const uint16_t v = src[i];
+                    out[i] = bf16f(v);
+                }
+            }
+            const size_t n_dst = seg.widen ? n_src * 2 : n_src;
+            if (!cu(cudaMemcpyAsync(dst + seg.dst + off * (seg.widen ? 2 : 1), st.buf[b], n_dst, cudaMemcpyHostToDevice, m.s),
+                    "the encoder's weights"))
+                return false;
+            if (!cu(cudaEventRecord(st.ev[b], m.s), "the encoder's weights")) return false;
+            pending[b] = true;
+            b ^= 1;
+            off += n_src;
+        }
+    }
+    if (!cu(cudaStreamSynchronize(m.s), "the encoder's weights")) return false;
+    if (!cu(cudaGetLastError(), "the encoder's weights")) return false;
+    return true;
+}
 
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
@@ -246,6 +348,31 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
     return globals;
 }
 
+// A layer's slices of the weight image (all layers share this layout).
+struct Lay {
+    const char* suffix;
+    int type;
+    uint64_t bytes, dst;   // source bytes as stored, destination offset in the layer's image
+    bool widen;
+};
+static std::vector<Lay> layer_layout(const Geometry& g, const Slices& ls) {
+    const int W = g.width, F = g.ff;
+    return {
+        {"ln1.weight", kTypeBF16, (uint64_t) W * 2, ls.ln1w, true},
+        {"ln1.bias", kTypeBF16, (uint64_t) W * 2, ls.ln1b, true},
+        {"ln2.weight", kTypeBF16, (uint64_t) W * 2, ls.ln2w, true},
+        {"ln2.bias", kTypeBF16, (uint64_t) W * 2, ls.ln2b, true},
+        {"attn_qkv.weight", kTypeMxfp8, mx8_bytes(3 * W, W), ls.qkv, false},
+        {"attn_qkv.bias", kTypeBF16, (uint64_t) 3 * W * 2, ls.qkv_b, true},
+        {"attn_out.weight", kTypeMxfp8, mx8_bytes(W, W), ls.out, false},
+        {"attn_out.bias", kTypeBF16, (uint64_t) W * 2, ls.out_b, true},
+        {"ffn_up.weight", kTypeNvfp4, planes_bytes(F, W), ls.up, false},
+        {"ffn_up.bias", kTypeBF16, (uint64_t) F * 2, ls.up_b, true},
+        {"ffn_down.weight", kTypeMxfp8, mx8_bytes(W, F), ls.down, false},
+        {"ffn_down.bias", kTypeBF16, (uint64_t) W * 2, ls.down_b, true},
+    };
+}
+
 uint64_t region_bytes(const Geometry& g, int cells) {
     ImageEncoder::Impl m;
     m.g = g;
@@ -253,23 +380,29 @@ uint64_t region_bytes(const Geometry& g, int cells) {
     return m.carve(nullptr, cells > 0 ? 4 * cells : g.max_patches()).bytes;
 }
 
-bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err) {
+bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err, bool stream) {
     auto m = std::make_unique<Impl>();
     m->g = g;
+    m->streaming = stream;
+    m->source_fd = fd;
     const std::vector<Want> globals = lay_out(*m);
     const Slices& ls = m->ls;
-    const int W = g.width, F = g.ff;
     m->host_bytes = m->g_bytes + (uint64_t) g.layers * ls.bytes;
-    if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
+    if (!stream && !cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
         return false;
     std::vector<uint16_t> tmp;
-    auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst, bool widen) {
+    auto locate = [&](const std::string& name, int type, uint64_t bytes, uint64_t& off) {
         int t = 0;
-        uint64_t off = 0, n = 0;
+        uint64_t n = 0;
         if (!find(name, t, off, n) || t != type || n != bytes) {
             err = name + ": missing or not of the tower's shape";
             return false;
         }
+        return true;
+    };
+    auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst, bool widen) {
+        uint64_t off = 0;
+        if (!locate(name, type, bytes, off)) return false;
         uint8_t* into = dst;
         if (widen) {
             tmp.resize(bytes / 2);
@@ -285,27 +418,38 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
         }
         return true;
     };
-    for (const Want& w : globals)
-        if (!read(w.name, w.type, w.bytes, m->host + (*m).*w.at, w.widen)) return false;
+    if (stream) {
+        for (const Want& w : globals) {
+            uint64_t off = 0;
+            if (!locate(w.name, w.type, w.bytes, off)) return false;
+            m->segs.push_back({(*m).*w.at, off, w.bytes, w.widen, -1});
+        }
+    } else {
+        for (const Want& w : globals)
+            if (!read(w.name, w.type, w.bytes, m->host + (*m).*w.at, w.widen)) return false;
+    }
+    const std::vector<Lay> layer = layer_layout(g, ls);
     m->up_scale.resize((size_t) g.layers);
     for (int l = 0; l < g.layers; ++l) {
-        uint8_t* b = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
         const std::string p = "v.blk." + std::to_string(l) + ".";
+        if (stream) {
+            for (const Lay& y : layer) {
+                uint64_t off = 0;
+                if (!locate(p + y.suffix, y.type, y.bytes, off)) return false;
+                m->segs.push_back({y.dst, off, y.bytes, y.widen, l});
+            }
+        } else {
+            uint8_t* b = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
+            for (const Lay& y : layer)
+                if (!read(p + y.suffix, y.type, y.bytes, b + y.dst, y.widen)) return false;
+        }
+        uint64_t soff = 0;
+        if (!locate(p + "ffn_up.scale", kTypeF32, 4, soff)) return false;
         float s2 = 0.f;
-        if (!read(p + "ln1.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln1w, true) ||
-            !read(p + "ln1.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln1b, true) ||
-            !read(p + "ln2.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln2w, true) ||
-            !read(p + "ln2.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln2b, true) ||
-            !read(p + "attn_qkv.weight", kTypeMxfp8, mx8_bytes(3 * W, W), b + ls.qkv, false) ||
-            !read(p + "attn_qkv.bias", kTypeBF16, (uint64_t) 3 * W * 2, b + ls.qkv_b, true) ||
-            !read(p + "attn_out.weight", kTypeMxfp8, mx8_bytes(W, W), b + ls.out, false) ||
-            !read(p + "attn_out.bias", kTypeBF16, (uint64_t) W * 2, b + ls.out_b, true) ||
-            !read(p + "ffn_up.weight", kTypeNvfp4, planes_bytes(F, W), b + ls.up, false) ||
-            !read(p + "ffn_up.scale", kTypeF32, 4, (uint8_t*) &s2, false) ||
-            !read(p + "ffn_up.bias", kTypeBF16, (uint64_t) F * 2, b + ls.up_b, true) ||
-            !read(p + "ffn_down.weight", kTypeMxfp8, mx8_bytes(W, F), b + ls.down, false) ||
-            !read(p + "ffn_down.bias", kTypeBF16, (uint64_t) W * 2, b + ls.down_b, true))
+        if (!platform::pread_all(fd, &s2, 4, soff)) {
+            err = "reading " + p + "ffn_up.scale failed";
             return false;
+        }
         if (!std::isfinite(s2) || s2 <= 0.f) {
             err = p + "ffn_up.scale is not a positive number";
             return false;
@@ -402,6 +546,29 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
     const Impl::Region r = m.carve(m.base, m.region_patches);
     cudaStream_t s = m.s;
     bool ok = true;
+    // Streaming weights: two transient page-locked layer buffers (one per device slot) refilled from the pack file.
+    struct LayerBufs {
+        Impl* m;
+        bool active = false;
+        uint8_t* buf[2] = {nullptr, nullptr};
+        ~LayerBufs() {
+            if (!active) return;
+            if (m->s) (void) cudaStreamSynchronize(m->s);
+            if (m->cs) (void) cudaStreamSynchronize(m->cs);
+            (void) cudaGetLastError();
+            for (int i = 0; i < 2; ++i)
+                if (buf[i]) (void) cudaFreeHost(buf[i]);
+        }
+    } layer_bufs{&m};
+    if (m.streaming) {
+        layer_bufs.active = true;
+        for (int i = 0; i < 2; ++i) {
+            if (!cuda_ok(cudaHostAlloc((void**) &layer_bufs.buf[i], m.ls.bytes, cudaHostAllocDefault),
+                          "pinning the encoder's layers", err))
+                return false;
+            std::memset(layer_bufs.buf[i], 0, m.ls.bytes);
+        }
+    }
 
     // the window order and the attention's blocks: each window's queries over its keys, then each frame's
     std::vector<int32_t> order;
@@ -465,13 +632,31 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         mx::run(p, s);
     };
 
-    const uint8_t* host_layers = m.host + m.g_bytes;
+    const uint8_t* host_layers = m.streaming ? nullptr : m.host + m.g_bytes;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
         const int bi = l & 1;
-        if (l >= 2) cudaStreamWaitEvent(m.cs, m.freed[bi], 0);
-        ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[bi], host_layers + (uint64_t) l * m.ls.bytes, m.ls.bytes, cudaMemcpyHostToDevice,
-                                           m.cs), "streaming a layer", err);
-        cudaEventRecord(m.ready[bi], m.cs);
+        if (l >= 2) {
+            if (m.streaming && !cuda_ok(cudaEventSynchronize(m.ready[bi]), "the encoder's layer staging", err)) {
+                ok = false;
+                return;
+            }
+            if (!cuda_ok(cudaStreamWaitEvent(m.cs, m.freed[bi], 0), "the encoder's layer staging", err)) {
+                ok = false;
+                return;
+            }
+        }
+        const uint8_t* src = nullptr;
+        if (m.streaming) {
+            if (!fill_layer_stream(m, l, layer_bufs.buf[bi], err)) {
+                ok = false;
+                return;
+            }
+            src = layer_bufs.buf[bi];
+        } else {
+            src = host_layers + (uint64_t) l * m.ls.bytes;
+        }
+        ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[bi], src, m.ls.bytes, cudaMemcpyHostToDevice, m.cs), "streaming a layer", err) &&
+             cuda_ok(cudaEventRecord(m.ready[bi], m.cs), "streaming a layer", err);
     };
     // the copies wait for what the stream queued so far (the region's globals)
     cudaEvent_t start = nullptr;

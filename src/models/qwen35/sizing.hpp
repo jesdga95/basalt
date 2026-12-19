@@ -19,8 +19,8 @@ uint64_t weight_bytes(const TensorInfo& t);
 bool on_card(const std::string& name, const dense::Options& o, int lo, int hi);
 
 /// The dense stack's options for a run of these flags (the drafter the pack carries, when drafting).
-dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions, int spec, bool draft, bool vision, const std::string& kv,
-                           int64_t kv_resident, bool prefer_mtp = false);
+dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions, int spec, bool draft, bool vision,
+                           bool vision_stream, const std::string& kv, int64_t kv_resident, bool prefer_mtp = false);
 
 /// The pack's weight bytes of each layer (its blk.N tensors).
 std::vector<uint64_t> layer_weights(const GgufFile& gg, int n_layers);

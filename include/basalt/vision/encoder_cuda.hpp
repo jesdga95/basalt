@@ -21,14 +21,19 @@ public:
     CudaEncoder& operator=(const CudaEncoder&) = delete;
 
     /// Uploads the weights of `mp` to the current device and sizes the buffers for `max_tokens` merged tokens.
-    bool init(const Mmproj& mp, int max_tokens, std::string& err);
+    /// `stream=false` stages the full weight image in host RAM as today; `stream=true` allocates no host image and
+    /// fills the device arena from the source model file at `init` (all tower layouts).
+    bool init(const Mmproj& mp, int max_tokens, std::string& err, bool stream = false);
 
     /// The lent-memory form of `init`: `stage` copies the weights into one host image (page-locked when `pinned`, so
     /// the upload runs at link speed), `create` makes the stream and product handle on the current device, and
     /// `attach` places the weights and the work buffers for `max_tokens` merged tokens in the device region
     /// [arena, arena + bytes) (at least `arena_bytes(max_tokens)`) and uploads the weights.  `detach` waits for the
     /// stream and forgets the region; the encoder can attach to another region (or this one again) afterwards.
-    bool stage(const Mmproj& mp, bool pinned, std::string& err);
+    /// `stream=false` stages the full weight image in host RAM as today; `stream=true` allocates no host image and
+    /// fills the device arena from the source model file at `attach` (all tower layouts; the pooled tower streams its
+    /// layers from the file during each encode).
+    bool stage(const Mmproj& mp, bool pinned, std::string& err, bool stream = false);
     bool create(std::string& err);
     size_t weights_bytes() const;
     size_t arena_bytes(int max_tokens) const;

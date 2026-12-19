@@ -27,8 +27,9 @@ public:
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
     /// Stages the projector, makes the stream and product handle and encodes one full-size picture in a temporary region
-    /// (the product library loads its kernels on first use): call before the expert tier is sized.
-    bool stage(const core::FileRange& section, int n_embd, std::string& err);
+    /// (the product library loads its kernels on first use): call before the expert tier is sized. `stream=true` keeps no
+    /// host weight image and streams the projector's weights from its model file when a region is attached.
+    bool stage(const core::FileRange& section, int n_embd, std::string& err, bool stream = false);
     bool staged() const { return enc_ != nullptr; }
     size_t weights_bytes() const;
     /// Whether `plan` needs a new device region (none open, or the open one is too small).

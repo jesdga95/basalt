@@ -102,6 +102,7 @@ void Mmproj::release() {
     mapping_.reset();
     mapped_ = false;
     map_ = nullptr;
+    range_ = {};
     tensors_.clear();
 }
 
@@ -125,6 +126,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     if (file_bytes < 32 || offset > whole || file_bytes > whole - offset || (uint64_t) (size_t) file_bytes != file_bytes)
         return fail("cannot read " + path);
     size_ = (size_t) file_bytes;
+    range_ = range;
     // read whole with block-aligned unbuffered reads, so the file cache neither copies nor keeps it; a file system that
     // refuses them, and a platform with no unbuffered descriptor, is mapped instead
     {
@@ -277,6 +279,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         if (t.off > avail || (uint64_t) r.bytes > avail - t.off)
             return fail("tensor " + t.name + " runs past the end of the file");
         r.data = base + data0 + (size_t) t.off;
+        r.file_offset = offset + data0 + (uint64_t) t.off;
         tensors_[t.name] = std::move(r);
     }
     return true;

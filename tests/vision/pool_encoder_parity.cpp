@@ -2,7 +2,7 @@
 //
 //   pool_encoder_parity
 //
-// Writes a projector GGUF of the pooled layout (two layers at the real widths, 64-row position tables, llama.cpp's tensor
+// Writes a projector GGUF of the pooled layout (three layers at the real widths, 64-row position tables, llama.cpp's tensor
 // names and types: the patch embedding as an F32 convolution, BF16 products, F32 norms) and checks each of the tower's own
 // kernels against the host: the patch rows in pool order (bit for bit), the column and row position tables (bit for bit),
 // the rotation table and the per-head norms and turns of q, k and v, the normed residual, the gated GELU and the pooling
@@ -31,7 +31,7 @@ using namespace basalt::vision;
 
 namespace {
 
-constexpr int E = 1152, F = 4304, LAYERS = 2, S = 64, PROJ = 256, P = 16, H = 16, D = 72, DP = 80, K = 3, PV = 3 * P * P;
+constexpr int E = 1152, F = 4304, LAYERS = 3, S = 64, PROJ = 256, P = 16, H = 16, D = 72, DP = 80, K = 3, PV = 3 * P * P;
 constexpr float kEps = 1e-6f, kTheta = 100.f;
 int g_fail = 0;
 std::mt19937 rng(29);
@@ -497,6 +497,54 @@ void check_encoder(const basalt::core::FileRange& fr, int w, int h) {
         if (got.size() != kv.second.size()) { verdict(kv.first + tag + " (size)", (double) got.size(), (double) kv.second.size()); continue; }
         const double gate = kv.first == "embed" ? 1e-5 : 3e-2;
         verdict(kv.first + ", GPU against the host" + tag, rel_l2(got.data(), kv.second.data(), got.size()), gate);
+    }
+    // Streaming: the same weights read from the source file, with no mapped file after stage and with a second attach
+    // after detach (the file recipe must stand on its own).
+    {
+        CudaEncoder gs;
+        if (!gs.stage(mp, true, err, true) || !gs.create(err)) {
+            std::printf("stream stage: %s\n", err.c_str());
+            ++g_fail;
+            return;
+        }
+        mp.release();
+        const size_t bytes = gs.arena_bytes(m);
+        void* arena = nullptr;
+        struct ArenaFree {
+            void* p;
+            ~ArenaFree() { if (p) cudaFree(p); }
+        } free_arena{nullptr};
+        if (cudaMalloc(&arena, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            std::printf("stream arena: out of memory\n");
+            ++g_fail;
+            return;
+        }
+        free_arena.p = arena;
+        std::map<std::string, std::vector<float>> ds;
+        std::vector<float> ods, ods2;
+        auto tap_s = [&](const std::string& n, const float* p, size_t k) { ds[n].assign(p, p + k); };
+        bool ok = gs.attach(arena, bytes, m, err) && gs.encode_padded(img, ods, tap_s);
+        if (ok) {
+            gs.detach();
+            ods2.clear();
+            ok = gs.attach(arena, bytes, m, err) && gs.encode_padded(img, ods2);
+        }
+        gs.detach();
+        if (!ok) {
+            std::printf("stream encode: %s\n", (err.empty() ? gs.last_error() : err).c_str());
+            ++g_fail;
+            return;
+        }
+        bool same = ods.size() == od.size() && std::memcmp(ods.data(), od.data(), od.size() * sizeof(float)) == 0 &&
+                    ods2.size() == od.size() && std::memcmp(ods2.data(), od.data(), od.size() * sizeof(float)) == 0 &&
+                    ds.size() == d.size();
+        for (const auto& kv : d) {
+            const auto it = ds.find(kv.first);
+            same = same && it != ds.end() && it->second.size() == kv.second.size() &&
+                   std::memcmp(it->second.data(), kv.second.data(), kv.second.size() * sizeof(float)) == 0;
+        }
+        verdict("streaming matches pinned, twice" + tag, same ? 0.0 : 1.0, 0.0);
     }
 }
 

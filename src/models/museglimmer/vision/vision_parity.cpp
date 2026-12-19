@@ -2,7 +2,7 @@
 // they came from, as .npy files for tools/museglimmer_vision_parity.py to hold against the float32 reference
 // (tools/museglimmer_vision_reference.py):
 //
-//   museglimmer_vision_parity [--cpu] PACK OUT_DIR NAME=IMAGE ... NAME=FRAMES.npy ...
+//   museglimmer_vision_parity [--cpu] [--stream] PACK OUT_DIR NAME=IMAGE ... NAME=FRAMES.npy ...
 //
 // A picture is read as the server reads it; FRAMES.npy is uint8 [frames][h][w][3], every frame kept, resized to the video
 // plan and paired. Writes OUT_DIR/NAME.pixels.npy (the patch rows [patches][1176]) and, without --cpu, NAME.rows.npy and
@@ -70,10 +70,18 @@ bool load_frames(const std::string& p, std::vector<Rgb>& frames) {
 
 int main(int argc, char** argv) {
     int a0 = 1;
-    const bool cpu = argc > 1 && std::strcmp(argv[1], "--cpu") == 0;
-    if (cpu) ++a0;
+    bool cpu = false, stream = false;
+    for (; a0 < argc && argv[a0][0] == '-'; ++a0) {
+        if (!std::strcmp(argv[a0], "--cpu")) cpu = true;
+        else if (!std::strcmp(argv[a0], "--stream")) stream = true;
+        else break;
+    }
+    if (stream && cpu) {
+        std::fprintf(stderr, "--stream needs the GPU encoder\n");
+        return 2;
+    }
     if (argc - a0 < 3) {
-        std::fprintf(stderr, "usage: museglimmer_vision_parity [--cpu] PACK OUT_DIR NAME=IMAGE|NAME=FRAMES.npy ...\n");
+        std::fprintf(stderr, "usage: museglimmer_vision_parity [--cpu] [--stream] PACK OUT_DIR NAME=IMAGE|NAME=FRAMES.npy ...\n");
         return 2;
     }
     Pack pack;
@@ -93,7 +101,7 @@ int main(int argc, char** argv) {
             bytes = t->bytes;
             return true;
         };
-        if (!enc.stage(g, fd, find, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
+        if (!enc.stage(g, fd, find, err, stream)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
     }
     for (int i = a0 + 2; i < argc; ++i) {
         const std::string arg = argv[i];

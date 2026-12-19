@@ -419,7 +419,7 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | --- | --- | --- | --- |
 | `off` | none | none | |
 | GPU number | sidecar `bin/basalt-vision` on that card | a slice of its expert cache | GPU encode |
-| `dynamic` | inside the engine, on the main GPU | none at rest (some pinned RAM) | GPU encode |
+| `dynamic` | inside the engine, on the main GPU | none at rest; by default the encoder weights are staged in page-locked RAM (3.1 GiB for Mistral 5; ~0.8 GiB for the Qwen4-Exp projector on Qwen4-35B-A3B and Qwen3.8-Flash-Next; 1.1 GiB for Gemma 4; 928 MiB for Hy4-flash; 0.6 GB for Inkling 2 Mini), and `--vision-stream` streams them from the model file through small transient host pinned RAM staging (~0.2 GiB for Mistral 5) during an encode | GPU encode |
 | `cpu` | sidecar on the CPU | none | much slower |
 
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
@@ -428,10 +428,17 @@ default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside 
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
 layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows
 then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
-prompt. Gemma 4
-reads images with `dynamic` only, from the room it keeps free beside its caches. Mistral 5 Nano reads images with `dynamic` only, from
-the expert copies it lends while a picture is encoded. Muse Glimmer 1.5 30B reads images and video with `dynamic` only: the tower's
-weights stay in page-locked RAM, and a request's pictures take the prompt path's buffers and the room it keeps free beside its caches. Which
+prompt; without `--vision-stream` its 928 MiB encoder is staged in page-locked RAM at startup, and `--vision-stream` streams it from the model file when a request's pictures borrow a region instead. Gemma 4
+reads images with `dynamic` only, from the room it keeps free beside its caches; by default its 1.1 GiB encoder is staged in page-locked RAM, and `--vision-stream` streams its weights from the pack's `vision/mmproj` section (the layer slices through two transient pinned layer buffers while a picture is encoded) instead. Inkling 2 Mini reads images with `dynamic` only;
+by default its vision encoder is staged in page-locked RAM, and `--vision-stream` streams it from the model file into the borrowed region instead. Mistral 5 Nano reads images with `dynamic` only, from
+the expert copies it lends while a picture is encoded; without `--vision-stream` its 3.1 GiB encoder is staged in page-locked RAM at
+startup, and `--vision-stream` streams it from the model file through ~0.2 GiB of transient host pinned RAM during an encode instead.
+Qwen4-Exp models (Qwen4-35B-A3B and Qwen3.8-Flash-Next) and the Qwen3.5-family models (Qwen3.8-27B and Qwen3.6-35B-A3B) also work with `--vision dynamic` (in-engine): by default their vision projector
+weights are staged in page-locked RAM at startup, and `--vision-stream` streams them from the pack's `vision/mmproj` section during each
+encode through small transient pinned staging instead. Muse Glimmer 1.5 30B reads images and video with `dynamic` only: by default the tower's
+weights are staged in page-locked RAM, and `--vision-stream` streams them from the pack's `gguf` section instead (the global weights when a request opens the
+region, each layer into a transient pinned layer buffer while it is encoded); a request's pictures take the prompt path's buffers and the room it keeps free
+beside its caches. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
 
 ## Video
