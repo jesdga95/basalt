@@ -762,6 +762,8 @@ struct CudaEncoder::Impl {
                 return false;
             if (!cu(cudaMemcpyAsync(arena + o_wpatch2, interv.data(), each * 2, cudaMemcpyHostToDevice, stream), "cudaMemcpyAsync"))
                 return false;
+            // These pageable staging vectors die at the end of this block: wait for their copies before leaving it.
+            if (!cu(cudaStreamSynchronize(stream), "cudaStreamSynchronize")) return false;
         }
         if (!cu(cudaStreamSynchronize(stream), "cudaStreamSynchronize")) return false;
         if (!cu(cudaGetLastError(), "cudaGetLastError")) return false;
