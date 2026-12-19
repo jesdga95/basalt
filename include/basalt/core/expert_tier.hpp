@@ -82,6 +82,10 @@ struct ExpertTierSpec {
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
     uint64_t peer_prefill_reserve_bytes = 0;
+    /// With two or more second cards, each holds a share of every layer's second-card homes (core::policy::PeerSplit)
+    /// instead of a block of layers, so every layer's second-card work runs on all of them. Needs one blob size per
+    /// layer; a model with per-expert sizes keeps the blocks.
+    bool peer_split = false;
     std::vector<int> peer_reserves_mib;
     int peer_reserve_for(size_t peer) const {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
@@ -358,6 +362,11 @@ public:
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
     /// Index into `peers()` for `layer`, or -1 without peers.
     int peer_card_index(int layer) const { return peers_.empty() ? -1 : layer_card_[(size_t) layer]; }
+    /// The second card holding (layer, e) now (an index into peers()), or -1 when none does. With split homes it differs
+    /// by expert within a layer; peer_card_index(layer) is then only the layer's prompt-share card.
+    int home_card(int layer, int e) const;
+    /// The split of every layer's second-card homes over the cards (empty without one: blocks of layers).
+    const core::policy::PeerSplit& peer_split() const { return split_; }
     /// Measured PCIe/SM rates for `layer`'s peer card, or null when no peer owns `layer`.
     const prefill::ShareRates* share_rates_for(int layer) const {
         return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
@@ -461,6 +470,7 @@ private:
         const uint8_t* from;
         uint64_t in_bytes, out_bytes, out_off = 0, in_off = 0;
         int64_t in_mark = -1;   ///< the second card's mark behind its last piece
+        int card = 0;           ///< the second card the slot is on
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
     /// the main card's and the second card's.
@@ -679,6 +689,14 @@ private:
         return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);
     }
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
+    core::policy::PeerSplit split_;               ///< split homes: every card holds a share of every layer (else empty)
+    /// The device address of (layer, e) on the second card holding it, or null.
+    const uint8_t* peer_blob(int layer, int e) const;
+    /// Peer rank n of `layer`: the card holding it and its slot in that card's own numbering.
+    int peer_card_of(int layer, int n) const { return split_.on() ? split_.card[(size_t) n] : layer_card_[(size_t) layer]; }
+    int32_t peer_local_of(int layer, int n) const {
+        return split_.on() ? split_.local(layer, n) : core::policy::local_slot(blocks_, homes_.peer, layer, n);
+    }
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
