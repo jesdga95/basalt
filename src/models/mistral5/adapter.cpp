@@ -75,8 +75,14 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
-    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    // --draft-vocab: the MTP head's tokens; --vision-stream: stream the image encoder's weights from the model file;
+    // --diag-tensor-link: the tensor pair's link
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o,
+                    int&) const override {
+        if (row.id == model::Flag::vision_stream) {
+            o.vision_stream = true;
+            return true;
+        }
         if (row.id == model::Flag::draft_vocab) {
             draft_vocab_file() = value.text;
             return true;

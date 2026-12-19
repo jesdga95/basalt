@@ -1,5 +1,6 @@
 // src/models/mistral5/vision_parity.cpp - the image encoder's rows for picture files, with the planar input they came from,
-// as .npy files for tools/mistral5_vision_parity.py to hold against the torch reference: vision_parity PACK OUT_DIR IMAGE...
+// as .npy files for tools/mistral5_vision_parity.py to hold against the torch reference:
+// vision_parity [--stream] PACK OUT_DIR IMAGE...
 #include "basalt/platform/file.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
@@ -33,17 +34,24 @@ std::vector<uint8_t> slurp(const std::string& p) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 4) {
-        std::fprintf(stderr, "usage: vision_parity PACK OUT_DIR IMAGE...\n");
+    int arg = 1;
+    bool stream = false;
+    if (arg < argc && std::string(argv[arg]) == "--stream") {
+        stream = true;
+        ++arg;
+    }
+    if (argc - arg < 3) {
+        std::fprintf(stderr, "usage: vision_parity [--stream] PACK OUT_DIR IMAGE...\n");
         return 2;
     }
+    const char* pack_path = argv[arg], *out_dir = argv[arg + 1];
     Pack pack;
     std::string err;
-    if (!open_pack(argv[1], pack, err)) return std::fprintf(stderr, "open: %s\n", err.c_str()), 1;
-    const int fd = basalt::platform::open_fd_utf8(argv[1]);
+    if (!open_pack(pack_path, pack, err)) return std::fprintf(stderr, "open: %s\n", err.c_str()), 1;
+    const int fd = basalt::platform::open_fd_utf8(pack_path);
     ImageEncoder enc;
-    if (!enc.stage(pack, fd, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
-    for (int i = 3; i < argc; ++i) {
+    if (!enc.stage(pack, fd, stream, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
+    for (int i = arg + 2; i < argc; ++i) {
         const std::vector<uint8_t> bytes = slurp(argv[i]);
         basalt::vision::Image img;
         std::string e;
@@ -52,7 +60,7 @@ int main(int argc, char** argv) {
         std::vector<float> planar, rows;
         preprocess(img, p, planar);
         if (!enc.run(planar, p, rows, e)) return std::fprintf(stderr, "run: %s\n", e.c_str()), 1;
-        const std::string base = std::string(argv[2]) + "/img" + std::to_string(i - 3);
+        const std::string base = std::string(out_dir) + "/img" + std::to_string(i - (arg + 2));
         save_npy(base + ".planar.npy", planar, {3, (size_t) p.h(), (size_t) p.w()});
         save_npy(base + ".rows.npy", rows, {(size_t) p.rows * p.cols, rows.size() / ((size_t) p.rows * p.cols)});
         std::printf("%s: %dx%d cells %dx%d\n", argv[i], img.w, img.h, p.cols, p.rows);
