@@ -495,6 +495,35 @@ void bench_idx_topk_depth(cudaStream_t st) {
     for (void* p : {(void*) d_sc, (void*) d_sel, d_scr}) cudaFree(p);
 }
 
+// Give the prefix exactly its strided rows. Separate mapped allocations catch reads across a page.
+struct SplitCache {
+    SdsaCache c{};
+    std::vector<uint8_t*> pages;
+    SplitCache(KvFmt fmt, int prefix, int64_t keys) {
+        const size_t rb = kv_row_bytes(fmt);
+        c.fmt = fmt;
+        c.cs = (int64_t) rb + 192;
+        c.resident = prefix;
+        c.kv = zeros<uint8_t>((size_t) prefix * c.cs);
+        std::vector<uint8_t*> table;
+        for (int64_t i = prefix; i < keys; i += kKvPage) {
+            uint8_t *page = nullptr, *mapped = nullptr;
+            ck(cudaHostAlloc((void**) &page, kKvPage * rb, cudaHostAllocMapped), "mapped KV");
+            ck(cudaHostGetDevicePointer((void**) &mapped, page, 0), "mapped KV pointer");
+            std::memset(page, 0, kKvPage * rb);
+            pages.push_back(page);
+            table.push_back(mapped);
+        }
+        c.pages = dev(table);
+    }
+    ~SplitCache() {
+        cudaFree(c.kv);
+        cudaFree(c.pages);
+        cudaFree(c.staged);
+        for (auto* p : pages) cudaFreeHost(p);
+    }
+};
+
 void test_attend_and_q8_parity(cudaStream_t st) {
     constexpr int kHeads = 16, kTop = 2048;
     const int64_t n_keys = 4096;
@@ -513,7 +542,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
     for (int r = 0; r < 16; ++r) {
         for (int i = 0; i < kTop; ++i) sel_h[(size_t) r * kTop + i] = (int32_t) ((i * 2 + r) % n_keys);
     }
-    const std::vector<int32_t> qpos_h = {0, 31, 128, 2500, 127, 2047, 3999, 512, 3500, 64, 2048, 4095, 15, 1999, 3000, 2049};
+    const std::vector<int32_t> qpos_h = {0, 31, 128, 2500, 127, 2047, 3999, 512, 3500, 129, 2048, 4095, 2175, 2176, 3000, 2049};
 
     float* d_k = dev(k_in);
     float* d_v = dev(v_in);
@@ -596,8 +625,8 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, c_a, st);
             kv_store(d_k2, d_v2, kSdsaHeadDim, d_all_pos, (int) n_keys, c_b, st);
 
-            const uint8_t* h_tab[4] = {c_a.kv, c_b.kv, c_a.kv, c_b.kv};
-            const uint8_t** d_tab = nullptr;
+            const KvRows h_tab[4] = {c_a.rows(), c_b.rows(), c_a.rows(), c_b.rows()};
+            KvRows* d_tab = nullptr;
             ck(cudaMalloc((void**) &d_tab, sizeof(h_tab)), "malloc tab");
             ck(cudaMemcpyAsync(d_tab, h_tab, sizeof(h_tab), cudaMemcpyHostToDevice, st), "cpy tab");
             SdsaCache none = c_a;
@@ -619,6 +648,37 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             const auto b_ref = host(static_cast<const uint8_t*>(d_q8_ref), nb4);
             std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend_q8_1 row_kv multi-cache strided bit-exact (fmt=%d)", (int) fmt);
             expect(b_tab == b_ref, rmsg);
+
+            SplitCache a(fmt, 128, n_keys), b(fmt, 128, n_keys);
+            kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, a.c, st);
+            kv_store(d_k2, d_v2, kSdsaHeadDim, d_all_pos, (int) n_keys, b.c, st);
+            const KvRows split_tab[] = {a.c.rows(), b.c.rows(), a.c.rows(), b.c.rows()};
+            ck(cudaMemcpyAsync(d_tab, split_tab, sizeof(split_tab), cudaMemcpyHostToDevice, st), "split row table");
+            ck(cudaMemsetAsync(d_q8_fused, 0, nb4, st), "clear split output");
+            sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, 4, kHeads, kTop, scale, a.c, n_keys, d_scr, d_q8_fused, st, d_tab);
+            ck(cudaStreamSynchronize(st), "split table");
+            expect(host(static_cast<const uint8_t*>(d_q8_fused), nb4) == b_ref, "mapped multi-slot q8 bits");
+
+            const size_t bytes = kv_row_bytes(fmt);
+            const auto packed = host(cache.kv, (size_t) n_keys * bytes);
+            const auto prefix = host(a.c.kv, (size_t) a.c.resident * a.c.cs);
+            bool same = true;
+            for (int i = 0; i < n_keys; ++i) {
+                const int j = i - a.c.resident;
+                const auto* p = j < 0 ? prefix.data() + i * a.c.cs : a.pages[j / kKvPage] + (j % kKvPage) * bytes;
+                if (std::memcmp(p, packed.data() + i * bytes, bytes)) same = false;
+            }
+            expect(same, "strided prefix and mapped K/V bytes");
+            for (bool stage : {false, true}) {
+                if (stage) a.c.staged = dev(std::vector<uint8_t>(packed.begin() + a.c.resident * bytes, packed.end()));
+                sdsa_attend(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, a.c, n_keys, d_scr, d_out, st);
+                sdsa_attend_rows(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, a.c, d_out_rows, st);
+                ck(cudaStreamSynchronize(st), "split attention");
+                const auto out = host(d_out, h16.size()), prompt = host(d_out_rows, hrows.size());
+                expect(std::memcmp(out.data(), h16.data(), h16.size() * sizeof(float)) == 0 &&
+                       std::memcmp(prompt.data(), hrows.data(), hrows.size() * sizeof(float)) == 0,
+                       stage ? "staged attention bits" : "mapped attention bits");
+            }
 
             // Also test 4-byte-only stride fallback (not 16-byte aligned).
             const int64_t cs4 = (int64_t) kv_row_bytes(fmt) + 4;
@@ -760,6 +820,11 @@ void run_microbenches(cudaStream_t st) {
           [&] { sdsa_attend(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_out, st); });
     bench("sdsa_attend_rows rows=128 nk=2048 fp8", 50, 128.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8),
           [&] { sdsa_attend_rows(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, d_out, st); });
+
+    // Like the resident measurement above, this reuses the same selected keys (hot cache, logical bytes).
+    SplitCache split(KvFmt::Fp8, 8192, n_keys);
+    bench("mapped sdsa_attend_q8_1 rows=1 nk=2048 fp8", 100, 2048.0 * kv_row_bytes(KvFmt::Fp8),
+          [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 1, kHeads, kTop, scale, split.c, n_keys, d_att_scr, d_q8, st); });
 
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);

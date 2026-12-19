@@ -112,6 +112,8 @@ public:
     void draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream);
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
+    int64_t resident() const { return resident_; }
+    uint64_t tail_bytes() const { return (uint64_t) (ctx_ - resident_) * kv_row_bytes(kv_); }
     KvFmt kv_fmt() const { return kv_; }
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
@@ -177,6 +179,7 @@ private:
     std::mutex dctx_mu_;
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
+    int64_t resident_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
