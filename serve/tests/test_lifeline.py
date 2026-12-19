@@ -54,37 +54,47 @@ class Flags(unittest.TestCase):
         self.assertNotIn("preexec_fn", popen.call_args.kwargs)
         contain.assert_called_once_with(popen.return_value)
 
-    def test_posix_starts_from_the_anchor_thread_with_a_child_setup(self):
+    def test_posix_starts_from_the_anchor_thread_in_its_own_group_without_a_preexec_fn(self):
         seen = {}
 
         def fake(args, **kw):
-            seen["thread"], seen["kw"] = threading.current_thread().name, kw
+            seen["thread"], seen["args"], seen["kw"] = threading.current_thread().name, args, kw
             return mock.Mock()
 
         with mock.patch.object(lifeline, "WINDOWS", False), mock.patch.object(subprocess, "Popen", fake):
-            lifeline.popen(["x"], cwd="/")
+            lifeline.popen([sys.executable, "--serve"], cwd="/")
         self.assertEqual(seen["thread"], "engine-anchor")
         self.assertNotEqual(seen["thread"], threading.current_thread().name)
         self.assertEqual(seen["kw"]["cwd"], "/")
+        self.assertEqual(seen["kw"]["process_group"], 0)
         self.assertNotIn("creationflags", seen["kw"])
-        self.assertTrue(callable(seen["kw"]["preexec_fn"]))
+        # a preexec_fn runs Python in the forked child of a threaded server and can deadlock on a lock another thread held
+        self.assertNotIn("preexec_fn", seen["kw"])
+        if lifeline._prctl is not None:
+            self.assertEqual(seen["args"][-2:], [sys.executable, "--serve"])
+            self.assertEqual(seen["args"][0], sys.executable)
 
-    def test_the_child_setup_makes_a_group_sets_the_death_signal_and_chains(self):
-        calls = []
-        then = mock.Mock()
-        with mock.patch.object(os, "setpgid", lambda *a: calls.append(("setpgid", a))), \
-                mock.patch.object(lifeline, "_prctl", lambda *a: calls.append(("prctl", a))), \
-                mock.patch.object(os, "getppid", return_value=77):
-            lifeline._child_setup(77, then)()
-        self.assertEqual(calls, [("setpgid", (0, 0)),
-                                 ("prctl", (lifeline.PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0))])
-        then.assert_called_once_with()
+    @unittest.skipUnless(lifeline.LINUX, "Linux")
+    def test_a_missing_binary_raises_from_popen_itself(self):
+        with self.assertRaises(FileNotFoundError):
+            lifeline.popen(["/no/such/engine", "--serve"])
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(FileNotFoundError):
+            lifeline.popen(["./no-such-engine"], cwd=d)
 
+    @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
+    def test_the_wrapper_sets_the_death_signal_and_becomes_the_command(self):
+        code = "import ctypes, os; v = ctypes.c_int(); " \
+               "ctypes.CDLL(None).prctl(2, ctypes.byref(v), 0, 0, 0); print(v.value, os.getpid())"
+        out = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", code], os.getpid()),
+                             capture_output=True, text=True, timeout=30, check=True).stdout.split()
+        self.assertEqual(out[0], "9")                       # PR_GET_PDEATHSIG: SIGKILL survived the exec
+
+    @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
     def test_a_parent_that_already_died_kills_the_child(self):
-        with mock.patch.object(os, "setpgid"), mock.patch.object(lifeline, "_prctl"), \
-                mock.patch.object(os, "getppid", return_value=1), mock.patch.object(os, "kill") as kill:
-            lifeline._child_setup(77)()
-        kill.assert_called_once_with(os.getpid(), signal.SIGKILL)
+        done = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", "print('ran')"], 1),
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, -signal.SIGKILL)
+        self.assertEqual(done.stdout, "")
 
     def test_the_job_object_is_a_no_op_off_windows(self):
         if os.name == "nt":

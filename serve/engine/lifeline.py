@@ -15,7 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import os
 import queue
-import signal
+import shutil
 import subprocess
 import sys
 import threading
@@ -24,7 +24,6 @@ WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
 NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
 
-PR_SET_PDEATHSIG = 1
 _prctl = None
 if LINUX:
     try:
@@ -68,17 +67,33 @@ def _the_anchor() -> _Anchor:
         return _anchor
 
 
-def _child_setup(parent: int, then=None):
-    """The child's preexec function: its own process group, and (Linux) SIGKILL when the starting thread ends."""
-    def run() -> None:
-        os.setpgid(0, 0)
-        if _prctl is not None:
-            _prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
-            if os.getppid() != parent:                  # the parent died between fork and prctl
-                os.kill(os.getpid(), signal.SIGKILL)
-        if then is not None:
-            then()
-    return run
+# The death signal is set by a fresh interpreter that then execs the engine, not by a preexec_fn. A preexec_fn runs Python
+# in the forked child of a multi-threaded server; if another thread held a lock (malloc, import, the GIL's neighbours,
+# CUDA/BLAS runtimes) at the fork, the child waits on it forever, never execs, and Popen never returns. The wrapper is a
+# new single-threaded process, so nothing can be held. PR_SET_PDEATHSIG survives execve.
+_WRAPPER = (
+    "import ctypes, os, sys\n"
+    "parent = int(sys.argv[1])\n"
+    "ctypes.CDLL(None, use_errno=True).prctl(1, 9, 0, 0, 0)\n"
+    "if os.getppid() != parent:\n"                      # the parent died between fork and prctl
+    "    os.kill(os.getpid(), 9)\n"
+    "os.execvp(sys.argv[2], sys.argv[2:])\n"
+)
+
+
+def _runnable(args, cwd) -> bool:
+    """Whether Popen would find ``args[0]``. If not, the caller starts it unwrapped so Popen raises its own
+    FileNotFoundError / PermissionError instead of a wrapper that exits 1 with a message nobody reads."""
+    prog = os.fspath(args[0])
+    if os.sep in prog:
+        prog = os.path.join(os.fspath(cwd), prog) if cwd and not os.path.isabs(prog) else prog
+        return os.path.isfile(prog) and os.access(prog, os.X_OK)
+    return shutil.which(prog) is not None
+
+
+def _with_death_signal(args, parent: int) -> list:
+    """The command line that sets PR_SET_PDEATHSIG = SIGKILL, then becomes ``args`` (same pid)."""
+    return [sys.executable, "-I", "-S", "-c", _WRAPPER, str(parent), *args]
 
 
 _job = None
@@ -141,7 +156,9 @@ def popen(args, **kw) -> subprocess.Popen:
         child = subprocess.Popen(args, **kw)
         _contain(child)
         return _remember(child)
-    kw["preexec_fn"] = _child_setup(os.getpid(), kw.get("preexec_fn"))
+    kw["process_group"] = 0                             # its own group, set by the C fork-exec code
+    if _prctl is not None and _runnable(args, kw.get("cwd")):
+        args = _with_death_signal(args, os.getpid())
     return _remember(_the_anchor().call(lambda: subprocess.Popen(args, **kw)))
 
 
