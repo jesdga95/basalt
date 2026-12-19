@@ -332,6 +332,144 @@ void test_idx_scores_depth(cudaStream_t st, bool bench) {
     for (void* p : {(void*) c_packed.idx, (void*) c_pooled.idx, (void*) d_qf, (void*) d_qw, (void*) d_sc, d_flush}) cudaFree(p);
 }
 
+// Prompt-shaped calls: 33 to 1024 rows whose positions follow one another (so the rows of a block reach different depths, and
+// the first rows of a prompt lie below top_k), over a cache of up to 131072 keys, packed and pooled, with an even and an odd
+// score stride. Every row's scores are hashed so two builds can be compared (the IDXWIDE lines); the pooled layout must equal
+// the packed one, the same rows scored in two calls must equal the one call's, and sampled scores are checked against FP64.
+void test_idx_scores_wide(cudaStream_t st, bool bench) {
+    constexpr int kH = 4, kTop = 2048, kMaxRows = 1024;
+    constexpr int64_t kMaxDepth = 131072, kPooled = 720;
+    struct Case {
+        int rows;
+        int64_t depth, ld;
+    };
+    const Case cases[] = {{33, 5000, 5000}, {100, 30001, 30001}, {128, 131072, 131072}, {1024, 16384, 16384},
+                          {512, 2500, 2501}, {200, 40000, 40000}, {1024, 65536, 65537}, {40, 2100, 2100}};
+    std::mt19937 g(811);
+    std::vector<uint8_t> packed((size_t) kMaxDepth * kIdxRowBytes), pooled((size_t) kMaxDepth * kPooled, 0);
+    for (int64_t k = 0; k < kMaxDepth; ++k) {
+        uint8_t* row = packed.data() + (size_t) k * kIdxRowBytes;
+        for (int d = 0; d < kIdxDim; ++d) {
+            uint8_t c = (uint8_t) g();
+            if ((c & 0x7F) == 0x7F) c ^= 1;  // not the NaN codes
+            row[d] = c;
+        }
+        const float s = std::ldexp(1.0f, (int) (g() % 8) - 4);
+        std::memcpy(row + kIdxDim, &s, 4);
+        std::memcpy(pooled.data() + (size_t) k * kPooled, row, kIdxRowBytes);
+    }
+    SdsaCache c_packed{}, c_pooled{};
+    c_packed.fmt = c_pooled.fmt = KvFmt::Fp8;
+    c_pooled.cs = kPooled;
+    c_packed.idx = dev(packed);
+    c_pooled.idx = dev(pooled);
+    std::vector<float> qf_h((size_t) kMaxRows * kH * kIdxDim);
+    for (float& x : qf_h) {
+        uint8_t c = (uint8_t) g();
+        if ((c & 0x7F) == 0x7F) c ^= 1;
+        x = host_e4m3(c);
+    }
+    float* d_qf = dev(qf_h);
+    const auto qw_h = rnd((size_t) kMaxRows * kH, 0.1f, 1.f, 812);
+    float* d_qw = dev(qw_h);
+    float* d_sc = zeros<float>((size_t) kMaxRows * 65537);
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    ck(cudaEventCreate(&ev0), "ev0");
+    ck(cudaEventCreate(&ev1), "ev1");
+    for (const Case& cs_case : cases) {
+        const int rows = cs_case.rows;
+        const int64_t depth = cs_case.depth, ld = cs_case.ld;
+        std::vector<int32_t> pos_h((size_t) rows);
+        for (int r = 0; r < rows; ++r) pos_h[(size_t) r] = (int32_t) (depth - rows + r);
+        int32_t* d_pos = dev(pos_h);
+        uint64_t total = 0;
+        std::vector<uint64_t> row_hash;
+        double pairs = 0.0;
+        for (int r = 0; r < rows; ++r)
+            if ((int64_t) pos_h[(size_t) r] + 1 > kTop) pairs += (double) pos_h[(size_t) r] + 1;
+        for (int mode = 0; mode < 3; ++mode) {   // packed, pooled, packed in two calls
+            const SdsaCache& c = mode == 1 ? c_pooled : c_packed;
+            ck(cudaMemsetAsync(d_sc, 0, (size_t) rows * ld * sizeof(float), st), "memset scores");
+            if (mode < 2) {
+                idx_scores(d_qf, d_qw, d_pos, rows, kH, kTop, c, depth, d_sc, ld, st);
+            } else {
+                const int split = rows / 2 + 5;
+                idx_scores(d_qf, d_qw, d_pos, split, kH, kTop, c, depth, d_sc, ld, st);
+                idx_scores(d_qf + (size_t) split * kH * kIdxDim, d_qw + (size_t) split * kH, d_pos + split, rows - split, kH, kTop, c,
+                           depth, d_sc + (size_t) split * ld, ld, st);
+            }
+            ck(cudaStreamSynchronize(st), "idx_scores wide");
+            const auto h = host(d_sc, (size_t) rows * ld);
+            char msg[200];
+            if (mode == 0) {
+                for (int r = 0; r < rows; ++r) row_hash.push_back(fnv64(h.data() + (size_t) r * ld, (size_t) ld));
+                total = fnv64(h.data(), h.size());
+                double max_rel = 0.0;
+                int checked = 0;
+                for (int r : {0, rows / 3, rows / 2, rows - 1}) {
+                    const int64_t n = (int64_t) pos_h[(size_t) r] + 1;
+                    if (n <= kTop) continue;
+                    ++checked;
+                    for (int64_t k = 0; k < n; k += (k < 200 || k + 200 > n) ? 1 : 1009) {
+                        const uint8_t* row = packed.data() + (size_t) k * kIdxRowBytes;
+                        float ks = 0.f;
+                        std::memcpy(&ks, row + kIdxDim, 4);
+                        double acc = 0.0, mag = 0.0;
+                        for (int hh = 0; hh < kH; ++hh) {
+                            double dot = 0.0, dmag = 0.0;
+                            for (int d = 0; d < kIdxDim; ++d) {
+                                const double t = (double) qf_h[((size_t) r * kH + hh) * kIdxDim + d] * (double) host_e4m3(row[d]);
+                                dot += t;
+                                dmag += std::fabs(t);
+                            }
+                            acc += (double) qw_h[(size_t) r * kH + hh] * std::max(dot, 0.0);
+                            mag += (double) qw_h[(size_t) r * kH + hh] * dmag;
+                        }
+                        max_rel = std::max(max_rel, std::fabs((double) h[(size_t) r * ld + k] - acc * (double) ks) / (mag * (double) ks + 1e-30));
+                    }
+                    // nothing past the row's own keys, and nothing at all for a row below top_k
+                    for (int64_t k = n; k < ld; ++k) {
+                        if (h[(size_t) r * ld + k] != 0.0f) { expect(false, "idx_scores wide wrote past a row's keys"); break; }
+                    }
+                }
+                for (int r = 0; r < rows; ++r)
+                    if ((int64_t) pos_h[(size_t) r] + 1 <= kTop)
+                        for (int64_t k = 0; k < ld; ++k)
+                            if (h[(size_t) r * ld + k] != 0.0f) { expect(false, "idx_scores wide wrote a row below top_k"); break; }
+                std::snprintf(msg, sizeof(msg), "idx_scores wide rows=%d depth=%lld ld=%lld vs fp64 (%d rows, max_rel=%.2e)", rows, (long long) depth,
+                              (long long) ld, checked, max_rel);
+                expect(max_rel < 1e-5, msg);
+                std::printf("IDXWIDE rows=%d depth=%lld ld=%lld %016llx\n", rows, (long long) depth, (long long) ld, (unsigned long long) total);
+            } else {
+                std::snprintf(msg, sizeof(msg), "idx_scores wide rows=%d depth=%lld ld=%lld %s equal the one packed call's", rows, (long long) depth,
+                              (long long) ld, mode == 1 ? "pooled rows" : "two calls' rows");
+                expect(fnv64(h.data(), h.size()) == total, msg);
+            }
+        }
+        if (bench && ((rows == 128 && depth == 131072) || (rows == 1024 && (depth == 16384 || depth == 65536)))) {
+            const int iters = 20;
+            std::vector<float> t_us;
+            for (int i = 0; i < iters + 3; ++i) {
+                ck(cudaEventRecord(ev0, st), "ev0");
+                idx_scores(d_qf, d_qw, d_pos, rows, kH, kTop, c_packed, depth, d_sc, ld, st);
+                ck(cudaEventRecord(ev1, st), "ev1");
+                ck(cudaEventSynchronize(ev1), "sync");
+                float ms = 0.f;
+                ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
+                if (i >= 3) t_us.push_back(ms * 1000.f);
+            }
+            std::sort(t_us.begin(), t_us.end());
+            const double us = t_us[t_us.size() / 2];
+            std::printf("BENCH idx_scores wide rows=%-4d keys=%-6lld %9.1f us median of %d  (%6.1f TFLOPS of e4m3 MMA)\n", rows, (long long) depth,
+                        us, iters, pairs * kH * kIdxDim * 2.0 / (us * 1e6));
+        }
+        cudaFree(d_pos);
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    for (void* p : {(void*) c_packed.idx, (void*) c_pooled.idx, (void*) d_qf, (void*) d_qw, (void*) d_sc}) cudaFree(p);
+}
+
 void test_idx_topk_parity(cudaStream_t st) {
     struct Case {
         const char* label;
@@ -771,20 +909,27 @@ void run_microbenches(cudaStream_t st) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i)
+    bool do_bench = false, wide_only = false;   // --wide: only the prompt-shaped scores test
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        if (std::strcmp(argv[i], "--wide") == 0) wide_only = true;
+    }
 
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "cudaStreamCreate");
-    test_idx_scores_parity(st);
-    test_idx_scores_depth(st, do_bench);
-    test_idx_topk_parity(st);
-    test_idx_topk_mixed_depth(st);
-    test_attend_and_q8_parity(st);
-    if (do_bench) {
-        run_microbenches(st);
-        bench_idx_topk_depth(st);
+    if (wide_only) {
+        test_idx_scores_wide(st, do_bench);
+    } else {
+        test_idx_scores_parity(st);
+        test_idx_scores_depth(st, do_bench);
+        test_idx_scores_wide(st, do_bench);
+        test_idx_topk_parity(st);
+        test_idx_topk_mixed_depth(st);
+        test_attend_and_q8_parity(st);
+        if (do_bench) {
+            run_microbenches(st);
+            bench_idx_topk_depth(st);
+        }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
 
