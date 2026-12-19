@@ -21,7 +21,7 @@
 namespace basalt::models::mistral5 {
 
 constexpr int64_t kDefaultContext = 32768;
-constexpr int kMaxSecondCards = 3;   // --gpu-mode peer: the experts' blocks of layers on up to three cards beside the main one
+constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks

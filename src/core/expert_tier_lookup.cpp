@@ -645,9 +645,18 @@ void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
     for (const Queued& q : queue_) main = main || q.p.layer == layer;
     for (const PeerMove& m : peer_moves_) far = far || (m.layer == layer && m.in_off < m.in_bytes);
     if (!main && !far) return;
-    cudaStreamWaitEvent(copy_stream_, ev, 0);
-    cudaStreamWaitEvent(out_stream_, ev, 0);
-    if (far) peer_for(layer)->copies_after(ev);
+    if (far) {
+        // A peer refill waiting for this merge can block the doorbell's input copy on the same copy engine.
+        // Wait on the host so the peer can finish the visits the merge needs.
+        if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier peer merge layer %d sync: %s", layer, cudaGetErrorString(ce));
+            tier_failed_ = true;
+            return;
+        }
+    } else {
+        cudaStreamWaitEvent(copy_stream_, ev, 0);
+        cudaStreamWaitEvent(out_stream_, ev, 0);
+    }
     gap_marked_ = false;
     if (far) issue_peer(layer, 0);
     if (!main) return;

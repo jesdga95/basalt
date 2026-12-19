@@ -112,17 +112,15 @@ public:
     /// the chain's root (its shortest checkpoint) and that state once more when it is a checkpoint.  A file that fails
     /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it),
     /// and so does one whose read stopped for want of a read buffer.  False when the entry matched has left the index
-    /// since (an eviction or a later turn of it); one that only moved in it is read where it is.
+    /// since (an eviction or a rewrite of the same snapshot); one that only moved in it is read where it is.
     /// With `kv`, the K/V is not copied: `out.kv` holds the layers' shapes with empty buffers and `*kv` reads their
     /// bytes later (the store outlives it; one load or K/V read runs at a time).
     bool load(const Match& m, SavedConversation& out, std::string& error,
               std::unique_ptr<ConversationKvRead>* kv = nullptr);
 
-    /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
-    /// a turn back) are dropped.  A projected total over the budget makes room least recently used first.  False,
-    /// with nothing queued and a line that says why, when the image is larger than the budget or than `queue_cap`,
-    /// the queue does not take it now (conversation_queue_takes), or the budget cannot hold it once the least
-    /// recently used conversations are evicted.
+    /// Queues `image` for the writer thread. Older checkpoint sets stay until evicted, least recently used first.
+    /// Returns false without queuing if the image exceeds the budget or `queue_cap`, the queue cannot take it now
+    /// (conversation_queue_takes), or eviction cannot free enough space while reads and writes are in progress.
     bool put(SavedConversation&& image, uint64_t queue_cap);
     /// Whether the queue takes an image of `bytes` now (conversation_queue_takes): one that fits() may still wait for
     /// the images ahead of it.  A caller asks before it copies a conversation off the card.
@@ -160,6 +158,9 @@ public:
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
+    /// Whether each checkpoint can already be restored from a stored or queued conversation.
+    bool holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const;
+
     /// Waits until every queued image is written and its RAM given back; `waiting` is called about once a second
     /// meanwhile.
     void flush(const std::function<void()>& waiting = {});
@@ -186,9 +187,8 @@ private:
     class KvQueuedRead;
     void writer();
     std::unique_ptr<Entry> entry_of(const ConversationSource& c, uint64_t bytes) const;
-    std::vector<const Entry*> superseded_locked(const Entry& e) const;
     Entry& place_locked(std::unique_ptr<Entry> e);
-    void supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file);
+    void drop_previous_locked(const Entry& fresh, bool keep_file);
     bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
                    std::string* staged);
     bool write_job(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& error,

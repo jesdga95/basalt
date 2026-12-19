@@ -195,6 +195,8 @@ class Mistral5Parser:
         self.call: ToolCall | None = None
         self.name_done = False
         self._args: list[str] = []
+        self._in_str = False              # inside a JSON string of the call's arguments (its text is data, never a marker)
+        self._esc = False
         self.lead = True                  # nothing of the answer written yet: leading newlines are format
 
     def _emit(self, out: list, kind: str, text: str) -> None:
@@ -218,6 +220,28 @@ class Mistral5Parser:
         else:                             # arguments that do not parse: the text as the model wrote it
             self._emit(out, "content", CALL + self.call.name + ARGS + raw)
         self.call, self.name_done, self._args = None, False, []
+        self._in_str = self._esc = False
+
+    def _next_call(self, buf: str) -> int:
+        """Where the next call starts in a call's arguments: the first [TOOL_CALLS] outside a JSON string (-1: none).
+        The same characters inside a string are the arguments' own text, as when a tool is given code that quotes them.
+        Keeps the string state across calls of this method for the text it has passed."""
+        in_str, esc = self._in_str, self._esc
+        for i, c in enumerate(buf):
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    in_str = False
+            elif c == '"':
+                in_str = True
+            elif c == "[" and buf.startswith(CALL, i):
+                self._in_str, self._esc = False, False
+                return i
+        self._in_str, self._esc = in_str, esc
+        return -1
 
     def _step(self, out: list) -> bool:
         buf = self.buf
@@ -258,7 +282,7 @@ class Mistral5Parser:
             if self.stream_tools:
                 out.append(Event("tool_start", call=self.call))
             return True
-        nxt = buf.find(CALL)
+        nxt = self._next_call(buf)
         piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, _CALL_HOLD)]
         if piece:
             self._args.append(piece)
