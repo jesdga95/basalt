@@ -210,8 +210,10 @@ private:
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
+    bool emit_solo_draft(int sess, int64_t pos, bool use_pos_dev, cudaStream_t s, std::string& err);
     bool retire_scratch(std::string& err);
     void destroy_batch_graphs();
+    void destroy_solo_graphs();
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -307,6 +309,15 @@ private:
         bool tried = false;
     };
     std::vector<BatchGraph> batch_graphs_;
+    // 16-slot per-session CUDA graph capture for solo draft() (--exp df_solo_graph=1, default on)
+    bool df_solo_graph_on_ = true;
+    bool solo_warmed_ = false;
+    struct SoloGraph {
+        int sess = -1;
+        cudaGraphExec_t exec = nullptr;
+        bool tried = false;
+    };
+    std::vector<SoloGraph> solo_graphs_;
 };
 
 }  // namespace basalt::core
