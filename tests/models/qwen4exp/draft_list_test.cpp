@@ -1,7 +1,9 @@
 // tests/models/qwen4exp/draft_list_test.cpp - a draft vocabulary given on its own (--draft-vocab): the lists the check
-// accepts and refuses (order, repeats, range, size, the room the context rows need), and the bytes read once at start,
-// which every reader then sees whatever the file holds later - host only.
+// accepts and refuses (order, repeats, range, size, the room the context rows need), the bytes read once at start,
+// which every reader then sees whatever the file holds later, and the Russian promotion built from the pack's own list
+// and tokenizer tables - host only.
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
+#include "models/qwen4exp/load/draft_profile.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -9,6 +11,7 @@
 #include <vector>
 
 using namespace basalt::core;
+using namespace basalt::models::qwen4exp;
 
 static int failures = 0;
 static void check(bool ok, const char* what) {
@@ -89,6 +92,58 @@ int main() {
     check(dflash2_read_list(r, V, 2, base, err) && base == std::vector<int32_t>({2, 6, 30}), "a block drafter reads its base tier");
     std::remove(bad.c_str());
     std::remove(good.c_str());
+    // the Russian promotion (draft_profile_ru) on a fabricated vocabulary: the letters spelled GPT-2 byte-level in
+    // the JSON (\u00d0\u0132 is the Cyrillic A, its bytes D0 90; a type-3/4 special keeps its literal text instead),
+    // and the full type row of the vocabulary built with it.  vocab_b adds the Yo word (16), the specials (20, 21),
+    // the Greek letter and cut UTF-8 no Russian (22-24), the word with the Russian in its middle (30), U+0404 outside
+    // the Russian set (31) and the two D1 bounds (32: D1 80, 33: D1 91)
+    const std::string vocab_a = R"({"\u0061":3,"\u0062":7,"\u0063":1,"\u0064":9,"\u007A":4095,"\u00d0\u0132":2,"\u00d0\u0133":11,"\u00d0\u00b6":15})";
+    const std::string vocab_b = R"({"\u0061":3,"\u0062":7,"\u0063":1,"\u0064":9,"\u007A":4095,
+                                   "\u00d0\u0132":2,"\u00d0\u0133":11,"\u00d0\u00b6":15,
+                                   "\u00d0\u0123\u00d1\u0133":16,
+                                   "\u0410":20,"\u0451":21,
+                                   "\u03b1":22,"\u00d0":23,"\u00d0A":24,
+                                   "\u0062\u00d0\u0132\u0064":30,
+                                   "\u00d0\u0126":31,
+                                   "\u00d1\u0122":32,"\u00d1\u0133":33,
+                                   "\u0067":40,"\u0068":50})";
+    std::string types = "[";
+    for (int i = 0; i < 4096; ++i) {
+        if (i) types += ",";
+        types += i == 20 ? "3" : i == 21 ? "4" : "0";
+    }
+    types += "]";
+    std::vector<uint8_t> out;
+    const auto run = [&](const std::vector<int32_t>& stock, const std::string& vocab) {
+        return draft_profile_ru(bytes_of(stock), vocab, types, V, out, err);
+    };
+    check(run({3, 7, 11, 1, 2, 9}, vocab_a) && out == bytes_of({2, 3, 7, 11, 15, 1, 9}),
+          "RU ids added from absent and promoted from the added tier, the base kept");
+    const std::vector<uint8_t> once = out;
+    std::vector<uint8_t> twice;
+    check(draft_profile_ru(once, vocab_a, types, V, twice, err) && twice == once,
+          "applying the promotion to its own result changes nothing");
+    check(run({40, 50, 20, 21, 22, 23, 24, 31}, vocab_b) &&
+              out == bytes_of({2, 11, 15, 16, 30, 32, 33, 40, 50, 20, 21, 22, 23, 24, 31}),
+          "the middle Russian and both D1 bounds promoted; U+0404, specials, other letters and cut UTF-8 kept out");
+    check(run({1, 2, 3}, vocab_a) && out == bytes_of({1, 2, 3, 11, 15}), "a one-tier list keeps its run");
+    check(!run({40, 50, 16, 60}, vocab_b) && !err.empty(),
+          "promotion pushing the added tier above the base: refused");
+    std::vector<int32_t> wide;
+    for (int32_t i = 1024; i < 4096; ++i) wide.push_back(i);
+    check(!run(wide, vocab_a) && !err.empty(), "3075 ids past the room the 1024 context rows leave: refused");
+    check(!draft_profile_ru(bytes_of({1}), vocab_a, types, 0, out, err) && !err.empty(),
+          "no vocabulary to size the list: refused");
+    check(!draft_profile_ru(bytes_of({5, 3, 4, 1, 2}), vocab_a, types, V, out, err) && !err.empty(),
+          "a malformed stock list: refused");
+    check(!draft_profile_ru(bytes_of({1, 2}), "{}", types, V, out, err) && !err.empty(),
+          "an empty vocabulary table: refused");
+    const std::string vocab_short = R"({"\u0061":3,"\u00d0\u0132":2})";
+    check(!draft_profile_ru(bytes_of({1, 2}), vocab_short, types, V, out, err) && !err.empty(),
+          "tables not reaching the last id: refused");
+    const std::string vocab_plain = R"({"\u0061":1,"\u007A":4095})";
+    check(!draft_profile_ru(bytes_of({1}), vocab_plain, types, V, out, err) && !err.empty(),
+          "a vocabulary without a Russian letter: refused");
     std::printf("qwen4exp_draft_list_test: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }

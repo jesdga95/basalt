@@ -17,6 +17,7 @@
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
+#include "draft_profile.hpp"
 #include "dense_i8.hpp"
 #include "pipe_batch_gate.hpp"
 #include "../../../program/generate/run.hpp"
@@ -58,12 +59,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             dense_pack = gm.dense();
             a3b_pack = shape_of(gm) == kA3bShape;
-            // --draft-vocab FILE: read and checked once, whether or not a drafter runs; the drafters read these bytes
-            // where they would read the pack's mtp/draft_vocab section
-            if (!o.draft_vocab.empty()) {
-                std::string verr = n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
-                if (verr.empty() && !basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr))
-                    verr = verr.empty() ? "cannot be read" : verr;
+            // --draft-vocab FILE, or stock|ru on the A3B pack (elsewhere both are file paths like any other): read and
+            // checked once; the drafters read these bytes where they would read the pack's mtp/draft_vocab section.
+            if (!o.draft_vocab.empty() && !(a3b_pack && o.draft_vocab == "stock")) {
+                std::string verr;
+                if (n_vocab <= 0)
+                    verr = "the pack has no token_embd.weight to size the vocabulary";
+                else {
+                    const bool ok = (a3b_pack && o.draft_vocab == "ru")
+                                        ? draft_profile_load_ru(model_file, n_vocab, srcs.mtp_draft_vocab, verr)
+                                        : basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr);
+                    if (!ok && verr.empty()) verr = "cannot be read";
+                }
                 if (!verr.empty()) return fatal_start_error("--draft-vocab " + o.draft_vocab + ": " + verr);
                 basalt::log::info("basalt generate", "draft vocabulary: %llu tokens from %s",
                                   (unsigned long long) (srcs.mtp_draft_vocab.size() / 4), o.draft_vocab.c_str());

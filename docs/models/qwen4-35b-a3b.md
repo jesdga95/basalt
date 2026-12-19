@@ -146,7 +146,13 @@ with drafting on or off. The converter gives the drafter a draft vocabulary (`da
 lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
 through the list, other heads from a copy of those rows. A pack converted without it drafts over the whole head and is
 slower.
-`--draft-vocab FILE` replaces the pack's list at load, without converting again. FILE holds int32 token ids in the
+`--draft-vocab FILE` replaces the pack's list at load, without converting again. On this pack two values are native.
+`stock` keeps the pack's own list, as the absent flag does. `ru` builds a list once in memory from the pack's own list
+and its tokenizer tables. Every ordinary token whose bytes hold one Russian letter, А-Яа-яЁё, joins the base tier, the
+stock base keeps its ids, and the added tier drops the promoted ones. The pack must carry a draft list for `ru`.
+Neither the pack nor the target tokenizer is edited. The price is more rows for the drafter to score. Elsewhere the
+value is a file path like any other, and `./ru` or `./stock` names a file of that name plainly.
+FILE holds int32 token ids in the
 converter's `--draft-vocab` form: a base tier in strictly ascending order, then optionally an added tier in strictly
 ascending order, no id twice, and at least 1,024 vocabulary tokens left out. It is read and checked once at start (a
 malformed file is refused even with drafting off). The MTP scores the base tier and its 512 context rows, and the added
