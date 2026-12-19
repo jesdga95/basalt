@@ -249,6 +249,7 @@ void Runtime::start_guard() {
         shed_park_pool();
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
+        (void) conversations->take_freed();   // the guard reclaims the heap below
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
             if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
@@ -282,6 +283,9 @@ void Runtime::clear_conversation_cache() {
         ram_bytes = conversations->clear();
         (void) conversations->take_spilled();   // what leaves is not written to the disk tier
         conversations->segment_pool().clear();
+        (void) conversations->take_freed();
+        (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+        basalt::platform::release_free_heap();
     }
     const basalt::core::ConversationStore::Cleared gone = disk.clear();
     basalt::log::info("basalt serve", "conversation cache cleared: %zu parked conversations (%zu MiB) and %zu on disk "
@@ -309,6 +313,7 @@ void Runtime::shed_if_low() {
     if (conversations) {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
+        (void) conversations->take_freed();   // the guard reclaims the heap below
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
             if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
@@ -327,6 +332,12 @@ void Runtime::shed_if_low() {
     const uint64_t after = basalt::platform::available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+}
+
+void Runtime::release_park_heap() {
+    if (!conversations || conversations->take_freed() == 0) return;
+    (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+    basalt::platform::release_free_heap();
 }
 
 bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
@@ -560,6 +571,7 @@ uint64_t state_bytes(const ConvCheckpoint& c) {
 }  // namespace
 
 void Runtime::trim_check_pool() {
+    if (checks_read) return;
     for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
         std::vector<std::vector<ConvCheckpoint>*> chains{&checks};
         if (solo_out != nullptr) chains.push_back(&solo_out->checks);
@@ -641,16 +653,12 @@ int Runtime::run_requests() {
 
 // Whether the disk tier needs no new copy of a conversation: it is short (below the disk's minimum, which
 // --conversation-cache-disk-min-tokens sets, or below --conversation-cache-min-tokens when that is higher),
-// or a stored prefix of it reaches within
-// kDiskStaleTokens of the chain's deepest checkpoint (the point its next turn goes on from; a restore
-// from that copy reads the rest again).  Each turn of a growing conversation is not written again in full.
+// or all its checkpoints are restorable. With no checkpoints, a recent copy of the live prefix suffices.
 bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
     if ((int64_t) ids.size() < std::max<int64_t>(disk_min_floor(), o.conversation_cache_min_tokens)) return true;
-    int64_t deepest = 0;
-    for (const ConvCheckpoint& c : cks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-    if (deepest <= 0) deepest = (int64_t) ids.size();
+    if (!cks.empty()) return disk.holds_checkpoints(cks, cvec);
     const auto m = disk.best(ids.data(), ids.size(), imgs, cvec);
-    return m.tokens > 0 && m.tokens + kDiskStaleTokens >= deepest;
+    return m.tokens > 0 && m.tokens + kDiskStaleTokens >= (int64_t) ids.size();
 }
 
 int Runtime::shutdown() {

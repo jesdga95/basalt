@@ -117,16 +117,13 @@ class RestartWaiters(unittest.TestCase):
         out, threads = self.waiters(2)
         self.kill()
 
-        def refuse(*a, **k):                    # as __init__ when the new engine exits before READY
-            e.proc = REAL_POPEN([sys.executable, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                text=True)
-            raise RuntimeError("the engine exited before it was ready")
-        e.__init__ = refuse
-        try:
-            with self.assertRaises(RuntimeError):
+        def refuse(*a, **k):
+            return REAL_POPEN([sys.executable, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True)
+
+        with mock.patch("serve.engine.lifeline.popen", refuse):
+            with self.assertRaisesRegex(RuntimeError, "exited before it was ready"):
                 e.restart(tries=1)
-        finally:
-            del e.__init__
         e.ctl.release()
         self.joined(threads)
         self.assertEqual([out[i][:2] for i in range(2)], [("http", 503)] * 2, out)
