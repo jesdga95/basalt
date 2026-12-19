@@ -12,8 +12,8 @@
 //   8. the file the builders write: a controlvector GGUF in their dialect, through GgufFile and
 //      load_control_vectors, loads to the fixture's own directions.
 //
-// The FP32 path's rows are a hyper-connection model's streams, at Flash-Next's width (2560) and Qwen4-35B-A3B's
-// (2048); its write's bitwise equivalence with the fused read that folds the same write is checked by
+// The FP32 path's rows are a hyper-connection model's streams, at Flash-Next's width (2560), Qwen4-35B-A3B's
+// (2048) and Mistral-5-Nano's (3072); its write's bitwise equivalence with the fused read that folds the same write is checked by
 // tests/models/qwen4exp/kernels/cvec_fused_write_parity.cpp.  The BF16
 // path's rows are a dense model's residual, at the 27B's width.  Both references round once, to the type, the way
 // the engine stores do (round to nearest even: `__float2bfloat16_rn`, `bf16_from_f32`).
@@ -316,6 +316,75 @@ int main() {
             check(same, "35B width: add is h + d in every stream (bitwise)");
         }
         ck(cudaFree(dR2), "free the 35B buffer");
+    }
+
+    // ---- the FP32 path at Mistral-5-Nano's width: 44 blocks, 3072 values a stream, 3 residual streams - the shape
+    // the mistral5 kernels are built for.  Its row is the K = 16 band the 2560 row above runs, so the two widths
+    // share an instantiation of the kernel; the vector a mistral5 run loads is 28 directions of 3072 over the
+    // blocks the pack's pattern maps them to, so the range and the layer count here are the real model's.
+    std::printf("project and add, fp32 streams at Mistral-5-Nano's width (3072, hc 3)\n");
+    {
+        constexpr int64_t L3 = 44, N3 = 3072, HC3 = 3, T3 = 5, D3 = HC3 * N3;
+        constexpr int64_t kSteer = 11;   // a steered block of the vector's 11..38
+        std::mt19937 rng3(8642);
+        std::normal_distribution<float> nd3(0.0f, 1.0f);
+        std::vector<float> dir3((size_t) (L3 * N3), 0.0f), s3((size_t) L3, 0.0f);
+        {
+            double nrm = 0.0;
+            std::vector<float> v((size_t) N3);
+            for (auto& x : v) { x = nd3(rng3); nrm += (double) x * x; }
+            nrm = std::sqrt(nrm);
+            for (int64_t j = 0; j < N3; ++j) dir3[(size_t) (kSteer * N3 + j)] = (float) (v[(size_t) j] / nrm);
+            s3[(size_t) kSteer] = 2.0f;
+        }
+        std::string err3;
+        if (!k::cvec_upload(dir3, s3, /*project*/ 0, 1, 43, N3, HC3, err3)) { std::fprintf(stderr, "%s\n", err3.c_str()); return 2; }
+        check(k::cvec().covers(kSteer) && !k::cvec().covers(7) && !k::cvec().covers(43) && !k::cvec().covers(44),
+              "Mistral width: covers() steers the block with a direction, in 1..43");
+        std::vector<float> R((size_t) (T3 * D3));
+        for (auto& x : R) x = nd3(rng3) * 3.0f;
+        float* dR3 = dalloc<float>(R.size());
+        up(dR3, R);
+        k::cvec_apply(dR3, kSteer, T3, D3, nullptr, 0, nullptr, 0, false, HC3, nullptr);
+        ck(cudaDeviceSynchronize(), "mistral project");
+        {
+            const auto got = down(dR3, R.size());
+            double worst = 0.0;
+            for (int64_t t = 0; t < T3; ++t)
+                for (int64_t c = 0; c < HC3; ++c) {
+                    const float* h = R.data() + t * D3 + c * N3;
+                    const float* v = dir3.data() + kSteer * N3;
+                    double dot = 0.0;
+                    for (int64_t j = 0; j < N3; ++j) dot += (double) h[j] * v[j];
+                    for (int64_t j = 0; j < N3; ++j)
+                        worst = std::fmax(worst, std::fabs(got[(size_t) (t * D3 + c * N3 + j)] - (h[j] - 2.0 * dot * v[j])));
+                }
+            std::printf("    max |err| %.3g\n", worst);
+            check(worst < 1e-4, "Mistral width: project matches h - s (h.v) v (s = 2)");
+        }
+        up(dR3, R);
+        k::cvec_apply(dR3, 7, T3, D3, nullptr, 0, nullptr, 0, false, HC3, nullptr);
+        ck(cudaDeviceSynchronize(), "mistral off block");
+        check(std::memcmp(down(dR3, R.size()).data(), R.data(), R.size() * 4) == 0,
+              "Mistral width: a block without a direction is untouched");
+        for (int64_t j = 0; j < N3; ++j) dir3[(size_t) (kSteer * N3 + j)] *= 0.1f;   // d = 0.1 v, s = 1
+        s3[(size_t) kSteer] = 1.0f;
+        if (!k::cvec_upload(dir3, s3, /*add*/ 1, 1, 43, N3, HC3, err3)) return 2;
+        up(dR3, R);
+        k::cvec_apply(dR3, kSteer, T3, D3, nullptr, 0, nullptr, 0, false, HC3, nullptr);
+        ck(cudaDeviceSynchronize(), "mistral add");
+        {
+            const auto got = down(dR3, R.size());
+            bool same = true;
+            for (int64_t t = 0; t < T3; ++t)
+                for (int64_t c = 0; c < HC3; ++c)
+                    for (int64_t j = 0; j < N3; ++j) {
+                        const size_t i = (size_t) (t * D3 + c * N3 + j);
+                        same = same && got[i] == R[i] + dir3[(size_t) (kSteer * N3 + j)];
+                    }
+            check(same, "Mistral width: add is h + d in every stream (bitwise)");
+        }
+        ck(cudaFree(dR3), "free the Mistral buffer");
     }
 
     // ---- the update layout: a writer's update, one residual a row (r_ld = n_embd), the streams the write
