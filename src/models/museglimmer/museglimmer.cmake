@@ -13,7 +13,7 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
-  src/models/museglimmer/batch_draft.cpp)
+  src/models/museglimmer/batch_draft.cpp src/models/museglimmer/spill.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 cublas_library core
@@ -33,6 +33,11 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_stq_pack_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
   basalt_cpu_test(NAME museglimmer_stq_pack COMMAND museglimmer_stq_pack_test)
   set_tests_properties(museglimmer_stq_pack PROPERTIES SKIP_RETURN_CODE 77)
+  # single-card 16 GB offload planning and interleaved layer order (CPU)
+  add_executable(museglimmer_spill_test tests/models/museglimmer/spill_test.cpp)
+  target_include_directories(museglimmer_spill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_spill_test PRIVATE model_museglimmer ${_gpu_runtime_target})
+  basalt_cpu_test(NAME museglimmer_spill COMMAND museglimmer_spill_test)
   # a pack's greedy tokens and repeat bits (needs the pack in BASALT_MUSEGLIMMER_PACK and a device, else skipped)
   add_executable(museglimmer_forward_test tests/models/museglimmer/forward_test.cpp)
   target_include_directories(museglimmer_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

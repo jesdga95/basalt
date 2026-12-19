@@ -140,8 +140,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
+    const bool spilling = m_.has_spill() && l0 == 0 && l1 == g_.n_layers;
+    if (spilling) m_.spill_begin(st);
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
+        if (spilling && w.spill_idx >= 0) m_.spill_wait(w.spill_idx, st);
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
@@ -204,12 +207,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
         ffn_end(fe, rows, E, st);
+        if (spilling && w.spill_idx >= 0) m_.spill_release(w.spill_idx, st);
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
             else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
         }
     }
+    if (spilling) m_.spill_end(st);
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,

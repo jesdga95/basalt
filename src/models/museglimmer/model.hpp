@@ -47,6 +47,8 @@ struct LayerWeights {
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
+    /// Single-card host-RAM spill index (0 .. n_spill - 1), or -1 when this layer's five NVFP4 matrices reside on the card.
+    int spill_idx = -1;
 };
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
@@ -105,11 +107,24 @@ public:
     uint64_t card_spare() const { return card_spare_; }
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
+    /// Single-card pinned host-RAM offload: mapped token_embd and interleaved double-buffered PCIe layer streaming.
+    bool embd_on_host() const { return embd_host_ != nullptr; }
+    bool has_spill() const { return !spill_hosts_.empty(); }
+    int spill_layers() const { return (int) spill_hosts_.size(); }
+    void spill_begin(cudaStream_t st) const;
+    void spill_wait(int spill_idx, cudaStream_t st) const;
+    void spill_release(int spill_idx, cudaStream_t st) const;
+    void spill_end(cudaStream_t st) const;
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
+    bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool mat_into_host(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, uint8_t* host_dst,
+                       const uint8_t* stage_dev, Mat& m, std::string& err);
+    bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
+                      Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
@@ -155,6 +170,15 @@ private:
     std::vector<core::KvFloorShape> floor_shapes_;   ///< per card: its cells' share of a conversation
     mutable vision::ImageEncoder vis_;       ///< [vision]
     uint64_t card_spare_ = 0;
+    std::vector<void*> host_pinned_;
+    void* embd_host_ = nullptr;
+    cudaStream_t spill_stream_ = nullptr;
+    cudaEvent_t spill_start_ = nullptr, spill_join_ = nullptr;
+    cudaEvent_t spill_ready_[2] = {}, spill_freed_[2] = {};
+    uint8_t* spill_stage_[2] = {};
+    std::vector<uint8_t*> spill_hosts_;
+    uint64_t spill_stage_bytes_ = 0;
+    uint64_t host_weight_bytes_ = 0;
 };
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
