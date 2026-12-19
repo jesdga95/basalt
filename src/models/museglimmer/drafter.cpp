@@ -263,12 +263,18 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
         wg::gemm(cs, d.act, B - 1, sh.ws, s);
     }
-    spec::dflash2::draft_path(d.hl, g_.n_vocab, B, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, d.sel, w.pred, w.succ, dg.rank, ds.anchor,
-                              ds.ids, ds.conf, bk::CandidateDraw{}, s);
-    // the same candidates as a best-first tree for a solo window (tree_window); a batch window takes the path
+    // spec::dflash2::draft_path's two steps, the candidates' best-first tree for a solo window (tree_window) walked beside
+    // the path on the tree's stream (a batch window takes the path)
+    bk::row_logprobs(d.hl, B - 1, g_.n_vocab, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s);
+    cudaEventRecord(ds.tree_go, s);
+    cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
     bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1, std::min(B, kTreeNodes),
-                       ds.tree, s);
-    cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
+                       ds.tree, ds.tree_stream);
+    cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, ds.tree_stream);
+    cudaEventRecord(ds.tree_done, ds.tree_stream);
+    bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1, ds.ids, ds.conf,
+                       bk::CandidateDraw{}, s);
+    cudaStreamWaitEvent(s, ds.tree_done, 0);
     cudaEventRecord(sh.draft_done, s);
     // a block costs one pass at any count: it offers all its drafts whatever was asked, and the policy picks the
     // window from their chances (asking for the last window's width would keep the windows from growing)
