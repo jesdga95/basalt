@@ -118,8 +118,8 @@ request at a time, tok/s (the fixtures are `conv`, `struct` and `prose`):
 
 | Drafter | Conversation | Structured output | Prose |
 | --- | ---: | ---: | ---: |
-| off (`--spec 0`) | 88 | 86 | 88 |
-| DFlash 2 (`--spec 16`, the default) | 252 | 864 | 171 |
+| off (`--spec 0`) | 91 | 89 | 90 |
+| DFlash 2 (`--spec 16`, the default) | 267 | 918 | 182 |
 
 The drafter's acceptance on the three: 22% of the drafts in conversation, 97% in structured output, 13% in prose, about 15
 drafts a window.
@@ -135,11 +135,11 @@ all slots together), tok/s of all of them; every slot's tokens are the ones it d
 
 | Requests | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| drafter on (`--spec 16`) | 222 | 372 | 455 | 609 | 852 | 1,197 | 1,373 |
-| drafter off (`--spec 0`) | 87 | 169 | 322 | 591 | 936 | 1,253 | 1,417 |
+| drafter on (`--spec 16`) | 236 | 388 | 476 | 635 | 921 | 1,276 | 1,447 |
+| drafter off (`--spec 0`) | 90 | 176 | 336 | 620 | 985 | 1,277 | 1,433 |
 
 The drafter pays most where its drafts are taken: structured output accepts nearly every draft, conversation about one in
-five, prose about one in eight. At 8 requests the two are level, and from 16 on decoding without the drafter is faster.
+five, prose about one in eight. From 8 requests on the drafter adds little: the two stay within 7% of each other.
 
 ## Not supported
 
