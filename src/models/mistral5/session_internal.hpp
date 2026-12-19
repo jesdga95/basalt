@@ -101,7 +101,8 @@ struct BatchScratch {
     } dr;
     cudaEvent_t stage_ev[kStage] = {};
     const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
+    const uint8_t** row_ik = nullptr;     // device [same][kBatchCap]: each row's indexer keys' cache (right after row_kv's)
+    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][2][...]: the staging of both tables
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
@@ -282,6 +283,7 @@ private:
     float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
+    bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it

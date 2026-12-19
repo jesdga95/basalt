@@ -243,6 +243,14 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
                  void* stream);
+/// kv_store and idx_prepare of a batch window's rows in one launch each, every row into its own session's cache: row r's
+/// cache bases are row_kv[r] (keys and values) and row_ik[r] (indexer keys); `c` gives the format and the cell stride, the
+/// same for every cache. Each row is the bits of the per-cache launches.
+void kv_store_rows(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const uint8_t* const* row_kv,
+                   const SdsaCache& c, void* stream);
+void idx_prepare_rows(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
+                      const int32_t* pos, int rows, int heads, float head_scale, const uint8_t* const* row_ik,
+                      const SdsaCache& c, float* qf, float* qw, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
