@@ -439,17 +439,17 @@ struct Loader::Impl {
         return false;
     }
 
-    bool open(const LoadPlan::File& file, FileHandle*& out, std::string& err) {
+    bool open(const LoadPlan::File& file, bool allow_direct, FileHandle*& out, std::string& err) {
         const std::string key = file.fd >= 0 ? "fd:" + std::to_string(file.fd) : file.path;
         auto it = files.find(key);
         if (it == files.end()) {
             FileHandle f;
             if (file.fd >= 0) {
-                f.direct = platform::open_unbuffered(file.fd);
+                f.direct = allow_direct ? platform::open_unbuffered(file.fd) : -1;
                 f.buffered = file.fd;
                 f.owns_buffered = false;
             } else {
-                f.direct = platform::open_unbuffered(file.path);
+                f.direct = allow_direct ? platform::open_unbuffered(file.path) : -1;
                 f.buffered = platform::open_fd_utf8(file.path);
             }
             if (f.direct < 0 && f.buffered < 0) {
@@ -555,8 +555,31 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
             }
     }
+    // Keep the OS page cache active on large loads when free host memory comfortably holds both the file and
+    // the host allocations with margin; otherwise use O_DIRECT so large reads never evict active memory.
+    uint64_t plan_file_bytes = 0, plan_host_bytes = 0;
+    for (const LoadItem& it : items) {
+        if (it.from == nullptr) {
+            plan_file_bytes += it.bytes;
+            if (it.host != nullptr) plan_host_bytes += conv_out_bytes(it.conv, it.bytes);
+        }
+    }
+    bool allow_direct = true;
+    constexpr uint64_t kCacheMinFile = 1ull << 30;
+    constexpr uint64_t kCacheMargin = 32ull << 30;
+    if (plan_file_bytes >= kCacheMinFile) {
+        platform::HostMemory hm;
+        const uint64_t need = plan_file_bytes + plan_host_bytes + kCacheMargin;
+        if (platform::host_available_memory(hm) && hm.available >= need && hm.cgroup_limit >= need) {
+            allow_direct = false;
+            basalt::log::info("basalt loader",
+                              "using OS page cache (%.1f GiB available covers %.1f GiB read + %.1f GiB host)",
+                              (double) hm.available / 1073741824.0, (double) plan_file_bytes / 1073741824.0,
+                              (double) plan_host_bytes / 1073741824.0);
+        }
+    }
     for (size_t i = 0; i < handles.size(); ++i)
-        if (!m.open(plan.files()[i], handles[i], err)) return false;
+        if (!m.open(plan.files()[i], allow_direct, handles[i], err)) return false;
 
     // two rounds: the file reads, then the copies from memory, whose sources those reads fill.  The file reads that land
     // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the
