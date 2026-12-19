@@ -161,6 +161,28 @@ class Parser(unittest.TestCase):
         self.assertEqual([c.arguments for c in calls], [{"city": "Paris"}])
         self.assertEqual(json.loads(streamed), {"city": "Paris"})
 
+    def test_a_call_cut_off_mid_markup_does_not_leak_raw_tags(self):
+        cases = (
+            CALL + "get_wea",
+            CALL + "get_weather" + KEY + "city",
+            CALL + "get_weather" + KEY + "city" + KEY_END + VALUE + "Paris</arg_val",
+            CALL + "get_weather" + KEY + "city" + KEY_END + VALUE + "Paris" + VALUE_END + KEY + "days",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                _, answer, calls, _ = parse(text, thinking=False)
+                self.assertEqual((answer, calls), ("", []))
+
+    def test_a_call_cut_off_after_an_argument_closes_streamed_json(self):
+        text = CALL + "get_weather" + KEY + "city" + KEY_END + VALUE + "Paris" + VALUE_END + KEY + "days"
+        _, answer, calls, streamed = parse(text, thinking=False)
+        self.assertEqual((answer, calls), ("", []))
+        self.assertEqual(json.loads(streamed), {"city": "Paris"})
+        parser = GlmParser(thinking=False, tools=TOOLS, stream_tools=False)
+        parser.feed(text)
+        self.assertEqual(parser.finish(), [])
+        self.assertEqual(parser.finish(), [])
+
     def test_a_nearer_miss_of_a_marker_stays_answer_text(self):
         text = "Answer: " + KEY.replace(">", " >", 1) + " is not how the format opens one."
         _, answer, calls, _ = parse(text, thinking=False)
