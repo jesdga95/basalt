@@ -165,7 +165,9 @@ state. When the router switches to another configured model, it waits for reques
 
 ## Shares
 
-Shares are normalized to sum to 1 and stay fixed for the run. What a share divides depends on the mode:
+Give one positive decimal weight per card. The engine reduces the ratio to whole numbers before normalizing the shares
+to sum to 1. Equivalent inputs such as `91,37` and `9.1,3.7` therefore give the same layer cut even at a rounding boundary.
+Shares stay fixed for the run. What a share divides depends on the mode.
 
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |

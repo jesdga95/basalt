@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "basalt/platform/file.hpp"
+#include "basalt/program/gpu_select.hpp"
 
 namespace basalt::program {
 
@@ -140,69 +141,8 @@ struct GpuLayout {
     bool operator==(const GpuLayout&) const = default;
 };
 
-// Scaling decimal weights to a common unit can exceed 64 bits. Long division keeps every digit, including
-// when two different splits would round to the same float. The empty string represents a zero remainder.
-std::pair<std::string, std::string> divide_digits(const std::string& n, const std::string& divisor) {
-    std::string quotient, rem;
-    for (char digit : n) {
-        if (!rem.empty() || digit != '0') rem += digit;
-        char q = '0';
-        while (rem.size() > divisor.size() || (rem.size() == divisor.size() && rem >= divisor)) {
-            int borrow = 0;
-            for (size_t i = 0; i < divisor.size() || borrow; ++i) {
-                char& d = rem[rem.size() - 1 - i];
-                const int sub = i < divisor.size() ? divisor[divisor.size() - 1 - i] - '0' : 0;
-                const int diff = d - '0' - sub - borrow;
-                borrow = diff < 0;
-                d = (char) ('0' + diff + 10 * borrow);
-            }
-            rem.erase(0, rem.find_first_not_of('0'));
-            ++q;
-        }
-        if (!quotient.empty() || q != '0') quotient += q;
-    }
-    return {quotient, rem};
-}
-
 // The checker caps the entire engine_args string at 300 characters.
 constexpr size_t kMaxEngineArgs = 300;
-
-// Use the smallest integer ratio in card order for the id and comparison only.
-std::string share_ratio(const std::string& csv) {
-    if (csv.size() > kMaxEngineArgs || csv.find(',') == std::string::npos || csv.back() == ',') return csv;
-    std::vector<std::string> weights;
-    size_t scale = 0;
-    std::istringstream in(csv);
-    for (std::string w; std::getline(in, w, ',');) {
-        if (w.empty() || w.find_first_not_of("0123456789.") != std::string::npos) return csv;
-        const size_t dot = w.find('.');
-        if (dot != std::string::npos) {
-            if (w.size() == 1 || w.find('.', dot + 1) != std::string::npos) return csv;
-            scale = std::max(scale, w.size() - dot - 1);
-        }
-        weights.push_back(w);
-    }
-    std::string gcd;
-    for (std::string& w : weights) {
-        const size_t dot = w.find('.');
-        const size_t places = dot == std::string::npos ? 0 : w.size() - dot - 1;
-        if (dot != std::string::npos) w.erase(dot, 1);
-        w.append(scale - places, '0');
-        w.erase(0, w.find_first_not_of('0'));
-        if (w.empty()) return csv;
-        for (std::string r = w; !r.empty() && gcd != "1";) {
-            std::string next = divide_digits(gcd, r).second;
-            gcd = std::move(r);
-            r = std::move(next);
-        }
-    }
-    std::string ratio;
-    for (const std::string& w : weights) {
-        if (!ratio.empty()) ratio += ',';
-        ratio += gcd == "1" ? w : divide_digits(w, gcd).first;
-    }
-    return ratio;
-}
 
 // Only these two preset arguments distinguish runs on the same cards. An unspecified layout is its own setup.
 GpuLayout raw_gpu_layout(const CommunityRow& row) {
@@ -223,7 +163,10 @@ GpuLayout raw_gpu_layout(const CommunityRow& row) {
 
 GpuLayout gpu_layout(const CommunityRow& row) {
     GpuLayout layout = raw_gpu_layout(row);
-    layout.share = share_ratio(layout.share);
+    if (!layout.share.empty() && layout.share.size() <= kMaxEngineArgs) {
+        auto shares = parse_gpu_shares(layout.share);
+        if (!shares.ratio.empty()) layout.share = std::move(shares.ratio);
+    }
     return layout;
 }
 

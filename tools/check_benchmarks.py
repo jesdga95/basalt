@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sys
+from fractions import Fraction
 
 REQUIRED = {"submitter", "date", "commit", "preset", "model", "gpus", "ram_gib", "os",
             "quant", "kv", "prefill_16k_tps", "prefill_64k_tps", "decode_tps"}
@@ -205,12 +206,14 @@ def share_ratio(csv):
     if len(csv) > MAX_ENGINE_ARGS or "," not in csv:
         return None
     values = csv.split(",")
-    if not all(re.fullmatch(r"[0-9]+(?:\.[0-9]*)?|\.[0-9]+", s) for s in values):
+    # Bound exponents before expanding them, using the same positive finite range as the engine.
+    if not all(re.fullmatch(r"\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", s)
+               and 0 < float(s) < math.inf for s in values):
         return None
-    parts = [s.partition(".") for s in values]
-    scale = max(len(frac) for _, _, frac in parts)
-    weights = [int(whole + frac.ljust(scale, "0")) for whole, _, frac in parts]
-    if not all(weights):
+    parts = [Fraction(s) for s in values]
+    unit = math.lcm(*(v.denominator for v in parts))
+    weights = [v.numerator * (unit // v.denominator) for v in parts]
+    if min(weights) / sum(weights) == 0:
         return None
     divisor = math.gcd(*weights)
     return ",".join(str(w // divisor) for w in weights)

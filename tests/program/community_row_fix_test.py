@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory() as d:
     # A ratio identifies the run, but the row still records the arguments of the latest measurement.
     ratios = [layout("split --gpu-share " + s) for s in
               ("3,1", "3.0,1.0", "6,2", "0.75, 0.25", "00.30,0.1", ".75,.25", "3.,1.",
-               "300000000000000000000,100000000000000000000")]
+               "300000000000000000000,100000000000000000000", "+3,1", "3e0,1e0", "+.3E+1,10e-1", "3e-300,1e-300")]
     ratio_paths = [apply_layout(c, r) for r in ratios]
     report("equivalent shares update one file", len(set(ratio_paths)) == 1 and
            all(cb.row_id(r) == "d73552012755" and cb.same_setup(r, ratios[0]) for r in ratios) and

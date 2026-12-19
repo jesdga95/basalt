@@ -33,7 +33,7 @@ The bench writes the file in the house format. After a hand edit, run `python3 t
 
 The checker compares the submitter (ASCII case-insensitive), model, quant, CPU, RAM size, system, every GPU in order (name, VRAM and power limit), and the GPU mode and share ratio in `engine_args`. A missing hardware field matches either value. An omitted mode or share matches only another omission. GPU ordinals, context length and KV format do not affect the id.
 
-The same cards can have separate runs for different modes or proportions. The bench and checker reduce `--gpu-share` to the smallest whole numbers in card order. For example, `3,1`, `6,2` and `0.75,0.25` all use `3,1` in the id. Reversing the split to `1,3` gives a different file.
+The same cards can have separate runs for different modes or proportions. The planner, bench and checker reduce `--gpu-share` to the smallest whole numbers in card order. For example, `3,1`, `6,2`, `0.75,0.25` and `+3e0,1e0` all use `3,1` for planning and in the id. Reversing the split to `1,3` gives a different file.
 
 The folder is the model's name in ASCII lower case. The id is the first 12 hex digits of the SHA-256 of the compact JSON array `[submitter, model, quant, cpu, ram_gib, os, [[gpu name, vram_gib, power_w], ...]]`, with the submitter in ASCII lower case, whole numbers and `""` for a missing CPU. If either GPU flag is present, append two strings to the outer array in order, mode then shares, using `""` for an omitted flag. See `row_id` in `tools/check_benchmarks.py`.
 

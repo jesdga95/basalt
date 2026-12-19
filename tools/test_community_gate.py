@@ -248,7 +248,7 @@ class Gate(unittest.TestCase):
         old = path_of(dict(cards, engine_args=""))
         original = dict(cards, engine_args=cards["engine_args"] + " --gpu-share 1,1")
         base = {old: cb.canonical_row(original)}
-        for shares in ("2,2", "0.5, 0.50", "01.0,1", ".5,.5", "1.,1."):
+        for shares in ("2,2", "0.5, 0.50", "01.0,1", ".5,.5", "1.,1.", "+2,2", "1E+1,10e0", "1e308,1e308"):
             with self.subTest(shares=shares):
                 other = dict(cards, engine_args=cards["engine_args"] + " --gpu-share " + shares)
                 self.assertEqual(path_of(other), path_of(original))
@@ -278,7 +278,8 @@ class Gate(unittest.TestCase):
         self.assertIn("one run per setup", dup.reasons[0])
 
     def test_invalid_gpu_shares_do_not_become_valid_ratios(self):
-        for shares in ("1", "0,1", "1,0.00", "0,0", "-1,2", "1,,2", "1,", ",2", ".,1", "1.2.3,4", "nan,1"):
+        for shares in ("1", "0,1", "1,0.00", "0,0", "-1,2", "1,,2", "1,", ",2", ".,1", "1.2.3,4", "nan,1",
+                       "1e,2", "1e999,2", "1e-999,1", "1e-308,1e308", "0x1,2", "++1,2", "1e999999999,2"):
             with self.subTest(shares=shares):
                 row = good_row(engine_args=f"--gpu 0,1 --gpu-mode split --gpu-share {shares}")
                 row["gpus"] *= 2
