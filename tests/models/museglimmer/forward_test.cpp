@@ -60,9 +60,37 @@ int main(int argc, char** argv) {
         check(ram.reason.empty() && ram.why.empty() && ram.streams_layers && ram.host.pinned > 0 &&
               ram.cards.size() == 1 && ram.cards[0].weights + ram.cards[0].workspace + ram.cards[0].reserve +
               ram.cards[0].kv_full <= ask.cards[0].free, "streamed placement leaves room for the full context");
+        ask.req.vision = true;
+        ask.req.sessions = 3;
+        ask.context = 262144;
+        model::MemoryPlan vision;
+        a->plan_memory(ask, vision);
+        check(vision.reason.empty() && vision.why.empty() && vision.streams_layers &&
+              vision.host.pinned > ram.host.pinned, "the vision start budgets pinned weights and concurrent staging");
         ask.host_available = 1;
         a->plan_memory(ask, short_ram);
         check(!short_ram.why.empty(), "the RAM plan refuses insufficient host memory");
+
+        ask.req.vision = false;
+        ask.req.sessions = 1;
+        ask.context = 256000;
+        ask.host_available = 64ull << 30;
+        ask.cards[0].total = ask.cards[0].free = 32ull << 30;
+        model::MemoryPlan full, mapped;
+        a->plan_memory(ask, full);
+        check(full.why.empty() && !full.streams_layers && !full.host.pinned, "a fitting load stays on the GPU");
+        if (full.cards.empty()) return 1;
+        ask.req.vision = true;
+        model::MemoryPlan encoder;
+        a->plan_memory(ask, encoder);
+        check(encoder.why.empty() && !encoder.streams_layers && encoder.host.pinned > 0,
+              "the vision encoder alone counts against pinned RAM");
+        ask.req.vision = false;
+        const auto& c = full.cards[0];
+        ask.cards[0].free = c.weights + c.workspace + c.reserve + c.kv_full - 1;
+        a->plan_memory(ask, mapped);
+        check(mapped.why.empty() && !mapped.streams_layers && mapped.host.pinned && mapped.cards.size() == 1 &&
+              mapped.cards[0].workspace == c.workspace, "mapping only the embedding needs no layer staging");
     }
     model::Started started;
     if (const model::Result e = a->start(req, started); !e.ok()) {
@@ -120,6 +148,8 @@ int main(int argc, char** argv) {
     const std::string info = streamed.info_words();
     check(info.find("host_weight_bytes=") != std::string::npos && info.find("host_weight_bytes=0 ") == std::string::npos,
           "the constrained load placed weights in RAM");
+    check(info.find("host_embedding_bytes=") != std::string::npos && info.find("host_embedding_bytes=0 ") == std::string::npos,
+          "the constrained load mapped the embedding");
     check(streamed.prepare().ok() && streamed.decode_window(r).ok() && n3 == next &&
           std::memcmp(first.data(), again.data(), first.size() * sizeof(float)) == 0, "RAM layers preserve every logit bit");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");

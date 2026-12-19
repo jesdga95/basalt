@@ -74,12 +74,13 @@ MLP matrices from page-locked system RAM. For example, with a 16 GB card and 64 
 basalt serve Muse-Glimmer-1.5-30B-NVFP4.basalt --gpu 0 --max-context 256000 --kv int8 --ple-io ram
 ```
 
-Basalt chooses the placement at load time. It reserves room for the context, scratch, drafter and any enabled vision
-encoder. The embedding, output head, scales, norms and KV stay on the card. Each prompt chunk and decode window copies
-the streamed layers over PCIe into a reusable GPU buffer. More layers in RAM mean slower generation. Lowering
-`--max-context` or disabling the drafter with `--spec 0` frees VRAM, though disabling drafts can also reduce throughput.
+Basalt reserves room for the context, scratch, drafter and any enabled vision encoder. If everything fits, all weights
+stay on the GPU. Otherwise it first puts the token embedding in mapped RAM so the GPU reads only the requested rows.
+The loader checks free VRAM as it places layers. The output head, scales, norms and KV stay on the card.
 
-If everything fits, no layers stream. The default (`--ple-io direct`) keeps all projections on the GPU.
+Each prompt chunk and decode window copies the streamed layers over PCIe into a reusable GPU buffer. More layers in
+RAM mean slower generation. Lowering `--max-context` or disabling the drafter with `--spec 0` frees VRAM, though
+disabling drafts can also reduce throughput. The default (`--ple-io direct`) keeps all projections on the GPU.
 For several cards use [split](#several-cards) without `--ple-io ram`.
 
 ## Slots

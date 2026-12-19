@@ -69,6 +69,7 @@ public:
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const LayerWeights& stage_layer(int l, cudaStream_t stream, bool beside) const;
     bool in_ram(int l) const { return l >= resident_; }
+    uint64_t host_embedding_bytes() const { return host_embedding_bytes_; }
     uint64_t host_bytes() const { return ram_bytes_; }
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
@@ -138,6 +139,8 @@ private:
     RopeTab rope_full_;
     uint64_t weight_bytes_ = 0;
     int resident_ = 0;
+    void* host_embedding_ = nullptr;
+    uint64_t host_embedding_bytes_ = 0;
     uint8_t* ram_ = nullptr;
     uint64_t ram_bytes_ = 0, layer_size_ = 0;
     uint8_t* stage_[2] = {};   ///< one layer per concurrent stream (batch and prompt)
@@ -162,7 +165,7 @@ private:
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
-uint64_t vision_room(const Pack& pack, bool vision);
+uint64_t vision_room(const Pack& pack, bool vision, uint64_t* pinned = nullptr);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);

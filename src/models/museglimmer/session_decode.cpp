@@ -199,7 +199,8 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 // the KV format and the weights' placement (a community row reads both)
 std::string Session::info_words() const {
     return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
-           " host_weight_bytes=" + std::to_string(m_.host_bytes()) + " host_embedding_bytes=0 " +
+           " host_weight_bytes=" + std::to_string(m_.host_bytes()) + " host_embedding_bytes=" +
+           std::to_string(m_.host_embedding_bytes()) + " " +
            program::spill_words({});
 }
 

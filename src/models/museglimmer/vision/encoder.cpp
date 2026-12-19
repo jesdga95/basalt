@@ -243,13 +243,15 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
     ls.down = slice(mx8_bytes(W, F));
     ls.down_b = slice((uint64_t) W * 4);
     ls.bytes = o;
+    m.host_bytes = m.g_bytes + (uint64_t) m.g.layers * ls.bytes;
     return globals;
 }
 
-uint64_t region_bytes(const Geometry& g, int cells) {
+uint64_t region_bytes(const Geometry& g, int cells, uint64_t* pinned) {
     ImageEncoder::Impl m;
     m.g = g;
     lay_out(m);
+    if (pinned) *pinned = m.host_bytes;
     return m.carve(nullptr, cells > 0 ? 4 * cells : g.max_patches()).bytes;
 }
 
@@ -259,7 +261,6 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
     const std::vector<Want> globals = lay_out(*m);
     const Slices& ls = m->ls;
     const int W = g.width, F = g.ff;
-    m->host_bytes = m->g_bytes + (uint64_t) g.layers * ls.bytes;
     if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
         return false;
     std::vector<uint16_t> tmp;

@@ -22,6 +22,12 @@ int main() {
     check(ram_layers(52, 260, 260, 16261, 16000) == 3, "round the deficit up to a whole layer");
     check(ram_layers(52, 260, 260, 16000, 1000) == 52, "never spill more layers than the model has");
 
+    RamPlacement ram;
+    ram.allocated = 260, ram.small = 1, ram.staging = 260, ram.keep = 2702;
+    check(!ram.stream_next(19, 2702 + 19 + 520), "room for another layer and staging");
+    check(ram.stream_next(19, 2702 + 19 + 520 - 215), "a shrinking budget moves the cut before the next layer");
+    check(!ram.stream_next(1, 2702 + 261), "the last layer fits without staging");
+
     Pack p;
     p.geo.n_layers = 4;
     p.geo.n_kv = 2;
