@@ -227,23 +227,25 @@ predicted throughput (MTP enabled).
 
 | Context tier | Metric | IQ4_NL MTP (`SPEC=3`, `2.0G` RAM) | IQ4_NL DFlash2 (`SPEC=7`, `1.0G` RAM, `CONF=0.45`) |
 | --- | --- | ---: | ---: |
-| Short conversation (40–62 tok; 48–512 out) | Prefill | **303.0 tok/s** (0.18 s; 54 tok) | **606.1 tok/s** (median: 407.7 / 606.1 / 676.5) |
-| | Decode | **257.1 tok/s** (median of 3: 253.9 / 257.1 / 306.6) | **296.4 tok/s** (median of 3: 296.4 / 387.5 / 227.4) |
-| 32K (31,147 / 32,000 tok) | Prefill | **7,255.3 tok/s** (4.29 s) | **7,477 tok/s** (4.28 s) |
-| | Decode | **224.2 tok/s** (12.98 ms/round) | **279.8 tok/s** |
-| 200K (199,999 / 200,000 tok) | Prefill | **7,019.8 tok/s** (28.49 s) | **7,182.6 tok/s** (27.85 s) |
-| | Decode | **249.8 tok/s** (11.39 ms/round) | **299.6 tok/s** (77.8% acc, 12.75 ms/round) |
-| 500K (500,000 tok) | Prefill | **6,316.5 tok/s** (79.16 s) | **6,495.4 tok/s** (76.98 s) |
-| | Decode | **256.8 tok/s** (12.16 ms/round) | **297.5 tok/s** (77.6% acc, 13.24 ms/round) |
-| 800K (800,000 tok) | Prefill | **5,792.2 tok/s** (138.12 s) | **5,968.6 tok/s** (134.03 s) |
-| | Decode | **215.3 tok/s** (13.51 ms/round) | **250.5 tok/s** (73.1% acc, 17.62 ms/round) |
+| Short conversation (40–62 tok; 48–512 out) | Prefill | **303.0 tok/s** (0.18 s; 54 tok) | **615.4 tok/s** (median: 420.6 / 615.4 / 686.6) |
+| | Decode | **257.1 tok/s** (median of 3: 253.9 / 257.1 / 306.6) | **312.0 tok/s** (median of 3: 312.0 / 392.5 / 230.0) |
+| 32K (31,147 / 32,000 tok) | Prefill | **7,255.3 tok/s** (4.29 s) | **7,517.0 tok/s** (4.257 s) |
+| | Decode | **224.2 tok/s** (12.98 ms/round) | **283.6 tok/s** (71.4% acc, 12.20 ms/round) |
+| 200K (199,999 / 200,000 tok) | Prefill | **7,019.8 tok/s** (28.49 s) | **7,204.6 tok/s** (27.760 s) |
+| | Decode | **249.8 tok/s** (11.39 ms/round) | **303.0 tok/s** (77.8% acc, 12.61 ms/round) |
+| 500K (500,000 tok) | Prefill | **6,316.5 tok/s** (79.16 s) | **6,510.8 tok/s** (76.795 s) |
+| | Decode | **256.8 tok/s** (12.16 ms/round) | **301.2 tok/s** (77.6% acc, 13.08 ms/round) |
+| 800K (800,000 tok) | Prefill | **5,792.2 tok/s** (138.12 s) | **5,985.8 tok/s** (133.650 s) |
+| | Decode | **215.3 tok/s** (13.51 ms/round) | **281.7 tok/s** (73.1% acc, 15.67 ms/round) |
 
-The short-conversation figures are the medians of three 512-token runs (CSV, LRU, Math: prefill 253.2 / 383.4 / 303.0 tok/s; decode 257.1 / 253.9 / 306.6 tok/s). Long-context tiers generated 256 tokens at 32K and 800K, and 128 tokens at 200K/500K.
-For DFlash2 (`dflash-Qwen4-35B-A3B-q4_0.pack` + `Q4_0` 106,299-token draft head, `405.7 MiB` VRAM on card 0, `280 / 1345 MiB` free at `1M` ctx, `1,328,064` K/V pool positions free), the table reflects the latest lossless defaults: `FNX_DF2_CONF=0.45` (`FNX_DF2_ADAPT=0`), `FNX_DF2_EARLY=1` (early context overlap with verify tail), FP16 `HMMA.1688` attention, GPU `Q8_0` anchor dequant, `k_moe_down_iq4_nl_4l`, `k_idx_select` Pass 4 `uint4` block-skipping, multi-threaded `embed_rows`, `FNX_HC1=3`, `FNX_PF_ROUTER_F16=0`, and `FNX_EXPERT_RAM_GIB=1.0` (`607/10240` experts in RAM, `720,192` native KV positions before dynamic arena lending; `800K` lends `0.68 GiB`; mean drafter wall time **`1.31 ms/call`**). The three short runs (CSV 53→512 tok, LRU 40→512 tok, Math 46→48 tok) accepted `368/541` (`68.0%`), `399/496` (`80.4%`), and `26/46` (`56.5%`) drafts respectively, and long-context tiers (`32K`–`800K`) generated 256 tokens each. Greedy output is bitwise identical to `--draft none` (1,072/1,072 tokens verified). On a separate `8095` HTTP structured JSON run (382 tok), DFlash2 engine decode reached **396.0 tok/s** (`318/432` drafts, `309.4 tok/s` end-to-end).
+For MTP, the short-conversation figures are the medians of three 512-token runs (CSV, LRU, Math: prefill 253.2 / 383.4 / 303.0 tok/s; decode 257.1 / 253.9 / 306.6 tok/s), and long-context tiers generated 256 tokens at 32K and 800K, and 128 tokens at 200K/500K.
+For DFlash2 (`dflash-Qwen4-35B-A3B-q4_0.pack` + `Q4_0` 106,299-token draft head, `405.7 MiB` VRAM on card 0, `279 / 692 MiB` free at `1M` ctx, `1,414,656` K/V pool positions free), the table reflects the latest lossless defaults: `FNX_DF2_CONF=0.45` (`FNX_DF2_ADAPT=0`), `FNX_DF2_EARLY=1` (early context overlap with verify tail), FP16 `HMMA.1688` attention, GPU `Q8_0` anchor dequant, `k_moe_down_iq4_nl_4l`, `k_idx_select` Pass 4 `uint4` block-skipping, multi-threaded `embed_rows`, `FNX_HC1=3`, `FNX_PF_ROUTER_F16=0`, and `FNX_EXPERT_RAM_GIB=1.0` (`607/10240` experts in RAM, `780,096` native KV positions before dynamic arena lending; `800K` lends `0.18 GiB` per card; mean drafter wall time **`1.31 ms/call`**). The three short runs (CSV 53→512 tok, LRU 40→512 tok, Math 46→48 tok) accepted `368/541` (`68.0%`), `399/496` (`80.4%`), and `26/46` (`56.5%`) drafts respectively, and long-context tiers (`32K`–`800K`) generated 256 tokens each. Greedy output is bitwise identical to `--draft none` (1,072/1,072 tokens verified). On a separate `8095` HTTP structured JSON run (382 tok), DFlash2 engine decode reached **396.0 tok/s** (`318/432` drafts, `309.4 tok/s` end-to-end).
+
+These figures are from a clean-rebuild rerun of the same source and prompt set. Arena placement varied between that run and an earlier one (`280 / 1345 MiB` free, `1,328,064` pool positions, `0.68 GiB` lent at `800K`): the earlier run measured `250.5 tok/s` (`17.62 ms/round`) at `800K` against `281.7 tok/s` (`15.67 ms/round`) now, with the same `198/271` drafts and 58 rounds. The other long-context decode rates differed by about 1%–1.5%; keep that 800K spread in mind when comparing runs.
 
 Notes on the latest optimization wave (compared to the previous DFlash2 defaults of Short `307.1 / 387.1 / 228.5 tok/s`, 32K `4.31 s` / `280.2 tok/s`, 200K `27.92 s` / `299.4 tok/s`, 500K `77.64 s` / `280.7 tok/s`, and 800K `135.83 s` / `258.4 tok/s`):
 
-- **Enabled by default (lossless):** `k_moe_down_iq4_nl_4l` (`moe.cuh`, `max_err = 9.5e-7`), `k_idx_select` Pass 4 `uint4` block-skipping (`qsa.cuh`, `diff = 0`; 8-way privatized histogram was rejected after measuring `3.79 -> 3.77 ms` on skewed 800K scores), and multi-threaded `embed_rows` for `T >= 256` (`engine.cu`). Long-context prefill improved by `-0.66 s` at 500K (`77.64 -> 76.98 s`) and `-1.80 s` at 800K (`135.83 -> 134.03 s`); 500K decode moved from `280.7` to `297.5 tok/s` (256 tokens vs 128 in the prior run), while single-shot Short CSV (`11.99 ms/round`) and 800K (`17.62 vs 17.08 ms/round`) stayed within normal run-to-run variation.
+- **Enabled by default (lossless):** `k_moe_down_iq4_nl_4l` (`moe.cuh`, `max_err = 9.5e-7`), `k_idx_select` Pass 4 `uint4` block-skipping (`qsa.cuh`, `diff = 0`; 8-way privatized histogram was rejected after measuring `3.79 -> 3.77 ms` on skewed 800K scores), and multi-threaded `embed_rows` for `T >= 256` (`engine.cu`). In the round-2 run, long-context prefill improved by `-0.66 s` at 500K (`77.64 -> 76.98 s`) and `-1.80 s` at 800K (`135.83 -> 134.03 s`), and 500K decode moved from `280.7` to `297.5 tok/s` (256 tokens vs 128 in the prior run); single-shot Short CSV measured `11.99 ms/round`. 800K's decode round time has varied more between runs (`17.62` and `15.67 ms/round`), so treat that tier's decode as the least stable.
 - **Kept opt-in (`FNX_PF_ROUTER_F16=1`, default `0`):** FP16 Tensor Core router GEMM (`prefill.cu`) sped up prefill (`32K` `4.16 s`, `200K` `27.27 s`, `500K` `76.56 s`, `800K` `135.55 s` in a 5-tier run), but rounding `L.router` to FP16 shifted borderline top-8 routing and caused Short CSV `--draft none` greedy output to diverge at token 169 against the FP32-router baseline (`none` vs `dflash2` still matched `1,064/1,064` tokens internally with `FNX_PF_ROUTER_F16=1`).
 - **Kept at prior default (`FNX_HC1=3`):** ABBA alternating runs (2× RTX 2080 Ti, `250 W` power limit) with `k_moe_down_iq4_nl_4l` measured `FNX_HC1=3` at `1692 / 1624 ms` (mean `1658 ms`, `308.8 tok/s`) on Short CSV and `1343 / 1353 ms` (mean `1348 ms`, `379.8 tok/s`) on Short LRU, versus `FNX_HC1=5` at `1720 / 1632 ms` (mean `1676 ms`, `305.5 tok/s`) and `1347 / 1347 ms` (mean `1347 ms`, `380.1 tok/s`).
 
@@ -252,7 +254,8 @@ window per round. The launcher defaults to `DRAFT=dflash2` (`SPEC=7`, `dflash-Qw
 defaults to `SPEC=3` because the wider MTP window was not faster on the tested code and long-context prompts, and a fixed
 16-row window was substantially slower. `MAX_CONTEXT` at or below
 700000 keeps all 10240 routed experts in VRAM. At `1M` context, the launchers default to `FNX_EXPERT_RAM_GIB=1.0`
-(raising short–500K decode by `3.7%–13.3%` over `2.0`, with Arena lending `0.68 GiB` dynamically past `720K` tokens).
+(raising short–500K decode by `3.7%–13.3%` over `2.0`; the Arena lends expert slots dynamically once the K/V pool
+passes its own ~0.72–0.78M positions, measured at `0.18–0.68 GiB` by `800K` depending on the load).
 
 On the same setup, 32K decode measured 239.5 tok/s with all routed experts resident against 221.1 tok/s with
 `FNX_EXPERT_RAM_GIB=2.0`. At 1M the all-resident setting lends 2.11 GiB of experts per card to the K/V pool and
