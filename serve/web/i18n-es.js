@@ -6,6 +6,7 @@ window.BASALT_LOCALES.es = {
   "hero.decode": "Decode",
   "hero.decodeLastRequest": "última petición",
   "hero.allSlots": "todas las ranuras",
+  "hero.last2s": "últimos 2 s",
   "hero.oneSlotBusy": "1 ranura · ocupada",
   "hero.oneSlotIdle": "1 ranura · libre",
   "hero.prefill": "Prefill",

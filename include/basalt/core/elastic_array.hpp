@@ -23,6 +23,9 @@ public:
     /// memory management the whole array is allocated at once. Shareable ranges map one granule per handle
     /// so a prefix can end inside a grow. Other ranges keep one handle per grow unless backed by a reservoir.
     bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false);
+    /// The array on `bytes` of a range another array reserved, from `base` (whole granules from a granule; needs virtual
+    /// memory management): this array backs and gives back its bytes there and never releases the range, which outlives it.
+    bool open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules = 4);
     /// Backs at least the first `bytes` bytes (rounded up to the allocation granularity; the new bytes are zeroed, on
     /// `stream`, which this waits for: null is the legacy stream, whose work queues behind whatever else runs on the card).
     /// False with `err` when the device has no memory for them with `keep_free` left; what was backed stays.
@@ -86,6 +89,7 @@ private:
     bool out_of_memory_ = false;
     bool shareable_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
+    bool borrowed_ = false;   // the range is another array's (open_at): it is not released here
     std::vector<Extent> extents_;
     KvReservoir* reservoir_ = nullptr;   // the source of extents_' pages (one granule each); null: its own mappings
 };

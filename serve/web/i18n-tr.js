@@ -6,6 +6,7 @@ window.BASALT_LOCALES.tr = {
   "hero.decode": "Decode",
   "hero.decodeLastRequest": "son istek",
   "hero.allSlots": "tüm slotlar",
+  "hero.last2s": "son 2 sn",
   "hero.oneSlotBusy": "1 slot · meşgul",
   "hero.oneSlotIdle": "1 slot · boşta",
   "hero.prefill": "Prefill",

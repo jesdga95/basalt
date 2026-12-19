@@ -44,6 +44,11 @@ public:
     /// allocated whole instead (flat): `map` then only zeroes, `unmap` gives nothing back, and `grow_bytes` is 0.
     bool open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
               const std::vector<uint64_t>& tail_bytes = {});
+    /// The same arrays on ranges another (not flat) arena reserved (`bases`, each `page_bytes[i] * pages` bytes rounded up
+    /// to the granularity, starting on a granule): this arena backs and gives back pages there, and never releases the
+    /// ranges.  The owner outlives it; no two arenas back the same bytes.
+    bool open_at(const std::vector<uint8_t*>& bases, const std::vector<uint64_t>& page_bytes, int64_t pages,
+                 int64_t page_cells, std::string& err);
     /// Array `i` is a table, not a cache: every byte `map` backs is filled from `bytes` (from the same offset)
     /// instead of zeroed, as far as `bytes` reaches.
     void set_contents(size_t i, std::vector<uint8_t> bytes);
@@ -69,8 +74,14 @@ public:
     /// first `cells` cells and `margin_cells` past them: whole pages and whole granules of `gran` bytes, at most the array.
     static uint64_t array_bytes(uint64_t page_bytes, uint64_t tail_bytes, int64_t pages, int64_t page_cells, int64_t margin_cells,
                                 uint64_t gran, int64_t cells);
+    /// The granule an arena on the current device maps in: the VMM granularity, or 2 MiB where an arena is allocated whole.
+    static uint64_t map_granularity();
     /// VRAM backing the arrays now, and what backing the first `cells` cells takes.
     uint64_t mapped_bytes() const;
+    /// The bytes array `i` has backed now.
+    uint64_t mapped_bytes(size_t i) const { return i < arrays_.size() ? arrays_[i].mapped() : 0; }
+    /// The address granularity ranges are reserved and backed in.
+    uint64_t granularity() const { return gran_; }
     uint64_t bytes_for(int64_t cells) const;
     /// The VRAM `map(cells)` would add (0 when `cells` is covered already).
     uint64_t grow_bytes(int64_t cells) const;

@@ -34,6 +34,7 @@ class Dialect:
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
+    vision_layers_key = ""                  # metadata for encoders stored with the text tensors instead of vision/mmproj
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
@@ -53,29 +54,16 @@ class Dialect:
         out["preserve_thinking"] = out.pop("preserve_reasoning")
         return out
 
+    def format_kwargs(self, response_format) -> dict:
+        """Template kwargs for a request's JSON response format (the chat path's shape; None for text): none, unless
+        the model's prompt states the schema."""
+        return {}
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
         return "xhigh" if level in ("high", "max") else level
-
-    def supported_efforts(self) -> list[str]:
-        """The reasoning effort tiers a client may name for this model, as /v1/models lists them in
-        `reasoning.supported_efforts`: the frontend tiers the template takes a level for, highest first as
-        OpenRouter's /models lists them, then `none` (thinking off, every model's switch) last. `minimal` is one
-        only where the template has that level, elsewhere it is thinking off, which `none` already is. An aliased
-        tier (Qwen4's `medium` runs as its `high`) is listed as the client spells it; `effort_level` normalizes at
-        request time."""
-        if not self.caps["supports_reasoning_effort"]:
-            return ["none"]                       # the thinking switch only, no levels to name (Gemma 4)
-        tiers = []
-        for tier in ("max", "xhigh", "high", "medium", "low", "minimal"):
-            if tier == "minimal" and not self.minimal_effort:
-                continue
-            self.effort_level(frontend.EFFORT[tier])    # a tier the template refuses raises here
-            tiers.append(tier)
-        tiers.append("none")                      # thinking off last, where OpenRouter's descending order ends
-        return tiers
 
     def template(self, source: str):
         """The prompt renderer: an object with `render(messages, tools=, add_generation_prompt=, **kwargs)` and
@@ -87,10 +75,18 @@ class Dialect:
         server where it is."""
         raise NotImplementedError
 
+    def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
+        """Start a parser for a rendered prompt; some templates may have already opened the reasoning channel."""
+        return self.parser(thinking, tools, stream_tools=stream_tools)
+
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""
         raise NotImplementedError
+
+    def image_ids(self, tok, pad: int, rows: int) -> list[int]:
+        """The prompt ids for one picture in place of its pad: by default its run of `rows` pads."""
+        return [pad] * rows
 
     def video_text(self, times: list[float], rows: int) -> str:
         """The prompt text for a video in place of video_marker: per two-frame group its time (seconds) and its run of
@@ -121,6 +117,12 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch in ("hy4flash", "hy_v4_flash"):
         from serve.models.hy4flash import Hy4Flash
         return Hy4Flash()
+    if arch == "mistral5":
+        from serve.models.mistral5 import Mistral5
+        return Mistral5()
+    if arch == "museglimmer":
+        from serve.models.museglimmer import MuseGlimmer
+        return MuseGlimmer()
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()

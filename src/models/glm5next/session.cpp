@@ -35,19 +35,30 @@ namespace basalt::models::glm5next {
 
 GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context, int n_seq, std::string& err)
     : model_(model), device_(model.device()), dims_(dims), context_(context), n_seq_(n_seq), n_vocab_(model.desc().n_vocab) {
-    if (cudaStreamCreate(&stream_) != cudaSuccess) {
-        err = "glm5next session: cannot create CUDA stream";
+    // The CUDA result is named rather than interpreted: the session builds right after the tiers have committed
+    // their host pins, so a failure deferred from that phase surfaces at the next checked call (#2733, #2350) and
+    // reads as a stream or memory problem only because the code is dropped.
+    const cudaError_t e_stream = cudaStreamCreate(&stream_);
+    if (e_stream != cudaSuccess) {
+        int at = -1;
+        if (cudaGetDevice(&at) != cudaSuccess) at = -1;   // the card the call ran on; unknown if that query failed
+        err = std::string("glm5next session: cannot create CUDA stream: ") + cudaGetErrorString(e_stream) +
+              " (code " + std::to_string((int) e_stream) + "), current device " + std::to_string(at) +
+              ", model device " + std::to_string(device_);
         return;
     }
     if (!caches_.alloc(dims, context, n_seq, err)) return;
     const size_t n_logits = (size_t) n_vocab_;
-    const cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
-    if (e != cudaSuccess) {
-        err = "glm5next session: out of device memory for logits";
+    const cudaError_t e_logits = cudaMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
+    if (e_logits != cudaSuccess) {
+        err = std::string("glm5next session: the logits allocation was refused: ") + cudaGetErrorString(e_logits) +
+              " (code " + std::to_string((int) e_logits) + ")";
         return;
     }
-    if (cudaMalloc(reinterpret_cast<void**>(&pick_), (size_t) kExpertRows * sizeof(int32_t)) != cudaSuccess) {
-        err = "glm5next session: out of device memory for the sampled pick";
+    const cudaError_t e_pick = cudaMalloc(reinterpret_cast<void**>(&pick_), (size_t) kExpertRows * sizeof(int32_t));
+    if (e_pick != cudaSuccess) {
+        err = std::string("glm5next session: the sampled pick allocation was refused: ") +
+              cudaGetErrorString(e_pick) + " (code " + std::to_string((int) e_pick) + ")";
         return;
     }
     basalt::log::info("basalt glm5next session", "context=%llu n_seq=%d caches=%llu bytes", (unsigned long long) context,

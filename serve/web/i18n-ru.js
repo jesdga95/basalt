@@ -6,6 +6,7 @@ window.BASALT_LOCALES.ru = {
   "hero.decode": "Декод",
   "hero.decodeLastRequest": "последний запрос",
   "hero.allSlots": "все слоты",
+  "hero.last2s": "последние 2 с",
   "hero.oneSlotBusy": "1 слот · занят",
   "hero.oneSlotIdle": "1 слот · простой",
   "hero.prefill": "Префилл",

@@ -5,6 +5,7 @@
 #include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
 
@@ -94,21 +95,36 @@ int main() {
     {
         using basalt::core::KvReservoir;
         const auto free_mib = [] { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); return (int64_t) (f >> 20); };
+        uint64_t created = 0, released = 0;
+        const basalt::core::PageSource pages{
+            [&](uint64_t bytes, bool* oom) {
+                const auto handle = basalt::core::vmm::create(bytes, oom);
+                if (handle) ++created;
+                return handle;
+            },
+            [&](unsigned long long handle) {
+                basalt::core::vmm::release(handle);
+                ++released;
+            },
+        };
+        // A paging driver can move its global free-memory reading when an already-held page is mapped.
+        const bool check_free_vram = !basalt::platform::gpu_memory_pages();
         KvReservoir res;
         ElasticArray b, c;
-        check(res.hold(8 * gran, gran, basalt::core::vmm_page_source(), err), "the floor is held");
+        check(res.hold(8 * gran, gran, pages, err) && created == 8, "the floor holds eight device pages");
         check(b.open(gran * 20, err, 1) && c.open(gran * 20, err, 1), "open two arrays");
-        const int64_t f0 = free_mib();
+        const int64_t f0 = check_free_vram ? free_mib() : 0;
         check(b.ensure(gran * 6, 0, err, nullptr, &res) && b.backed() == gran * 6 && res.free_pages() == 2, "an ensure takes the floor's pages");
-        check(std::llabs(free_mib() - f0) <= 8, "free VRAM does not move inside the floor");
+        check(created == 8 && released == 0, "an ensure inside the floor does not allocate or release a device page");
+        if (check_free_vram) check(std::llabs(free_mib() - f0) <= 8, "free VRAM does not move inside the floor");
         std::vector<uint8_t> ones(gran * 6, 0x5a);
         check(cudaMemcpy(b.data(), ones.data(), ones.size(), cudaMemcpyHostToDevice) == cudaSuccess, "write the pages");
-        check(c.ensure(gran * 5, 0, err, nullptr, &res) && c.backed() == gran * 5 && res.owned_pages() == 11, "past the floor pages are created");
+        check(c.ensure(gran * 5, 0, err, nullptr, &res) && c.backed() == gran * 5 && res.owned_pages() == 11 && created == 11, "past the floor pages are created");
         b.trim(0, &res);
-        check(b.backed() == 0 && res.owned_pages() == 8 && res.free_pages() == 3, "a trim releases the pages above the floor and keeps the rest");
+        check(b.backed() == 0 && res.owned_pages() == 8 && res.free_pages() == 3 && released == 3, "a trim releases the pages above the floor and keeps the rest");
         c.trim(0, &res);
-        check(res.owned_pages() == 8 && res.free_pages() == 8, "the floor is whole again and never shrinks");
-        check(b.ensure(gran * 6, 0, err, nullptr, &res), "regrow from the reused pages");
+        check(res.owned_pages() == 8 && res.free_pages() == 8 && released == 3, "the floor is whole again and never shrinks");
+        check(b.ensure(gran * 6, 0, err, nullptr, &res) && created == 11 && released == 3, "regrow from the reused pages");
         const std::vector<uint8_t> z = read(b, 0, gran * 6);
         bool zeroed = !z.empty();
         for (uint8_t x : z) zeroed = zeroed && x == 0;

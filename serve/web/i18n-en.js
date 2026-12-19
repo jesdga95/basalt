@@ -6,6 +6,7 @@ window.BASALT_LOCALES.en = {
   "hero.decode": "Decode",
   "hero.decodeLastRequest": "last request",
   "hero.allSlots": "all slots",
+  "hero.last2s": "last 2 s",
   "hero.oneSlotBusy": "1 slot · busy",
   "hero.oneSlotIdle": "1 slot · idle",
   "hero.prefill": "Prefill",

@@ -19,7 +19,7 @@ LIMIT = 1000
 
 SOURCE = frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".inc", ".in", ".py", ".js", ".cjs", ".css", ".html",
                     ".sh", ".cmake", ".yml", ".toml", ".jinja", ".manifest"})
-SOURCE_NAMES = frozenset({"CMakeLists.txt", "Dockerfile"})
+SOURCE_NAMES = frozenset({"CMakeLists.txt", "Dockerfile", "pytest.ini"})
 DATA = frozenset({".json", ".md", ".txt", ".ids", ".prof", ".tsv", ".allow", ".lock",  # documents, fixtures, lists
                   ".svg", ".png", ".webp", ".gif", ".woff2", ".mp4"})                  # images, fonts, video
 DATA_NAMES = frozenset({"LICENSE", "THIRD_PARTY_LICENSES", ".gitignore", ".gitattributes", ".dockerignore"})
@@ -38,6 +38,7 @@ VENDORED = (
 # Basalt's own files inside the vendored directories: the limit applies to them.
 OWN = frozenset({
     "src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp",
+    "src/kernels/cpu/ggml/ggml_mxfp4_neon.inc",
     "src/kernels/cpu/ggml/ggml_mxfp8_neon.inc",
     "src/kernels/cpu/ggml/ggml_nvfp4_neon.inc",
     "src/prefill/mmq/mmq_host.cu",

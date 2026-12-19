@@ -111,7 +111,7 @@ class ServiceThink:
             print("[server] the model ended while thinking, closing it for an answer", flush=True)
         elif wrap:
             close = self.dialect.reasoning_close if looped or asked else \
-                (self.dialect.reasoning_wrap_up or self.dialect.reasoning_close)
+                (self.wrap_up_text() or self.dialect.reasoning_close)
 
             def closing(text):
                 if self.dialect.thinks_in_blocks and force:
@@ -158,17 +158,18 @@ class ServiceThink:
         return extra, close_n, force, None
 
     def _ban_reasoning(self, sampling):
-        """After a forced close the answer block is open, but the model can still write the thinking header itself and
-        refill the whole window with thought (issue #588). Ban it for the rest of the turn. Not for a batched engine
-        (one bias map serves every slot of the batch) and not for an engine that reports a context without logit_bias
-        (an older engine ignores it). The sampling with the ban."""
-        if self.dialect.reasoning_ban and not getattr(self.engine, "batch", 0):
-            einfo = getattr(self.engine, "info", None)
-            if not (isinstance(einfo, dict) and "context" in einfo and not einfo.get("logit_bias")):
+        """Keep the answer phase after a forced close by banning the thinking header for this turn."""
+        if self.dialect.reasoning_ban:
+            info = getattr(self.engine, "info", None)
+            if getattr(self.engine, "batch", 0):
+                allowed = isinstance(info, dict) and info.get("slot_bias") and info.get("logit_bias")
+            else:
+                allowed = not (isinstance(info, dict) and "context" in info and not info.get("logit_bias"))
+            if allowed:
                 ban_ids = self.tok.encode(self.dialect.reasoning_ban, parse_special=True)
                 if ban_ids:
                     bias = dict(sampling.get(BIAS_KEY) or {})
-                    for tid in ban_ids:
-                        bias[tid] = -100.0
+                    for token_id in ban_ids:
+                        bias[token_id] = -100.0
                     sampling = {**sampling, BIAS_KEY: bias}
         return sampling

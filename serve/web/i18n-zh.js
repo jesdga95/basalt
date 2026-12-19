@@ -6,6 +6,7 @@ window.BASALT_LOCALES.zh = {
   "hero.decode": "解码",
   "hero.decodeLastRequest": "上次请求",
   "hero.allSlots": "全部槽位",
+  "hero.last2s": "最近 2 秒",
   "hero.oneSlotBusy": "1 个槽位 · 忙",
   "hero.oneSlotIdle": "1 个槽位 · 空闲",
   "hero.prefill": "预填充",

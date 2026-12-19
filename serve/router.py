@@ -27,14 +27,13 @@ import threading
 import time
 
 from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, QueueFull,
-                                 QueueTimeout, ServerStarting)
+                                 QueueTimeout, ServerPaused, ServerStarting)
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.prometheus import Peaks, note_peaks
+from serve.router_status import RouterStatus
 from serve.service_core import Outcome
 from serve.service_sleep import available_ram_mib
-from serve.service_core import REQUESTS_SHOWN
-from serve.service_status import pool_kv
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
 
@@ -44,7 +43,6 @@ GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models ar
 
 
 POOL_SESSION_LIMIT = 1024
-LIVE_ORDER = ("generating", "reading", "loading", "idle", "asleep", "unloaded")   # a pool shows its busiest replica
 POOL_PREFIX_LIMIT = 16
 POOL_PREFIX_CHARS = 4096
 
@@ -87,9 +85,9 @@ def load_failure(name: str, e: Exception) -> Exception:
     return (type(e) if isinstance(e, (GpuBusy, EngineStuck)) else EngineDied)(text)
 
 
-class Router:
+class Router(RouterStatus):
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
-                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0):
+                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0, pool_spread: bool = False):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
         recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
         `shared` (the settings every model shares) is all the router has; without one the first service holds them.
@@ -102,10 +100,12 @@ class Router:
         self.slept: list = []                           # the models externally parked; no automatic turns until wake
         self.services = list(services)
         self.pools = pools or {}
+        self.pool_spread = pool_spread
         self.engines = [r for s in self.services for r in self.replicas_for(s)]
         self.primary = {r: s for s, replicas in self.pools.items() for r in replicas}
         self.in_flight = collections.Counter()
         self.pool_sessions = collections.defaultdict(collections.OrderedDict)
+        self.pool_session_cursors = collections.defaultdict(int)
         self.pool_prefixes = collections.defaultdict(lambda: collections.deque(maxlen=POOL_PREFIX_LIMIT))
         self.cache = ModelCache(cache_mib) if cache_mib else None
         self.ram_floor_mib = ram_floor_mib
@@ -122,6 +122,8 @@ class Router:
         self.swap = None                                # the swap under way: {"svc", "from", "victims", "phase", "since"}
         self._unloading = None                          # active service being unloaded; holds its new turns and swaps
         self._sleep_control = False                     # reject arrivals during an external ownership transition
+        self.paused = False                             # POST /pause: new requests are refused until POST /wake
+        self._pause_generation = 0
         self.swaps = 0                                  # swaps done since start
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
         self.stopping = False
@@ -297,7 +299,8 @@ class Router:
 
     def extra_fields(self) -> dict:
         """What the status routes add for the settings that change the router: the loaded models, least recently used
-        first, with several allowed at once; the queue limits and the requests they answered, with a limit set."""
+        first, with several allowed at once; the queue limits and the requests they answered, with a limit set; the
+        paused state, while the server is paused."""
         out = {}
         if self.max_loaded > 1:
             out["loaded_models"] = [s.model for s in self.loaded_models()]
@@ -305,126 +308,9 @@ class Router:
             with self.cv:
                 out["queue_limits"] = {"max": self.max_queue or None, "timeout_s": self.queue_timeout or None,
                                        "waiting": sum(t.holds for t in self.queue), "refused": dict(self.refused)}
+        if self.paused:
+            out["paused"] = True
         return out
-
-    def _slot_offsets(self, svc):
-        offsets = {}
-        start = 0
-        for replica in self.replicas_for(svc):
-            offsets[replica] = start
-            start += self._replica_slots(replica)
-        return offsets
-
-    @staticmethod
-    def _rows_at(rows, offset):
-        return [{**row, "id": offset + row["id"]} for row in rows]
-
-    def slot_rows(self, svc):
-        if svc not in self.pools:
-            return svc.slot_table()[0] if svc.loaded() else []
-        return [row for replica, offset in self._slot_offsets(svc).items() if replica.loaded()
-                for row in self._rows_at(replica.slot_table()[0], offset)]
-
-    def metrics(self, svc, include_slots: bool = False, *, model_queue: bool = False, combined: bool = False) -> dict:
-        """Include the router queue for the console or only this model's turns for its Prometheus series. `combined`
-        (the console, /metrics without a model): with several models loaded, the generation rate is all of theirs, and
-        `live.models` and `loaded_requests` give each loaded model's own run and recent requests."""
-        m = svc.metrics(include_slots=True) if include_slots else svc.metrics()
-        if svc in self.pools:
-            replicas = [m, *(r.metrics(include_slots=True) if include_slots else r.metrics() for r in self.pools[svc][1:])]
-            live = [r["live"] for r in replicas]
-            m = {**m, "live": dict(m["live"])}
-            m["replicas"] = [{"gpu": r.gpu_index, "state": state["state"], "queued": state["queued"],
-                              "tok_s": state["tok_s"], "load": state["load"]}
-                             for r, state in zip(self.pools[svc], live)]
-            lead = min(live, key=lambda r: LIVE_ORDER.index(r["state"]))
-            m["live"].update(lead)
-            m["live"]["slots"] = {key: sum(r["slots"][key] for r in live) for key in ("total", "active", "queue_depth")}
-            m["live"]["kv"] = pool_kv([r["kv"] for r in live])
-            said = [r["preempted"] for r in live if r["preempted"] is not None]
-            m["live"]["preempted"] = sum(said) if said else None
-            # Engines number their own slots from zero. Keep that identity in shared history, and
-            # give rows and request cards one set of display numbers across the pool.
-            offsets = self._slot_offsets(svc)
-            if include_slots:
-                m["slots"] = [row for replica, snapshot in zip(self.pools[svc], replicas)
-                              for row in self._rows_at(snapshot["slots"], offsets[replica])]
-            m["requests"] = self._pool_slots(svc, m["requests"])
-            m["live"]["queued"] = sum(r["queued"] for r in live)
-            m["live"]["queue"] = [q for r in live for q in r["queue"]]
-            rates = [r["tok_s"] for r in live if r["tok_s"] is not None]
-            m["live"]["tok_s"] = round(sum(rates), 1) if rates else None
-        if combined and self.max_loaded > 1:
-            with self.cv:
-                others = [r for s in self.active if s is not svc for r in self.replicas_for(s)]
-            rate = sum(r.telemetry_extra()["tok_s"] or 0.0 for r in others)
-            if rate > 0:                                # another model generates: the figure is the sum, like a pool's
-                live = m["live"] = dict(m["live"])
-                live["tok_s"] = round((live["tok_s"] or 0.0) + rate, 1)
-                if live["state"] in ("idle", "asleep", "unloaded"):
-                    live["state"] = "generating"
-            with self.cv:
-                loaded = list(self.active)
-            if len(loaded) > 1:                         # the Requests table: each loaded model's own run and requests
-                m["live"] = {**m["live"], "models": [{"model": s.model, **self._run_state(s)} for s in loaded]}
-                m["loaded_requests"] = sorted((dict(r, model=s.model) for s in loaded for r in self._requests_of(s)),
-                                              key=lambda r: r["time"], reverse=True)[:REQUESTS_SHOWN]
-        now = time.time()
-        with self.cv:
-            waiting = [{"api": None, "model": t.svc.model, "prompt_tokens": None, "waited_s": round(now - t.at, 1)}
-                       for t in self.queue if t.holds and (not model_queue or t.svc is svc)]
-        m["live"]["queued"] += len(waiting)
-        m["live"]["queue"] = m["live"]["queue"] + waiting
-        startup = {"startup": self.registry.status()} if self.registry is not None else {}
-        return {**m, "models": self.models(), "swap": self.swap_status(), **startup, **self.extra_fields()}
-
-    def _pool_slots(self, svc, reqs) -> list:
-        """A pool's requests with their slots numbered across the pool, as its slot rows are."""
-        if svc not in self.pools:
-            return reqs
-        gpu_offset = {r.gpu_index: offset for r, offset in self._slot_offsets(svc).items()}
-        return [{**req, "slot": gpu_offset[req["gpu"]] + req["slot"]}
-                if req.get("gpu") in gpu_offset and req.get("slot") is not None else req for req in reqs]
-
-    def _requests_of(self, svc) -> list:
-        """A model's recent finished requests, newest first (a pool's replicas share them)."""
-        with svc.status_lock:
-            hist = list(svc.history)[::-1][:REQUESTS_SHOWN]
-        return self._pool_slots(svc, hist)
-
-    def _run_state(self, svc) -> dict:
-        """What a model does now; a pool's busiest replica, with the rate of every replica."""
-        runs = [r.run_state() for r in self.replicas_for(svc)]
-        rates = [r["tok_s"] for r in runs if r["tok_s"] is not None]
-        return {**min(runs, key=lambda r: LIVE_ORDER.index(r["state"])), "tok_s": round(sum(rates), 1) if rates else None}
-
-    def prom_snapshot(self, svc) -> dict:
-        """Prometheus snapshot for `svc`, summing engine-scoped counters across pooled replicas."""
-        snap = svc.prom_snapshot()
-        if svc not in self.pools:
-            return snap
-        snaps = [snap, *(r.prom_snapshot() for r in self.pools[svc][1:])]
-        lookups = [s["expert_lookups"] for s in snaps if isinstance(s.get("expert_lookups"), dict)]
-        if lookups:
-            snap["expert_lookups"] = {k: sum(x.get(k, 0) for x in lookups) for k in ("vram", "peer", "ram", "ssd")}
-        acc = [s["accept_pos"] for s in snaps if s.get("accept_pos")]
-        if acc:
-            n = max(len(x) for x in acc)
-            snap["accept_pos"] = [
-                (sum(x[j][0] for x in acc if j < len(x)), sum(x[j][1] for x in acc if j < len(x)))
-                for j in range(n)
-            ]
-        pre = [s["preemptions"] for s in snaps if isinstance(s.get("preemptions"), dict)]
-        if pre:
-            snap["preemptions"] = {"count": sum(x["count"] for x in pre), "seconds": sum(x["seconds"] for x in pre)}
-        ct = [s["conversation_totals"] for s in snaps if isinstance(s.get("conversation_totals"), dict)]
-        if ct:
-            snap["conversation_totals"] = {
-                "restores": sum(x.get("restores", 0) for x in ct),
-                "restored_tokens": sum(x.get("restored_tokens", 0) for x in ct),
-                "restored_ms": sum(x.get("restored_ms", 0.0) for x in ct),
-            }
-        return snap
 
     def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "") -> Turn:
         """Take a turn for a model. Select the generation replica when the turn is granted."""
@@ -434,6 +320,8 @@ class Router:
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
+            elif self.paused:
+                turn.state, turn.error = FAILED, ServerPaused("the server is paused; POST /wake to serve requests again")
             elif self.slept or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
             elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue):
@@ -452,6 +340,8 @@ class Router:
     def preload(self, svc) -> None:
         """Load `svc` through the queue, with no request behind it."""
         with self.cv:
+            if self.paused:
+                raise ServerPaused("the server is paused; POST /wake before loading a model")
             if self.slept or self._sleep_control:
                 raise GpuBusy("GPU control is held; POST /wake before loading a model")
             self.queue.append(Turn(svc, holds=False))
@@ -534,7 +424,12 @@ class Router:
         with self.cv:
             if self.stopping or self.swap or self._unloading or self.running or self.queue:
                 return Outcome("busy", "another model is swapping, unloading or serving a request")
+            generation = self._pause_generation
             if (self.multi or self.pools) and not self.slept and not self.active:
+                if wake and self.paused:    # a pause unloaded everything, the next request can load its model
+                    self.paused = False
+                    self.cv.notify_all()
+                    return "awake"
                 return "not loaded"
             svcs = list(self.slept or self.active or [self.front])
             self._sleep_control = True
@@ -564,6 +459,10 @@ class Router:
                 if result == "awake":
                     for svc in svcs:
                         self.active[svc] = None
+                # A failed wake leaves admission paused. A newer pause during the device call also wins.
+                if wake and self.paused and generation == self._pause_generation and result in ("awake", "not loaded"):
+                    self.paused = False
+                    return "awake"
             return result
         finally:
             with self.cv:
@@ -571,6 +470,28 @@ class Router:
                 self._sleep_control = False
                 self._unloading = None
                 self.cv.notify_all()
+
+    def pause(self, unload: bool = False) -> str:
+        """POST /pause: new requests are refused from now on until POST /wake; `unload` also unloads every loaded
+        model through the regular unload path, which defers ("busy") while a request runs or waits."""
+        with self.cv:
+            self.paused = True
+            self._pause_generation += 1
+            self.cv.notify_all()
+            # Already admitted turns can load a model after the active set is sampled, even when it is empty.
+            if unload and (self.queue or self.swap or self._unloading or self._sleep_control or any(self.busy.values())):
+                return "busy"
+        if not unload:
+            return "paused"
+        results = []
+        for svc in self.loaded_models():
+            try:
+                results.append(self.unload(svc))
+            except (EngineDied, EngineStuck):        # the unload failed: the pause stands, a later one retries it
+                results.append("busy")
+        if "busy" in results:
+            return "busy"
+        return "unloaded" if "unloaded" in results else "not loaded"
 
     def sleep_model(self, svc, wake: bool = False) -> str:
         """One model sleeps as idle-sleep does (its VRAM freed, its next request wakes it) or wakes, every loaded replica
@@ -763,7 +684,16 @@ class Router:
     def _grant(self, turn: Turn) -> None:
         replicas = self.pools.get(turn.svc)
         if replicas and turn.generation:
-            least = min(replicas, key=self.in_flight.__getitem__)
+            pool = replicas
+            new_session = bool(turn.session and turn.session not in self.pool_sessions[turn.svc])
+            if new_session:
+                # Rotate a local sequence so unseen sessions alternate across equal replicas.
+                cursor = self.pool_session_cursors[turn.svc] % len(pool)
+                replicas = pool[cursor:] + pool[:cursor]
+            # The least loaded replica by how full it is (requests over its slots), so a card with fewer slots
+            # ("max-running": "16,8") gets its share and not half; ties go to the one with more slots. With equal
+            # slots this orders exactly as the raw request count did.
+            least = min(replicas, key=lambda r: (self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
@@ -771,15 +701,21 @@ class Router:
             elif turn.prefix:
                 def affinity(replica):
                     length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[replica]), default=0)
-                    return length, -self.in_flight[replica]
+                    busy = self.in_flight[replica]
+                    return (-busy, length) if self.pool_spread else (length, -busy)
 
                 best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
-                if best[0]:
+                if self.pool_spread:
+                    least = candidate
+                elif best[0]:
                     preferred = candidate
             turn.replica = least
             if preferred is not None and self._affinity_takes(preferred, least):
                 turn.replica = preferred
             if turn.session:
+                if new_session:
+                    # Advance past the selected replica in original order for unseen sessions only.
+                    self.pool_session_cursors[turn.svc] = (pool.index(turn.replica) + 1) % len(pool)
                 sessions[turn.session] = turn.replica
                 sessions.move_to_end(turn.session)
                 if len(sessions) > POOL_SESSION_LIMIT:

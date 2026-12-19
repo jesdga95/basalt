@@ -69,7 +69,7 @@ ElasticArray::~ElasticArray() {
             unmapped = false;
         }
     }
-    if (unmapped) vmm::release_range(base_, reserved_);
+    if (unmapped && !borrowed_) vmm::release_range(base_, reserved_);
 }
 
 std::shared_ptr<ElasticArray::Page> ElasticArray::alloc_page(KvReservoir* reservoir, uint64_t bytes, bool* oom) {
@@ -102,7 +102,7 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
             const uint64_t mult = step_granules > 0 ? (uint64_t) step_granules : 1;
             const uint64_t step = g <= kMax / mult ? g * mult : g;
             const uint64_t res = (bytes + g - 1) / g * g;
-            if (uint8_t* va = vmm::reserve(res); va != nullptr) {
+            if (uint8_t* va = vmm::reserve(res, g); va != nullptr) {   // on a granule, so a segment can be another array's
                 device_ = dev;
                 gran_ = g;
                 step_ = step;
@@ -129,6 +129,27 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
     base_ = (uint8_t*) p;
     reserved_ = backed_ = bytes;
     plain_ = true;
+    return true;
+}
+
+bool ElasticArray::open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules) {
+    const uint64_t g = vmm::supported() ? vmm::granularity() : 0;
+    if (base_ != nullptr || g == 0 || base == nullptr || (uint64_t) (uintptr_t) base % g != 0 || bytes == 0 || bytes % g != 0) {
+        err = "a borrowed range takes virtual memory management and whole granules from a granule";
+        return false;
+    }
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = -1;
+    }
+    const uint64_t mult = step_granules > 0 ? (uint64_t) step_granules : 1;
+    device_ = dev;
+    gran_ = g;
+    step_ = g <= std::numeric_limits<uint64_t>::max() / mult ? g * mult : g;
+    reserved_ = bytes;
+    base_ = base;
+    borrowed_ = true;
     return true;
 }
 

@@ -19,6 +19,7 @@ import convert  # noqa: E402
 import deepseek41_release as R  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
+from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 from checkpoint_experts import mxfp4_rows  # noqa: E402
 
@@ -275,6 +276,36 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(data(T["conf_proj.weight"]), self.f32("mtp.0.confidence_head.proj.weight").tobytes())
         self.assertEqual(data(T["markov_w1.weight"]), self.src["mtp.0.markov_head.embed.weight"].tobytes())
         self.assertEqual(json.loads(m.read("meta"))["dspark"]["bytes"], m.sections["dspark/gguf"][1])
+
+    def test_gguf_drafter_uses_only_mtp_shards(self):
+        native = self.run_ck("full.basalt")
+        kv = json.loads(native.read("meta"))["gguf_kv"]
+        for shard in self.ck.glob("*.safetensors"):
+            if not shard.name.startswith("model-00006-"):
+                shard.unlink()
+        g = GGUFWriter()
+        for k, v in kv.items():
+            if k.startswith(("tokenizer.", "deepseek41.dspark.")) or k in (
+                    "general.architecture", "deepseek41.embedding_length", "deepseek41.block_count"):
+                g.add(k, v)
+        g.add("general.version", "1214")
+        g.add_raw("per_layer_token_embd.weight", [256, 2], "IQ4_NL", bytes(288))
+        g.add_f32("output_norm.weight", np.ones(H))
+        g.add_raw("token_embd.weight", [H, self.V], "Q8_0", bytes(H // 32 * 34 * self.V))
+        out = self.t / "draft.basalt"
+        args = dict(gguf=[str(g.write(self.t / "target.gguf"))], out=str(out), dspark=str(self.ck), name="Tiny-DS",
+                    workers=2, force=False, mmproj=None, no_vision=False, sections_from=None, mtp_source=None,
+                    mtp_dense=None, draft_vocab=None, compat_bf16=False)
+        convert.convert(type("A", (), args)())
+        pack = ModelFile(str(out))
+        self.assertEqual(pack.read("dspark/gguf"), native.read("dspark/gguf"))
+        meta = json.loads(pack.read("meta"))
+        self.assertEqual(meta["dspark"], json.loads(native.read("meta"))["dspark"])
+        self.assertEqual([r["path"] for r in meta["sources"] if r["path"].endswith(".safetensors")],
+                         ["model-00006-of-00007.safetensors"])
+        for key in ("tokenizer.ggml.tokens", "deepseek41.dspark.target_layers"):
+            with self.assertRaisesRegex(S.ConvertError, key):
+                D.write_dspark(None, self.ck, {**kv, key: []}, "Tiny-DS", 2, convert.source_record)
 
     def test_projector(self):
         m = self.run_ck("ds.basalt")

@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/prefill/cpu_rows.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include "basalt/ggml/ggml.h"
@@ -47,6 +48,48 @@ struct Dev {
     Dev& operator=(const Dev&) = delete;
     template <typename T> T* as() const { return (T*) p; }
 };
+
+void check_cpu_inputs(cudaStream_t s) {
+    constexpr size_t n = 97;
+    std::vector<float> x(n * N);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = (float) (i + 1);
+    Dev dx(x.size() * sizeof(float));
+    ck(cudaMemcpyAsync(dx.p, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, s), "upload inputs");
+    float* pinned = nullptr;
+    ck(cudaHostAlloc(&pinned, (x.size() + 1) * sizeof(float), cudaHostAllocDefault), "pin inputs");
+    std::unique_ptr<float, decltype(&cudaFreeHost)> storage(pinned, cudaFreeHost);
+    basalt::prefill::CpuInputRows inputs;
+    auto check_rows = [&](const std::vector<int32_t>& pairs, const std::vector<int32_t>& distinct) {
+        inputs.group(n, pairs.data(), pairs.size());
+        if (inputs.tokens != distinct) throw std::runtime_error("CPU input order");
+        std::fill_n(pinned, x.size() + 1, -1.f);
+        ck(basalt::prefill::copy_cpu_inputs(pinned, dx.as<float>(), N, inputs.tokens, s), "stage CPU inputs");
+        ck(cudaStreamSynchronize(s), "wait for CPU inputs");
+        for (int32_t t : pairs) {
+            const int32_t row = inputs.slot[(size_t) t];
+            if (row < 0 || (size_t) row >= distinct.size() ||
+                std::memcmp(pinned + (size_t) row * N, x.data() + (size_t) t * N, N * sizeof(float)) != 0)
+                throw std::runtime_error("wrong input in a CPU job");
+        }
+        if (pinned[distinct.size() * N] != -1.f) throw std::runtime_error("CPU input past last slot");
+    };
+    check_rows({96, 13, 2, 0, 14, 1, 13, 0, 95}, {0, 1, 2, 13, 14, 95, 96});
+    check_rows({}, {});
+    check_rows({96, 96}, {96});
+    std::vector<int32_t> all(n);
+    for (size_t i = 0; i < n; ++i) all[i] = (int32_t) i;
+    check_rows(all, all);
+
+    // A caller may supply first-use order directly. Keep each run and its destination in that order.
+    const std::vector<int32_t> order{95, 96, 2, 3, 0, 14};
+    std::fill_n(pinned, order.size() * N + 1, -1.f);
+    ck(basalt::prefill::copy_cpu_inputs(pinned, dx.as<float>(), N, order, s), "stage unsorted CPU inputs");
+    ck(cudaStreamSynchronize(s), "wait for unsorted CPU inputs");
+    for (size_t i = 0; i < order.size(); ++i)
+        if (std::memcmp(pinned + i * N, x.data() + (size_t) order[i] * N, N * sizeof(float)) != 0)
+            throw std::runtime_error("CPU copy changed input order");
+    if (pinned[order.size() * N] != -1.f) throw std::runtime_error("CPU copy past last unsorted slot");
+}
 
 struct Pair {
     ggml_type gu, d;
@@ -324,6 +367,32 @@ void run_pair(const Pair& p, bool outliers, basalt::kernels::cpu::ExpertPool& po
     if (std::memcmp(y_one.data(), y_cpu.data(), y_cpu.size() * 4) != 0)
         throw std::runtime_error(std::string(p.name) + ": a row's output depends on the tokens sharing its expert");
 
+    // Let the last three experts overwrite the pinned inputs. Their results must match the separate buffers above.
+    std::vector<cpu::ExpertJobMulti> tail(jobs.end() - 3, jobs.end());
+    size_t count = 0;
+    for (const auto& j : tail) count += j.nt;
+    const size_t first = r.src.size() - count;
+    basalt::prefill::CpuInputRows inputs;
+    inputs.group(T, r.src.data() + first, count);
+    float* pinned = nullptr;
+    ck(cudaHostAlloc(&pinned, count * N * sizeof(float), cudaHostAllocDefault), "pin CPU rows");
+    std::unique_ptr<float, decltype(&cudaFreeHost)> storage(pinned, cudaFreeHost);
+    ck(basalt::prefill::copy_cpu_inputs(pinned, x_dev.as<float>(), N, inputs.tokens, s), "copy CPU rows");
+    ck(cudaStreamSynchronize(s), "wait for CPU rows");
+    std::vector<uint8_t> compact(inputs.tokens.size() * cpu::kNativeActBytes);
+    for (size_t i = 0; i < inputs.tokens.size(); ++i)
+        cpu::native_quant_act(f, pinned + i * N, compact.data() + i * cpu::kNativeActBytes);
+    size_t at = 0;
+    for (auto& j : tail)
+        for (int i = 0; i < j.nt; ++i, ++at) {
+            const size_t slot = (size_t) inputs.slot[(size_t) r.src[first + at]];
+            j.nact[i] = compact.data() + slot * cpu::kNativeActBytes;
+            j.out[i] = pinned + at * N;
+        }
+    pool.run_split_multi_native(f, tail.data(), (int) tail.size());
+    if (std::memcmp(pinned, y_cpu.data() + first * N, count * N * sizeof(float)) != 0)
+        throw std::runtime_error(std::string(p.name) + ": CPU outputs changed with compact inputs");
+
     // the reference
     std::vector<float> ref((size_t) rows * N);
     std::vector<std::thread> th;
@@ -390,6 +459,7 @@ int main(int argc, char** argv) {
                               {GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, "IQ4_XS / Q2_0"}};
         cudaStream_t s = nullptr;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+        check_cpu_inputs(s);
         basalt::kernels::cpu::ExpertPool pool((std::max)(1, (int) basalt::kernels::cpu::physical_cores(true).size()),
                                                     basalt::kernels::cpu::PoolAffinity::All);
         for (const Pair& p : pairs)
