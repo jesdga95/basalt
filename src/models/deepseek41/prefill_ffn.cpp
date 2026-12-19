@@ -135,7 +135,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     cudaDeviceSynchronize();
     // every tile the products may pick, on each card that runs them: a tile's first launch in a long chunk would wait
     // for the expert copies queued on the card
-    std::vector<std::pair<int, int64_t>> routed, all;
+    std::vector<std::pair<int, int64_t>> routed, all, pointers;
     auto add = [](std::vector<std::pair<int, int64_t>>& v, int t, int64_t rows) {
         if (std::find(v.begin(), v.end(), std::make_pair(t, rows)) == v.end()) v.emplace_back(t, rows);
     };
@@ -143,6 +143,10 @@ bool PrefillFfnImpl::init(std::string& err) {
         if (layer_is_exl3(e)) continue;
         add(routed, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
         add(routed, e.d_type, g_.n_embd);
+        if (mmq::read_past_bytes(e.gu_type, g_.n_embd) == 0 && mmq::read_past_bytes(e.d_type, g_.n_ff_exp) == 0) {
+            add(pointers, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
+            add(pointers, e.d_type, g_.n_embd);
+        }
     }
     all = routed;
     const int64_t nf = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
@@ -151,11 +155,14 @@ bool PrefillFfnImpl::init(std::string& err) {
     for (int il = 0; il < g_.n_layers; ++il)
         for (const auto& [name, rows] : shexp)
             if (const DevTensor* t = m_.tensor(il, name); t && mmq::fits(t->type, rows)) add(all, t->type, rows);
-    for (const auto& [t, rows] : all) mmq::load(t, rows);
+    auto pointer_weights = [&](int t, int64_t rows) {
+        return std::find(pointers.begin(), pointers.end(), std::make_pair(t, rows)) != pointers.end();
+    };
+    for (const auto& [t, rows] : all) mmq::load(t, rows, pointer_weights(t, rows));
     if (tier_->peer_share())   // every second card runs its block's prompt products
         for (const auto& p : tier_->peers()) {
             const core::OnDevice od(p->device());
-            for (const auto& [t, rows] : routed) mmq::load(t, rows);
+            for (const auto& [t, rows] : routed) mmq::load(t, rows, pointer_weights(t, rows));
         }
     // --gpu-mode peer: every second card computes the STQ/EXL3 experts of the layers it holds beside the main
     // card. In --gpu-mode split the tier has no peer card, so this stays empty and the single-card path is
@@ -176,7 +183,7 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_tokens = cap_;
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
-            dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
+            dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
             dims.enable_reduce = (tier_->peer_homes() == 0);
             dims.allow_fp16_x = (x_f16_ != nullptr);
             auto sp = std::make_unique<StqPeerPrefill>();
@@ -272,9 +279,11 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     ahead_primed_ = false;
     if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
+    bool has_pre_ev = false;
     if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
+        has_pre_ev = true;
     } else {
         cudaStreamSynchronize(st);
         basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
@@ -294,7 +303,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
     Share share;
-    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err)) return false;
+    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, has_pre_ev ? (void*) ids_ev_in_ : nullptr))
+        return false;
 
     const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                            mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;

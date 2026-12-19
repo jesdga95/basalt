@@ -26,6 +26,7 @@ struct LateAsk {
     int64_t checkpoint_layers = 0;   ///< the first card's layers with a prompt cache (its spare running state); 0: none
     uint64_t draft_bind = 0;     ///< the drafter's bind (MtpDrafter, Dflash2Drafter, DmtpDrafter::bind_bytes)
     uint64_t pinned = 0;         ///< the host bytes locked after the cache (pinned_after_cache)
+    uint64_t peer_prompt = 0;    ///< the main card's peer prompt-share buffers and host mappings
 };
 
 /// The verify windows' device buffers at `rows` rows: the window arena and, beside it, the slots' (init_slots).
@@ -58,5 +59,11 @@ uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows);
 /// `taken`: count the batch graphs as the start takes them (kBatchGraphBytes a count of `rows`' buckets, at most the
 /// budget) rather than as the budget it sizes beside.
 LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool taken);
+
+/// What a server of `batch` >= 2 slots whose cache has no elastic KV tail leaves out of that cache for the slots' first use
+/// (it cannot shrink later): the batch windows' graphs (`slot_windows`) past the `graph_budget` the start captures within,
+/// and the other slots' block-drafter rings of `ring_set` bytes each (0: no block drafter on the batch windows), in whole
+/// granules of `gran`. Counted beside `LateBytes::first`.
+uint64_t batch_first_bytes(bool slot_windows, int rows, uint64_t graph_budget, int batch, uint64_t ring_set, uint64_t gran);
 
 }  // namespace basalt::models::qwen4exp::generate

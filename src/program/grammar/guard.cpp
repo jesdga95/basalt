@@ -43,8 +43,8 @@ ReplyForm g_reply_form;
 bool in_tool_form(const ToolForm& tf, const std::string& key) {
     if (key.size() < 2) return false;
     for (const std::string* s : {&tf.call_open, &tf.call_close, &tf.fn_open, &tf.fn_mid, &tf.fn_close,
-                                 &tf.param_open, &tf.param_mid_text, &tf.param_mid_value, &tf.param_close,
-                                 &tf.text_end, &tf.trigger}) {
+                                 &tf.fn_close_empty, &tf.param_open, &tf.param_mid_text, &tf.param_mid_value,
+                                 &tf.param_close, &tf.text_end, &tf.trigger}) {
         if (!s->empty() && s->find(key) != std::string::npos) return true;
     }
     return false;
@@ -81,6 +81,7 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
     const ReplyForm& form = reply_form();
     const ToolForm& tform = tool_form();
     const bool blocks = !form.header.empty();
+    out.reply_opens_think = !blocks && form.reply_opens_think;
     const auto& to_byte = char_to_byte();
     Scan sc{vocab_json};
     if (!sc.eat('{')) { err = "vocab.json: not an object"; return false; }
@@ -185,6 +186,9 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         if (state_.blocks && t == pv_.block_header) { state_.phase = Phase::opened; break; }
         if (state_.blocks && t == pv_.answer_open) { state_.phase = Phase::answer; break; }
     }
+    const bool closed_at_end = n_prompt > 0 && prompt[n_prompt - 1] == pv_.think_close;
+    state_.can_open_think = !state_.blocks && !state_.thinking && allow_think_ && pv_.reply_opens_think &&
+                            pv_.think_open >= 0 && !closed_at_end;
     on_ = true;
     return true;
 }
@@ -266,6 +270,11 @@ bool Guard::feed_state(State& s, int32_t token) const {
             return accept_ok();
         }
     }
+    if (s.can_open_think && token == pv_.think_open) {
+        s.thinking = true;
+        s.can_open_think = false;
+        return accept_ok();
+    }
     const auto& ends = pv_.vocab->end_ids();
     if (std::find(ends.begin(), ends.end(), token) != ends.end()) {
         if (s.st.active() && !s.st.allows_end()) return false;
@@ -282,6 +291,7 @@ bool Guard::feed_state(State& s, int32_t token) const {
     }
     if (s.st.accept(b, token)) {
         if (s.blocks) s.phase = Phase::answer;
+        s.can_open_think = false;
         return accept_ok();
     }
     if (s.blocks && s.phase == Phase::opened && s.header_starts_call) {
@@ -301,7 +311,7 @@ int Guard::propose_from(State& cur, int max_add, int32_t* out) const {
     if (!on_ || max_add <= 0 || out == nullptr || !pv_.vocab) return 0;
     int added = 0;
     while (added < max_add) {
-        if (cur.thinking) break;
+        if (cur.thinking || cur.can_open_think) break;
         if (cur.blocks) {
             if (cur.phase == Phase::between) {
                 if (pv_.block_header < 0 || !feed_state(cur, pv_.block_header)) break;
@@ -337,7 +347,7 @@ int Guard::propose_from(State& cur, int max_add, int32_t* out) const {
 }
 
 int Guard::propose_drafts(int max_k, int32_t* out) const {
-    if (!on_ || max_k <= 0 || out == nullptr || state_.thinking) return 0;
+    if (!on_ || max_k <= 0 || out == nullptr || state_.thinking || state_.can_open_think) return 0;
     const bool block_hdr = state_.blocks && state_.phase == Phase::between;
     if (!block_hdr && (!has_grammar_ || !state_.st.active() || state_.st.dead() || state_.st.accepting())) return 0;
     State cur = state_;
@@ -454,7 +464,13 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
     };
 
     if (!ban_think_ && !state_.blocks) {
-        bits = state_.st.fill_bitmask_view(*pv_.vocab, mask_bits_, use_cache);
+        if (state_.can_open_think) {
+            copy_st_bits();
+            allow(pv_.think_open);
+            bits = mask_bits_.data();
+        } else {
+            bits = state_.st.fill_bitmask_view(*pv_.vocab, mask_bits_, use_cache);
+        }
     } else if (ban_think_) {
         if (has_grammar_) copy_st_bits();
         else fill_all();
@@ -543,13 +559,38 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
     };
     const uint32_t* bits = nullptr;
     size_t n_words = 0;
+    std::vector<int32_t> prefs;
+    std::vector<uint32_t> fp_buf;
+    auto cap_forced_prefix = [&](const uint32_t*& bits_ptr, std::vector<uint32_t>& buf) {
+        // Before a reply may open its own thinking, the grammar's forced prefix is only one legal continuation.
+        if (!has_grammar_ || state_.thinking || state_.can_open_think ||
+            (state_.blocks && state_.phase != Phase::answer)) return;
+        const std::string fp = state_.st.forced_prefix(64);
+        if (fp.empty()) return;
+        pv_.vocab->prefix_matches(fp, prefs);
+        const size_t n = pv_.vocab->size();
+        const bool has_user = user_bias.size() == n;
+        buf.assign(n_words, 0u);
+        bool any = false;
+        for (int32_t id : prefs) {
+            if (id < 0 || (size_t) id >= n) continue;
+            const size_t uid = (size_t) id;
+            if (((bits_ptr[uid >> 5] >> (unsigned) (uid & 31u)) & 1u) == 0u) continue;
+            if (has_user && !(user_bias[uid] > -INFINITY)) continue;
+            buf[uid >> 5] |= 1u << (unsigned) (uid & 31u);
+            any = true;
+        }
+        if (any) bits_ptr = buf.data();
+    };
     if (!mask_bits(user_bias, true, bits, n_words)) return dead();
+    cap_forced_prefix(bits, fp_buf);
     int32_t t = 0;
     if (!draw(bits, n_words, t)) return done(Redraw::failed);
     if (feed(t)) { token = t; return done(Redraw::drawn); }
     basalt::log::warn("basalt grammar", "a masked draw was refused by the grammar (token %d, %s); drawing again", (int) t,
                       describe().c_str());
     if (!mask_bits(user_bias, false, bits, n_words)) return dead();
+    cap_forced_prefix(bits, fp_buf);
     if (!draw(bits, n_words, t)) return done(Redraw::failed);
     if (feed(t)) { token = t; return done(Redraw::drawn); }
     // still refused: the likeliest token the grammar accepts, tried best first (a few, in case the mask and accept differ)

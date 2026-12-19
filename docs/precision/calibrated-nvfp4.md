@@ -17,8 +17,20 @@ and the decode speed do not change. Only the codes and scales do.
   - Down: H is each expert's own sum of h hᵀ over its routed tokens, where h = silu(x W_gate) * (x W_up). The layer's mean
     is added as a prior.
 
-`checkpoint.nvfp4_quantize` is the shared rule (`checkpoint_qwen35.fp4q_rows` and `fp4q_gptq`). `nvfp4_gptq_cuda` is the
-same rule in torch on the GPU.
+`checkpoint.nvfp4_quantize` is the shared rule (`checkpoint_qwen35.fp4q_rows` and `fp4q_gptq`). Two GPU paths cover the
+two cases:
+
+- **Calibrated or `--expert-device cuda` (`nvfp4_gptq_cuda`):** Qwen4 MoE's `CheckpointExperts` runs `fp4q_rows` and
+  `fp4q_gptq` in torch when `--expert-device cuda` is passed.
+- **Uncalibrated BF16 rows (`fp4q_cuda`):** `checkpoint_qwen35.fp4q_bf16` (used by the Gemma 4, Qwen 3.5/3.6, Hy4-flash
+  and Inkling 2 converters) calls `tools/convert/fp4q_cuda.cu` when its shared library is built beside `fp4q_cuda.py`,
+  producing output bit-identical to `fp4q_rows` without torch, and falls back silently to `fp4q_rows` on the CPU when
+  the library is absent or no GPU answers. Build from `tools/convert/`:
+
+  ```sh
+  nvcc -O3 -fmad=false -arch=sm_120 -I../../include -Xcompiler -fPIC --shared -o libfp4q_cuda.so fp4q_cuda.cu   # Linux
+  nvcc -O3 -fmad=false -arch=sm_120 -I../../include --shared -o fp4q_cuda.dll fp4q_cuda.cu                      # Windows
+  ```
 
 ## Building one
 

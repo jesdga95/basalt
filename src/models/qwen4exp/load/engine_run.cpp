@@ -15,6 +15,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
 #include "../../../program/generate/run.hpp"
@@ -44,15 +45,28 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
         {
             basalt::core::ModelGeometry gm;
+            int64_t n_vocab = 0;   // the vocabulary: the embedding's rows
             try {
                 const basalt::GgufFile pack_meta(o.native_shards.front());
                 if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
                     return fatal_start_error(o.model + ": " + refused);
+                const basalt::TensorInfo* embd = pack_meta.find("token_embd.weight");
+                if (embd != nullptr && embd->shape.size() == 2) n_vocab = (int64_t) embd->shape[1];
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
             dense_pack = gm.dense();
             a3b_pack = shape_of(gm) == kA3bShape;
+            // --draft-vocab FILE: read and checked once, whether or not a drafter runs; the drafters read these bytes
+            // where they would read the pack's mtp/draft_vocab section
+            if (!o.draft_vocab.empty()) {
+                std::string verr = n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
+                if (verr.empty() && !basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr))
+                    verr = verr.empty() ? "cannot be read" : verr;
+                if (!verr.empty()) return fatal_start_error("--draft-vocab " + o.draft_vocab + ": " + verr);
+                basalt::log::info("basalt generate", "draft vocabulary: %llu tokens from %s",
+                                  (unsigned long long) (srcs.mtp_draft_vocab.size() / 4), o.draft_vocab.c_str());
+            }
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
                 o.no_pool = true;
@@ -269,7 +283,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
+    if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
+    if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
+    basalt::core::qsa_set_kv_disk_dir(o.kv_disk);
+    struct KvDiskDirGuard {
+        ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
+    } kv_disk_dir_guard;
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {

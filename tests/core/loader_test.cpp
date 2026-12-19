@@ -633,6 +633,7 @@ int main() {
     descriptor(f);
     device(f);
     pinned_fallback(f);
+    preallocated_staging(f);
     cards_first(f);
     std::printf("loader_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;

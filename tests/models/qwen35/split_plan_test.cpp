@@ -3,6 +3,7 @@
 // its numbers.  The bytes are what the 27B pack (NVFP4 layers, FP8 head, block drafter) and dense::split_spec give for each
 // setting; the free memory is what the cards report at start.
 #include "basalt/model/multi_gpu.hpp"
+#include "basalt/models/qwen35/session_room.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -73,6 +74,11 @@ void expect_error(const char* what, const GpuCards& c, const SplitSpec& s, const
 }  // namespace
 
 int main() {
+    using basalt::models::qwen35::session_refusal;
+    const auto why = session_refusal(1, 128, 1140ull << 20, 128ull << 20, 1152ull << 20);
+    check(why.find("628 MiB short") != std::string::npos && why.find("max-running") == std::string::npos,
+          "the reserve and margin count even when the session alone fits");
+    check(session_refusal(1, 128, 1140ull << 20, 128ull << 20, 1780ull << 20).empty(), "exact fit");
     constexpr uint64_t fp16_8k = 33555456, fp16_262k = 1073742848, int8_128k = 276825088, int8_262k = 553649152;
     // A big card + a small one at 8K: the share of free memory (0.67 / 0.33) gives the second card a third of the bytes
     expect("32+16, 8K fp16", cards(k5090, k16GB), spec(fp16_8k, 1, kMainFixed8K, k5090, k16GB), 41, 41);
