@@ -387,6 +387,13 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
                 launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
             } else if (wide_32w) {
                 launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+            } else if (mid_16w && n_out == 3072 && n_in == 1536) {
+                // Three full iterations for the short output projection.
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 1536>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+            } else if (mid_16w && n_out == 3072 && (n_in == 12288 || (n_in == 4096 && ncols <= 4))) {
+                // Spread longer rows over more blocks without changing which warps sum a row.
+                const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 8>, grid8, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
             } else if (mid_16w && n_in == 3072) {
                 // Six full iterations per warp. Keep the same two accumulation chains and reduction.
                 launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 3072>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);

@@ -225,7 +225,8 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
                 hash = (hash ^ word) * 1099511628211ULL;
             }
         }
-        check(hash == frozen, "MXFP8 shared up: frozen single-column output");
+        std::snprintf(what, sizeof what, "%s [%d x %d]: frozen single-column output", tn, n_out, n_in);
+        check(hash == frozen, what);
     }
     bool same = true;
     for (int T : {2, 3, 4, 6, 8, 9, 16, 17, 31, 33, 40}) {
@@ -778,6 +779,10 @@ int main(int argc, char** argv) {
     edge_scale_case();
     // Mistral 5 Nano's shared up projection. Nine columns also exercise the general two-tile loop.
     native_case(make_matrix(46, 4096, 3072, 16), 9, false, 0xbd55a2ab3fcffc45ULL);
+    // The mixer output and the two down projections. K=4096 switches row tiles after four columns.
+    native_case(make_matrix(46, 3072, 1536, 15), 9, false, 0x88ee3991b5bb9a72ULL);
+    native_case(make_matrix(46, 3072, 4096, 17), 9, false, 0x28cd5b5d19cbc9c3ULL);
+    native_case(make_matrix(46, 3072, 12288, 20), 9, false, 0x4e87363ef64baf9dULL);
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);
     native_case(make_matrix(46, 5120, 2304, 11), 17, bench);     // 16-warp single-wave path with non-multiple-of-16 nb tail
