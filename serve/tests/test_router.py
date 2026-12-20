@@ -246,6 +246,26 @@ class PoolRouting(Base):
         self.assertIs(followup.replica, primary)  # idle again: the session stays where its cache is
         self.router.leave(followup)
 
+    def test_serial_new_sessions_alternate_idle_replicas(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+
+        def visit(session, expected):
+            turn = self.router.join(primary, generation=True, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            self.assertIs(turn.replica, expected)
+            self.router.leave(turn)
+
+        for session, expected in (
+            ("s1", primary),
+            ("s2", replica),
+            ("s1", primary),   # sticky follow-up must not advance the cursor
+            ("s3", primary),
+            ("s2", replica),   # sticky follow-up must not advance the cursor
+            ("s4", replica),
+        ):
+            visit(session, expected)
+
     def test_anonymous_followup_uses_longest_prompt_prefix(self):
         primary = self.svcs["A"]
         replica = self.router.pools[primary][1]
@@ -361,6 +381,7 @@ class PoolRouting(Base):
         self.assertFalse(self.engines["A"].alive())
         self.engines["A replica"].fail = None
         self.assertEqual(self.chat("A")[0], 200)
+        self.wait_until(lambda: not self.router.busy[self.svcs["A"]])    # the reply is out before the request leaves
         self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 200)
         self.assertFalse(any(self.engines[name].alive() for name in ("A", "A replica")))
 

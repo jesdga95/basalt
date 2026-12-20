@@ -18,6 +18,7 @@
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
+#include "pipe_batch_gate.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
@@ -263,9 +264,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
     // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
     // and taken back by chain_b_off when the experts would not fit beside it.
-    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && (!o.mtp.empty() || !o.dflash2.empty()) && o.serve && o.batch > 1 &&
-                           o.dmtp.empty() && !o.reproducible && !o.vision &&
-                           cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    const PipeBatchStart pipe_start{o.serve, multi_gpu, o.gpus.cards.size(), o.batch, !o.mtp.empty() || !o.dflash2.empty(), !o.dmtp.empty(),
+                                    o.reproducible, o.vision, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident)};
+    bool pipe_batch_want = pipe_batch_wanted(pipe_start);
+    if (const char* why = pipe_batch_off_reason(pipe_start)) basalt::log::info("basalt generate", "pipe batch: off: %s", why);
     if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
     if (multi_gpu) {
@@ -283,7 +285,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
+    if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
+    if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
+    basalt::core::qsa_set_kv_disk_dir(o.kv_disk);
+    struct KvDiskDirGuard {
+        ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
+    } kv_disk_dir_guard;
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {

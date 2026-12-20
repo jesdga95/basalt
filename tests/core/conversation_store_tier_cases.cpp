@@ -28,6 +28,10 @@ void write_within_a_write(const std::string& dir, uint64_t id) {
     CHECK(asked > 0 && here && !inner && !elsewhere && !st.writing_here());
     CHECK(st.holds(x.live.ids, x.live.imgs, x.cvec) && !st.holds(y.live.ids, y.live.imgs, y.cvec));
     CHECK(st.write(source(y), err) && st.stats().files == 2);
+    // the counters say which route the two conversations took: both were written from a source, so no image of
+    // either was ever held, and the writer's queue never carried a byte of them
+    CHECK(st.stats().written == 2 && st.stats().streamed == 2 && st.stats().streamed_bytes > 0 &&
+          st.queued_bytes() == 0);
     remove_dir(dir);
 }
 
@@ -131,6 +135,30 @@ void ram_tier_to_store(const std::string& dir, uint64_t id) {
                                         [] { return false; });
     CHECK(moved.left == 0 && other.size() == 1 && small.stats().written == 0);
     remove_dir(dir + "-small");
+    remove_dir(dir);
+}
+
+// put_room() names the check that would refuse an image and counts nothing: a store that is not open, an image over
+// the budget, one over the RAM a write may hold, one behind a queue that is already full, and room.
+void put_room_names_the_check(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> xi;
+    const SavedConversation x = shaped(kShapes[0], xi);
+    const uint64_t bytes = SavedConversation(x).bytes();
+    Store closed;
+    CHECK(closed.put_room(bytes, 1ull << 30) == ConversationStore::PutRoom::Closed);
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.put_room((1ull << 30) + 1, 1ull << 30) == ConversationStore::PutRoom::Budget);
+    CHECK(st.put_room(bytes, bytes - 1) == ConversationStore::PutRoom::QueueCap);
+    CHECK(st.put_room(bytes, 1ull << 30) == ConversationStore::PutRoom::Ok);
+    // One image before a queue whose RAM is exactly its own fills it: the same question says so, and asking it still
+    // counts no refusal.  (The writer has not reached it yet, as in the reads that expect the queued image.)
+    const uint64_t refused = st.stats().refused_budget + st.stats().refused_volume + st.stats().refused_queue;
+    CHECK(st.put(SavedConversation(x), bytes));
+    CHECK(st.put_room(bytes, bytes) == ConversationStore::PutRoom::QueueFull);
+    CHECK(st.stats().refused_budget + st.stats().refused_volume + st.stats().refused_queue == refused);
+    st.flush();
     remove_dir(dir);
 }
 
