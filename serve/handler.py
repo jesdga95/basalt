@@ -504,7 +504,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             elif path in ("/api/docs/search", "/api/docs/read", "/api/salty/config"):
                 if self._authorized():
                     self._salty(path)
-            elif path in ("/api/manage/catalog", "/api/manage/config", "/api/manage/pull/status"):
+            elif path in ("/api/manage/catalog", "/api/manage/config", "/api/manage/probe", "/api/manage/pull/status"):
                 if self._authorized():
                     self._manage_get(path)
             elif path == "/api/logs":
