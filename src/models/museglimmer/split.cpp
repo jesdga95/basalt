@@ -41,7 +41,7 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
     }
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
-        s.layer[(size_t) l] += 2 * (uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd) * (ring ? (uint64_t) ring_cells(g) : (uint64_t) context);
+        s.layer[(size_t) l] += 2 * (uint64_t) kv_cell_bytes(layer_kv(kv, ring, !g.gguf_layers.empty()), g.n_kv, g.hd) * (ring ? (uint64_t) ring_cells(g) : (uint64_t) context);
     }
     for (size_t i = 0; i < cards.cards.size(); ++i) {
         s.fixed.push_back(card_fixed + (i == 0 ? main_fixed : 0));
@@ -73,7 +73,7 @@ uint64_t main_fixed_bytes(const Pack& pack, int64_t context, KvType kv, int sess
     const uint64_t all = attach_bytes(pack, context, kv, sessions, draft), later = later_card_bytes(g, sessions, draft, pack.has_stq);
     n += all > later ? all - later : 0;
     n += (uint64_t) std::max(sessions, 1) * (kSessionOwn + pool_fixed_bytes(g, draft));
-    return n + vision_room(pack, vision, draft);
+    return n + vision_room(pack, vision, true, draft);
 }
 
 // What every card holds whatever its layers: its scratch, prompt path, rotary tables, cuBLAS and each slot's graphs.
@@ -183,7 +183,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     model::SplitKv sk;
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
-        const uint64_t cell = (uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd);
+        const uint64_t cell = (uint64_t) kv_cell_bytes(layer_kv(kv, ring, !g.gguf_layers.empty()), g.n_kv, g.hd);
         const uint64_t at = 2 * cell * (ring ? (uint64_t) ring_cells(g) : (uint64_t) want);
         sk.layer.push_back(at);
         sk.layer_full.push_back(at);
@@ -197,7 +197,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     model::plan_split(cards, ask.cards, spec, sk, p);
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
-        m.reserve = (i == 0 ? reserve + vision_room(pack, ask.req.vision, draft) : 0) + kSplitMargin;
+        m.reserve = (i == 0 ? reserve + vision_room(pack, ask.req.vision, true, draft) : 0) + kSplitMargin;
         const uint64_t ws = i == 0 ? shared_bytes(g, want, kv, n, draft, pack.has_stq) : later_card_bytes(g, n, draft, pack.has_stq);
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;

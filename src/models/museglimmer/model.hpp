@@ -26,7 +26,7 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
-inline int chunk_rows(const Geometry& g) { return g.gguf_layers.empty() ? kChunk : 1024; }
+inline int chunk_rows(const Geometry& g) { return g.gguf_layers.empty() ? kChunk : 512; }
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
@@ -109,8 +109,8 @@ public:
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
-    /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
-    KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
+    /// The format layer `l`'s cells take.
+    KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l], !pack_.geo.gguf_layers.empty()); }
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
@@ -152,6 +152,7 @@ private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
+    void* map_weight(const TensorRef& t, const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool mat_into_host(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, uint8_t* host_dst,
                        const uint8_t* stage_dev, Mat& m, std::string& err);
@@ -161,7 +162,8 @@ private:
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
-    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads,
+                                   int file, std::string& err, bool mapped = false);
     void* device_buf(uint64_t bytes);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
@@ -215,7 +217,7 @@ private:
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter);
+uint64_t vision_room(const Pack& pack, bool vision, bool split = false, bool drafter = false);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
@@ -251,7 +253,8 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
-uint64_t drafter_card_bytes(const Pack& pack);
+uint64_t drafter_host_bytes(const Pack& pack);
+uint64_t drafter_card_bytes(const Pack& pack, bool map_selector = false);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets).
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets);
 

@@ -18,6 +18,8 @@
 
 #include <cstdint>
 
+#include <type_traits>
+
 namespace basalt::kernels {
 namespace {
 
@@ -83,6 +85,23 @@ template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
 template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }
 template<> __device__ __forceinline__ __half cvt<__half>(float v) { return __float2half(v); }
 
+template<typename D>
+__device__ __forceinline__ void dq_store2(D* out, float a, float b) {
+    if constexpr (std::is_same_v<D, __half>) {
+        if ((reinterpret_cast<uintptr_t>(out) & 3) != 0) {
+            out[0] = __float2half_rn(a);
+            out[1] = __float2half_rn(b);
+            return;
+        }
+        // The caller supplies two contiguous, aligned elements.
+        *reinterpret_cast<__half2*>(out) = __floats2half2_rn(a, b);
+    } else {
+        out[0] = a;
+        out[1] = b;
+    }
+}
+
+
 template<typename dst_t>
 __device__ void dq_iq2_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_iq2_xxs* x = (const block_iq2_xxs*) vx;
@@ -129,9 +148,12 @@ __device__ void dq_iq3_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const uint32_t aux32 = gas[0] | (gas[1] << 16);
     const float d = (float) x[ibs].d * (0.5f + (aux32 >> 28)) * 0.5f;
     const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * il) & 127];
-    for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f));
-        y[j + 4] = cvt<dst_t>(d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f));
+#pragma unroll
+    for (int j = 0; j < 4; j += 2) {
+        dq_store2(y + j, d * grid1[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f),
+                  d * grid1[j + 1] * (signs & kmask_iq2xs[j + 1] ? -1.f : 1.f));
+        dq_store2(y + j + 4, d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f),
+                  d * grid2[j + 1] * (signs & kmask_iq2xs[j + 5] ? -1.f : 1.f));
     }
 }
 template<typename dst_t>
@@ -144,9 +166,12 @@ __device__ void dq_iq3_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const uint8_t* grid2 = (const uint8_t*) (iq3s_grid + (qs[2 * il + 1] | ((x[ibs].qh[ib] << (7 - 2 * il)) & 256)));
     const float d = (float) x[ibs].d * (1 + 2 * ((x[ibs].scales[ib / 2] >> 4 * (ib % 2)) & 0xf));
     const uint8_t signs = x[ibs].signs[4 * ib + il];
-    for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f));
-        y[j + 4] = cvt<dst_t>(d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f));
+#pragma unroll
+    for (int j = 0; j < 4; j += 2) {
+        dq_store2(y + j, d * grid1[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f),
+                  d * grid1[j + 1] * (signs & kmask_iq2xs[j + 1] ? -1.f : 1.f));
+        dq_store2(y + j + 4, d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f),
+                  d * grid2[j + 1] * (signs & kmask_iq2xs[j + 5] ? -1.f : 1.f));
     }
 }
 template<typename dst_t>
@@ -293,9 +318,10 @@ __device__ void dq_q4_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const float d1 = dall * sc, m1 = dmin * m;
     get_scale_min_k4((int) is + 1, x[ibs].scales, sc, m);
     const float d2 = dall * sc, m2 = dmin * m;
-    for (int l = 0; l < n; ++l) {
-        y[l + 0] = cvt<dst_t>(d1 * (q[l] & 0xF) - m1);
-        y[l + 32] = cvt<dst_t>(d2 * (q[l] >> 4) - m2);
+#pragma unroll
+    for (int l = 0; l < n; l += 2) {
+        dq_store2(y + l, d1 * (q[l] & 0xF) - m1, d1 * (q[l + 1] & 0xF) - m1);
+        dq_store2(y + l + 32, d2 * (q[l] >> 4) - m2, d2 * (q[l + 1] >> 4) - m2);
     }
 }
 template<typename dst_t>
@@ -314,11 +340,11 @@ __device__ void dq_q5_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
         get_scale_min_k4(is + 1, x[ibs].scales, sc, m);
         const float d2 = dall * sc, m2 = dmin * m;
         uint8_t hm = (uint8_t) (1 << (2 * il));
-        y[0] = cvt<dst_t>(d1 * ((ql[0] & 0xF) + (qh[0] & hm ? 16 : 0)) - m1);
-        y[1] = cvt<dst_t>(d1 * ((ql[1] & 0xF) + (qh[1] & hm ? 16 : 0)) - m1);
+        dq_store2(y, d1 * ((ql[0] & 0xF) + (qh[0] & hm ? 16 : 0)) - m1,
+                  d1 * ((ql[1] & 0xF) + (qh[1] & hm ? 16 : 0)) - m1);
         hm <<= 1;
-        y[32] = cvt<dst_t>(d2 * ((ql[0] >> 4) + (qh[0] & hm ? 16 : 0)) - m2);
-        y[33] = cvt<dst_t>(d2 * ((ql[1] >> 4) + (qh[1] & hm ? 16 : 0)) - m2);
+        dq_store2(y + 32, d2 * ((ql[0] >> 4) + (qh[0] & hm ? 16 : 0)) - m2,
+                  d2 * ((ql[1] >> 4) + (qh[1] & hm ? 16 : 0)) - m2);
     }
 }
 // llama.cpp's dequantize_block_q6_K (64 threads folded onto 32): each value is d * scale * (6-bit code - 32).
@@ -448,6 +474,18 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
 }
 
 // flat: superblock i -> y + 256 i
+template<int TY>
+__global__ void dequant_f16_warps(const void* __restrict__ vx, __half* __restrict__ y, int64_t blocks) {
+    const int64_t i = (int64_t) blockIdx.x * 4 + threadIdx.x / 32;
+    if (i >= blocks) return;
+    __half* out = y + i * QK_K;
+    const int lane = threadIdx.x & 31;
+    if constexpr (TY == 12) dq_q4_k(vx, i, out, lane);
+    if constexpr (TY == 13) dq_q5_k(vx, i, out, lane);
+    if constexpr (TY == 18) dq_iq3_xxs(vx, i, out, lane);
+    if constexpr (TY == 21) dq_iq3_s(vx, i, out, lane);
+}
+
 template<typename dst_t>
 __global__ void dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* __restrict__ y,
                                     const float* __restrict__ scale = nullptr) {

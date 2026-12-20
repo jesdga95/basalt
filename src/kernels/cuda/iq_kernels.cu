@@ -221,7 +221,21 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { basalt::log::error("basalt", "iq_dequant_f16: bad arguments"); std::exit(1); }
-    dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
+    const auto st = (cudaStream_t) stream;
+    auto* out = reinterpret_cast<__half*>(dst);
+    const int64_t blocks = n / QK_K;
+    const auto grid = (unsigned) ((blocks + 3) / 4);
+    // The packed formats all write pairs. An externally supplied unaligned
+    // destination uses the scalar conversion below.
+    if (!scale && (reinterpret_cast<uintptr_t>(dst) & 3) == 0) {
+        switch (t) {
+            case 12: dequant_f16_warps<12><<<grid, 128, 0, st>>>(src, out, blocks); break;
+            case 13: dequant_f16_warps<13><<<grid, 128, 0, st>>>(src, out, blocks); break;
+            case 18: dequant_f16_warps<18><<<grid, 128, 0, st>>>(src, out, blocks); break;
+            case 21: dequant_f16_warps<21><<<grid, 128, 0, st>>>(src, out, blocks); break;
+            default: dequant_flat_kernel<__half><<<(unsigned) blocks, 32, 0, st>>>(t, src, out, nullptr); break;
+        }
+    } else dequant_flat_kernel<__half><<<(unsigned) blocks, 32, 0, st>>>(t, src, out, scale);
     check("iq_dequant_f16");
 }
 

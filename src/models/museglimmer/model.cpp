@@ -45,7 +45,7 @@ KvType kv_type_of(const std::string& kv) {
 }
 
 // A cell of a window layer (`window`) or a global one under --kv `kv`
-uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
+uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window, !g.gguf_layers.empty()), g.n_kv, g.hd); }
 
 }  // namespace
 
@@ -319,7 +319,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cut_.devices = {device_};
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
-        split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
+        split_vision_ = vision_room(pack_, req.vision, true, req.draft && g.draft.layers > 0);
         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
     }
     desc_.arch = "museglimmer";
@@ -377,9 +377,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     if (sp.n_spill > 0) {
         load_dev_ = device_;
-        spill_stage_bytes_ = slay.stage_bytes;
+        spill_stage_bytes_ = sp.slot_bytes;
         for (int b = 0; b < 2; ++b) {
-            spill_stage_[b] = static_cast<uint8_t*>(device_buf(slay.stage_bytes));
+            spill_stage_[b] = static_cast<uint8_t*>(device_buf(sp.slot_bytes));
             if (!spill_stage_[b]) return fail("out of device memory for the layer spill staging buffer");
         }
         if (cudaStreamCreateWithFlags(&spill_stream_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -393,7 +393,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         spill_hosts_.assign((size_t) sp.n_spill, nullptr);
         for (int k = 0; k < sp.n_spill; ++k) {
             void* hp = nullptr;
-            if (cudaHostAlloc(&hp, slay.stage_bytes, cudaHostAllocDefault) != cudaSuccess || !hp)
+            if (cudaHostAlloc(&hp, sp.slot_bytes, cudaHostAllocDefault) != cudaSuccess || !hp)
                 return fail("out of pinned host memory for spilled layer " + std::to_string(k));
             host_pinned_.push_back(hp);
             spill_hosts_[(size_t) k] = static_cast<uint8_t*>(hp);
@@ -405,7 +405,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         for (int c = 0; c < cut_.cards(); ++c) {
             uint64_t bytes = 0;
             for (int l = cut_.begin(c); l < cut_.end(c); ++l)
-                if (g.is_gguf(l)) bytes += gguf_layer_bytes(pack_, l);
+                if (g.is_gguf(l) && sp.layer_order[(size_t) l] < 0) bytes += gguf_layer_bytes(pack_, l);
             if (bytes == 0) continue;
             load_dev_ = device_of(c);
             gguf_at[(size_t) c] = static_cast<uint8_t*>(device_buf(bytes));
@@ -424,15 +424,22 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const int sk = sp.layer_order[(size_t) l];
         w.is_gguf = g.is_gguf(l);
         if (w.is_gguf) {
-            uint8_t*& at = gguf_at[(size_t) card_of(l)];
+            w.spill_idx = sk;
+            uint8_t* at = sk < 0 ? gguf_at[(size_t) card_of(l)] : spill_stage_[sk & 1];
+            uint8_t* hp = sk < 0 ? nullptr : spill_hosts_[(size_t) sk];
             for (const auto& m : gguf_projections(g)) {
-                // The pack reader checked the type, shape and size of each raw projection.
                 const TensorRef& t = *pack_.find(b + m.name + ".weight");
-                reads.add({.file = file, .off = t.offset, .bytes = t.bytes, .dev = at, .device = load_dev_});
+                reads.add({.file = file, .off = t.offset, .bytes = t.bytes, .host = hp,
+                           .dev = hp ? nullptr : at, .device = load_dev_});
                 w.*m.mat = {at, nullptr, m.rows, m.cols, t.type};
-                at += gguf_slot_bytes(t.bytes);
-                weight_bytes_ += t.bytes;
+                const uint64_t slot = gguf_slot_bytes(t.bytes);
+                at += slot;
+                if (hp) {
+                    hp += slot;
+                    host_weight_bytes_ += t.bytes;
+                } else weight_bytes_ += t.bytes;
             }
+            if (sk < 0) gguf_at[(size_t) card_of(l)] = at;
         } else if (pack_.has_stq) {
             if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, w.stq_qgkv, err) ||
                 !proj_mat(b + "attn_output", E, qd, reads, file, w.o, w.stq_o, err) ||
@@ -514,8 +521,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             return true;
         };
         if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
-        vision_extra = vision_room(pack_, true, has_drafter());
-        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
+        vision_extra = vision_room(pack_, true, cut_.split(), has_drafter());
+        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take up to %.2f GiB "
                           "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
                           (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq) / (double) kGiB);
@@ -644,8 +651,10 @@ uint64_t MuseGlimmerModel::pool_room(int card) const {
 
 // The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table and its context check against
 // what they leave.
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter) {
-    if (!vision) return 0;
+uint64_t vision_room(const Pack& pack, bool vision, bool split, bool drafter) {
+    // On a single-card hybrid pack the encoder borrows the parked prompt buffer
+    // and checks the live free memory for the requested resolution.
+    if (!vision || (!split && !pack.geo.gguf_layers.empty())) return 0;
     vision::Geometry vg;
     std::string err;
     const core::Json* kv = pack.file.meta().get("gguf_kv");
@@ -714,7 +723,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     const bool drafter = req.draft && g.draft.layers > 0;
-    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter);
+    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, false, drafter);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq);
     const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
@@ -756,10 +765,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.host.available = ask.host_available;
 }
 
-uint64_t drafter_card_bytes(const Pack& pack) {
+static bool selector_table(const std::string& name) {
+    return name == "dflash.selector.pred" || name == "dflash.selector.succ";
+}
+
+uint64_t drafter_host_bytes(const Pack& pack) {
     uint64_t n = 0;
     for (const auto& [name, t] : pack.tensors)
-        if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+        if (selector_table(name)) n += t.bytes;
+    return n;
+}
+
+uint64_t drafter_card_bytes(const Pack& pack, bool map_selector) {
+    uint64_t n = 0;
+    for (const auto& [name, t] : pack.tensors)
+        if (name.starts_with("dflash.") && !(map_selector && selector_table(name)))
+            n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     return n;
 }
 

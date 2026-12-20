@@ -25,6 +25,7 @@ struct SpillLayout {
 struct SpillPlan {
     bool embd_host = false;
     int n_spill = 0;
+    uint64_t slot_bytes = 0;        ///< largest staged layer, shared by the two GPU slots
     std::vector<int> layer_order;   ///< layer l -> spill index 0 .. n_spill - 1, or -1 if resident on the card
     uint64_t embd_vram_saved = 0;
     uint64_t host_bytes = 0;

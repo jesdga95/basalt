@@ -2,11 +2,13 @@
 // (mapped token_embd + interleaved double-buffered PCIe layer streaming).
 #include "models/museglimmer/spill.hpp"
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/prompt.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 
+#include <array>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -69,9 +71,87 @@ mg::Pack make_synthetic_pack(bool with_drafter) {
     return p;
 }
 
+int probe_pack(const char* path) {
+    mg::Pack pack;
+    std::string err;
+    if (!mg::open_pack(path, pack, err)) {
+        std::printf("%s\n", err.c_str());
+        return 1;
+    }
+    model::MemoryAsk ask;
+    ask.req.paths = {path};
+    ask.req.draft = ask.req.vision = ask.req.vram_reserve_given = true;
+    ask.req.sessions = 1;
+    ask.host_available = 64 * kGiB;
+    ask.kv = "nvfp4";
+    ask.cards = {{.free = 15037 * kMiB, .total = 16303 * kMiB}};
+
+    mg::vision::Geometry vg;
+    const auto* meta = pack.file.meta().get("gguf_kv");
+    if (!meta || !mg::vision::read_geometry(*meta, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 1;
+    std::printf("vision max=%.2f MiB, reserved extra=%.2f MiB, prompt=%.2f MiB, chunk=%d, selector host=%.2f MiB\n",
+                (double) mg::vision::region_bytes(vg) / kMiB, (double) mg::vision_room(pack, true) / kMiB,
+                (double) mg::PromptPath::bytes(pack.geo) / kMiB, mg::chunk_rows(pack.geo),
+                (double) mg::drafter_host_bytes(pack) / kMiB);
+    for (const auto& [w, h] : {std::pair{1920, 1080}, {1170, 980}}) {
+        const auto image = mg::vision::plan_image(w, h, vg.max_image_tokens);
+        std::printf("image=%dx%d cells=%d actual_region=%.2f MiB\n", w, h, image.cells(),
+                    (double) mg::vision::region_bytes(vg, image.cells()) / kMiB);
+    }
+    for (const auto& m : mg::gguf_projections(pack.geo)) {
+        std::array<int, 4> count{};
+        for (int l = 0; l < pack.geo.n_layers; ++l) {
+            const auto* t = pack.find("blk." + std::to_string(l) + "." + m.name + ".weight");
+            if (!t) continue;
+            const std::array<int, 4> types{12, 13, 18, 21};
+            for (size_t i = 0; i < types.size(); ++i) count[i] += t->type == types[i];
+        }
+        std::printf("%s M=%lld K=%lld Q4_K=%d Q5_K=%d IQ3_XXS=%d IQ3_S=%d\n", m.name, (long long) m.rows,
+                    (long long) m.cols, count[0], count[1], count[2], count[3]);
+    }
+    auto plan = [&](int64_t mib, int& spilled, bool& mapped, std::string& why) {
+        ask.cards[0].free = mib * kMiB;
+        model::MemoryPlan p;
+        mg::plan_memory(ask, p);
+        mg::SpillPlan sp;
+        mg::SpillLayout lay;
+        const bool ok = mg::compute_spill_plan(pack, ask.req, ask.cards[0].free, ask.host_available,
+                                               ask.context, mg::KvType::N4, sp, lay, why);
+        if (why.empty()) why = p.why.empty() ? p.reason : p.why;
+        spilled = sp.n_spill;
+        mapped = sp.embd_host;
+        return ok && why.empty();
+    };
+    for (int ctx : {131072, 262144}) {
+        ask.context = ctx;
+        for (int reserve : {64, 128}) {
+            ask.req.vram_reserve_mib = reserve;
+            int lo = 10000, hi = 24000;
+            for (; lo < hi;) {
+                const int mid = (lo + hi) / 2;
+                int n = 0;
+                bool mapped = false;
+                std::string why;
+                if (plan(mid, n, mapped, why) && n == 0) hi = mid;
+                else lo = mid + 1;
+            }
+            for (int free : {lo, 15037, 13037}) {
+                int n = 0;
+                bool mapped = false;
+                std::string why;
+                const bool ok = plan(free, n, mapped, why);
+                std::printf("ctx=%d reserve=%d free=%d MiB %s spill=%d/%d embedding=%s %s\n", ctx, reserve, free,
+                            ok ? "fits" : "refused", n, pack.geo.n_layers, mapped ? "host" : "card", why.c_str());
+            }
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2) return probe_pack(argv[1]);
     // 1. Interleaved layer ordering invariants
     {
         const auto none = mg::interleaved_spill_order(52, 0);
@@ -172,7 +252,7 @@ int main() {
         mg::SpillLayout lay;
         std::string err;
         const bool ok = mg::compute_spill_plan(pack, req, 15ull * kGiB, 32ull * kGiB, ctx, mg::KvType::N4, sp, lay, err);
-        check(ok && sp.n_spill > 0 && sp.layer_order[raw_layer] < 0, "only NVFP4 layers are selected to spill");
+        check(ok && sp.n_spill > 0 && sp.slot_bytes >= lay.stage_bytes, "mixed packs plan layer streaming");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");

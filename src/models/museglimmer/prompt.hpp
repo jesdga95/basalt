@@ -96,7 +96,7 @@ private:
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
     uint16_t* wb_ = nullptr;                                    // a dequantized tile or drafter matrix
     size_t wb_words_ = 0;
-    static constexpr size_t kBlasWorkspace = 32u << 20;
+    size_t blas_ws_bytes_ = 0;
     void* blas_ = nullptr;                                      // cublasHandle_t
     std::unique_ptr<MainCardBlas> main_bits_;                   // [split] on a later card: the main card's algorithms
     PromptPath* main_ = nullptr;                                // [split] on a later card: the main card's path, its taps' home

@@ -100,7 +100,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
     const size_t gguf_weights = gguf ? 512 * std::max({E, qd, F}) : 0;
     wb_words_ = std::max(draft_weights, gguf_weights);
     wb_ = c.take<uint16_t>(wb_words_);
-    blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+    blas_ws_bytes_ = (gguf ? 8u : 32u) << 20;
+    blas_ws_ = c.take<uint8_t>(blas_ws_bytes_);
     zero_ = c.take<float>(1);
     one_ = gguf ? c.take<float>(1) : nullptr;
     dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
@@ -254,9 +255,9 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
-    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    cublasSetWorkspace(h, blas_ws_, blas_ws_bytes_);
     if (main_bits_) {   // [split] a later card: the main card's algorithm
-        if (!main_bits_->gemm(w.rows, rows, w.K, w.scale, wb, act, zero_, y, ld, blas_ws_, kBlasWorkspace, st))
+        if (!main_bits_->gemm(w.rows, rows, w.K, w.scale, wb, act, zero_, y, ld, blas_ws_, blas_ws_bytes_, st))
             throw std::runtime_error("museglimmer prompt: the main card's cuBLAS algorithm does not run on this card");
         return;
     }
@@ -271,7 +272,7 @@ void PromptPath::product_gguf(const Mat& w, float* y, const uint16_t* act, int r
     const size_t row_bytes = bk::iq_row_bytes(w.ggml_type, w.K);
     const auto h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
-    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    cublasSetWorkspace(h, blas_ws_, blas_ws_bytes_);
     for (int64_t at = 0; at < w.rows; at += tile) {
         const int64_t n = std::min(tile, w.rows - at);
         bk::iq_dequant_f16(w.ggml_type, w.w + at * row_bytes, n * w.K, wb_, st);

@@ -70,6 +70,7 @@
     X(1, cublasLtMatmulDescCreate,                                                                                        \
       (cublasLtMatmulDesc_t * matmulDesc, cublasComputeType_t computeType, cudaDataType_t scaleType),                     \
       (matmulDesc, computeType, scaleType))                                                                               \
+    X(1, cublasLtMatmulDescDestroy, (cublasLtMatmulDesc_t matmulDesc), (matmulDesc))                                  \
     X(1, cublasLtMatmulDescSetAttribute,                                                                                  \
       (cublasLtMatmulDesc_t matmulDesc, cublasLtMatmulDescAttributes_t attr, const void* buf, size_t sizeInBytes),        \
       (matmulDesc, attr, buf, sizeInBytes))                                                                               \

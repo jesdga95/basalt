@@ -447,7 +447,7 @@ endif()
 # (GPU, synthetic, no model; --bench adds timings)
 add_executable(iq_multi_parity tests/kernels/iq_multi_parity.cpp)
 target_include_directories(iq_multi_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(iq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(iq_multi_parity PRIVATE kernels cublas_library ${_gpu_runtime_target})
 basalt_gpu_test(NAME iq_multi_parity COMMAND iq_multi_parity)
 if(BASALT_MODEL_QWEN4EXP)
 # the prompt path's chunked DeltaNet recurrence against the token-serial kernel before it and a double-precision

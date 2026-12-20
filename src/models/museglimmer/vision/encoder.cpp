@@ -149,17 +149,22 @@ struct ImageEncoder::Impl {
         base = nullptr;
         region_patches = 0;
     }
-    bool open(int n, std::string& err) {
+    bool open(int n, std::string& err, bool* room_short = nullptr) {
+        if (room_short) *room_short = false;
         if (base && region_patches >= n) return true;
         drop();
         const uint64_t bytes = carve(nullptr, n).bytes;
         if (lender.room) {
             lent = true;
-            if (!lender.room(bytes, err)) return false;
+            if (!lender.room(bytes, err)) {
+                if (room_short) *room_short = true;
+                return false;
+            }
         }
         if (cudaMalloc((void**) &base, bytes) != cudaSuccess) {
             cudaGetLastError();
             base = nullptr;
+            if (room_short) *room_short = true;
             err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
             return false;
         }
@@ -327,7 +332,8 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
     return true;
 }
 
-bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err) {
+bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err,
+                          bool resize_on_pressure) {
     if (!impl_) {
         err = "started without --vision";
         return false;
@@ -340,7 +346,16 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     src.h = img.h;
     src.px = std::move(img.rgb);
     composite_white(src, alpha);
-    const ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
+    ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
+    constexpr int kScreenCells = 69 * 39;  // 1920 x 1080 on the 28-pixel grid
+    if (resize_on_pressure && p.cells() > kScreenCells) {
+        bool room_short = false;
+        if (!impl_->open(p.patches(), err, &room_short)) {
+            if (!room_short) return false;
+            p = plan_image(src.w, src.h, kScreenCells);
+            err.clear();
+        }
+    }
     const Rgb pic = resize_lanczos(src, p.w(), p.h());
     if (!run(pic, nullptr, 1, rows, err)) return false;
     n_rows = p.cells();

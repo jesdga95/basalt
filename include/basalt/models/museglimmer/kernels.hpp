@@ -54,9 +54,8 @@ enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3 };
 constexpr const char* kv_name(KvType t) {
     return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::N4 ? "nvfp4" : "fp16";
 }
-/// The format a layer's cells take under --kv `t`: N4 is a hybrid (the sliding-window layers keep fp16), the others apply to
-/// every layer.
-constexpr KvType layer_kv(KvType t, bool window) { return t == KvType::N4 && window ? KvType::F16 : t; }
+/// Native packs keep FP16 for the short windows in N4 mode; GGUF hybrid packs use the requested format throughout.
+constexpr KvType layer_kv(KvType t, bool window, bool gguf = false) { return t == KvType::N4 && window && !gguf ? KvType::F16 : t; }
 /// Bytes of one code (I8, F8) or value (F16).
 #if defined(__CUDACC__)
 __host__ __device__

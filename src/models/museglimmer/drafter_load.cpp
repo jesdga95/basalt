@@ -40,13 +40,14 @@ float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::st
 }
 
 const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
-                                                 std::string& err) {
+                                                 std::string& err, bool mapped) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * cols * 2 || t->shape.size() != 2 || (int64_t) t->shape[0] != cols ||
         (int64_t) t->shape[1] != rows) {
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
         return nullptr;
     }
+    if (mapped) return static_cast<const uint16_t*>(map_weight(*t, name, reads, file, err));
     void* p = device_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
@@ -69,13 +70,14 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     auto w = std::make_unique<DraftWeights>();
     w->g = d;
     const uint64_t before = weight_bytes_;
+    const bool map_selector = !cut_.split() && !g.gguf_layers.empty();
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
     for (int j = 0; j < kTaps; ++j)
         if (!mat("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc[j], err)) return false;
     if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
         !(w->sel_h = bf16_as_stored("dflash.selector.hidden.weight", d.rank, E, reads, file, err)) ||
-        !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
-        !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err)))
+        !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err, map_selector)) ||
+        !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err, map_selector)))
         return false;
     w->layers.assign((size_t) d.layers, DraftLayer{});
     for (int l = 0; l < d.layers; ++l) {

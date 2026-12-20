@@ -139,15 +139,8 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-// The IQ3_S MMA accepts up to eight columns per launch. Split only this quant's windows, holding the
-// packed Q8_1 inputs and output rows at their true strides.
 static void gguf_product(const Mat& m, const void* xq8, float* y, int rows, cudaStream_t st) {
-    const bool mma = m.ggml_type == 21 && m.K % 512 == 0;
-    const int group = mma ? 8 : rows;
-    const size_t stride = (size_t) (m.K / 32) * 36;
-    for (int r = 0; r < rows; r += group)
-        bk::iq_mmvq(m.ggml_type, m.w, static_cast<const uint8_t*>(xq8) + r * stride, y + r * m.rows,
-                    (int) m.K, (int) m.rows, std::min(group, rows - r), st, mma);
+    bk::iq_mmvq(m.ggml_type, m.w, xq8, y, (int) m.K, (int) m.rows, rows, st, true);
 }
 
 void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {

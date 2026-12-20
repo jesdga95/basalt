@@ -39,7 +39,8 @@ public:
     uint64_t region_bytes(int cells = 0) const;
 
     /// A picture file's rows [cells][text width] (cells in raster order); opens the region when none is open.
-    bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err);
+    bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err,
+                bool resize_on_pressure = false);
     /// The rows of one frame pair (a video group; `b` the second frame) or one picture (`b` null), both already at a plan's
     /// size (whole cells of 28 x `pool` pixels, at most the largest frame's). After ln_post each `pool` x `pool` square of
     /// patches is averaged (fp32, vLLM's _pool_video_features) before the 2 x 2 shuffle: a cell is one row. `shuffled`
