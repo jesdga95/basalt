@@ -1,7 +1,7 @@
 // src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: every weight on the main card as the release stores it
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
 // head), the norms as fp32 factors made from their BF16 weights at load. An 8-bit pack holds the same matrices as MXFP8
-// blocks (Geometry::mx8), the MLP's gate and up stacked.
+// blocks (Pack::mx8), the MLP's gate and up stacked.
 #pragma once
 
 #include "basalt/core/pooled_kv.hpp"
@@ -83,7 +83,7 @@ public:
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Geometry::mx8)
+    const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
@@ -176,7 +176,7 @@ private:
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
-    if (g.mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
 }
 
@@ -192,7 +192,8 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false, int rows = kRows);
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
+                      bool mx8 = false, int rows = kRows);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -215,11 +216,11 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
                                   int l0 = 0, int l1 = -1, bool main = true);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false);
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4
-/// products (an 8-bit pack's take none) and the drafter's.
-void window_workspace(const Geometry& g, size_t& partial, size_t& tickets);
+/// products (an 8-bit pack's, `mx8`, take none) and the drafter's.
+void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8 = false);
 
 }  // namespace basalt::models::museglimmer

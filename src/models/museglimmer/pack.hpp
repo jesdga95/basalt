@@ -28,9 +28,6 @@ struct Geometry {
     int image_token = -1;
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
-    /// The text matrices are MXFP8 (type 46, an 8-bit pack; else NVFP4 planes or STQ): the format the products run on and
-    /// the scratch is sized for (text_table sets it from the embedding's type).
-    bool mx8 = false;
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
@@ -75,6 +72,7 @@ struct Pack {
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
     bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
+    bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
@@ -97,7 +95,7 @@ constexpr int kTypeMxfp8 = 46;
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
-/// The text model's weight format from the tensor table (`p.geo` and `p.tensors` read): `p.geo.mx8` when the embedding is
+/// The text model's weight format from the tensor table (`p.geo` and `p.tensors` read): `p.mx8` when the embedding is
 /// MXFP8. An 8-bit pack must then hold every text matrix as MXFP8 of the geometry's shape (the gate and up projections
 /// stacked as ffn_gate_up) and none of an NVFP4 pack's tensor scales, input scales, separate gate or up, or STQ
 /// tensors: false with the first offender in `err`. Any other pack is left to the loader.

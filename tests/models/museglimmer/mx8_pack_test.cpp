@@ -1,5 +1,5 @@
 // tests/models/museglimmer/mx8_pack_test.cpp - text_table on tensor tables built here (CPU, no pack): an 8-bit (MXFP8)
-// table is accepted and sets Geometry::mx8, a stock table is left to the loader, and an 8-bit table with a matrix of
+// table is accepted and sets Pack::mx8, an NVFP4 table is left to the loader, and an 8-bit table with a matrix of
 // another type, a missing matrix, a wrong byte count, or one of an NVFP4 pack's tensors is refused by that tensor's name.
 #include "models/museglimmer/pack.hpp"
 
@@ -35,7 +35,7 @@ mg::Geometry geometry() {
 }
 
 // The text matrices of the small geometry in one format: MXFP8 with gate and up stacked, or NVFP4 planes with their
-// tensor scales and separate gate and up. The tower's and the drafter's tensors are a stock pack's in both.
+// tensor scales and separate gate and up. The tower's and the drafter's tensors are an NVFP4 pack's in both.
 mg::Pack table(bool mx8) {
     mg::Pack p;
     p.geo = geometry();
@@ -79,13 +79,13 @@ int main() {
     std::string err;
     {
         mg::Pack p = table(true);
-        check(mg::text_table(p, err) && p.geo.mx8, "an 8-bit table is accepted and sets mx8");
+        check(mg::text_table(p, err) && p.mx8, "an 8-bit table is accepted and sets mx8");
         if (!err.empty()) std::printf("  error: \"%s\"\n", err.c_str());
     }
     {
         mg::Pack p = table(false);
-        p.geo.mx8 = true;
-        check(mg::text_table(p, err) && !p.geo.mx8, "a stock table is left to the loader, mx8 cleared");
+        p.mx8 = true;
+        check(mg::text_table(p, err) && !p.mx8, "an NVFP4 table is left to the loader, mx8 cleared");
     }
     {
         mg::Pack p = table(true);

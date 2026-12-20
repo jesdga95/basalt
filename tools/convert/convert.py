@@ -793,7 +793,8 @@ def main():
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
         if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
-            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter and --vision-from for a Muse Glimmer pack)")
+            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter and --vision-from for a Muse "
+                     "Glimmer pack)")
         try:
             if glimmer:
                 import verify_museglimmer

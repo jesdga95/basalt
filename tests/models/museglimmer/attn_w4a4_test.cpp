@@ -160,7 +160,7 @@ int main(int argc, char** argv) {
     }
     const auto& m = dynamic_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
     const auto& g = m.geo();
-    if (g.mx8) {
+    if (m.pack().mx8) {
         std::printf("skip: an 8-bit pack (these products are an NVFP4 pack's)\n");
         return 77;
     }

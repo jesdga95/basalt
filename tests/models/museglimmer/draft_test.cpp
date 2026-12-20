@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
     {
         models::museglimmer::Pack pk;
         std::string perr;
-        if (models::museglimmer::open_pack(pack, pk, perr)) own = pk.has_stq || pk.geo.mx8;
+        if (models::museglimmer::open_pack(pack, pk, perr)) own = pk.has_stq || pk.mx8;
     }
     {
         program::CommonOptions o;

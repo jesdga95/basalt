@@ -38,7 +38,7 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells) {
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
@@ -57,13 +57,15 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
-    if (g.mx8) {
-        mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));
+    if (mx8) {
+        mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
+        mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));
         h16_ = c.take<uint16_t>(C * F);
         plan_ = c.take<int32_t>(4);
         plan_rows_ = 0;
     } else {
-        a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+        a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
+        a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
         gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     }
     if (has_stq) {
@@ -99,10 +101,10 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
 }
 
-uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells) {
+uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq, stage_cells);
+    p.layout(c, g, drafter, has_stq, stage_cells, mx8);
     return c.at;
 }
 
@@ -175,10 +177,10 @@ void PromptPath::park() {
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
     const bool use_draft = m_->has_drafter();
-    const bool has_stq = m_->pack().has_stq;
+    const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
     const int64_t cells = !m_->cut().split() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
-    layout(c, m_->geo(), use_draft, has_stq, cells);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -186,7 +188,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, cells);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
@@ -247,24 +249,25 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                          cudaStream_t st, bool paced) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
+    const bool mx8 = m.pack().mx8;
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     bk::PdlScope pdl(m.pack().has_stq, true);
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
-        if (g.mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
+        if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
     if (l0 == 0) attn_input(0);
     // an 8-bit pack: the rows of this call as the one dense matrix of the block-scaled product, its plan written when
     // the rows change
-    if (g.mx8 && rows != plan_rows_) {
+    if (mx8 && rows != plan_rows_) {
         const int32_t bounds[2] = {0, rows};
         cudaMemcpyAsync(plan_, bounds, sizeof bounds, cudaMemcpyHostToDevice, st);   // pageable: copied before the call returns
         mx::plan_blocks(plan_, 1, plan_ + 2, st);
         plan_rows_ = rows;
     }
-    const auto mx8 = [&](const Mat& w, const void* act) {   // w times the MXFP8 planes of `rows` rows in `act`
+    const auto one = [&](const Mat& w, const void* act) {   // w times the MXFP8 planes of `rows` rows in `act`
         mx::Product p;
         p.base = w.w, p.w_rows = w.rows, p.w_cols = w.K, p.n = 1;
         p.act = act, p.act_rows = rows, p.bounds = plan_, p.blk_off = plan_ + 2, p.blocks = mx::max_blocks(rows, 1);
@@ -279,9 +282,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
-        if (g.mx8) {
+        if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product p = mx8(w.qgkv, mxa_);
+            mx::Product p = one(w.qgkv, mxa_);
             p.dst = qg_, p.ld_dst = QG;
             mx::run(p, st);
         } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
@@ -301,9 +304,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             a.stage_bytes = stage_bytes_;
         }
         attn_prompt(a, rows, st);
-        if (g.mx8) {
+        if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
-            mx::Product p = mx8(w.o, mxa_);
+            mx::Product p = one(w.o, mxa_);
             p.dst = tmp_, p.ld_dst = E;
             mx::run(p, st);
         } else if (w.stq_o.blob) {
@@ -313,14 +316,14 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
         }
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
-        if (g.mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
+        if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product gu = mx8(w.gate_up, mxa_);
+            mx::Product gu = one(w.gate_up, mxa_);
             gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
             mx::run(gu, st);
             mx::quantize_f16(h16_, rows, F, F, mxh_, st);
-            mx::Product dn = mx8(w.down, mxh_);
+            mx::Product dn = one(w.down, mxh_);
             dn.dst = mlp_, dn.ld_dst = E;
             mx::run(dn, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
@@ -335,7 +338,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-        const bool next_stq = (l + 1 < g.n_layers) && (g.mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
+        const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
         if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
         ffn_end(fe, rows, E, st);
         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);

@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
     {
         mg::Pack pk;
         std::string perr;
-        if (mg::open_pack(pack, pk, perr)) own = pk.has_stq || pk.geo.mx8;
+        if (mg::open_pack(pack, pk, perr)) own = pk.has_stq || pk.mx8;
     }
     model::LoadRequest req;
     req.paths = {pack};

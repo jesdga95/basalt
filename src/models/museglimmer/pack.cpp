@@ -14,10 +14,10 @@ using namespace basalt::model::pack_json;
 }  // namespace
 
 bool text_table(Pack& p, std::string& err) {
-    Geometry& g = p.geo;
+    const Geometry& g = p.geo;
     const TensorRef* embd = p.find("token_embd.weight");
-    g.mx8 = embd && embd->type == kTypeMxfp8;
-    if (!g.mx8) return true;
+    p.mx8 = embd && embd->type == kTypeMxfp8;
+    if (!p.mx8) return true;
     const int64_t E = g.n_embd, F = g.n_ff, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     const auto want = [&](const std::string& name, int64_t rows, int64_t K) {
         const TensorRef* t = p.find(name + ".weight");
@@ -39,7 +39,7 @@ bool text_table(Pack& p, std::string& err) {
         const size_t n = std::char_traits<char>::length(tail);
         return s.size() >= n && s.compare(s.size() - n, n, tail) == 0;
     };
-    for (const auto& [name, t] : p.tensors) {   // the tower's (v.) and the drafter's (dflash.) tensors are a stock pack's
+    for (const auto& [name, t] : p.tensors) {   // the tower's (v.) and the drafter's (dflash.) tensors are an NVFP4 pack's
         if (name.rfind("v.", 0) == 0 || name.rfind("dflash.", 0) == 0) continue;
         int n = 0;
         if (ends(name, ".scale") || ends(name, ".input_scale") || name.find(".ffn_gate.") != std::string::npos ||

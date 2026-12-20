@@ -62,7 +62,7 @@ struct Shared {
     float *qg = nullptr, *qp = nullptr;                                  // [R][qgkv rows], [R][n_head hd]
     void* act = nullptr;                                                 // wgemm activations
     void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
-    // an 8-bit pack's products (Geometry::mx8) in place of act_h: a product's bf16 rows widened [R][max(E, qd)], the Q8_1
+    // an 8-bit pack's products (Pack::mx8) in place of act_h: a product's bf16 rows widened [R][max(E, qd)], the Q8_1
     // blocks of a product's input [R][max(E, qd, n_ff)], the MLP's gate and up rows [2][R][n_ff]
     float* mx_in = nullptr;
     void* mx_q = nullptr;

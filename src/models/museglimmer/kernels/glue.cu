@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restri
 
 // embed_kernel over an MXFP8 table: a row's values (E4M3 code x the UE8M0 scale of its 32) into shared memory, then the
 // weightless norm. Thread t holds values t, t + kThreads, ...
-constexpr int kEmbHeld8 = 32;   // rows up to 32 * kThreads values
+constexpr int kEmbHeld8 = 32;   // values a thread holds: rows up to 32 * kThreads values
 __global__ void __launch_bounds__(kThreads) embed_mx8_kernel(const uint8_t* __restrict__ table, const int32_t* __restrict__ tokens,
                                                               int width, float eps, bool norm, float* __restrict__ out) {
     bk::pdl_wait();
