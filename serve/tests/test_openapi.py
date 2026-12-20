@@ -21,7 +21,7 @@ TEMPLATE = ROOT / "serve/chat_template.jinja"
 COVERED = set(POST_ONLY_PATHS) | {
     "/v1/models", "/v1/models/{model}", "/health", "/metrics", "/props", "/slots", "/status", "/v1/status",
     "/v1/load", "/v1/unload", "/sleep", "/wake", "/pause", "/v1/vram", "/v1/trace", "/v1/cache/clear",
-    "/v1/answer_now", "/apply-template",
+    "/v1/answer_now", "/apply-template", "/v1/conversations", "/v1/responses/{response_id}",
 }
 
 
@@ -146,6 +146,24 @@ class OverHttp(unittest.TestCase):
         )
         with urllib.request.urlopen(req, timeout=10) as r:
             return r.status, json.loads(r.read())
+
+    def test_stored_responses_http_lifecycle(self):
+        from serve.api.response_store import ResponseStore
+        self.svc.response_store = ResponseStore(1 << 20)
+        status, conv = self.post("/v1/conversations", {"model": "basalt"})
+        self.assertEqual(status, 200)
+        _, response = self.post("/v1/responses", {"model": "basalt", "conversation": conv["id"], "input": "hello"})
+        self.assertTrue(response["store"])
+        status, body = self.get("/v1/responses/" + response["id"])
+        self.assertEqual(json.loads(body)["id"], response["id"])
+        _, second = self.post("/v1/responses", {"model": "basalt", "previous_response_id": response["id"], "input": "again"})
+        self.assertEqual(second["previous_response_id"], response["id"])
+        request = urllib.request.Request(self.base + "/v1/responses/" + response["id"], method="DELETE")
+        with urllib.request.urlopen(request) as result:
+            self.assertTrue(json.load(result)["deleted"])
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.post("/v1/conversations", {"metadata": {"x": "y"}})
+        self.assertEqual(error.exception.code, 400)
 
     def test_the_server_answers_the_spec_and_the_pages(self):
         status, body = self.get("/openapi.json")

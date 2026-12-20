@@ -1,12 +1,10 @@
-"""OpenAI's Responses API (POST /v1/responses), stateless, on the chat path.
+"""OpenAI's Responses API (POST /v1/responses), on the chat path.
 
 A request becomes the chat path's template messages and tools; Service.run's events come back as Responses items and
 typed SSE events.
-  * Stateless: the client resends the whole conversation in `input` (`store: false`). Nothing is kept between
-    requests, so a response id cannot be continued: `previous_response_id`, `conversation` and `background` are
-    refused (400, `unsupported_parameter`), stored prompt templates too, and `GET /v1/responses/{id}` and the
-    `/cancel` route are a 404 (`not_found`) naming the stateless contract. A `store: true` is not refused (OpenAI's
-    SDKs send `store: false`; a client that asks is served the answer it wants and just cannot retrieve it later).
+  * Stateless by default: clients replay input and response ids cannot be continued. The optional bounded
+    process-local response store enables previous_response_id, conversation and retrieval/deletion.
+    Background generation and stored prompt templates remain unsupported.
   * Leading `instructions`/`developer` messages merge into one system message so the cache prefix is stable.
   * Function, `namespace` and `custom` tools are supported; hosted tools are dropped except `tool_search`, which
     Codex serves itself (its calls leave as dedicated `tool_search_call` items); `additional_tools` items,
@@ -573,12 +571,12 @@ def text_format(req: dict):
     raise ResponsesError("text.format.type must be text, json_object or json_schema", "text.format.type")
 
 
-def check_request(req: dict) -> None:
+def check_request(req: dict, stateful: bool = False) -> None:
     """What this stateless server cannot do, refused before anything runs."""
-    if req.get("previous_response_id"):
+    if not stateful and req.get("previous_response_id"):
         raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
                              "instead of previous_response_id", "previous_response_id", "unsupported_parameter")
-    if req.get("conversation"):
+    if not stateful and req.get("conversation"):
         raise ResponsesError("this server keeps no conversations (stateless): send the whole conversation in input",
                              "conversation", "unsupported_parameter")
     if req.get("background"):
@@ -642,13 +640,16 @@ class Assembler:
             "background": False, "error": None, "incomplete_details": None,
             "instructions": req.get("instructions"), "max_output_tokens": req.get("max_output_tokens"),
             "model": model, "output": [], "parallel_tool_calls": req.get("parallel_tool_calls", True),
-            "previous_response_id": None,
+            "previous_response_id": req.get("previous_response_id") if req.get("_response_store") is not None else None,
             "reasoning": {"effort": reasoning.get("effort"), "summary": reasoning.get("summary")},
-            "store": False, "temperature": req.get("temperature"),
+            "store": req.get("_response_store", False), "temperature": req.get("temperature"),
             "text": req.get("text") if isinstance(req.get("text"), dict) else {"format": {"type": "text"}},
             "tool_choice": req.get("tool_choice", "auto"), "tools": req.get("tools") or [],
             "top_p": req.get("top_p"), "top_logprobs": req.get("top_logprobs"), "truncation": "disabled", "usage": None, "user": None,
             "metadata": req.get("metadata") or {}}
+
+        if req.get("_response_conversation"):
+            self.response["conversation"] = {"id": req["_response_conversation"]}
 
     # --- events
     def event(self, kind, **data) -> dict:

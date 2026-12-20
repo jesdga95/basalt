@@ -233,6 +233,7 @@ class Vision:
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}  # LRU cache: file, image tokens, bytes, publish digest
         self.cache_bytes = 0
+        self.video_cache_bytes = int(cfg.get("video_cache_bytes", 0))
         self.media_cache = bool(cfg.get("media_cache", False))
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}
@@ -528,7 +529,10 @@ class Vision:
     def _encode_video(self, data: bytes, opts: dict, pins: list[str]) -> tuple[bytes, VideoRows]:
         """One video through ENCV, cached by its bytes and the sampling asked for."""
         words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
-        key = hashlib.sha256(data + b"\0" + words.encode()).hexdigest()[:32]
+        digest = hashlib.sha256(data)
+        digest.update(b"\0")
+        digest.update(words.encode())
+        key = digest.hexdigest()[:32]
         with self.lock:
             self._pin(key, pins)
             blob = self._read_verified(key)
@@ -694,15 +698,31 @@ class Vision:
             self.videos.pop(key, None)
 
     def _evict(self) -> None:
-        for k in [k for k in self.cache if k not in self.pinned]:
-            if self.cache_bytes <= VISION_CACHE_BYTES:
+        # Optional disk allowance for videos: a long clip can exceed the ordinary image cache all by
+        # itself. Keep that allowance independent of resident verified bytes and of response lifetimes.
+        video_budget = getattr(self, "video_cache_bytes", 0)
+        video_size = sum(entry[2] for key, entry in self.cache.items() if key in self.videos)
+        ordinary_size = self.cache_bytes - video_size if video_budget else self.cache_bytes
+        for key in list(self.cache):
+            if key in self.pinned:
+                continue
+            size = self.cache[key][2]
+            if video_budget and key in self.videos:
+                if video_size <= video_budget:
+                    continue
+                video_size -= size
+            else:
+                if ordinary_size <= VISION_CACHE_BYTES:
+                    continue
+                ordinary_size -= size
+            self._forget(key)
+        # Even disk-retained videos must not retain arbitrarily large immutable byte objects.
+        blobs = getattr(self, "_verified_blobs", {})
+        resident = sum(map(len, blobs.values()))
+        for key in list(blobs):
+            if resident <= VISION_CACHE_BYTES:
                 break
-            getattr(self, "_media_handles", {}).pop(k, None)
-            getattr(self, "_verified_blobs", {}).pop(k, None)
-            path, _, size, _ = self.cache.pop(k)
-            _unlink_quietly(path)
-            self.cache_bytes -= size
-            self.videos.pop(k, None)
+            resident -= len(blobs.pop(key))
 
     def _quit(self):
         with self.lock:                                   # the encodes write under it: QUIT must not split one
@@ -745,6 +765,7 @@ class EngineVision(Vision):
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}
         self.cache_bytes = 0
+        self.video_cache_bytes = int(cfg.get("video_cache_bytes", 0))
         self.media_cache = bool(cfg.get("media_cache", False))
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}

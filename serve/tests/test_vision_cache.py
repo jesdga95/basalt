@@ -517,3 +517,32 @@ class VisionCache(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class VideoDiskCache(unittest.TestCase):
+    def test_large_video_reuses_encoding_without_retaining_large_memory_blob(self):
+        for name, make in PATHS.items():
+            with self.subTest(path=name):
+                v = make()
+                self.addCleanup(shutil.rmtree, v.dir, True)
+                v.video_cache_bytes = 24
+                v.media_cache, v._verified_blobs = True, {}
+                calls = []
+
+                def encode(src, out, words):
+                    calls.append(src.read_bytes())
+                    out.write_bytes(b'x' * 12)
+                    return 'OK 1 2 2 0 0.0'
+
+                v._encv = encode
+                with mock.patch.object(vision, 'VISION_CACHE_BYTES', 4):
+                    first, rows = v.encode_media([('video', b'clip', {})])
+                    self.assertLessEqual(sum(map(len, v._verified_blobs.values())), 4)
+                    second, again = v.encode_media([('video', b'clip', {})])
+                    self.assertEqual(calls, [b'clip'])
+                    self.assertEqual(rows, again)
+                    self.assertEqual(first.read_bytes(), second.read_bytes())
+                    v.encode_media([('video', b'other', {})])
+                    v.encode_media([('video', b'third', {})])
+                    self.assertLessEqual(v.cache_bytes, 24)
+                    v.encode_media([('video', b'clip', {})])
+                    self.assertEqual(calls, [b'clip', b'other', b'third', b'clip'])

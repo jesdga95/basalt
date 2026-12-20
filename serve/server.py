@@ -463,11 +463,12 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         for line in cfg["start_lines"]:
             print(line, flush=True)
         if cfg.get("vision"):
-            mode = cfg["vision"].get("mode")
+            vision_cfg = {**cfg["vision"], "video_cache_bytes": max(0, a.video_cache_mib) << 20}
+            mode = vision_cfg.get("mode")
             if mode == "dynamic":
-                vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache})
+                vision = EngineVision({**vision_cfg, "media_cache": a.media_cache})
             else:
-                vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
+                vision = Vision(vision_cfg, log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
         has_grammar = known is not None and "--grammar" in known
@@ -686,6 +687,9 @@ def main() -> int:
     except ValueError as e:
         fail(str(e))
     shared = Shared(logs)
+    if a.responses_store_mib > 0:
+        from serve.api.response_store import ResponseStore
+        shared.response_store = ResponseStore(a.responses_store_mib << 20)
     shared.image_sources = image_sources
     shared.settings_view = settings_view(a.config, sys.argv[1:])
     used_argv = settings[0][1]

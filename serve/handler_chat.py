@@ -85,6 +85,16 @@ class ChatRoutes:
             self.wfile.flush()
 
     def _responses(self, req):
+        # Only the request that acquired the conversation lease may release it.
+        self._response_lease = False
+        try:
+            return self._responses_run(req)
+        finally:
+            store = self._response_store() if hasattr(self, "_response_store") else None
+            if store is not None and self._response_lease:
+                store.release(self._response_scope(), req)
+
+    def _responses_run(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
         try:
             ids, thinking, tools, max_new, asm, req, force = self._responses_prepare(req)
@@ -112,7 +122,10 @@ class ChatRoutes:
                     elif kind == "done":
                         done = x
             if done is not None and done["finish"] != "cancel" and not cancel.is_set():
-                yield from asm.finish(done)
+                final_events = asm.finish(done)
+                if getattr(self, "_response_store", lambda: None)() is not None:
+                    self._response_store().put(self._response_scope(), req, asm.snapshot())
+                yield from final_events
 
         generation = events()
         try:
@@ -188,7 +201,11 @@ class ChatRoutes:
             pass
 
     def _responses_prepare(self, req):
-        responses_api.check_request(req)
+        store = self._response_store() if hasattr(self, "_response_store") else None
+        if store is not None:
+            req = store.prepare(self._response_scope(), req)
+            self._response_lease = bool(req.get("conversation"))
+        responses_api.check_request(req, stateful=store is not None)
         messages = responses_api.input_messages(req, self.svc.dialect.late_system)
         items = req.get("input")
         if (not getattr(self.svc, "foreign_compaction_noted", False) and isinstance(items, list)

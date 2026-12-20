@@ -490,6 +490,9 @@ vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder e
 media-cache.flag = {action = "switch", scope = "entry"}
 media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
 media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}
+video-cache-mib.flag = {value = "MIB", type = "int", default = 0, scope = "entry"}
+video-cache-mib.help = "extra disk space for encoded videos, least recently used first (default: 0)"
+video-cache-mib.doc = {type = "MiB", default = "off", text = "Extra disk cache budget for encoded video, including videos larger than the normal media cache. Evicted in least-recently-used order."}
 image-url-host.flag = {value = "HOST[:PORT]", type = "image-url-host", action = "append"}
 image-url-host.help = "let requests from other machines name http(s) image URLs on exactly this host (repeatable; without a port, 80 and 443). A name must resolve to public addresses; an IP address is taken as written. Requests from this machine need no flag"
 image-url-host.doc = {type = "`HOST` or `HOST:PORT`, repeatable", default = "none", text = "Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md)"}
@@ -559,6 +562,9 @@ session-headers.doc = {type = "comma-separated header names", default = "none", 
 max-payload-mib.flag = {value = "MIB", type = "int", default = 256}
 max-payload-mib.help = "the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)"
 max-payload-mib.doc = {type = "MiB", default = "`256`", text = "Largest request body the server reads; a bigger one gets a 413."}
+responses-store-mib.flag = {value = "MIB", type = "int", default = 0}
+responses-store-mib.help = "in-memory Responses history budget for response IDs and conversations (default: 0, disabled)"
+responses-store-mib.doc = {type = "MiB", default = "off", text = "In-memory Responses history budget. Enables continuation by response and conversation ID; entries expire and do not survive a server restart."}
 debug.flag = {action = "switch"}
 debug.help = "log one line per request and the raw model text after each reply, and the engine's decode-gap warnings (--gap-warnings)"
 debug.doc = {type = "switch", default = "off", text = "One log line per request, and the raw model text."}

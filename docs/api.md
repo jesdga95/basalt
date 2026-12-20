@@ -38,3 +38,15 @@ check that both pages still render.
 
 `serve/tests/test_openapi.py` holds the routes the document must name, so a route added without a word in the
 document fails a test.
+
+Responses are stateless by default. `--responses-store-mib N` enables a bounded process-local JSON history
+store (at most N MiB, 1024 entries, one hour retention; restart clears it). Responses default to `store: true`
+in this mode; `store: false` leaves no retrievable response. Continue using `previous_response_id`, or create
+an id with `POST /v1/conversations` and pass `conversation: {"id": "conv_..."}`. These parameters are mutually
+exclusive. Instructions and tool declarations must be supplied anew; prior input, output and tool calls replay.
+`GET /v1/responses/{id}` retrieves and `DELETE /v1/responses/{id}` deletes a retained response. Unknown,
+evicted or expired ids return 404. Responses exceeding the budget are served without retention.
+
+History is scoped to the API credential, Origin and session header identity. Use the same headers when
+continuing or retrieving it. Without those headers, ids are bearer capabilities shared by the API's clients;
+only enable storage for trusted clients. Concurrent turns on one conversation return 409; clients should serialize them.

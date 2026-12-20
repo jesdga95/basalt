@@ -13,7 +13,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from serve.api.logs import stream_logs
-from serve.api.responses import error_body as responses_error_body
+from serve.api.responses import ResponsesError, error_body as responses_error_body
 from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
@@ -178,6 +178,35 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     return v
             v = req.get("session_id") if isinstance(req, dict) else None
             return v if isinstance(v, str) and v else None
+
+        def _response_store(self):
+            return getattr(shared, "response_store", None)
+
+        def _response_scope(self):
+            auth = self.headers.get("Authorization", "")
+            credential = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+            return (credential, self.headers.get("Origin", ""), self._session_id({}) or "")
+
+        def _stored_response(self, path, delete=False):
+            store = getattr(shared, "response_store", None)
+            if store is None or not path.startswith("/v1/responses/"):
+                return False
+            if not self._authorized() or self._foreign_page():
+                return True
+            rid = path[len("/v1/responses/"):]
+            try:
+                if "/" in rid or not rid.startswith("resp_"):
+                    raise ResponsesError("response not found", code="not_found", status=404)
+                result = store.delete(self._response_scope(), rid) if delete else store.get(self._response_scope(), rid)["response"]
+                self._json(200, result)
+            except ResponsesError as e:
+                self._json(e.status, e.body())
+            return True
+
+        def do_DELETE(self):
+            path = request_path(self.path)
+            if not _serves(path, surface) or not self._stored_response(path, delete=True):
+                self._json(404, responses_error_body("not found", code="not_found"))
 
         def _pin_session(self) -> bool:
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
@@ -400,6 +429,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         @starting_guard
         def do_GET(self):
             path = request_path(self.path)
+            if _serves(path, surface) and self._stored_response(path):
+                return
             if not _serves(path, surface):
                 self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
@@ -622,6 +653,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 req = json.loads(self._body(body_limit) or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path == "/v1/conversations" and getattr(shared, "response_store", None) is not None:
+                    if set(req) - {"model", "metadata", "items"} or req.get("metadata") not in (None, {}) or req.get("items") not in (None, []):
+                        return self._json(400, responses_error_body("conversation creation accepts no initial items or metadata", code="unsupported_parameter"))
+                    return self._json(200, shared.response_store.create_conversation(self._response_scope()))
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
                         raise ValueError('send an empty JSON object, or {"model": NAME}')
