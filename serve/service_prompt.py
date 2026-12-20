@@ -57,7 +57,7 @@ class ServicePrompt:
         `--reasoning-effort` when set): `none` when it is thinking off, `None` for a model with no effort levels."""
         if not self.dialect.caps["supports_reasoning_effort"]:
             return ["none"], None
-        key = (self.template, self.dialect, self.reasoning_effort)
+        key = (self.template, self.dialect, self.reasoning_effort, self.effort_end)
         if self._effort_probe is not None and self._effort_probe[0] == key:
             return self._effort_probe[1]
         probe = [{"role": "user", "content": "hi"}]
