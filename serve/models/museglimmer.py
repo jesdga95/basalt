@@ -166,10 +166,12 @@ class GlimmerParser:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call."""
+        """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call; one
+        cut before that is dropped, not sent as text."""
         out: list[Event] = []
         if self.state == "call":
-            self._emit_calls(out, self.buf)
+            if parse_calls(self.buf, self.tools):
+                self._emit_calls(out, self.buf)
         elif self.state in ("reasoning", "content"):
             if self.buf:
                 out.append(Event(self.state, self.buf))
