@@ -260,6 +260,29 @@ void index_before_name(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
+// A host allocation that fails while a conversation is read back (Windows refuses one at its commit limit, whatever
+// RAM is free) ends that load with an error, not with an exception out of the store: the file stays, and the next load
+// of the same match reads it.
+void failed_allocation_in_load(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[0], ids);
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.write(source(x), err));
+    const auto m = st.best(p.data(), p.size(), {}, true);
+    CHECK(m.tokens == (int64_t) ids.size());
+    SavedConversation got;
+    fail_new_of = ids.size() * sizeof(int32_t);   // the entry's tokens, copied at the start of the read
+    CHECK(!st.load(m, got, err) && err == "conversation store: allocation failed");
+    CHECK(fail_new_of == 0 && st.stats().files == 1);
+    fail_new_of = 0;
+    CHECK(st.load(m, got, err));
+    CHECK(same_state(got.live, x.live) && same_kv(got.kv, x.kv));
+    remove_dir(dir);
+}
+
 // A match names its entry: once the index has changed under it, a load reads that entry where it is now, and refuses
 // once it has left the index, never reading the conversation that took its place.
 void stale_match(const std::string& dir, uint64_t id) {
