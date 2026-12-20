@@ -141,11 +141,13 @@ class BenchFlags(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--vram-reserve-mib") + 1], "-1")
 
     def test_seed_is_the_benchs_and_is_not_passed_to_the_engine(self):
-        cmd = self.command("--seed", "7")
-        self.assertNotIn("--seed", cmd)
-        for bad in ("0", "-3", "x"):
-            r = subprocess.run([str(BENCH), "--model", "m.basalt", "--seed", bad], capture_output=True, text=True)
+        for seed in ("1", str(2**64 - 1)):
+            self.assertNotIn("--seed", self.command("--seed", seed))
+        for bad in ("0", "-3", "x", "7x", str(2**64)):
+            r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--model", "m.basalt", "--fixtures", str(self.fixtures),
+                                "--print-command", "--seed", bad], capture_output=True, text=True)
             self.assertEqual(r.returncode, 2)
+            self.assertIn("--seed", r.stderr)
 
     def test_built_ins_are_minimal(self):
         cmd = self.command()
@@ -153,6 +155,15 @@ class BenchFlags(unittest.TestCase):
         self.assertNotIn("--kv", cmd)
         self.assertNotIn("--resident-experts", cmd)
         self.assertNotIn("--grammar", cmd)
+
+    def test_empty_workload_selectors_are_rejected(self):
+        for flag, valid in (("-p", "16k"), ("-t", "prose")):
+            for args in ((flag, ","), (flag, valid, flag, "")):
+                with self.subTest(args=args):
+                    r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--fixtures", str(self.fixtures),
+                                        "--print-command", *args, "--", "test"], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 2)
+                    self.assertIn(f"{flag} needs at least one", r.stderr)
 
     def test_grammar_fixture_enables_grammar_and_stays_opt_in(self):
         self.assertNotIn("--grammar", self.command("-t", "conv,struct,prose"))
