@@ -414,16 +414,11 @@ bool Session::settle(int64_t pos, std::string& err) {
     const int n = (int) kept;
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
-    const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
-    const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-    if (n == win_rows_) {
+    const int64_t cc = gs.conv_cols();
+    if (n == win_rows_)
         cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
-    } else {
-        for (const BlockWeights& b : m_.blocks())
-            if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
-                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
-    }
+    else
+        gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
     gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last

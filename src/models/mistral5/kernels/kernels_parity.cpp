@@ -265,9 +265,52 @@ void test_residual() {
 }
 
 // ---- 2. the DeltaProduct --------------------------------------------------------------------------------------------
+// Partial acceptance replays a prefix of each layer's window, with a full window between records.
+void test_gdp_commit() {
+    const GdpShape s;
+    constexpr int layers = 32;
+    const int C = s.conv_cols(), A = s.heads * (1 + s.n);
+    const size_t S = (size_t) s.heads * kGdpV * kGdpK;
+    prefill_bench_detail::Rng rng(73);
+    const auto random_rows = [&](size_t n, float scale, float bias) {
+        std::vector<float> v(n);
+        for (float& x : v) x = scale * rng.unit() + bias;
+        return dev(v);
+    };
+    float* conv = random_rows((size_t) layers * kRows * C, 0.25f, -0.125f);
+    float* ab = random_rows((size_t) layers * kRows * A, 0.5f, 0.5f);
+    float* initial = random_rows(layers * S, 0.5f, -0.25f);
+    float* ref = zeros<float>(layers * S);
+    const auto serial = [&](int n) {
+        for (int l = 0; l < layers; ++l)
+            gdp_scan(conv + (size_t) l * kRows * C, ab + (size_t) l * kRows * A, A, ref + l * S, ref + l * S,
+                     n, s, nullptr, nullptr);
+    };
+    float* got = zeros<float>(layers * S);
+    const size_t bytes = layers * S * sizeof(float);
+    const uint64_t hashes[] = {0x92ca6fac71944a62ull, 0xb159d1125efe0031ull, 0xb4dc7fe8075fc122ull, 0x9e462745ae805510ull};
+    int i = 0;
+    for (int n : {1, 2, 3, kRows - 1}) {
+        cudaMemcpy(ref, initial, bytes, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(got, initial, bytes, cudaMemcpyDeviceToDevice);
+        serial(n);
+        gdp_commit(conv, ab, got, layers, n, s, nullptr);
+        const auto expected = host(ref, layers * S), actual = host(got, layers * S);
+        expect(std::memcmp(actual.data(), expected.data(), bytes) == 0, "gdp_commit: the bits of separate layers");
+        expect(prefill_bench_detail::fnv1a64(actual.data(), bytes) == hashes[i++], "gdp_commit: frozen state");
+        if (n <= 3) {
+            const double before = time_us([&] { serial(n); });
+            const double after = time_us([&] { gdp_commit(conv, ab, got, layers, n, s, nullptr); });
+            const double traffic = 2.0 * bytes + (double) layers * n * (C - s.q_cols() + A) * sizeof(float);
+            std::printf("bench gdp_commit %d rows: separate %.2f us, together %.2f us (%.0f effective GB/s, warm)\n", n, before, after,
+                        traffic / (after * 1e3));
+        }
+    }
+    for (float* p : {conv, ab, initial, ref, got}) cudaFree(p);
+}
+
 void test_gdp() {
     GdpShape s;
-    s.heads = 4;   // the release's 24 heads are 24 of these; fewer keep the host reference short
     const int R = 37, C = s.conv_cols(), H = s.heads, N = s.n, ABW = H * (1 + N);
     const int64_t ld = C + 64;
     auto proj = rnd((size_t) R * ld, -1, 1, 21), w = rnd((size_t) C * s.conv, -0.5f, 0.5f, 22);
@@ -407,6 +450,19 @@ void test_gdp() {
     const auto out = host(d_out, oref.size());
     expect(rel_err(out, oref, 1e-2) < 1e-3, "gdp_scan output");
     expect(rel_err(host(d_S, S.size()), S, 1e-2) < 1e-3, "gdp_scan state");
+
+    {   // Rebuild the same state from partial windows at different offsets.
+        float* committed = dev(S0);
+        for (int r = 0; r < R; r += kRows - 1)
+            gdp_commit(d_conv + (size_t) r * C, d_ab + (size_t) r * ABW, committed, 1, std::min(kRows - 1, R - r), s, nullptr);
+        const auto got = host(committed, S.size());
+        expect(got == host(d_S, S.size()), "gdp_commit: prefix splits are bitwise the full scan");
+        double abs_err = 0;
+        for (size_t i = 0; i < S.size(); ++i) abs_err = std::max(abs_err, std::fabs(got[i] - S[i]));
+        std::printf("gdp_commit vs FP64: max abs %.2e, max relative %.2e\n", abs_err, rel_err(got, S, 0));
+        expect(rel_err(got, S, 1e-2) < 1e-3, "gdp_commit vs FP64");
+        cudaFree(committed);
+    }
     // row by row from the same state: the same bits
     float* d_S1 = dev(S0);
     float* d_o1 = zeros<float>(oref.size());
@@ -964,6 +1020,7 @@ int main(int argc, char** argv) {
     try {
         test_residual();
         test_gdp();
+        test_gdp_commit();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_topk_split();
