@@ -169,6 +169,7 @@ class GlimmerParser:
         self.raw = ""
         self.block_called = False
         self.after_calls = False
+        self.started = False
 
     def _args(self, out: list, piece: str) -> None:
         if piece and self.stream_tools and self.call is not None:
@@ -177,14 +178,23 @@ class GlimmerParser:
     def _emit_call_end(self, out: list) -> None:
         if self.call is None:
             return
+        if not self.started:
+            out.append(Event("tool_start", call=self.call))
+            self._args(out, "{")
         self._args(out, "}")
         out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=self.args, id=self.call.id)))
         self.call = None
         self.sub = "between"
         self.raw = ""
+        self.started = False
 
     def _close_cut(self, out: list, tail: str) -> None:
         if self.call is None:
+            return
+        if not self.started:
+            self.call = None
+            self.sub = "between"
+            self.raw = ""
             return
         if self.sub == "value":
             self.raw += tail
@@ -335,8 +345,6 @@ class GlimmerParser:
                 self.sub = "invoke"
                 self.block_called = True
                 self.buf = rest[m.end():]
-                out.append(Event("tool_start", call=self.call))
-                self._args(out, "{")
                 return True
             if self._end_message(out):
                 return True
@@ -358,6 +366,10 @@ class GlimmerParser:
             text, null = frontend._text_kinds(self.schema)
             self.text_value = text and not null
             self.raw = ""
+            if not self.started:
+                out.append(Event("tool_start", call=self.call))
+                self._args(out, "{")
+                self.started = True
             self._args(out, ("" if self.first else ",") + _json(self.key) + ":")
             self.first = False
             if self.text_value:
