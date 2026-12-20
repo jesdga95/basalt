@@ -6,6 +6,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.media_file import MEDIA_NEEDED, MediaFile
 from serve.prompt import PromptText
 from serve.engine.process_control import ProgressDeadline, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
@@ -23,6 +24,10 @@ class EngineSolo:
         `stamps` (a dict): the request's `admitted` time (time.time()) is set in it when the engine first starts reading
         its prompt, and taken back should the KV pool send it back to wait; a later pass keeps the first one."""
         self.net_read = None
+        if isinstance(embeddings, MediaFile):
+            yield from self._generate_media(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
+                                            stamps)
+            return
         fallback = getattr(embeddings, "legacy_path", None)
         if fallback is None:
             yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
@@ -40,6 +45,27 @@ class EngineSolo:
             if not cancel.is_set():
                 yield from self._generate_once(ids, max_new, sampling, cancel, fallback(), session, stop_soon,
                                                pin_session, stamps)
+
+    def _generate_media(self, ids, max_new, sampling, cancel, media: MediaFile, session, stop_soon, pin_session, stamps):
+        """A request with pictures or videos. Those the engine has read before go by name; when it has to read one again
+        (its conversation is gone) it says so before the first token, and the request is sent again with their rows."""
+        started = False
+        while True:
+            try:
+                for token in self._generate_once(ids, max_new, sampling, cancel, media, session, stop_soon, pin_session,
+                                                 stamps):
+                    if token is not None and not started:
+                        started = True
+                        media.read()
+                    yield token
+                return
+            except EngineError as e:
+                if started or not str(e).startswith(MEDIA_NEEDED):
+                    raise
+                if cancel.is_set():
+                    return
+                if not media.supply(str(e)):
+                    raise
 
     def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session, stamps=None):
         run = self._run
