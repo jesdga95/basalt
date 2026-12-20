@@ -297,12 +297,13 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 
 /// Rows [RPB * blockIdx.x, + RPB) times columns [8 CT blockIdx.y, + 8 CT) of the Q8_1 activations X (column c's blocks at
 /// X + 9 c (n_in / 32) words). TY 46: block_mxfp8 rows; TY 30: BF16 rows.
-template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool PK = false>
+template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, int Width = 0, bool PK = false>
 __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
                                                            float* __restrict__ Y, int n_in, int n_out, int ncols) {
     __shared__ float s_part[8 * RPB * (WPB + 1)];
     pdl_launch_dependents();
     pdl_wait();
+    if constexpr (Width) n_in = Width;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
     mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, PK>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
                                              (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT, (int) threadIdx.x,
@@ -395,6 +396,9 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
                 launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
             } else if (wide_32w) {
                 launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+            } else if (mid_16w && n_in == 3072) {
+                // Six full iterations per warp. Keep the same two accumulation chains and reduction.
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 3072>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
             } else if (mid_16w) {
                 launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
             } else {
@@ -562,7 +566,7 @@ void native_mxfp8_mmvq_packed(const void* weights, const void* packed, float* y,
         (reinterpret_cast<uintptr_t>(packed) & 15) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
         throw std::invalid_argument("native MXFP8 packed MMVQ: null or misaligned pointer");
     const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) ((ncols + 31) / 32));
-    launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, true>, grid, dim3(256), 0, static_cast<cudaStream_t>(stream),
+    launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, true>, grid, dim3(256), 0, static_cast<cudaStream_t>(stream),
                static_cast<const uint8_t*>(weights), static_cast<const uint32_t*>(packed), y, n_in, n_out, ncols);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 packed MMVQ launch: ") + cudaGetErrorString(e));

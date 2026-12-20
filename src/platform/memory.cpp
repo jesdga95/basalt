@@ -1,6 +1,7 @@
 // src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
 // This file: locking memory resident and the host regions.
 #include "memory_internal.hpp"
+#include <new>
 #if defined(_WIN32)
 #include <psapi.h>
 #endif
@@ -603,6 +604,31 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
         mapping_bytes = bytes;
     }
     return p;
+}
+
+void* alloc_reclaimable(size_t bytes) {
+    if (bytes == 0) return nullptr;
+#if defined(_WIN32)
+    if (bytes >= kReclaimableAllocThreshold) {
+        void* p = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) throw std::bad_alloc();
+        return p;
+    }
+#endif
+    return ::operator new(bytes);
+}
+
+void free_reclaimable(void* p, size_t bytes) noexcept {
+    if (!p) return;
+#if defined(_WIN32)
+    if (bytes >= kReclaimableAllocThreshold) {
+        (void) VirtualFree(p, 0, MEM_RELEASE);
+        return;
+    }
+#else
+    (void) bytes;
+#endif
+    ::operator delete(p);
 }
 
 }  // namespace basalt::platform

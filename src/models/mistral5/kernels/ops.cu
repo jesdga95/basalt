@@ -112,10 +112,16 @@ __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict
 
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
 
+template <bool Full>
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
                                                                    float eps, float* __restrict__ out) {
     bk::pdl_wait();
+    // Ten experts at width 768 fill three columns per thread. Keep their weighted sums
+    // through the norm reduction, in the same column and slot order for every row count.
+    if constexpr (Full) k = 10, width = 3 * kThreads;
+    const int count = Full ? 3 : (width + kThreads - 1 - (int) threadIdx.x) / kThreads;
+    float saved[3];
     const int r = blockIdx.x;
     float* o = out + (size_t) r * width;
     // the slots' loads unrolled (k <= kMaxSlots), so they are in flight together; the sum keeps its slot order
@@ -123,7 +129,8 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
 #pragma unroll
     for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
     float ss = 0.f;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
         float ev[kMaxSlots];
 #pragma unroll
         for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
@@ -131,11 +138,15 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
 #pragma unroll
         for (int j = 0; j < kMaxSlots; ++j)
             if (j < k) v += wj[j] * ev[j];
-        o[i] = v;
+        if constexpr (Full) saved[c] = v;
+        else o[i] = v;
         ss += v * v;
     }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
-    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        o[i] = (Full ? saved[c] : o[i]) * inv * norm[i];
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -768,8 +779,8 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
                     void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine: more than 16 slots a row");
-    bk::launch_pdl(latent_combine_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
-        eps, out);
+    auto kernel = k == 10 && width == 3 * kThreads ? latent_combine_kernel<true> : latent_combine_kernel<false>;
+    bk::launch_pdl(kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm, eps, out);
     check("latent_combine");
 }
 
