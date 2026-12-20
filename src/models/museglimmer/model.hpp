@@ -109,6 +109,7 @@ public:
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, void** host_ptr, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
@@ -132,6 +133,8 @@ private:
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
+    void* embd_host_ = nullptr;              ///< mapped pinned host memory for token_embd when single-card free memory is tight
+    void* head_host_ = nullptr;              ///< mapped pinned host memory for output/lm_head when single-card free memory is tight
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;

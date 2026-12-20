@@ -160,6 +160,8 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (embd_host_) cudaFreeHost(embd_host_);
+    if (head_host_) cudaFreeHost(head_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -248,6 +250,41 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     return m.scale != nullptr;
 }
 
+bool MuseGlimmerModel::mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                                       void** host_ptr, std::string& err) {
+    namespace nvfp4p = basalt::kernels::nvfp4p;
+    const TensorRef* t = pack_.find(name + ".weight");
+    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
+        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    void* hp = nullptr;
+    if (cudaHostAlloc(&hp, t->bytes, cudaHostAllocMapped) != cudaSuccess || !hp) {
+        err = "out of pinned host memory loading " + name;
+        return false;
+    }
+    if (host_ptr) *host_ptr = hp;
+    void* dp = nullptr;
+    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
+        err = "cannot map pinned host memory for " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.host = static_cast<uint8_t*>(hp);
+    it.dev = nullptr;
+    reads.add(it);
+    m.w = static_cast<const uint8_t*>(dp);
+    m.rows = rows;
+    m.K = K;
+    host_weight_bytes_ += t->bytes;
+    m.scale = small_f32(name + ".scale", reads, file, err);
+    return m.scale != nullptr;
+}
+
 bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                 Mat& nv, StqMat& stq, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
@@ -290,6 +327,25 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     return attach_bytes(p, context, kv, sessions, drafter) + 256 * kMiB;
 }
 
+uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& req, int64_t want) {
+    const Geometry& g = pack.geo;
+    const LayerSlab slab = make_layer_slab(g);
+    uint64_t w = (uint64_t) g.n_layers * core::cuda_malloc_bytes(slab.slab_bytes);
+    for (const auto& [name, t] : pack.tensors) {
+        if (name.starts_with("dflash.") || name.starts_with("v.")) continue;
+        if (name.starts_with("blk.") && name.ends_with(".weight") && t.type == kTypeNvfp4Planes) continue;
+        if (t.type == kTypeBF16) {
+            w += core::cuda_malloc_bytes(t.bytes * 2);
+            continue;
+        }
+        if (name.ends_with(".ffn_up.input_scale")) continue;
+        w += core::cuda_malloc_bytes(t.bytes);
+    }
+    if (req.draft) w += drafter_card_bytes(pack);
+    w += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
+    return w;
+}
+
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
     std::string err;
@@ -322,7 +378,28 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+    // Keep token_embd and output/lm_head in mapped pinned host RAM on single-card loads whose weights + workspace + one
+    // conversation exceed free VRAM.
+    bool map_embd_host = false;
+    if (!cut_.split()) {
+        size_t free_b0 = 0, total_b0 = 0;
+        basalt::core::gpu_mem_info(&free_b0, &total_b0);
+        const program::VramReserve res0 =
+            program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+        const bool has_draft0 = req.draft && g.draft.layers > 0;
+        const uint64_t spare0 = (uint64_t) res0.mib * kMiB + vision_room(pack_, req.vision, has_draft0);
+        const uint64_t n_sess0 = (uint64_t) std::max(req.sessions, 1);
+        const uint64_t need0 = packed_card_weight_bytes(pack_, req, want) + shared_bytes(g, want, kv_, (int) n_sess0, has_draft0, pack_.has_stq) + spare0 +
+                               kSessionOwn + conv_bytes(g, want, kv_, has_draft0);
+        if (need0 > (uint64_t) free_b0) map_embd_host = true;
+    }
+
+    if (map_embd_host) {
+        if (!mat_host_mapped("token_embd", Vr, E, reads, file, embd_, &embd_host_, err) ||
+            !mat_host_mapped("output", Vr, E, reads, file, head_, &head_host_, err)) return fail(err);
+    } else {
+        if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+    }
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -588,6 +665,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
     c.kv_full = conv;
+    if (c.weights + need > c.free) {
+        if (const TensorRef* te = pack.find("token_embd.weight")) {
+            const uint64_t embd_vram = core::cuda_malloc_bytes(te->bytes);
+            if (c.weights >= embd_vram && (ask.host_available == 0 || ask.host_available >= te->bytes)) {
+                c.weights -= embd_vram;
+                p.host.pinned += te->bytes;
+            }
+        }
+        if (const TensorRef* he = pack.find("output.weight")) {
+            const uint64_t head_vram = core::cuda_malloc_bytes(he->bytes);
+            if (c.weights >= head_vram && (ask.host_available == 0 || ask.host_available >= he->bytes)) {
+                c.weights -= head_vram;
+                p.host.pinned += he->bytes;
+            }
+        }
+    }
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
