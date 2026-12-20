@@ -425,6 +425,12 @@ int run_batch_plan_test() {
         const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
         check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),
               "batch_confident_shares: active_slots preserves full-round theta (0.50 vs 0.25)");
+        const std::vector<std::vector<double>> c8(8, {0.8, 0.7, 0.35, 0.2});
+        check(batch_confident_shares(c8, 16, 64, 8) == Rows(8, 3),
+              "batch_confident_shares: slots=16 at busy=8 keeps theta=0.50 instead of halving to 0.25");
+        const std::vector<std::vector<double>> c4(4, {0.8, 0.7, 0.35, 0.2});
+        check(batch_confident_shares(c4, 16, 64, 4) == Rows(4, 4),
+              "batch_confident_shares: slots=16 at busy=4 lowers theta to 0.25");
     }
 
     {   // GroupPolicy: the groups a round takes follow what the rounds measured
