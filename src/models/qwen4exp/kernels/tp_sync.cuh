@@ -8,7 +8,15 @@
 
 namespace basalt::kernels::tp_detail {
 
-constexpr uint64_t kTimeoutCycles = 15000000000ULL;
+// a wait for the other card gives up after this long on the GPU's global timer (ns): the same wall time on any two cards,
+// whatever their clocks
+constexpr uint64_t kTimeoutNs = 1000000000ULL;
+
+__device__ __forceinline__ uint64_t global_ns() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
 
 __device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t val) {
     asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
@@ -40,12 +48,12 @@ __device__ __forceinline__ void give_up(const uint32_t* abort_flag, uint32_t* ti
 
 __device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t target,
                                                   const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    const uint64_t t0 = clock64();
+    const uint64_t t0 = global_ns();
     uint32_t spins = 0;
     while (ld_acquire_gpu_u64(sig) < target) {
         if ((++spins & 4095u) == 0u) {
             if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
-                (clock64() - t0) > kTimeoutCycles) {
+                (global_ns() - t0) > kTimeoutNs) {
                 give_up(abort_flag, timeout_flag);
                 break;
             }
@@ -120,12 +128,12 @@ __device__ __forceinline__ uint64_t warp_max_u64(uint64_t v) {
 
 __device__ __forceinline__ void spin_wait_sig(const uint64_t* sig, uint64_t target,
                                               const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    const uint64_t t0 = clock64();
+    const uint64_t t0 = global_ns();
     uint32_t spins = 0;
     while (ld_acquire_sys_u64(sig) < target) {
         if ((++spins & 4095u) == 0u) {
             if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
-                (clock64() - t0) > kTimeoutCycles) {
+                (global_ns() - t0) > kTimeoutNs) {
                 give_up(abort_flag, timeout_flag);
                 break;
             }
