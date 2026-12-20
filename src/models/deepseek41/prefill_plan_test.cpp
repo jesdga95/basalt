@@ -16,6 +16,22 @@ static int g_fail = 0;
 
 int main() {
     constexpr uint64_t GiB = 1ull << 30;
+    // Unaligned mixed-size experts must neither read outside the pack section nor
+    // overwrite a neighbouring slot, even with both ends on different pages.
+    {
+        constexpr uint64_t page = 4096, section = 123, length = 32 * page, largest = 3 * page + 1;
+        for (const uint64_t bytes : {page - 1, page, page + 1, largest}) {
+            for (uint64_t left = 0; left < 2 * page; ++left) {
+                for (uint64_t off : {section + left, section + length - bytes - left}) {
+                    const auto s = file_span(section, length, off, bytes, page);
+                    CHECK(s.offset >= section && s.offset + s.bytes <= section + length);
+                    CHECK(s.offset + s.skip == off && s.skip + bytes <= s.bytes);
+                    CHECK(s.bytes <= file_stride(largest, page));
+                    if (left >= page) CHECK(s.offset % page == 0 && s.bytes % page == 0);
+                }
+            }
+        }
+    }
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {
         constexpr int kLayers = 40, kSkip = 20, kWin = 128;
