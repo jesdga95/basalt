@@ -138,13 +138,6 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         return false;
     }
     actual_bytes_.vram += ring_idx_bytes;
-    if (cudaMalloc(&d_dev_ctl_, sizeof(KvDiskDevCtl)) != cudaSuccess ||
-        cudaMemset(d_dev_ctl_, 0, sizeof(KvDiskDevCtl)) != cudaSuccess) {
-        err = "kv_disk: cudaMalloc dev_ctl failed";
-        cleanup_on_fail();
-        return false;
-    }
-    actual_bytes_.vram += sizeof(KvDiskDevCtl);
     if (cudaMalloc(&d_ring_slots_, ring_idx_bytes) != cudaSuccess) {
         err = "kv_disk: cudaMalloc ring index buffers failed";
         cleanup_on_fail();
