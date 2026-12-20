@@ -4,7 +4,15 @@ The native adapter runs text inference on one Blackwell GPU with one session and
 
 ## Pack
 
-Use a complete checkpoint directory with its safetensors index, all shards, config, tokenizer files and chat template.
+Download the [combined NVFP4 target and DSpark pack](https://huggingface.co/ai-inspire/MiniCPM5-15B-A2.5B-Basalt/resolve/main/MiniCPM5-15B-A2.5B-NVFP4-DSpark.basalt) from [Hugging Face](https://huggingface.co/ai-inspire/MiniCPM5-15B-A2.5B-Basalt/tree/main):
+
+```sh
+hf download ai-inspire/MiniCPM5-15B-A2.5B-Basalt MiniCPM5-15B-A2.5B-NVFP4-DSpark.basalt --local-dir .
+```
+
+The file is 11,156,270,288 bytes (10.39 GiB). SHA256: `70bf53f364ce3df25ccedb462f5446ab0d9745ee659bbc2890a1f1f08e19d354`. MiniCPM5 support is experimental until [PR #3129](https://github.com/jesdga95/basalt/pull/3129) is merged.
+
+To build a target-only pack locally, use a complete checkpoint directory with its safetensors index, all shards, config, tokenizer files and chat template.
 
 ```sh
 python3 tools/convert/convert.py --checkpoint MiniCPM5-NVFP4 --out MiniCPM5.basalt
@@ -25,13 +33,13 @@ Set `--max-context` in tokens (up to 524288, subject to VRAM) and choose `--kv f
 
 ## Drafting
 
-To include the OpenBMB MiniCPM5-15B-A2.5B-DSpark checkpoint, point `--drafter` at the directory containing its `config.json` and BF16 `model.safetensors`.
+The downloaded pack already includes DSpark. To build it locally with the OpenBMB MiniCPM5-15B-A2.5B-DSpark checkpoint, point `--drafter` at the directory containing its `config.json` and BF16 `model.safetensors`.
 
 ```sh
-python3 tools/convert/convert.py --checkpoint MiniCPM5-NVFP4 --drafter MiniCPM5-DSpark --out MiniCPM5-DSpark.basalt
+python3 tools/convert/convert.py --checkpoint MiniCPM5-NVFP4 --drafter MiniCPM5-DSpark --out MiniCPM5-15B-A2.5B-NVFP4-DSpark.basalt
 ```
 
-Use the resulting pack and pass `--spec 8` to the engine or server. DSpark shares the target embeddings and output head and proposes up to seven tokens. The target verifies those tokens in one causal pass. The server chooses how many proposals to verify from the predicted acceptance probabilities. Set `--suffix-draft 0` to disable prompt lookup for a drafter-only measurement.
+To enable drafting, pass `--spec 8` to the engine or server. DSpark shares the target embeddings and output head and proposes up to seven tokens. The target verifies those tokens in one causal pass. The server chooses how many proposals to verify from the predicted acceptance probabilities. Set `--suffix-draft 0` to disable prompt lookup for a drafter-only measurement.
 
 The server stops the Markov chain once its window policy rules out the next proposal. Direct CLI generation uses a fixed window and computes all proposals. With DSpark active, the embedding and Markov input tables use about 574 MiB of page-locked host memory to leave VRAM for experts.
 
@@ -42,7 +50,7 @@ With `--spec 0` or `--spec 1` the engine skips the drafter weights and its five 
 From the repository root, with a build that includes `minicpm5`, run the local server.
 
 ```sh
-python3 -m serve.server --model MiniCPM5.basalt --engine-bin bin/basalt \
+python3 -m serve.server --model MiniCPM5-15B-A2.5B-NVFP4-DSpark.basalt --engine-bin bin/basalt \
     --alias minicpm5 --host 127.0.0.1 --port 18957 --max-context 8192
 ```
 
@@ -69,7 +77,7 @@ A seed fixes the sampler draws. Adaptive expert placement can still change which
 With testing enabled, build the `minicpm5_checkpoint_round_trip` target and supply the pack to CTest. Replace `build` with your CMake build directory.
 
 ```sh
-BASALT_MINICPM5_PACK="$PWD/MiniCPM5.basalt" ctest --test-dir build -R '^minicpm5_checkpoint_round_trip$' --output-on-failure
+BASALT_MINICPM5_PACK="$PWD/MiniCPM5-15B-A2.5B-NVFP4-DSpark.basalt" ctest --test-dir build -R '^minicpm5_checkpoint_round_trip$' --output-on-failure
 ```
 
 The test runs FP16 and INT8, freezes expert placement and checks exact logit equality across split prompts and KV save, overwrite and restore. It also checks greedy selection, log probabilities, token masks, logit bias and invalid positions. It compares every row of an eight-token window with individual decode calls. With a DSpark pack it also checks early stopping against the full proposal and repeats the proposal after a cache restore. It skips without a pack or GPU. Replay checks consistency within Basalt.
@@ -79,7 +87,7 @@ The test runs FP16 and INT8, freezes expert placement and checks exact logit equ
 Use PyTorch with CUDA, NumPy and safetensors. Supply the checkpoint used to create the pack. The diagnostic reads the original tensors independently of the converter and saves raw FP32 logits and engine logs in the output directory.
 
 ```sh
-python3 tests/models/minicpm5/forward_parity.py --pack MiniCPM5.basalt \
+python3 tests/models/minicpm5/forward_parity.py --pack MiniCPM5-15B-A2.5B-NVFP4-DSpark.basalt \
     --nvfp4 MiniCPM5-NVFP4 --out build/minicpm5-parity --tiers 100 50 16
 ```
 
