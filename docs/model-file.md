@@ -102,3 +102,7 @@ The NVFP4 pack: [Hy4-flash packs](model-file/hy4-flash.md#hy4-flash-nvfp4-pack).
 ## Mistral 5 Nano pack
 
 [Mistral 5 Nano pack](model-file/mistral5.md).
+
+## Muse Glimmer 1.5 pack
+
+[Muse Glimmer 1.5 pack](model-file/museglimmer.md).

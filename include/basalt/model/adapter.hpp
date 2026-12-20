@@ -243,9 +243,12 @@ public:
     /// False keeps main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights
     /// once, and drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
-    /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
-    /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
-    virtual bool full_draft_windows() const { return false; }
+    /// A model whose batch rounds of `slots` running slots always draft and give every slot its whole draft window within
+    /// round_rows(): no round without drafts, no per-slot or per-round draft share below what round_rows() holds.
+    virtual bool full_draft_windows(int slots) const {
+        (void) slots;
+        return false;
+    }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -333,6 +336,10 @@ public:
     virtual int prompt_fold_window() const { return 1; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
+    /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
+    /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
+    /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
+    virtual int64_t checkpoint_lag_rows() const { return 0; }
     /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a
     /// decode window holds). A model that reads its short prompts in windows of a set width returns it, so a folded prompt
     /// is cut where its solo read is.
@@ -528,6 +535,17 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_patches() const { return false; }
+    /// For a model that reads video through its own processor instead (reads_video): the video file at `path` sampled
+    /// at `fps` frames a second (0: the rate the model's processor names), at most `max_frames`, encoded a two-frame group at a time: `group(rows, n)` takes each
+    /// group's `n` rows (false: stop, with the writer's error); `groups`, `grid` and `times` (each group's time in
+    /// seconds, as the model's prompt writes it) describe what was given.
+    virtual Result encode_video(const std::string& path, double fps, int max_frames,
+                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                                ImageGrid& grid, std::vector<double>& times) {
+        (void) path; (void) fps; (void) max_frames; (void) group; (void) groups; (void) grid; (void) times;
+        return {Status::NotImplemented, "this model reads no video"};
+    }
+    virtual bool reads_video() const { return false; }
     /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };

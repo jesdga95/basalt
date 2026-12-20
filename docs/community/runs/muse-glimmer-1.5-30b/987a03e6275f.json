@@ -1,0 +1,39 @@
+{
+  "submitter": "s.zybnev",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 55.9,
+      "sm_mhz": 2932,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 68.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 13618.1,
+  "prefill_64k_tps": 10027.2,
+  "decode_tps": 608.6,
+  "decode_conv_tps": 305.1,
+  "decode_struct_tps": 1094.7,
+  "decode_prose_tps": 225.9,
+  "accept_conv_pct": 20.7,
+  "accept_struct_pct": 95.2,
+  "accept_prose_pct": 13.4,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 14.9,
+  "draft_len_prose": 14.8,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "CPU amd-pstate-epp performance, headless (gdm3 stopped, dGPU compute only), stock 575W/13801MHz."
+}

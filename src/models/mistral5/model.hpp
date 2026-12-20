@@ -7,6 +7,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
@@ -78,6 +79,7 @@ struct MtpWeights {
     MoeWeights moe;
 };
 
+struct Sizing;
 class TierExperts;
 class PromptPath;
 struct BatchScratch;
@@ -144,6 +146,10 @@ public:
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
+    /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
+    /// off the card, less what the open prompt path already holds; 0 when the card holds only copies, which a prompt
+    /// borrows instead.
+    uint64_t prompt_room() const;
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -154,7 +160,7 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool draft_vocab(std::string& err);
-    bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
+    bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;
@@ -181,6 +187,7 @@ private:
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
+    uint64_t prompt_reserve_bytes_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;
@@ -204,5 +211,29 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
+
+/// The device bytes batch_init takes (the sessions' shared scratch) for `rows` batch rows.
+uint64_t scratch_bytes(const Geometry& g, int rows, int64_t context, bool mtp);
+
+/// What the start sizes beside the experts' tier for a context: the slots, the rows of a batch window, the KV pool's cells
+/// and budget, and `need`, the bytes the tier keeps free beside its copies (cells, the slots' state room, the shared scratch
+/// and the kernel modules' room). One function sizes the start and its dry run.
+struct Sizing {
+    int slots = 1, batch_rows = 0;
+    uint64_t cells = 0, pool = 0, need = 0;
+};
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, int slots, bool frozen);
+/// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
+uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
+/// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.
+core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot);
+/// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
+/// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
+std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& path, std::string& note);
+/// The device bytes the MTP head takes beside the weights: the draft head's rows, their map and the spare rows' staging
+/// (`ids` tokens in the list, 0 for the whole head, which takes no rows of its own) and the 2-bit copy of its rows.
+uint64_t draft_head_bytes(const Geometry& g, size_t ids);
+/// The dry run (--gpu-plan's memory section): the main card's start and, in gpu-mode peer, the experts' blocks on the others.
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
 }  // namespace basalt::models::mistral5

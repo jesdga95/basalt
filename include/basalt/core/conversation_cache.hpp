@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/conversation_buffer.hpp"
+#include "basalt/core/conversation_budget.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -701,15 +702,17 @@ public:
         return std::nullopt;
     }
 
-    // Reserve before allocating a snapshot. held is an incoming image removed
-    // with take() but still alive during the exchange; count it against RAM too.
+    /// Whether the budgeted tier could take an image of `incoming` bytes beside `held` at all,
+    /// eviction aside.
+    bool holds(size_t incoming, size_t held = 0, size_t warm_credit = 0) const {
+        return budget_holds(enabled(), budget_, prefault_bytes(), incoming, held, warm_credit);
+    }
+
+    // Reserve before allocating a snapshot. held (an image still alive after take()) counts against RAM too.
     // Every parked conversation counts toward the budget, idle slots' included: over it, the oldest leaves
     // first across both kinds (the budgeted ones before the slots'), to the tier below when spilling.
     bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0) {
-        const size_t warm = prefault_bytes();
-        const size_t extra = warm - std::min(warm, warm_credit);
-        if (extra > SIZE_MAX - held) return false;
-        held += extra;
+        held = budget_room_held(held, warm_credit, prefault_bytes());   // saturates; the budget test below refuses the overflow
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         // Retained K/V is optional active storage: dropped FIRST, before any parked conversation is evicted (the
         // RAM-shed contract). Eviction then runs on the same currency admission uses - accounted_bytes(), retained
@@ -731,10 +734,7 @@ public:
     /// Whether the RAM tier could hold this slot image after evicting other parks. Warm bytes used by the capture
     /// are already counted as part of the image.
     bool can_fit_slot(size_t incoming, size_t warm_credit = 0) const {
-        if (!enabled()) return true;
-        const size_t warm = prefault_bytes();
-        const size_t extra = warm - std::min(warm, warm_credit);
-        return incoming <= budget_ && extra <= budget_ - incoming;
+        return !enabled() || holds(incoming, 0, warm_credit);
     }
 
     /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots when the cache is disabled (the caller
@@ -908,8 +908,7 @@ private:
             const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
             bool refused = false;
             each_kv_range(e, [&](const void* p, size_t n) {
-                if (refused) return;
-                if (locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
+                if (refused || locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
                 const size_t ask = std::min(n, cap - locked_);
                 const size_t bytes = range_lock_->lock(p, ask);
                 skipped_ += n - bytes;

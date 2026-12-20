@@ -30,31 +30,72 @@ int64_t proj_width(const Geometry& g) {
 // `batch`: a batch window's (every row on the window kernels, the attention a segment of at most kRows rows at a time);
 // otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
 template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false) {
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool reuse = false) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
     w.streams = f((int64_t) R * kStreams * E);
-    w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
-    // In a prompt the routed experts finish before the mixer starts, and the shared MLP
-    // follows it on the same stream. A decode window can run the two streams concurrently.
+    // Prompt chunks finish the routed branch before the mixer and the shared MLP. Window branches can overlap.
     const bool chunk = R > kRows && !batch;
+    // Count disjoint buffers for the tier's placement budget. Reuse their space only when laying out a prompt:
+    // shrinking the budget itself would change which experts decode on the CPU after the prompt.
+    const bool share = chunk && reuse;
+    const int64_t hidden = R * E;
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
-    w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
+    const size_t planes = chunk ? ExpertBufs::hidden_bytes(g, R) : 0;
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
-    w.conv = f(std::max((int64_t) R * g.gdp.conv_cols(), chunk ? att : 0));
-    w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));   // a prompt slice's rows also hold their inner products
     const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
-    w.go = f(out), w.gn = f(out);
-    w.xln = f(R * E), w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
-    w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
-    w.att = chunk ? w.conv : f(att);
+    // The expert outputs, sparse attention outputs and final rows are live at different times.
+    // Only the convolution needs the whole projection at once.
+    const int64_t conv = (int64_t) R * g.gdp.conv_cols(), pairs = P * g.n_latent;
+    const int64_t prefix = std::max(att + (int64_t) 2 * R * g.head_dim, 2 * hidden);
+    const int64_t front = std::max((int64_t) ((planes + 255) / 256 * 64), prefix);
+    const int64_t tail = std::max({att, pairs, hidden});
+    const bool split = share && front % 64 == 0 && front + tail <= (int64_t) (proj / sizeof(float));
+    // The router and MLP finish reading their inputs before their products write the hidden planes.
+    // Keep xr beyond QKV and the MTP concat, before the final rows. The two indexer buffers then share xa.
+    const bool pack = split && prefix % 64 == 0 && prefix + hidden <= front && out % 64 == 0 && 2 * out <= hidden;
+    // Once the experts have been combined their rows can hold the update. Keep it past both
+    // the sparse attention output and the final rows, which can be live with the update.
+    const int64_t offset = std::max(att, hidden), history = g.gdp.history_floats(R);
+    const int64_t records = (int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n());
+    const bool overlay = split && offset % 64 == 0 && offset + hidden <= tail && (hidden - records) % 64 == 0 &&
+                         std::max({history, out, hidden / 2}) + records <= hidden;
+    w.xa = f(hidden), w.xr = pack ? nullptr : f(hidden);
+    if (!share) w.xf = f(hidden);
+    w.upd = overlay ? nullptr : f(hidden), w.routed = f(hidden);
+    auto temp = [&](int64_t n, float* reuse_row) { return share && n <= hidden ? reuse_row : f(n); };
+    if (!share) w.hn = f(hidden);
+    w.proj = (float*) a(std::max(proj, planes));
+    if (pack && w.proj) w.xr = w.proj + prefix;
+    if (share) w.xf = w.xr;
+    // The last read of xa is the decay projection. The convolution history dies before the scan writes go.
+    if (split) w.conv = temp(history, w.xa);
+    else w.conv = f(share ? std::max(history, tail) : std::max(conv, chunk ? att : 0));
+    float* scratch = split && w.proj ? w.proj + front : w.conv;
+    if (share) w.hn = scratch;
+    if (overlay && scratch) w.upd = scratch + offset;
+    // Keep the decay records past the BF16 input in the first half of xa, the history and the scan output.
+    // The MXFP8 input in the second half is dead by the time the decay product writes its records.
+    w.ab = overlay && w.xa ? w.xa + (hidden - records) : temp(records, w.upd);
+    w.go = temp(out, w.xa);
+    w.xln = share ? w.xr : f(hidden);
+    w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
+    w.qf = chunk ? (pack && w.xa ? w.xa + out : temp(out, w.xr)) : f(idx);
+    w.qw = f((int64_t) R * kIdxMaxHeads);
+    w.att = chunk ? scratch : f(att);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
-    w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
+    // The router and latent projection finish before the expert rows arrive. If those rows
+    // cover the update, combine into the spent router input instead.
+    const int64_t logits = (int64_t) R * g.n_expert, latent = (int64_t) R * g.n_latent;
+    const bool fit = share && logits + latent <= hidden && logits % 64 == 0;
+    w.rlog = fit ? w.upd : f(logits), w.rw = f(P);
+    w.lat = fit ? (w.upd ? w.upd + logits : nullptr) : f(latent);
+    w.latn = overlay && fit ? w.xr : share ? w.lat : f(latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
     w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
@@ -67,11 +108,11 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         bk::native_expert_gateless(L, g.clamp);
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
-    w.ex_rows = f(P * g.n_latent);
+    w.ex_rows = share ? scratch : f(pairs);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
-    w.scores = f(w.score_cap);
+    w.scores = temp(w.score_cap, w.upd);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
@@ -91,7 +132,7 @@ std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
 // DeltaProduct states and records, its window's logits and final states, its picks, its drafter's own rows.
 struct Own {
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
-    float *logits = nullptr, *tap = nullptr, *h_last = nullptr;
+    float *logits = nullptr, *h_last = nullptr;
     int32_t* pick = nullptr;
 };
 
@@ -104,7 +145,7 @@ void lay_own(Own& o, const Geometry& g, A&& a) {
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
     o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
     o.logits = f((int64_t) kRows * g.n_vocab);
-    o.tap = f(kRows * E), o.h_last = f(E);
+    o.h_last = f((kRows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
     o.pick = (int32_t*) a(4 * 32);
 }
 
@@ -154,18 +195,19 @@ size_t lp_floats(const Geometry& g) {
 
 }  // namespace
 
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes) {
-    bool ok = true;
+uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share) {
+    Work w;
     uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
     lay_work(w, g, R, context, [&](size_t b) -> void* {
-        if (!bufs) {
-            sum += core::cuda_malloc_bytes(std::max<size_t>(b, 16));
-            return mark;
-        }
-        return core::device_take(*bufs, b, ok);
-    });
-    if (bytes) *bytes = sum;
+        sum += core::cuda_malloc_bytes(std::max<size_t>(b, 16));
+        return nullptr;
+    }, false, share);
+    return sum;
+}
+
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs) {
+    bool ok = true;
+    lay_work(w, g, R, context, [&](size_t b) { return bufs.take(b, ok); }, false, true);
     // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.
     return ok;
 }
@@ -220,6 +262,33 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
         lay_row_kv(b, g, count);
     }
     return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
+}
+
+uint64_t scratch_bytes(const Geometry& g, int rows, int64_t context, bool mtp) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    Work w;
+    lay_work(w, g, kRows, context, count);
+    if (mtp) {
+        Drafts d;
+        lay_drafts(d, g, context, count);
+    }
+    count(lp_floats(g) * 4);
+    if (rows > 0) {
+        lay_work(w, g, rows, context, count, true);
+        count((size_t) rows * g.n_vocab * 4);
+        if (mtp) {
+            BatchScratch b;
+            lay_batch_drafts(b, g, rows, count);
+        }
+        BatchScratch b;
+        lay_row_kv(b, g, count);
+    }
+    return sum;
 }
 
 BatchScratch::~BatchScratch() {
@@ -291,8 +360,11 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
 bool Mistral5Model::shared_init(std::string& err) {
     int prio_least = 0, prio_greatest = 0;
     cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_greatest) != cudaSuccess) {
+    // On one card let the mixer's short kernels run between waves of the routed products.
+    // A peer tier keeps the side stream at high priority for its handoffs.
+    const bool peer = experts_->peer();
+    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
@@ -352,7 +424,7 @@ bool Session::init(std::string& err) {
     }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
-    logits_ = o.logits, lp_ = m_.batch().lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
+    logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick;
     void* h = nullptr;
     if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
@@ -414,31 +486,25 @@ bool Session::settle(int64_t pos, std::string& err) {
     const int n = (int) kept;
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
-    const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
-    const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-    if (n == win_rows_) {
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+    const int64_t cc = gs.conv_cols();
+    if (n < win_rows_) {
+        gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
+    } else if (graphs_.empty()) {
+        // Batch windows read both addresses from the segment table staged each time.
+        // Once a solo graph captures them the two buffers must stay in their roles.
+        std::swap(gs_, gs_win_);
     } else {
-        for (const BlockWeights& b : m_.blocks())
-            if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
-                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
     }
     gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
         if (from < to) {
-            std::vector<int32_t> next;
-            for (int64_t i = from; i < to; ++i) next.push_back(win_tok_[(size_t) (i + 1 - win_pos_)]);
-            const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
-            if (from == win_pos_ - 1) {   // the row before the window first: its state is h_last_
-                cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
-                if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
-            } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
-                return false;
-            }
+            // State i predicts token i+1. The previous state sits immediately before the window's taps.
+            const size_t first = (size_t) (from + 1 - win_pos_);
+            const float* h = h_last_ + first * g_.n_embd;
+            if (!mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) return false;
         }
         cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
         mtp_next_ = to;

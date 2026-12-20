@@ -1,7 +1,8 @@
 // tests/kernels/logprobs_parity.cpp - row_logprobs (basalt/kernels/logprobs.hpp) against a double CPU reference.
 //
-// Random rows at the real head widths (Flash-Next 151,936; DeepSeek 129,280): normal rows, peaked rows, rows with ties
-// and a masked (-inf) logit. The pick's log probability and each alternative's must be within 2e-6 of the reference
+// Random rows at the real head widths (Flash-Next 151,936; DeepSeek 129,280; Muse Glimmer 202,048 at its drafter's 16
+// candidates too): normal rows, peaked rows, rows with ties, a masked (-inf) logit, a row of one value, and a row with
+// fewer finite logits than candidates. The pick's log probability and each alternative's must be within 2e-6 of the reference
 // and the ids exactly its order (larger first, ties to the lower id). A row's output must not depend on the batch width
 // or its place in it: every row is also run alone and compared bit for bit. Then a microbench: us per call and GB/s
 // over the bytes the rows hold (one pass: the chunks are read once into shared memory).
@@ -61,9 +62,8 @@ Ref reference(const float* row, int n, int pick, int top) {
     return r;
 }
 
-int run_width(int n_vocab) {
+int run_width(int n_vocab, int top) {
     constexpr int R = 8;
-    const int top = kLogprobMaxTop;
     std::vector<float> h((size_t) R * n_vocab);
     std::vector<int32_t> picks(R);
     for (int r = 0; r < R; ++r) {
@@ -72,7 +72,13 @@ int run_width(int n_vocab) {
         if (r == 1) row[next_u64() % (uint64_t) n_vocab] = 40.0f;                                   // peaked
         if (r == 2) for (int k = 0; k < 40; ++k) row[next_u64() % (uint64_t) n_vocab] = 30.0f;     // ties at the top
         if (r == 3) row[17] = -INFINITY;                                                            // a masked logit
+        if (r == 4) for (int i = 0; i < n_vocab; ++i) row[i] = 1.5f;                                // one value: all ties
+        if (r == 5) {                                                                               // few finite logits
+            for (int i = 0; i < n_vocab; ++i) row[i] = -INFINITY;
+            for (int k = 0; k < 10; ++k) row[next_u64() % (uint64_t) n_vocab] = normal(3.0f);
+        }
         picks[(size_t) r] = r == 3 ? 17 : (int32_t) (next_u64() % (uint64_t) n_vocab);
+        if (r == 5) picks[(size_t) r] = (int32_t) (std::max_element(row, row + n_vocab) - row);
     }
     float* d_logits = nullptr;
     float* d_out = nullptr;
@@ -110,12 +116,12 @@ int run_width(int n_vocab) {
         CHECK(std::memcmp(alone.data(), o, (size_t) (2 + 2 * top) * sizeof(float)) == 0);
     }
     CHECK(max_abs < 2e-6);
-    std::printf("row_logprobs n_vocab=%d: vs the double reference max abs %.3g, max rel %.3g; ids exact; width-independent\n",
-                n_vocab, max_abs, max_rel);
+    std::printf("row_logprobs n_vocab=%d top=%d: vs the double reference max abs %.3g, max rel %.3g; ids exact; width-independent\n",
+                n_vocab, top, max_abs, max_rel);
 
     // microbench: one decode window's rows
     for (int rows : {1, 3, 8})
-        for (int t : {0, 5, 20}) {
+        for (int t : {0, 5, 16, 20}) {
             cudaEvent_t e0, e1;
             CU(cudaEventCreate(&e0));
             CU(cudaEventCreate(&e1));
@@ -146,7 +152,9 @@ int run_width(int n_vocab) {
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) { std::printf("logprobs_parity: no GPU, skipped\n"); return 0; }
-    if (run_width(151936) || run_width(129280)) return 1;
+    if (run_width(151936, kLogprobMaxTop) || run_width(129280, kLogprobMaxTop) || run_width(202048, 16) ||
+        run_width(202048, kLogprobMaxTop))
+        return 1;
     if (g_fail) { std::printf("%d failures\n", g_fail); return 1; }
     std::printf("logprobs_parity: ok\n");
     return 0;

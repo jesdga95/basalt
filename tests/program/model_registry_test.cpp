@@ -6,6 +6,7 @@
 #include "basalt/models/builtin.hpp"
 #include "basalt/program/model_registry.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -69,13 +70,14 @@ int main(int argc, char** argv) {
         {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, -1, ""},              {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, ""},
         {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
         {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8"},       {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, ""},
-        {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, ""},
+        {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, ""},       {"Muse-Glimmer-1.5-30B", "museglimmer", "museglimmer", 52, 6656, -1, ""},
     };
     basalt::models::register_model_table();
     size_t n = 0;
     const ModelShape* table = model_shapes(n);
-    check(n == sizeof(shapes) / sizeof(shapes[0]), "one test shape per table entry", std::to_string(n));
-    for (size_t i = 0; i < n; ++i) {
+    const size_t n_shapes = sizeof(shapes) / sizeof(shapes[0]);
+    check(n == n_shapes, "one test shape per table entry", std::to_string(n));
+    for (size_t i = 0; i < std::min(n, n_shapes); ++i) {
         const Shape& s = shapes[i];
         const PackIdentity id = identify(s.arch, s.prefix, s.layers, s.width, s.experts);
         check(id.known && id.model == s.model && id.model == table[i].model && id.community_kv == s.kv, std::string("identifies ") + s.model, id.model);
