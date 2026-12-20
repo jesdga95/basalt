@@ -167,6 +167,7 @@ __global__ void __launch_bounds__(kTpThreads) tp_broadcast_send_kernel(const flo
 
 __global__ void __launch_bounds__(kTpThreads) tp_broadcast_recv_kernel(float* __restrict__ x, uint16_t* __restrict__ act, int rows,
                                                                        int width, TpLink link) {
+    bk::pdl_wait();
     __shared__ int s_abort;
     const int slot_r = blockIdx.x;
     const int tile = link.tile_rows;
