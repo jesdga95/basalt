@@ -171,7 +171,7 @@ struct PrefillCallbacks {
 };
 
 /// An intermediate state on a solo text read. Positions are exclusive.
-/// Two optional preceding states can be captured in order in the same read.
+/// Three optional preceding states can be captured in order in the same read.
 /// The model may leave the view empty. A complete view is valid only after the
 /// full request succeeds and until the next operation on this session.
 struct PrefillCheckpoint {
@@ -179,6 +179,7 @@ struct PrefillCheckpoint {
     core::RunningState& view;
     PrefillCheckpoint* earlier = nullptr;   ///< optional preceding point, one level only
     PrefillCheckpoint* nearby = nullptr;    ///< optional point strictly between earlier and pos
+    PrefillCheckpoint* interior = nullptr;  ///< optional position strictly before earlier
 };
 
 struct PrefillRequest : PrefillCallbacks {

@@ -184,7 +184,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
-        const bool split = cuts.root || cuts.earlier || cuts.nearby;
+        const bool split = cuts.root || cuts.earlier || cuts.nearby || cuts.interior;
         const bool in_place = !split && rows < 2048 && rows >= s.conv - 1 &&
                               s.history_floats(rows) <= (int64_t) rows * cc;
         if (in_place) {
@@ -208,6 +208,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                 done = end;
             };
             const size_t hist = (size_t) (s.conv - 1) * cc;
+            if (cuts.interior) {
+                float* base = w_.scores + gs_floats_ + (size_t) g_.gdp_layers() * hist;
+                float* h = base + gs_floats_ + (size_t) b.state * hist;
+                gdp_conv_commit(w.proj, P, 0, h, 1, cuts.interior, s, stream_);
+                advance(cuts.interior, base + (size_t) b.state * sf);
+            }
             if (cuts.earlier) {
                 float* h = rec_in_ + (size_t) (g_.gdp_layers() + b.state) * hist;
                 gdp_conv_commit(w.proj, P, 0, h, 1, cuts.earlier, s, stream_);

@@ -302,18 +302,28 @@ int64_t document_prefix(const std::vector<int32_t>& ids, int64_t turn, int64_t m
     return fallback;
 }
 
+// Cover edits inside a single staged text read. A midpoint maximizes
+// expected saved rows under a uniform edit position. Round down so that a
+// prefix remains eligible even when an edit touches a nearby chunk boundary.
+constexpr int64_t interior_document_point(int64_t end, int64_t prior, size_t held, int capacity) {
+    if (end < 8192 || end > 49152 || capacity < 6 || held > (size_t) capacity - 5 ||
+        prior <= 0 || prior >= end) return -1;
+    const int64_t mid = end / 2048 * 1024;
+    return mid + 1024 <= prior ? mid : -1;
+}
+
 // An unsplit first message can also save the last complete line on a
 // smaller staged read. Require a real line ending, a substantial prefix
 // and a single turn. The next request still compares every token.
 template<class Bytes>
 int64_t short_document_point(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, const Bytes& bytes,
                              size_t held, int capacity) {
-    if (turn < 1028 || turn >= 4096 || turn >= (int64_t) ids.size() || marker < 0 ||
+    if (turn < 644 || turn >= 4096 || turn >= (int64_t) ids.size() || marker < 0 ||
         capacity < 6 || held > (size_t) capacity - 2) return -1;
     const auto first = std::find(ids.begin(), ids.begin() + 256, marker);
     if (first == ids.begin() + 256 || std::find(first + 1, ids.begin() + turn, marker) != ids.begin() + turn)
         return -1;
-    for (int64_t i = turn - 5; i >= 1023 && i >= turn - 129; --i) {
+    for (int64_t i = turn - 5; i >= 639 && i >= turn - 129; --i) {
         const std::string_view word = bytes(ids[(size_t) i]);
         if (!word.empty() && word.back() == '\n') {
             const int64_t pos = i + 1;

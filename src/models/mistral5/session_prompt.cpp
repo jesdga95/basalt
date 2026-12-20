@@ -67,7 +67,16 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         w_.score_cap >= (int64_t) gs_floats_ + hist ? cp->nearby : nullptr;
     const PromptCapture nearby = near ? prompt_capture(near->pos, request->pos + request->n_tokens, pos0, rows,
                                                        R, g_.gdp.conv - 1, kRows) : PromptCapture{};
-    const auto cuts = [&](int s) { return SnapshotRows{prior.rows_in(s), view.rows_in(s), nearby.rows_in(s)}; };
+    // The second free plane in window scratch is independent of the three late checkpoints.
+    // It is usable only during a complete solo staged pass, and may not exist at shorter contexts.
+    const int64_t plane_floats = (int64_t) gs_floats_ + hist;
+    model::PrefillCheckpoint* middle = near && prior.chunk >= 0 && cp->interior &&
+        cp->interior->pos < extra->pos && w_.score_cap >= 2 * plane_floats ? cp->interior : nullptr;
+    const PromptCapture interior = middle ? prompt_capture(middle->pos, request->pos + request->n_tokens, pos0, rows,
+                                                           R, g_.gdp.conv - 1, kRows) : PromptCapture{};
+    const auto cuts = [&](int s) {
+        return SnapshotRows{prior.rows_in(s), view.rows_in(s), nearby.rows_in(s), interior.rows_in(s)};
+    };
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
@@ -130,7 +139,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                                                    cudaMemcpyDeviceToDevice, stream_) == cudaSuccess;
             };
             if (!tap(view.rows_in(s), tap_) || !tap(prior.rows_in(s), tap_ + E) ||
-                !tap(nearby.rows_in(s), tap_ + 2 * E)) {
+                !tap(nearby.rows_in(s), tap_ + 2 * E) || !tap(interior.rows_in(s), tap_ + 3 * E)) {
                 err = "copying a document checkpoint row";
                 return false;
             }
@@ -154,6 +163,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     if (view.chunk >= 0) state_view(cp->view, gs_win_, rec_in_, tap_);
     if (prior.chunk >= 0) state_view(extra->view, rec_conv_, rec_in_ + hist, tap_ + E);
     if (nearby.chunk >= 0) state_view(near->view, w_.scores, w_.scores + gs_floats_, tap_ + 2 * E);
+    if (interior.chunk >= 0)
+        state_view(middle->view, w_.scores + plane_floats, w_.scores + plane_floats + gs_floats_, tap_ + 3 * E);
     win_pos_ = pos0 + rows;
     win_rows_ = 0;
     return check(err);

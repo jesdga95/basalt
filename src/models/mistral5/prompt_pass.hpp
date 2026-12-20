@@ -128,6 +128,7 @@ struct SnapshotRows {
     int earlier = 0;
     int root = 0;
     int nearby = 0;
+    int interior = 0;
 };
 
 // The final pass owns idle window scratch until it returns to the serving thread.

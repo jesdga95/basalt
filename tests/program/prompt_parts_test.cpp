@@ -40,6 +40,17 @@ int run_prompt_parts_test() {
         check(find(4096) == 4080, "whole line at token boundary");
         ids[4079] = 27;
         check(find(4096) == 3968, "a token spanning the line stays intact");
+        using basalt::program::serve::short_document_point;
+        using basalt::program::serve::interior_document_point;
+        ids[639] = 28;
+        check(short_document_point(ids, 644, kTurn, bytes, 0, 6) == 640, "short note with a separate instruction");
+        check(short_document_point(ids, 643, kTurn, bytes, 0, 6) < 0 &&
+              short_document_point(ids, 644, kTurn, bytes, 5, 6) < 0, "short note needs both a tail and a cache slot");
+        check(interior_document_point(8192, 7168, 1, 6) == 4096 && interior_document_point(42732, 42000, 0, 6) == 20480,
+              "use a rounded midpoint for one staged read");
+        check(interior_document_point(8191, 7168, 0, 6) < 0 && interior_document_point(49153, 48000, 0, 6) < 0 &&
+              interior_document_point(8192, 5119, 0, 6) < 0 && interior_document_point(8192, 7168, 2, 6) < 0,
+              "midpoint needs room before the late checkpoint and in the cache");
         ids[4079] = 28;
         ids[500] = kTurn;
         check(find(4096) < 0, "keep multi-turn conversations out");

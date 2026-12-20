@@ -345,9 +345,12 @@ Flow SessionRequest::read_to(int64_t to) {
             const int64_t prior = (appended || small) && runtime_.checks.size() + 3 <= (size_t) runtime_.o.prompt_cache
                 ? near_document_point(small ? 1024 : at, prefix_at, kDeepDocumentLimit)
                 : separate && near <= at ? -1 : distant;
-            basalt::model::PrefillCheckpoint extra{prior, earlier}, close{near, nearby};
+            const int64_t mid = !at && !separate && end == turn_at && near > prior && prior > 0
+                ? interior_document_point(end, prior, runtime_.checks.size(), runtime_.o.prompt_cache) : -1;
+            basalt::core::RunningState interior;
+            basalt::model::PrefillCheckpoint extra{prior, earlier}, close{near, nearby}, halfway{mid, interior};
             basalt::model::PrefillCheckpoint capture{last, prefix, prior > at ? &extra : nullptr,
-                                                     !separate && near > at ? &close : nullptr};
+                                                     !separate && near > at ? &close : nullptr, mid > at ? &halfway : nullptr};
             if (prefix_at > at && prefix_at < end && (at == 0 || final_part || appended) && (end == turn_at || separate) &&
                 !beside && !batch_running && !gridded && !pr.yield)
                 pr.checkpoint = &capture;
@@ -362,6 +365,12 @@ Flow SessionRequest::read_to(int64_t to) {
             if (r.ok() && pr.checkpoint && !prefix.regions.empty() && !runtime_.halted()) {
                 // Keep the chain ordered. All snapshots borrow window scratch and
                 // must be copied before any following window can use it.
+                if (mid > at && !interior.regions.empty() &&
+                    (interior.bytes() != rt_.session().running_bytes() ||
+                     !rt_.checkpoint_at(mid, ConvCheckpoint::kPeriodic, ids, &interior))) {
+                    std::printf("ERR saving a document midpoint failed: %s\n", runtime_.err.c_str());
+                    return Flow::error;
+                }
                 if (prior > at && !earlier.regions.empty() &&
                     (earlier.bytes() != rt_.session().running_bytes() ||
                      !rt_.checkpoint_at(prior, ConvCheckpoint::kPeriodic, ids, &earlier))) {

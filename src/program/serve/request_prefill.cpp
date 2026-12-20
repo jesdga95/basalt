@@ -213,6 +213,18 @@ Flow Request::read_prompt() {
                 }
             }
         }
+        // A restored midpoint skips the first half of this user message.
+        // Retain the replacement document too, even when the staged suffix
+        // ends in a short window that cannot supply an in-flight snapshot.
+        if (read_from >= 4096 && read_from <= 24576 && read_from % 1024 == 0 &&
+            turn_at <= 49152 && turn_at - read_from >= 4096 && turn_at == n - 1 &&
+            root_at < 0 && document_at < 0 && prefix_at < 0 && runtime_.o.prompt_cache >= 6 &&
+            std::any_of(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {
+                return c.source == ConvCheckpoint::kPeriodic && (int64_t) c.ids.size() == read_from;
+            })) {
+            const int64_t hint = document_prefix(ids32, turn_at, runtime_.o.turn_token, bytes, true);
+            if (hint > read_from) document_at = read_from + (hint - read_from) / 32 * 32;
+        }
         // Keep the existing long-read boundaries. The last staged part can
         // capture its own final document line and a nearby edit point, just
         // as in a shorter read. An explicit split already saves the line.
