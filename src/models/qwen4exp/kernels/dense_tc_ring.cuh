@@ -36,8 +36,14 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
     const int ntiles = (n_out + R - 1) / R;
     const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
     const int nunits = mine * nchunk;
+    // The producer leads the consumer by up to S - 1 chunks, including across tile boundaries.
+    int next_tile = blk, next_chunk = 0;
     auto issue = [&](int u) {   // unit u = (tile, chunk) into slot u % S
-        const int tile = blk + (u / nchunk) * nblk, c = u % nchunk;
+        const int tile = next_tile, c = next_chunk;
+        if (++next_chunk == nchunk) {
+            next_chunk = 0;
+            next_tile += nblk;
+        }
         uint8_t* dst = ring + (u % S) * SLOT;
         for (int q = tid; q < R * NU; q += NT) {
             const int r = q / NU, k = q - r * NU;
@@ -68,8 +74,8 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int tile = blk, c = 0;
     for (int u = 0; u < nunits; ++u) {
-        const int tile = blk + (u / nchunk) * nblk, c = u % nchunk;
         XFrag xf;   // read before the wait: it does not depend on the slot
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -120,6 +126,10 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
                 }
                 y[(size_t) col * n_out + row0 + row] = dtc_out<TYPE>(v, w, n_out, row_bytes, row0 + row);
             }
+            tile += nblk;
+            c = 0;
+        } else {
+            ++c;
         }
     }
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
