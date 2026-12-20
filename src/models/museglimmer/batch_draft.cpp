@@ -114,7 +114,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             Session& x = *ss[act[a0 + (size_t) k]];
             DraftState& ds = *x.ds_;
             const int64_t row = h0[k];   // the block's first draft row among the head's rows
-            if (count == 1) {
+            if (count == 1 && !m_.cut().split()) {
                 // spec::dflash2::draft_path's two steps (the path's walk over the selector's dots of every candidate pair,
                 // all computed first), the candidates' best-first tree for a solo window (tree_window) walked beside the
                 // path on the tree's stream (a batch window takes the path)
@@ -139,7 +139,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             ds.pending = kd[k];
-            if (count == 1) ds.tree_ready = true;
+            if (count == 1 && !m_.cut().split()) ds.tree_ready = true;
         }
     }
     cudaEventRecord(sh.draft_done, s);
