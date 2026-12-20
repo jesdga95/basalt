@@ -295,6 +295,22 @@ int main(int argc, char** argv) {
                  host_copy(gs5, T) == host_copy(gs6, T);
         std::printf("fp4 dense swiglu_quantize_static: %s\n", q_same ? "bitwise quantize_static's of swiglu_f32" : "DIFFER");
     }
+    // Exercise every number of live 16-token fragments in a warp. Moving a row into a
+    // different fragment or warp must preserve both its plain and its gated product.
+    const auto full_gate = host_copy(yh, (size_t) T * R);
+    for (int n : {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 255, 256, 257}) {
+        const int start = 513 - n;
+        fd::quantize(dx + start * K, n, K, K, act, gs, nullptr);
+        fd::product(dwg, dsc, R, K, act, gs, n, y2, R, false, nullptr);
+        fd::swiglu(dwg, dwu, dsc, dsc + 1, R, K, act, gs, n, yh, R, nullptr);
+        const auto plain = host_copy(y2, (size_t) n * R);
+        const auto gate = host_copy(yh, (size_t) n * R);
+        if (std::memcmp(hy.data() + start * R, plain.data(), plain.size() * sizeof(float)) ||
+            std::memcmp(full_gate.data() + start * R, gate.data(), gate.size() * sizeof(uint16_t))) {
+            std::printf("fp4 dense: row differs after moving %d tokens to a new tile\n", n);
+            return 1;
+        }
+    }
     const bool same = std::memcmp(hy.data(), hy2.data(), (size_t) T2 * R * 4) == 0;
     const bool same1 = std::memcmp(hy.data(), hy1.data(), (size_t) R * 4) == 0;
     const bool cuda_ok = cudaGetLastError() == cudaSuccess;
