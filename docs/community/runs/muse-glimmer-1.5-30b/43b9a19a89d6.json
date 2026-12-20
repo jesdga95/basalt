@@ -1,0 +1,48 @@
+{
+  "submitter": "ringleader3",
+  "date": "2026-12-19",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.5,
+      "sm_mhz": 2902,
+      "mem_mhz": 15301
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.5,
+      "sm_mhz": 2880,
+      "mem_mhz": 15301
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "AMD Ryzen 9 5900X, 12 cores",
+  "ram_gbps": 43.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 3291.4,
+  "prefill_64k_tps": 2352.2,
+  "decode_tps": 157.5,
+  "decode_conv_tps": 65.1,
+  "decode_struct_tps": 329.4,
+  "decode_prose_tps": 51.7,
+  "accept_conv_pct": 12.7,
+  "accept_struct_pct": 95.2,
+  "accept_prose_pct": 8.6,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 14.9,
+  "draft_len_prose": 14.8,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 65742 --kv int8",
+  "notes": "Basalt v0.10.0 a4cfc94f, pack cc9927ff. 2x RTX 5060 Ti, gpu-mode split, GIGABYTE main. Default drafter DFlash 2. +120 MHz graphics, +3000 MHz memory; stock power limit."
+}

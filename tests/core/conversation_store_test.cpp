@@ -535,6 +535,8 @@ int main() {
     cleared_store(dir + "-cleared", id);
     failed_write_keeps_stored(dir + "-failed", id);
     index_before_name(dir + "-index", id);
+    failed_allocation_in_load(dir + "-allocload", id);
+    failed_allocation_in_writer(dir + "-allocwrite", id);
     stale_match(dir + "-stale", id);
     touched_evicted_last(dir + "-touched", id);
     written_within_budget(dir + "-budget", id);
@@ -546,6 +548,7 @@ int main() {
     xxh64_and_parallel_hash_parity();
     write_within_a_write(dir + "-within", id);
     ram_tier_to_store(dir + "-tiers", id);
+    put_room_names_the_check(dir + "-room", id);
     read_without_buffers(dir + "-buffers", id);
     bad_block_after_its_reader_left(dir + "-reader-left", id);
     shared_by_stores(dir + "-shared", id);

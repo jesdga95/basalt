@@ -564,6 +564,34 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             if (h1[i] != h16[(size_t) 3 * kHeads * kSdsaHeadDim + i]) row_indep = false;
         expect(row_indep, "sdsa_attend row-independent (rows=1 bit-exact vs rows=16)");
 
+        if (fmt == KvFmt::Int8) {
+            // Cross the score buffer boundary with a short tail. Each block must read its own query and choices.
+            constexpr int limit = 1024, rows = limit + 1, width = kHeads * kSdsaHeadDim;
+            const int pass = sdsa_pass_rows(limit, st);
+            expect(pass > 0 && pass <= limit, "sdsa_pass_rows: within the score buffer");
+            std::vector<int32_t> sel((size_t) rows * kTop);
+            for (int r = 0; r < rows; ++r)
+                for (int j = 0; j < kTop; ++j) sel[(size_t) r * kTop + j] = 2 * j + ((r + j) & 1);
+            auto* ids = dev(sel);
+            auto* pos = dev(std::vector<int32_t>(rows, (int32_t) n_keys - 1));
+            auto* query = dev(rnd((size_t) rows * ld_q, -1.5f, 1.5f, 311));
+            auto* dst = zeros<float>((size_t) rows * width);
+            const auto run = [&](int count) {
+                ck(cudaMemsetAsync(dst, 0, (size_t) rows * width * sizeof(float), st), "clear prompt rows");
+                for (int r = 0; r < rows; r += count)
+                    sdsa_attend_rows(query + r * ld_q, ld_q, pos + r, ids + r * kTop, std::min(count, rows - r), kHeads,
+                                     kTop, scale, cache, dst + r * width, st);
+                ck(cudaStreamSynchronize(st), "split prompt rows");
+                return host(dst, (size_t) rows * width);
+            };
+            const auto ref = run(limit);
+            if (pass > 0) {
+                const auto got = run(pass);
+                expect(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0, "prompt row passes: same bits");
+            }
+            cudaFree(ids), cudaFree(pos), cudaFree(query), cudaFree(dst);
+        }
+
         // Whole-row prompt kernel sdsa_attend_rows vs chunked sdsa_attend (exact when nk <= 64, BF16 p-scale tolerance
         // across multi-chunk nk > 64) and FP64 reference.
         ck(cudaMemsetAsync(d_out_rows, 0, (size_t) 16 * kHeads * kSdsaHeadDim * sizeof(float), st), "zero out_rows");

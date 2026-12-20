@@ -12,7 +12,7 @@ void SessionRequest::decode_state_begin() {
     drafter_before_ = drafter_after_ = false;
     drafts_.assign((size_t) max_window(), 0);
     conf_.assign((size_t) max_window(), 0.0f);
-    sbuf_.assign((size_t) max_window(), 0);
+    sbuf_.assign((size_t) max_lookup_window(), 0);
     if (rt_.sfx && (!in_slot || solo_req))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
@@ -47,8 +47,19 @@ int64_t SessionRequest::most_rows() const {
 // expects more tokens per ms from it
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
-    const int most = (int) std::min<int64_t>(max_window(), most_rows());
+    const int64_t room = most_rows();
+    const int neural = (int) std::min<int64_t>(max_window(), room);
+    const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
+        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
     if (most < 2) return;
+    if (most > neural) {
+        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
+        if (series > 0) {
+            T = series + 1;
+            from_sfx = true;
+            return;
+        }
+    }
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
@@ -249,9 +260,9 @@ Flow SessionRequest::restore_image() {
     // a conversation stored by a build whose running state had another layout is read again, not mounted.
     // an unmeasurable size (the KV pool refused the probe) says nothing about the layout: it mounts and
     // the restore below reports the pool's own refusal.
-    bool sized = parked_state_sized(incoming->live.state_a.size(), rt_.running_bytes_at(positions));
+    bool sized = rt_.running_state_fits(positions, incoming->live.state_a.size());
     for (const ConvCheckpoint& c : incoming->checkpoints)
-        sized = sized && parked_state_sized(c.state_a.size(), rt_.running_bytes_at((int64_t) c.ids.size()));
+        sized = sized && rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
     basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
                               : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
                                             : rt_.session().restore_cells(incoming->kv, positions);
@@ -263,8 +274,7 @@ Flow SessionRequest::restore_image() {
         // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
         // back to the cache for a later turn instead of being lost.
         if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
-            if (incoming->from_slot) rt_.conversations->put_slot(std::move(*incoming), rt_.bs.size());
-            else (void) rt_.conversations->put(std::move(*incoming));
+            repark_refused(*rt_.conversations, incoming, rt_.bs.size());
         } else {
             drop_incoming();
         }
