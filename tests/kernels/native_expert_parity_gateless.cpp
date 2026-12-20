@@ -78,7 +78,28 @@ int check_gateless(cudaStream_t s) {
             a[k] = act[k].data();
             fp[k] = ff[k].data();
         }
-        cpu::native_gu_rows(f, blob.data(), a, NT, fp, 0, (int) GF);
+        // Apply the original clamp to the same rounded projection. Include a split across an odd row.
+        cpu::NativeFmt up;
+        if (!cpu::native_fmt(t39, t39, GF, GH, up, err) || up.d_row != f.up_row) return 1;
+        up.down_off = f.up_off;
+        std::vector<float> raw(GF);
+        float* rp[1] = {raw.data()};
+        for (int n = 1; n <= NT; ++n) {
+            cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, 211);
+            cpu::native_gu_rows(f, blob.data(), a, n, fp, 211, (int) GF);
+            for (int k = 0; k < n; ++k) {
+                cpu::native_down_rows(up, blob.data(), a + k, 1, rp, 0, (int) GF);
+                for (float& u : raw) {
+                    const float v = std::max(cap * std::tanh(u / cap), 0.f);
+                    u = v * v;
+                }
+                if (std::memcmp(fp[k], raw.data(), GF * sizeof(float))) ++failures;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 400; ++i) cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, (int) GF);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 400;
+            std::printf("bench gateless CPU up T%d %.3f us %.2f GB/s\n", n, us, f.down_off / us / 1000.);
+        }
         for (int k = 0; k < NT; ++k) {
             cpu::native_quant_h(f, ff[k].data(), hq[k].data());
             hp[k] = hq[k].data();

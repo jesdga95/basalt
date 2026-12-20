@@ -9,10 +9,12 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/row_norm.hpp"
 #include "bench_mma_peak.hpp"
 #include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
 #include "kernel_test.hpp"
+#include "latent_parity.hpp"
 #include "scan_parity.hpp"
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
@@ -136,10 +138,37 @@ void test_residual() {
         expect(host(sa, sb.size()) == host(sc, sb.size()) && host(oa, (size_t) RB * WB) == host(ob, (size_t) RB * WB) &&
                    host(oa2, (size_t) RB * WB) == host(ob2, (size_t) RB * WB) && host(qa, qn) == host(qb2, qn),
                "stream_step: a chunk's rows (a block a row) are bitwise the cluster kernel's");
+        namespace mx = basalt::prefill::mxfp8;
+        const size_t mb = mx::act_bytes(RB, WB);
+        expect(mb <= qn, "room for MXFP8 planes");
+        mx::quantize_tokens(oa, RB, WB, WB, qa, nullptr);
+        StreamRead rm{d_lg, dnb, nullptr, nullptr, qb2};
+        cudaMemcpy(sc, sb.data(), sb.size() * sizeof(float), cudaMemcpyHostToDevice);
+        stream_step(sc, dub, du2, d_wl, d_rl, mf, &rm, 1, eps, RB, WB, nullptr);
+        expect(host(qa, mb) == host(qb2, mb) && host(sa, sb.size()) == host(sc, sb.size()),
+               "stream_step: a direct MXFP8 read matches the materialised row and quantize_tokens");
         for (void* p : {(void*) sa, (void*) sc, (void*) dub, (void*) du2, (void*) dnb, (void*) dnb2, (void*) oa, (void*) oa2, (void*) ob,
                         (void*) ob2, (void*) qa, (void*) qb2})
             cudaFree(p);
     }
+
+    // Draft residuals use two or three inputs. Preserve the additions and the norm of the materialised sum.
+    const auto z = seeded_uniform(R * W, -1, 1, 54);
+    float* dz = dev(z);
+    for (bool third : {false, true}) {
+        auto sum = up;
+        for (size_t i = 0; i < sum.size(); ++i) {
+            sum[i] += up2[i];
+            if (third) sum[i] += z[i];
+        }
+        float* ds = dev(sum);
+        basalt::kernels::rms_norm_rows(ds, d_w, R, W, eps, d_st, nullptr);
+        basalt::kernels::add_rms_norm(d_up, d_up2, third ? dz : nullptr, d_w, R, W, eps, third ? nullptr : d_out, d_out2, nullptr);
+        if (!third) expect(host(d_out, sum.size()) == sum, "draft residual: saved sum");
+        expect(host(d_out2, sum.size()) == host(d_st, sum.size()), "draft residual: normalised sum");
+        cudaFree(ds);
+    }
+    cudaFree(dz);
 
     // relu2
     auto x = rnd(4096, -30, 30, 7);
@@ -168,24 +197,6 @@ void test_residual() {
         cudaFree(b_q);
     }
 
-    // latent_combine over k = 10 slots of 768
-    const int K = 10, L = 768;
-    auto e = rnd((size_t) R * K * L, -1, 1, 8), wr = rnd((size_t) R * K, 0, 1, 9), nm = rnd(L, 0.5f, 1.5f, 10);
-    float *d_e = dev(e), *d_wr = dev(wr), *d_nm = dev(nm), *d_lc = zeros<float>((size_t) R * L);
-    latent_combine(d_e, d_wr, R, K, L, d_nm, eps, d_lc, nullptr);
-    std::vector<double> lc((size_t) R * L);
-    for (int r = 0; r < R; ++r) {
-        double ss = 0;
-        for (int i = 0; i < L; ++i) {
-            double v = 0;
-            for (int j = 0; j < K; ++j) v += (double) wr[(size_t) r * K + j] * e[((size_t) r * K + j) * L + i];
-            lc[(size_t) r * L + i] = v;
-            ss += v * v;
-        }
-        for (int i = 0; i < L; ++i) lc[(size_t) r * L + i] *= nm[i] / std::sqrt(ss / L + eps);
-    }
-    expect(rel_err(host(d_lc, lc.size()), lc, 1e-2) < 1e-4, "latent_combine");
-
     // mtp_concat
     auto he = rnd((size_t) R * W, -1, 1, 11), hh = rnd((size_t) R * W, -3, 3, 12);
     float *d_he = dev(he), *d_hh = dev(hh), *d_cat = zeros<float>((size_t) R * 2 * W);
@@ -204,7 +215,7 @@ void test_residual() {
     }
     expect(rel_err(host(d_cat, cat.size()), cat, 1e-2) < 1e-4, "mtp_concat");
     for (void* p : {(void*) d_st, (void*) d_lg, (void*) d_w, (void*) d_up, (void*) d_wl, (void*) d_rl, (void*) d_out,
-                    (void*) d_x, (void*) d_y, (void*) d_e, (void*) d_wr, (void*) d_nm, (void*) d_lc, (void*) d_he,
+                    (void*) d_x, (void*) d_y, (void*) d_he,
                     (void*) d_hh, (void*) d_cat, (void*) d_up2, (void*) d_lg2, (void*) d_w2, (void*) d_out2, (void*) d_q,
                     (void*) d_qref, (void*) d_o1, (void*) d_y2, (void*) d_rq, (void*) d_rqr})
         cudaFree(p);
@@ -424,13 +435,19 @@ void test_gdp() {
     float *d_g = dev(gate), *d_gw = dev(gw), *d_y = zeros<float>(oref.size());
     const size_t gq = (size_t) R * H * kGdpV / 32 * 36;
     uint8_t *d_gq = zeros<uint8_t>(gq), *d_gqr = zeros<uint8_t>(gq);
-    gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, d_y, d_gq, nullptr);
+    gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, d_y, d_gq, GdpCodes::Q8_1, nullptr);
     cudaStream_t qs;
     cudaStreamCreate(&qs);
     basalt::kernels::native_quantize_q8_1(d_y, d_gqr, H * kGdpV, R, qs);
     cudaStreamSynchronize(qs);
     cudaStreamDestroy(qs);
     expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: q8_1 codes are native_quantize_q8_1's bits");
+    namespace mx = basalt::prefill::mxfp8;
+    const int width = H * kGdpV;
+    const size_t nb = mx::act_bytes(R, width);
+    gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, nullptr, d_gq, GdpCodes::MXFP8, nullptr);
+    mx::quantize_tokens(d_y, R, width, width, d_gqr, nullptr);
+    expect(host(d_gq, nb) == host(d_gqr, nb), "gdp_gate_norm: MXFP8 codes and scales match quantize_tokens");
     cudaFree(d_gq);
     cudaFree(d_gqr);
     std::vector<double> yref(oref.size());
@@ -954,6 +971,7 @@ int main(int argc, char** argv) {
     }
     try {
         test_residual();
+        expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();
         expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
