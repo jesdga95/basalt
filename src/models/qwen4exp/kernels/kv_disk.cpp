@@ -22,7 +22,7 @@ namespace {
 constexpr int64_t kFlushBatchBlocks = kKvDiskFlushBatchBlocks;   // 1 MiB contiguous aligned DirectFile writes
 constexpr uint32_t kMaxReadInFlight = kKvDiskMaxReadInFlight;    // bounded async DirectFile read queue depth
 constexpr uint32_t kMaxCoalesceBlocks = 64;                      // 256 KiB cap per contiguous DirectFile read
-constexpr int kDirectWorkers = 8;
+constexpr int kDirectWorkers = 4;
 
 template <typename T>
 bool alloc_mapped(size_t count, T** out_h, T** out_d, std::string& err, const char* label) {
