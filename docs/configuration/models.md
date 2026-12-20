@@ -60,7 +60,9 @@ models are configured. With one model configured, a request may leave `model` ou
 (beside `meta.n_ctx`) and the reasoning effort tiers its template takes as `reasoning.supported_efforts`, the two fields following
 OpenRouter's /models shape: the tiers run highest first and `none` (thinking off) last, so a client already parsing OpenRouter's
 listing reads the row as is. The tiers are read from the model's own template: client tiers it renders the same are one level,
-named by the highest of them (a Qwen4 row lists `max`, `high`, `low`, `none`; its `medium` runs as `high`), and `minimal` is listed only
+named by the dialect's own tier name where it is a client tier (a Qwen4 row lists `xhigh`, `high`, `low`, `none`, a Muse
+Glimmer 1.5 row lists `xhigh`, `high`, `medium`, `low`, `none`, and an ERNIE 5.5 row lists `high`, `medium`, `low`,
+`none`; aliased tiers like `max` or Qwen4's `medium` are still accepted on requests), and `minimal` is listed only
 where the template has that level. `reasoning.default_effort` is the level a request naming no effort gets, one of the listed tiers
 (`--reasoning-effort` when set, else the template's own default), `none` when thinking is off by default and `null` for a model with
 no effort levels, whose only tier is `none`. The KV cache formats the model takes for `kv` are the row's `kv` object: `supported` lists them
@@ -121,12 +123,16 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 
 ## Queue limits
 
-Requests that wait for their model's turn (a swap, or a model that must finish first) queue without a limit by default.
+Requests that wait for their model's turn queue without a limit by default: for a swap, for a model that must finish first,
+or for a free slot of a model that already runs its `max-running` requests (one, by default). With either limit set, all three
+waits are in one queue, first come first served:
 
 - `max-queue` (server section or command line) is the most requests waiting. One more is answered at once with a `429` and
   `Retry-After`.
 - `queue-timeout` is the most seconds a request waits. Then it leaves the queue and is answered with a `503` and `Retry-After`. A
   streamed request that already got keep-alive comments ends with an error event instead.
+- A request that waits for a swap and then for a slot waits once: it holds one place in the queue, and its seconds count from
+  its arrival. A request that has started is never ended by either limit.
 - The error is OpenAI's shape (`"code": "rate_limit_exceeded"` or `"queue_timeout"`), and Anthropic's on `/v1/messages`
   (`rate_limit_error` or `overloaded_error`). The console prints `[server] queue    full: ...` or `[server] queue    timeout: ...`.
 - `/v1/status` and `/metrics` show `queue_limits` (the limits, the requests waiting, and the requests each limit answered), and the
