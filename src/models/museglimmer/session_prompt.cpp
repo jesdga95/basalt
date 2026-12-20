@@ -12,7 +12,9 @@ namespace basalt::models::museglimmer {
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
 // no scratch, stream or graph with the windows. A prompt-path piece that ends a drafter ring's cells or more before
 // the read's stop (the call's last token, and the rows the request says follow it) passes the drafter by: no block
-// reaches its rows (draft_reaches), so its taps and its commit are left out and the rings start again after it.
+// reaches its rows (draft_reaches), so its taps and its commit are left out and the rings start again after it. One
+// that ends before that stop gives no logits and no state but its keys and values, the rows after it being read before
+// anything is saved or decoded: the model's last layer ends at them (PromptPath::forward's kv_only).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
@@ -32,9 +34,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, stop);
+            const bool kv_only = at + n < stop;
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, drafted);
+                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, drafted, kv_only);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
@@ -155,7 +158,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
         try {
-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true);
+            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
