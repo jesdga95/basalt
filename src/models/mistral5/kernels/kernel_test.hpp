@@ -54,6 +54,14 @@ struct Rng {
     float unit() { return (float) ((next() >> 40) & 0xFFFFFFu) / 16777216.0f; }
 };
 
+// Power-of-two ranges and a fixed 24-bit fraction give the same hash inputs on every host.
+inline std::vector<float> seeded_uniform(size_t n, float lo, float hi, unsigned seed) {
+    Rng rng(seed);
+    std::vector<float> v(n);
+    for (auto& x : v) x = lo + (hi - lo) * rng.unit();
+    return v;
+}
+
 inline std::vector<float> rnd(size_t n, float lo, float hi, unsigned seed) {
     std::mt19937 g(seed);
     std::uniform_real_distribution<float> d(lo, hi);

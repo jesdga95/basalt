@@ -262,27 +262,29 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
         }
     }
     __syncthreads();
-    if (e == 0 && gate == 2) {   // softmax over the chosen logits, the largest first
+    // A lane per selected rank. Every lane folds the same scores in rank order.
+    if (e >= k) return;
+    if (gate == 2) {   // softmax over the chosen logits, the largest first
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += expf(sh.sel[r] - sh.sel[0]);
-        for (int r = 0; r < k; ++r) weights[r] = expf(sh.sel[r] - sh.sel[0]) / sum * scale;
-    } else if (e == 0) {
+        weights[e] = expf(sh.sel[e] - sh.sel[0]) / sum * scale;
+    } else {
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += sh.sel[r];
         if (isfinite(sum)) {
             const float denom = sum + 1e-20f;
-            for (int r = 0; r < k; ++r) weights[r] = sh.sel[r] / denom * scale;
+            weights[e] = sh.sel[e] / denom * scale;
         } else {
             int n_inf = 0;
             for (int r = 0; r < k; ++r) n_inf += isinf(sh.sel[r]);
             if (n_inf > 0) {
                 const float w_inf = scale / (float) n_inf;
-                for (int r = 0; r < k; ++r) weights[r] = isinf(sh.sel[r]) ? w_inf : 0.f;
+                weights[e] = isinf(sh.sel[e]) ? w_inf : 0.f;
             } else {
                 double dsum = 0.0;
                 for (int r = 0; r < k; ++r) dsum += (double) sh.sel[r];
                 const double denom = dsum + 1e-20;
-                for (int r = 0; r < k; ++r) weights[r] = (float) ((double) sh.sel[r] / denom) * scale;
+                weights[e] = (float) ((double) sh.sel[e] / denom) * scale;
             }
         }
     }

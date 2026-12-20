@@ -308,7 +308,9 @@ int64_t ExpertTier::live_base() const {
     return n;
 }
 
-void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
+void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers) {
+    const bool scratch = save_end != nullptr;
+    if (scratch && !lent_bytes_) lent_copies_.assign((size_t) n_layers_ * n_expert_, nullptr);
     const int64_t nb = base_slots();
     std::vector<int32_t> held;
     std::vector<uint8_t> hot((size_t) n_expert_);
@@ -326,6 +328,31 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             const uint64_t sa = stamp_[base + ea], sb = stamp_[base + eb];
             return sa != sb ? sa > sb : ea < eb;
         });
+        auto copy = [&](uint8_t* dst, const uint8_t* src, uint64_t bytes) {
+            if (const cudaError_t ce = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, copy_stream_); ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier keep copy: %s", cudaGetErrorString(ce));
+                tier_failed_ = true;
+            }
+        };
+        uint8_t* vacant = nullptr;
+        auto move_slot = [&](int32_t src, int32_t dst) {
+            const int e = owner_[(size_t) src], old = owner_[(size_t) dst];
+            uint8_t* to = const_cast<uint8_t*>(slot_ptr(dst));
+            if (old >= 0) {
+                // For equal-sized slots the previous move left a slot free on the same stream. Save the
+                // displaced copy there without making it resident or changing the order of later refills.
+                if (vacant && (vacant < save_end || l < staged_layers)) {
+                    copy(vacant, to, blob_bytes_at(l, old));
+                    lent_copies_[base + old] = vacant;
+                }
+                res_[base + old] = -1;
+            }
+            copy(to, slot_ptr(src), blob_bytes_at(l, e));
+            vacant = scratch && base_cap_.empty() && src < nb ? const_cast<uint8_t*>(slot_ptr(src)) : nullptr;
+            owner_[(size_t) dst] = e;
+            res_[base + e] = dst;
+            owner_[(size_t) src] = -1;
+        };
         if (base_cap_.empty()) {
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
             std::fill(hot.begin(), hot.end(), 0);
@@ -336,13 +363,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
                 const int32_t src = held[i];
                 if (src >= lo && src < lo + kept) continue;
                 while (owner_[(size_t) d] >= 0 && hot[(size_t) owner_[(size_t) d]]) ++d;
-                const int e = owner_[(size_t) src];
-                if (owner_[(size_t) d] >= 0) res_[base + owner_[(size_t) d]] = -1;
-                cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr((int32_t) d)), slot_ptr(src), blob_bytes_at(l, e),
-                                cudaMemcpyDeviceToDevice, copy_stream_);
-                owner_[(size_t) d] = e;
-                res_[base + e] = (int32_t) d;
-                owner_[(size_t) src] = -1;
+                move_slot(src, (int32_t) d);
                 ++d;
             }
         } else if (kept > 0) {
@@ -386,15 +407,6 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             auto is_free_kept = [&](int64_t s) {
                 const int32_t o = owner_[(size_t) s];
                 return o < 0 || !hot[(size_t) o];
-            };
-            auto move_slot = [&](int32_t src, int32_t dst) {
-                const int e = owner_[(size_t) src];
-                if (owner_[(size_t) dst] >= 0) res_[base + owner_[(size_t) dst]] = -1;
-                cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(dst)), slot_ptr(src), blob_bytes_at(l, e),
-                                cudaMemcpyDeviceToDevice, copy_stream_);
-                owner_[(size_t) dst] = e;
-                res_[base + e] = dst;
-                owner_[(size_t) src] = -1;
             };
             std::vector<int64_t> parent((size_t) kept), q;
             q.reserve((size_t) kept);
@@ -453,18 +465,32 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
         if (ext_per_layer_) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
         auto drop = [&](int64_t s) {
             const int32_t o = owner_[(size_t) s];
-            if (o >= 0 && res_[base + o] == (int32_t) s) res_[base + o] = -1;
+            if (o >= 0 && res_[base + o] == (int32_t) s) {
+                if (scratch && s < nb) lent_copies_[base + o] = slot_ptr((int32_t) s);
+                res_[base + o] = -1;
+            }
             owner_[(size_t) s] = -1;
         };
         for (int64_t s = lo + kept; s < lo + live_n(l); ++s) drop(s);
         for (int64_t s = nb + (int64_t) l * ext_per_layer_; ext_per_layer_ && s < nb + (int64_t) (l + 1) * ext_per_layer_; ++s) drop(s);
     }
-    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
+    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
+        tier_failed_ = true;
+    }
 }
 
-bool ExpertTier::lend(uint64_t bytes, bool scratch) {
-    if ((!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
+const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) const {
+    if (!untouched || untouched > lent_bytes_ || tier_failed_) return nullptr;
+    const uint8_t* p = lent_copies_[(size_t) layer * n_expert_ + expert];
+    if (!p) return nullptr;
+    // A segment boundary can cut a slot. Check both ends against the final loan after all retries.
+    const uint8_t* base = cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_);
+    return p >= base && p + blob_bytes_at(layer, expert) <= base + untouched ? p : nullptr;
+}
+
+bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
+    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
@@ -488,9 +514,12 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch) {
     }
     settle();
     const int64_t had = slots();
-    keep_hottest(keep);
+    const bool reuse = scratch && keep_b < mapped && cache_.mapped_bytes() >= cache_.full_bytes();
+    const uint8_t* save_end = reuse ? cache_.device_slot(0) + keep_b + std::min<uint64_t>(preserve, mapped - keep_b) : nullptr;
+    keep_hottest(keep, save_end, staged_layers);
+    if (tier_failed_) return false;
     shrink();
-    if (scratch && keep_b < mapped && cache_.mapped_bytes() >= cache_.full_bytes()) {
+    if (reuse) {
         // The caller can write the very same pages. keep_hottest has removed the owners in the
         // tail and synchronized their copies. The shorter live prefixes exclude it from placement.
         live_ = std::move(keep);

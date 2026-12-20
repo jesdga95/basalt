@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -99,8 +100,11 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(ho.data(), out, ho.size() * 4, cudaMemcpyDeviceToHost));
     uint64_t hash = 1469598103934665603ull;
     for (uint32_t v : ho) hash = (hash ^ v) * 1099511628211ull;
-    const double us = 1000.0 * ms / iters / NL, mb = (double) nexp * L.bytes / 1e6;
-    std::printf("rows %d: %.2f us a layer (%d experts, %.1f MB: %.0f GB/s), outputs fnv %016llx\n", rows, us, nexp, mb,
+    // Rows share experts. The grouped kernels read a weight once for all its entries.
+    std::sort(ids.begin(), ids.end());
+    const int used = (int) (std::unique(ids.begin(), ids.end()) - ids.begin());
+    const double us = 1000.0 * ms / iters / NL, mb = (double) used * L.bytes / 1e6;
+    std::printf("rows %d: %.2f us a layer (%d experts, %.1f MB: %.0f GB/s), outputs fnv %016llx\n", rows, us, used, mb,
                 mb * 1e3 / us, (unsigned long long) hash);
     return 0;
 }

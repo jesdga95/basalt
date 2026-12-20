@@ -6,10 +6,12 @@
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
 #include "q8_1_put.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -44,7 +46,7 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
     constexpr int per = full ? Width / (kSplit * kThreads) : kPer;
     static_assert(Width % (kSplit * kThreads) == 0);
     __shared__ float2 part[kThreads / 32];
-    __shared__ float2 slice_sum;
+    __shared__ float2 slice_sum[kSplit];
     const int W = full ? Width : a.width, n = W / kSplit, base = slice * n;
     // the sublayers' gates and norms are weights: in registers before the wait, during the previous kernel's tail
     float wr[kStreams], ret[kStreams];
@@ -109,20 +111,18 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
         ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o2);
     }
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = make_float2(ss[0], ss[1]);
-    __syncthreads();
-    if (threadIdx.x == 0) {
+    cg::cluster_group cl = cg::this_cluster();
+    // Every destination must have started before its first remote write. Send this
+    // slice to each block once so all its warps can sum the slices locally.
+    cl.sync();
+    if (threadIdx.x < kSplit) {
         float2 t = make_float2(0.f, 0.f);
         for (int w = 0; w < kThreads / 32; ++w) t.x += part[w].x, t.y += part[w].y;
-        slice_sum = t;
+        *cl.map_shared_rank(slice_sum + slice, threadIdx.x) = t;
     }
-    cg::cluster_group cl = cg::this_cluster();
     cl.sync();
     float2 tot = make_float2(0.f, 0.f);
-    for (int b = 0; b < kSplit; ++b) {
-        const float2 t = *cl.map_shared_rank(&slice_sum, b);
-        tot.x += t.x, tot.y += t.y;
-    }
-    cl.sync();   // no block leaves while another reads its sum
+    for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
     const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -146,6 +146,7 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
 
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
 // and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
+template <bool MX>
 __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const StepArgs a) {
     __shared__ float2 part[kSplit][kThreads / 32];
     __shared__ float2 slice_sum[kSplit];
@@ -185,7 +186,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     if (a.reads == 0) return;
     float f[2][kStreams];
 #pragma unroll
-    for (int j = 0; j < 2; ++j)
+    for (int j = 0; j < (MX ? 1 : 2); ++j)
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
     float o[2][kPer], ss[2] = {0.f, 0.f};
@@ -193,7 +194,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     for (int k = 0; k < kPer; ++k) {
         const bool in = tt + k * kThreads < n;
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < (MX ? 1 : 2); ++j) {
             float t = 0.f;
             if (in)
 #pragma unroll
@@ -219,7 +220,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
     const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
+    for (int j = 0; j < (MX ? 1 : 2); ++j) {
         if (j >= a.reads) break;
         const StreamRead& rd = a.read[j];
 #pragma unroll
@@ -227,8 +228,21 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
             if (tt + k * kThreads >= n) break;
             const int i = base + tt + k * kThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
-            rd.out[(size_t) r * W + i] = y;
-            if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+            if constexpr (MX) {
+                // Each warp owns 32 consecutive columns, one block in the activation planes.
+                float amax = fabsf(y);
+#pragma unroll
+                for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+                float scale;
+                const uint8_t code = prefill::mxfp8::block_scale(amax, scale);
+                auto* dst = static_cast<uint8_t*>(rd.out_mx);
+                const size_t col = (size_t) r * W + i;
+                dst[col] = (uint8_t) __nv_cvt_float_to_fp8(y * scale, __NV_SATFINITE, __NV_E4M3);
+                if ((i & 31) == 0) dst[prefill::mxfp8::scale_off(gridDim.x, W) + col / 32] = code;
+            } else {
+                rd.out[(size_t) r * W + i] = y;
+                if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+            }
         }
     }
 }
@@ -263,8 +277,10 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    if (rows >= kStepRowsFrom)   // a prompt chunk's rows: a block a row, the same sums in the same order
-        bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+    if (n_reads == 1 && reads[0].out_mx)
+        bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+    else if (rows >= kStepRowsFrom)   // a prompt chunk's rows: a block a row, the same sums in the same order
+        bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else {
         auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
         bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);

@@ -1,8 +1,10 @@
 // tests/models/museglimmer/forward_test.cpp - the text model end to end on a pack: the greedy tokens of a short prompt
-// as Meta's weights in float pick them, and the same logits bits when the window is run again. Needs a Muse Glimmer pack
-// (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. Cases follow PierpaoloPernici's community
-// port.
+// as Meta's weights in float pick them, and the same logits bits when the window is run again or the prompt is read in
+// two calls cut inside a chunk. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77
+// without either. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/model.hpp"
+#include "models/museglimmer/prompt.hpp"
 
 #include "basalt/core/model_file.hpp"
 
@@ -16,6 +18,7 @@
 #include <vector>
 
 using namespace basalt;
+namespace mg = basalt::models::museglimmer;
 
 namespace {
 
@@ -35,7 +38,32 @@ int main(int argc, char** argv) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
         return 77;
     }
-    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    // Counting the shared workspace queries the device's window GEMM occupancy.
+    {
+        mg::Pack synthetic;
+        mg::Geometry& g = synthetic.geo;
+        g.n_layers = 52, g.n_embd = 6656, g.n_vocab = 202048, g.n_ff = 19968;
+        g.n_head = 32, g.n_kv = 2, g.hd = 256, g.window = 2048;
+        g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 256;
+        g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
+        const uint64_t pp_off = mg::PromptPath::bytes(g, false);
+        const uint64_t pp_on = mg::PromptPath::bytes(g, true);
+        const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
+        const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
+        const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
+        const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
+        check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
+              "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
+        check(att_off < att_on && (att_on - att_off) > (240ull << 20),
+              "attach_bytes skips drafter scratch and session buffers when drafting is off");
+        check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
+        g.draft.layers = 0;
+        check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&
+                  mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false) ==
+                      mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true),
+              "packs without a drafter match regardless of the drafter flag");
+    }
+    const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 1024;
@@ -78,6 +106,26 @@ int main(int argc, char** argv) {
     window(prompt, 5, 0, n3, &again);
     check(n3 == next && std::memcmp(first.data(), again.data(), first.size() * sizeof(float)) == 0,
           "the window again from position 0: the same logits bits");
+    // a prompt read in one call, or cut inside a chunk with a call for the rest (the server's turn checkpoint): the
+    // same logits bits for the window after it
+    std::vector<int32_t> text(40);
+    for (size_t i = 0; i < text.size(); ++i) text[i] = prompt[i % 5];
+    const auto read = [&](int64_t pos, int n) {
+        model::PrefillRequest r;
+        r.tokens = text.data() + pos, r.n_tokens = n, r.pos = pos;
+        if (const model::Result e = s.prefill_chunk(r); !e.ok()) {
+            std::fprintf(stderr, "prefill: %s\n", e.message.c_str());
+            std::exit(1);
+        }
+    };
+    std::vector<float> whole, cut;
+    read(0, 39);
+    window(text.data() + 39, 1, 39, n3, &whole);
+    read(0, 38);
+    read(38, 1);
+    window(text.data() + 39, 1, 39, n3, &cut);
+    check(std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
+          "a prompt cut one row before its end: the same logits bits as in one call");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
