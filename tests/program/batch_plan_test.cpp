@@ -431,6 +431,20 @@ int run_batch_plan_test() {
         const std::vector<std::vector<double>> c4(4, {0.8, 0.7, 0.35, 0.2});
         check(batch_confident_shares(c4, 16, 64, 4) == Rows(4, 4),
               "batch_confident_shares: slots=16 at busy=4 lowers theta to 0.25");
+        // Zero-budget, tight-reserve (keep + step), and cumulative-cap checks for DM batch graph pre-warming
+        constexpr int64_t kMiB = 1048576ll;
+        check(!basalt::program::serve::dm_warmup_budget_allows(0, 0, 8 * kMiB, 4096 * kMiB, 400 * kMiB),
+              "dm_warmup_budget_allows: zero window_graph_bytes disables warmup");
+        check(!basalt::program::serve::dm_warmup_budget_allows(-1, 0, 8 * kMiB, 4096 * kMiB, 400 * kMiB),
+              "dm_warmup_budget_allows: negative window_graph_bytes disables warmup");
+        check(!basalt::program::serve::dm_warmup_budget_allows(256 * kMiB, 0, 16 * kMiB, 400 * kMiB, 400 * kMiB),
+              "dm_warmup_budget_allows: tight reserve at keep without step headroom stops capture");
+        check(!basalt::program::serve::dm_warmup_budget_allows(256 * kMiB, 0, 16 * kMiB, 415 * kMiB, 400 * kMiB),
+              "dm_warmup_budget_allows: tight reserve below keep + step stops capture");
+        check(!basalt::program::serve::dm_warmup_budget_allows(256 * kMiB, 248 * kMiB, 16 * kMiB, 4096 * kMiB, 400 * kMiB),
+              "dm_warmup_budget_allows: used + step exceeding window_graph_bytes stops capture");
+        check(basalt::program::serve::dm_warmup_budget_allows(256 * kMiB, 240 * kMiB, 16 * kMiB, 416 * kMiB, 400 * kMiB),
+              "dm_warmup_budget_allows: allows capture at exact budget and keep + step boundary");
     }
 
     {   // GroupPolicy: the groups a round takes follow what the rounds measured

@@ -79,6 +79,39 @@ int Engine::init_slots() {
 // row counts one decoding slot's rounds take are captured at the start too, not by the first rounds after a prompt.
 void Engine::warm_host_planned_graphs() {
     if (solo() || turns || ver.zero_doorbell() || !batch_spec || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
+    if (ver.dm_rows() > 0) {
+        const auto t0 = Clock::now();
+        const int limit = std::min(ver.dm_rows(), ver.max_t());
+        const int64_t keep = ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kGraphHeadroom;
+        int64_t step = 8ll << 20;
+        size_t f0 = 0, fr = 0, fa = 0, total_b = 0;
+        cudaDeviceSynchronize();
+        basalt::core::gpu_mem_info(&f0, &total_b);
+        int n = 0, prev = 0;
+        std::string err;
+        for (int R = 8; R <= limit; ++R) {
+            const int b = basalt::core::Verifier::batch_graph_dm_bucket(R, limit);
+            if (b == prev || b != R) continue;
+            prev = b;
+            basalt::core::gpu_mem_info(&fr, &total_b);
+            const int64_t used = (f0 > fr) ? (int64_t) (f0 - fr) : 0ll;
+            if (!basalt::program::serve::dm_warmup_budget_allows(o.window_graph_bytes, used, step, (int64_t) fr, keep)) break;
+            if (!ver.capture_batch_rows(b, err)) {
+                basalt::log::warn("basalt serve", "dm batch window graphs: %d-row capture skipped (%s)", b, err.c_str());
+                break;
+            }
+            basalt::core::gpu_mem_info(&fa, &total_b);
+            step = std::max<int64_t>(step, (int64_t) fr - (int64_t) fa);
+            ++n;
+        }
+        size_t f1 = 0;
+        basalt::core::gpu_mem_info(&f1, &total_b);
+        if (n > 0)
+            basalt::log::info("basalt serve", "dm batch window graphs: %d bucketed counts up to %d warmed in %.1f s, %.0f MiB",
+                              n, prev, std::chrono::duration<double>(Clock::now() - t0).count(),
+                              f0 > f1 ? (double) (f0 - f1) / 1048576.0 : 0.0);
+        return;
+    }
     const auto t0 = Clock::now();
     std::string err;
     if (!graph_room(kHostPlannedWarmBytes, err)) {

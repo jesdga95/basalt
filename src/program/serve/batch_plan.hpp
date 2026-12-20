@@ -58,6 +58,18 @@ constexpr int kSpecMin = 2, kSpecMax = 4;
 /// batch slots there are), within `cap`: past it the least likely drafts beyond each slot's first kSpecMin come off first,
 /// then a row at a time from the slot with most, the later slot on a tie, down to one each. With more slots than rows
 /// each may take the cap.
+/// True when device-planned batch graph pre-warming may capture another graph:
+/// requires positive window_graph_bytes, cumulative spent + next step <= window_graph_bytes,
+/// and free VRAM >= keep + next step (reserve + kGraphHeadroom + largest step seen so far).
+inline bool dm_warmup_budget_allows(int64_t window_graph_bytes, int64_t used_bytes,
+                                    int64_t step_bytes, int64_t free_bytes, int64_t keep_bytes) {
+    if (window_graph_bytes <= 0) return false;
+    const int64_t need = step_bytes > 0 ? step_bytes : 0;
+    if (used_bytes + need > window_graph_bytes) return false;
+    if (free_bytes < keep_bytes + need) return false;
+    return true;
+}
+
 inline std::vector<int> batch_confident_shares(const std::vector<std::vector<double>>& joint, int slots, int cap,
                                                int active_slots = 0) {
     const size_t n = joint.size();
