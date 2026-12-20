@@ -13,8 +13,9 @@
 
 namespace {
 using namespace basalt::models::mistral5;
-constexpr int rows = 2, k = 10, width = 512, pairs = rows * k, layers = 32;
+constexpr int rows = 2, k = 10, pairs = rows * k, layers = 32;
 
+template <int width>
 struct Visit {
     MoeBell bell;
     int32_t ids[pairs];
@@ -28,15 +29,13 @@ void check(cudaError_t e) {
         std::exit(1);
     }
 }
-}  // namespace
 
-int main(int argc, char** argv) {
-    const bool stress = argc == 2 && std::string_view(argv[1]) == "--stress";
-    if (argc != 1 && !stress) return 2;
-    const int rounds = stress ? 327680 : 1024;
-    Visit* host = nullptr;
-    Visit* mapped = nullptr;
-    check(cudaHostAlloc(&host, sizeof(Visit), cudaHostAllocMapped));
+template <int width>
+int run(int rounds) {
+    using Buffer = Visit<width>;
+    Buffer* host = nullptr;
+    Buffer* mapped = nullptr;
+    check(cudaHostAlloc(&host, sizeof(Buffer), cudaHostAllocMapped));
     *host = {};
     check(cudaHostGetDevicePointer(&mapped, host, 0));
     int32_t* ids = nullptr;
@@ -104,7 +103,7 @@ int main(int argc, char** argv) {
     }
     check(cudaStreamSynchronize(stream));
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
-    std::printf("mistral5 ring: %u visits, %.3f us/visit including host check and merge\n", visits, us / visits);
+    std::printf("mistral5 ring width %d: %u visits, %.3f us/visit including host check and merge\n", width, visits, us / visits);
     check(cudaGraphExecDestroy(exec));
     check(cudaGraphDestroy(graph));
     check(cudaStreamDestroy(stream));
@@ -116,4 +115,12 @@ int main(int argc, char** argv) {
     check(cudaFree(peer));
     check(cudaFreeHost(host));
     return 0;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--stress") return run<512>(327680);
+    if (argc != 1) return 2;
+    if (run<512>(1024)) return 1;
+    return run<768>(1024);
 }

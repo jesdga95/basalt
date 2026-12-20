@@ -522,7 +522,11 @@ bool TierExperts::failed(std::string& err) const {
         }
     }
     std::lock_guard<std::mutex> lk(impl_->err_mu);
-    if (impl_->error.empty()) return false;
+    if (impl_->error.empty()) {
+        if (!impl_->bell || !std::atomic_ref<uint32_t>(impl_->bell->abort).load(std::memory_order_acquire)) return false;
+        err = "mistral5: expert doorbell ticket readback failed";
+        return true;
+    }
     err = "mistral5: experts off the card: " + impl_->error;
     return true;
 }
