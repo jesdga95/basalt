@@ -1,5 +1,6 @@
 # src/models/mistral5/mistral5.cmake - the Mistral 5 model: its kernels, its library and its tests.
 add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/moe_ring.cu src/models/mistral5/kernels/peer.cu
+  src/models/mistral5/kernels/prompt_peer.cu
   src/models/mistral5/kernels/sdsa.cu
   src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -23,6 +24,11 @@ if(BUILD_TESTING)
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
+  add_executable(mistral5_prompt_peer_parity src/models/mistral5/kernels/prompt_peer_parity.cpp)
+  target_include_directories(mistral5_prompt_peer_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_prompt_peer_parity PRIVATE mistral5_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_prompt_peer_parity COMMAND mistral5_prompt_peer_parity)
+  set_tests_properties(mistral5_prompt_peer_parity PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(mistral5_sdsa_parity src/models/mistral5/kernels/sdsa_parity.cpp)
   target_include_directories(mistral5_sdsa_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_sdsa_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
