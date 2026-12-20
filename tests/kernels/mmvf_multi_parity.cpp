@@ -66,6 +66,22 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "up x");
             for (int t = 0; t < max_tok; ++t) k::bf16_gemv_fp32_mmvf(dx + (size_t) t * n_in, dw, dref + (size_t) t * n_out, n_in, n_out, nullptr);
             const std::vector<float> ref = down(dref, (size_t) max_tok * n_out);
+            if (latent) {   // Decay and indexer widths, an odd last row, and non-contiguous tokens.
+                for (int rows : {95, 96, 144, n_out}) {
+                    const int stride = rows + 1;
+                    for (int nt : {2, 3, 4}) {
+                        std::vector<float> want((size_t) nt * stride);
+                        for (int t = 0; t < nt; ++t)
+                            std::copy_n(ref.data() + (size_t) (2 * t + 1) * n_out, rows, want.data() + (size_t) t * stride);
+                        ck(cudaMemset(dy, 0, want.size() * sizeof(float)), "clear padded output");
+                        k::bf16_gemv_fp32_mmvf_multi(dx + n_in, 2 * n_in, dw, dy, stride, n_in, rows, nt, nullptr);
+                        if (ndiff(down(dy, want.size()), want)) {
+                            std::printf("strided MMVF %d x %d T%d differs\n", n_in, rows, nt);
+                            ++bad;
+                        }
+                    }
+                }
+            }
             for (const int n_tok : {1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 64, 100, 240, 256}) {
                 ck(cudaMemset(dy, 0, (size_t) max_tok * n_out * 4), "clr");
                 k::bf16_gemv_fp32_mmvf_multi(dx, n_in, dw, dy, n_out, n_in, n_out, n_tok, nullptr);

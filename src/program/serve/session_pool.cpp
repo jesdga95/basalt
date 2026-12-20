@@ -281,7 +281,10 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         pool_park(idle.second, false, &beside_failed);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        if (r.status != basalt::model::Status::Refused) {
+            if (r.ok()) s.kv_room_take();
+            return r;
+        }
     }
     return r;
 }
@@ -360,7 +363,10 @@ bool SessionRuntime::expire_idle_conversations() {
         if (pool_park(b, false, &failed)) ++left;
         if (failed) break;
     }
-    if (left > 0) kv_ceiling_note();
+    if (left > 0) {
+        if (!sessions_.empty()) sessions_[0]->kv_room_take();
+        kv_ceiling_note();
+    }
     return left > 0;
 }
 

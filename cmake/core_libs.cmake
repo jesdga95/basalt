@@ -245,6 +245,12 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME peer_reassign_test COMMAND peer_reassign_test)
   set_tests_properties(peer_reassign_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+  add_executable(peer_capacity_test tests/core/peer_capacity_test.cpp)
+  target_link_libraries(peer_capacity_test PRIVATE tiers)
+  basalt_embed_manifest(peer_capacity_test)
+  basalt_cpu_test(NAME peer_capacity_test COMMAND peer_capacity_test)
+  set_tests_properties(peer_capacity_test PROPERTIES TIMEOUT 60)
+
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
   target_link_libraries(host_registration_test PRIVATE tiers)
   basalt_embed_manifest(host_registration_test)
