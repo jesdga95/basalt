@@ -2,7 +2,6 @@
 #include "models/mistral5/peer_direct.hpp"
 
 #include "basalt/core/memcpy_batch.hpp"
-
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -329,14 +328,15 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
             }
             (void) cudaGetLastError();
         }
+        // The batched copy in the probe cannot run on the legacy null stream.
         bool link_ok = false;
         {
             core::OnDevice on(p.main_dev);
-            link_ok = core::peer_copy_verified(s.dev, nullptr);
+            link_ok = core::peer_copy_verified(s.dev, cudaStreamPerThread);
         }
         if (link_ok) {
             core::OnDevice on(s.dev);
-            link_ok = core::peer_copy_verified(p.main_dev, nullptr);
+            link_ok = core::peer_copy_verified(p.main_dev, cudaStreamPerThread);
         }
         if (!link_ok) {
             why = "peer copy check failed between cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev);
