@@ -88,6 +88,16 @@ five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 an
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
 so greedy output is the target's token for token.
 
+The drafter's weights and its scratch sit in one mapped range. When the KV pool cannot back a conversation's next
+positions, the range leaves the card and the pool takes its memory (`drafter: yielded N bytes to the KV pool in T ms`); the
+windows then run without its drafts. It comes back from a page-locked copy at the same addresses once the pool has the
+range and 512 MiB more free (`drafter: back on the card, N bytes from the KV pool in T ms`), and each conversation's drafter
+context restarts. A conversation's cells are backed in pieces of 65,536 positions, so a conversation replaced by a shorter
+one gives the pieces past it back. On an RTX 5090 Laptop at 175 W with `--kv nvfp4 --max-running 2 --max-context 1048576
+--vram-reserve-mib 256`: the pool holds 1,709,082 positions (5.96 GiB); two restored conversations of ~1,034,000 tokens each
+decode together after the 2,153,775,104-byte range steps aside in 0.3 ms (23,570 MiB used), and it comes back in 36.6 ms
+when one of them is replaced by a 4K prompt.
+
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
