@@ -488,9 +488,12 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         if (model::Result r = s->prepare(); !r.ok()) return r;
     std::vector<core::KvFloorCheck> floors;
     uint64_t all = 0;
+    const uint64_t active_slots = std::max<uint64_t>((uint64_t) sessions.size(), 1);
     for (int c = 0; c < cards; ++c) {
         const core::OnDevice on(device_of(c));
-        const uint64_t budget = pool_room(c);
+        const uint64_t per_slot = one_conv(c);
+        const uint64_t max_need = per_slot > 0 && active_slots > UINT64_MAX / per_slot ? UINT64_MAX : active_slots * per_slot;
+        const uint64_t budget = cap_kv_pool_budget(pool_room(c), max_need);
         const core::KvFloorPlan one{1, ctx_, [&, c](int64_t p) { return floor_shapes_[(size_t) c].plan.conv(p) + kSessionGraphs; }};
         if (std::string e = core::kv_pool_context_refusal(cards > 1 ? floor_shapes_[(size_t) c].label : "", one, budget); !e.empty())
             return {model::Status::Error, e};
@@ -500,16 +503,17 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             core::KvFloorShape held = floor_shapes_[(size_t) c];
             std::string e;
             if (!core::hold_kv_floor(kv_pool(c), kv_floor_, held, budget, e, true)) return {model::Status::Error, e};
-            floors.push_back({&kv_pool(c), (uint64_t) held.plan.slots * kSessionGraphs});
+            floors.push_back({&kv_pool(c), active_slots * kSessionGraphs});
         }
     }
     if (std::string e; !floors.empty() && !core::check_kv_floors(floors, e)) return {model::Status::Error, e};
     int64_t positions = INT64_MAX;   // the card that fills first
     for (int c = 0; c < cards; ++c)
         if (const uint64_t pb = position_bytes(c)) positions = std::min(positions, (int64_t) (kv_pool(c).pool.budget() / pb));
+    const int64_t capped_positions = cap_kv_pool_positions(positions == INT64_MAX ? 0 : positions, (int64_t) sessions.size(), ctx_);
     basalt::log::info("basalt museglimmer", "KV pool: %.2f GiB%s for the running slots' logits (%.0f MiB each at least), rings and cells, "
                       "%lld positions in all (%.1f KiB each)", (double) all / (double) kGiB, cards > 1 ? " over the cards" : "",
-                      (double) least_ / (double) kMiB, (long long) (positions == INT64_MAX ? 0 : positions), (double) position_bytes() / 1024.0);
+                      (double) least_ / (double) kMiB, (long long) capped_positions, (double) position_bytes() / 1024.0);
     return {};
 }
 

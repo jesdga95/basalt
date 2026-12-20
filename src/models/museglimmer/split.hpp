@@ -10,6 +10,7 @@
 #include "models/museglimmer/pack.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -36,12 +37,23 @@ struct CardCut {
 /// `context` (a global layer) or a window and a chunk (a window layer) for one conversation; per card what it holds
 /// whatever its layers: the main card `main_fixed` (embedding, head, the fixed region, the shared scratch and anything
 /// the caller adds, such as the image encoder's room), every card `card_fixed` (its scratch and prompt buffers); per card
-/// its free bytes past `reserve` on the main card and a margin on each.
+/// its free bytes past `reserve` on the main card and `kSplitMargin` on each later card.
 model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, const model::GpuCards& cards, uint64_t main_fixed,
                                uint64_t card_fixed, uint64_t reserve);
 
-/// What every card keeps free past its part.
+/// What every later card keeps free past its part.
 constexpr uint64_t kSplitMargin = 512ull << 20;
+
+/// Caps a card's KV pool budget to what the active slots can use at most.
+inline uint64_t cap_kv_pool_budget(uint64_t room, uint64_t max_need) { return room < max_need ? room : max_need; }
+
+/// Caps the logged KV position capacity to `max(sessions, 1) * ctx` without overflow.
+inline int64_t cap_kv_pool_positions(int64_t raw_positions, int64_t sessions, int64_t ctx) {
+    if (raw_positions <= 0 || ctx <= 0) return 0;
+    const int64_t slots = sessions > 0 ? sessions : 1;
+    const int64_t cap = slots > std::numeric_limits<int64_t>::max() / ctx ? std::numeric_limits<int64_t>::max() : slots * ctx;
+    return raw_positions < cap ? raw_positions : cap;
+}
 
 /// The dry run of a split start (memory_plan.hpp): the cut over the asked cards and each card's part.
 void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p);

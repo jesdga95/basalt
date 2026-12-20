@@ -45,7 +45,7 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
     }
     for (size_t i = 0; i < cards.cards.size(); ++i) {
         s.fixed.push_back(card_fixed + (i == 0 ? main_fixed : 0));
-        const uint64_t keep = kSplitMargin + (i == 0 ? reserve : 0);
+        const uint64_t keep = i == 0 ? reserve : kSplitMargin;
         const uint64_t free = cards.cards[i].free;
         s.room.push_back(free > keep ? free - keep : 0);
     }
@@ -74,7 +74,7 @@ uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision
     const uint64_t all = attach_bytes(pack, kStageCells, kv, sessions, draft);
     const uint64_t later = later_card_bytes(g, sessions, draft, pack.has_stq);
     n += all > later ? all - later : 0;
-    n += (uint64_t) std::max(sessions, 1) * (kSessionOwn + pool_fixed_bytes(g, draft));
+    n += (uint64_t) std::max(sessions, 1) * pool_fixed_bytes(g, draft);
     return n + vision_room(pack, vision, draft);
 }
 
@@ -149,7 +149,7 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
         core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), kRows, gran, cut_.begin(c), cut_.end(c), c == 0);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own =
-            c == 0 ? shared_bytes(g, kStageCells, kv_, n_sess, has_drafter(), pack_.has_stq) + kSessionOwn
+            c == 0 ? shared_bytes(g, kStageCells, kv_, n_sess, has_drafter(), pack_.has_stq)
                    : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq) + kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
         if (need > free_b) {
@@ -202,7 +202,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     model::plan_split(cards, ask.cards, spec, sk, p);
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
-        m.reserve = (i == 0 ? reserve + vision_room(pack, ask.req.vision, draft) : 0) + kSplitMargin;
+        m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft) : kSplitMargin;
         const uint64_t ws = i == 0 ? shared_bytes(g, kStageCells, kv, n, draft, pack.has_stq) : later_card_bytes(g, n, draft, pack.has_stq);
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;
