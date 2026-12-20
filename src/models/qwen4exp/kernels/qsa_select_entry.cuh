@@ -194,6 +194,77 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     return true;
 }
 
+bool qsa_pooled_to_bf16(const float* pooled, int64_t pooled_stride, int64_t n_blocks, const QsaShapes& s,
+                        uint16_t* dst, void* stream) {
+    if (n_blocks <= 0) return true;
+    if (s.idx_dim != IDX_DIM || n_blocks > 8ll * 0x7fffffffll || pooled == nullptr || dst == nullptr ||
+        pooled_stride < IDX_DIM || (pooled_stride & 3) != 0 || (reinterpret_cast<uintptr_t>(pooled) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(dst) & 15u) != 0)
+        return false;
+    if (!tc_device_ok()) return false;
+    pooled_to_bf16_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+        pooled, pooled_stride, n_blocks, dst);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "qsa_pooled_to_bf16: %s", cudaGetErrorString(e));
+        core::end_engine(1);
+    }
+    return true;
+}
+
+bool qsa_block_scores_bf16_pre(const uint16_t* pooled_bf16, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+    if (nq <= 0) return true;
+    if (pooled_bf16 == nullptr || dead == nullptr || q_idx == nullptr || steps == nullptr || scores == nullptr)
+        return false;
+    if ((reinterpret_cast<uintptr_t>(pooled_bf16) & 15u) != 0 || (reinterpret_cast<uintptr_t>(dead) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(q_idx) & 15u) != 0 || (reinterpret_cast<uintptr_t>(steps) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(scores) & 15u) != 0)
+        return false;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * BF_QT) return false;
+    if (!tc_device_ok()) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    static std::atomic<bool> attr[64] = {};   // the shared-memory opt-in is per device
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(opt_in_mutex());
+        if (!attr[dev].load(std::memory_order_relaxed)) {
+            if (cudaFuncSetAttribute(block_scores_bf16_pre_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
+                cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            attr[dev].store(true, std::memory_order_release);
+        }
+    }
+    const int64_t reach = active_blocks >= 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    if (reach > 0) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            cudaGetLastError();
+            sms = 0;
+        }
+        const int64_t tiles = (nq + BF_QT - 1) / BF_QT, stages = (reach + BF_NB - 1) / BF_NB;
+        // Up to one persistent CTA per SM across query tiles (capped by stages / 4): avoids partial tail waves and
+        // redundant query prologues while cp.async double-buffering hides key latency inside each CTA.
+        int64_t stripes = sms > 0 ? (int64_t) sms / tiles : 1;
+        if (stripes > stages / 4) stripes = stages / 4;
+        if (stripes < 1) stripes = 1;
+        block_scores_bf16_pre_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
+            pooled_bf16, q_idx, steps, nq, max_blocks, reach, scores);
+    }
+    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        const auto& p = core::progress();
+        basalt::log::error("basalt", "qsa_block_scores_bf16_pre: %s at %s (%lld), chunk %lld, queries %lld, blocks %lld/%lld",
+                           cudaGetErrorString(e), p.where.load(), (long long) p.detail.load(), (long long) p.chunk.load(),
+                           (long long) nq, (long long) reach, (long long) max_blocks);
+        core::end_engine(1);
+    }
+    return true;
+}
+
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream) {
     if (nq <= 0) return;

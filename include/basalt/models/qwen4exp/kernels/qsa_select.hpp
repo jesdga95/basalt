@@ -49,6 +49,16 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
 bool qsa_block_scores_bf16_ready(const QsaShapes& s);
 bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+/// Pre-convert FP32 pooled keys [0, n_blocks) once to contiguous BF16 (`n_blocks * idx_dim` uint16_t) and score them
+/// directly via cp.async. `pooled` and `dst` (with `pooled_stride >= idx_dim` a multiple of 4 floats), as well as
+/// `pooled_bf16`, `dead`, `q_idx`, `steps`, and `scores`, must be 16-byte aligned. Bitwise identical to
+/// qsa_block_scores_bf16; false (nothing launched) on unsupported geometry, null/misaligned pointers, invalid stride,
+/// or a device without tensor cores. `active_blocks` is the completed-block bound (0 scores only the tail from `dead`;
+/// must not exceed `n_blocks` converted into `pooled_bf16`).
+bool qsa_pooled_to_bf16(const float* pooled, int64_t pooled_stride, int64_t n_blocks, const QsaShapes& s,
+                        uint16_t* dst, void* stream);
+bool qsa_block_scores_bf16_pre(const uint16_t* pooled_bf16, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 
 /// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
 /// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition

@@ -300,27 +300,21 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
-                                                                const float* __restrict__ q_idx,
-                                                                const int32_t* __restrict__ steps, int64_t nq,
-                                                                int64_t max_blocks, int64_t reach,
-                                                                float* __restrict__ out) {
-    extern __shared__ __align__(16) float bsm[];
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
-    const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
-    // the key range: blocks below the tile's largest n_bid (each query writes below its own)
+__device__ __forceinline__ int64_t bf16_tile_hi(const int32_t* __restrict__ steps, int64_t nq, int64_t q0,
+                                                int64_t reach, int t) {
     __shared__ int s_hi;
     if (t == 0) s_hi = 0;
     __syncthreads();
     if (t < BF_QT && q0 + t < nq) atomicMax(&s_hi, steps[(q0 + t) * kStepCount + kStepNBid]);
     __syncthreads();
-    const int64_t hi = s_hi < reach ? s_hi : reach;
-    const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
-    if (first >= hi) return;
-    // A fragments: rows r = warp * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
-    uint32_t qa[IDX_DIM / 16][4];
-    int nbid[2];
-    int64_t qrow[2];
+    return s_hi < reach ? (int64_t) s_hi : reach;
+}
+
+// Load A fragments for rows r = warp * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4.
+__device__ __forceinline__ void bf16_load_q_frags(const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                                  int64_t nq, int64_t q0, int warp, int gid, int lid,
+                                                  uint32_t (&qa)[IDX_DIM / 16][4], int (&nbid)[2],
+                                                  int64_t (&qrow)[2]) {
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int r = warp * 16 + gid + half * 8;
@@ -336,6 +330,56 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                 qa[k][half + 2 * col] = bf2(v.x, v.y);
             }
     }
+}
+
+// Compute BF16 MMA scores for one staged key tile, apply ReLU + 4-head warp reduction, and store.
+__device__ __forceinline__ void bf16_mma_and_store(const uint16_t* __restrict__ keys,
+                                                   const uint32_t (&qa)[IDX_DIM / 16][4], int64_t b0, int64_t nq,
+                                                   int64_t max_blocks, int gid, int lid, const int (&nbid)[2],
+                                                   const int64_t (&qrow)[2], float* __restrict__ out) {
+    constexpr int KN = BF_NB / 8;
+    float acc[KN][4];
+#pragma unroll
+    for (int n = 0; n < KN; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+#pragma unroll
+    for (int k = 0; k < IDX_DIM / 16; ++k) {
+#pragma unroll
+        for (int n = 0; n < KN; ++n) {
+            const uint16_t* kr = keys + (n * 8 + gid) * BF_KS + k * 16 + lid * 2;
+            mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8));
+        }
+    }
+    // acc[n][j]: row gid + 8 (j / 2) (head gid % 4), block b0 + 8 n + 2 lid + j % 2
+#pragma unroll
+    for (int n = 0; n < KN; ++n) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = fmaxf(acc[n][j], 0.f);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            const int half = j / 2;
+            const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
+            if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
+                out[qrow[half] * max_blocks + b] = v;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
+                                                                const float* __restrict__ q_idx,
+                                                                const int32_t* __restrict__ steps, int64_t nq,
+                                                                int64_t max_blocks, int64_t reach,
+                                                                float* __restrict__ out) {
+    extern __shared__ __align__(16) float bsm[];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
+    const int64_t hi = bf16_tile_hi(steps, nq, q0, reach, t);
+    const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
+    if (first >= hi) return;
+    uint32_t qa[IDX_DIM / 16][4];
+    int nbid[2];
+    int64_t qrow[2];
+    bf16_load_q_frags(q_idx, steps, nq, q0, warp, gid, lid, qa, nbid, qrow);
     // keys converted to BF16 as they are staged (NInfer stages BF16 keys): the next stage's rows load into registers
     // under this stage's MMAs, then go to the other buffer
     uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
@@ -364,36 +408,85 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
     for (int64_t b0 = first; b0 < hi; b0 += stride) {
         const bool more = b0 + stride < hi;
         if (more) load(b0 + stride);
-        const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
-        float acc[BF_NB / 8][4];
-#pragma unroll
-        for (int n = 0; n < BF_NB / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
-#pragma unroll
-        for (int k = 0; k < IDX_DIM / 16; ++k) {
-#pragma unroll
-            for (int n = 0; n < BF_NB / 8; ++n) {
-                const uint16_t* kr = keys + (n * 8 + gid) * BF_KS + k * 16 + lid * 2;
-                mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8));
-            }
-        }
-        // acc[n][j]: row gid + 8 (j / 2) (head gid % 4), block b0 + 8 n + 2 lid + j % 2
-#pragma unroll
-        for (int n = 0; n < BF_NB / 8; ++n) {
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float v = fmaxf(acc[n][j], 0.f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
-                const int half = j / 2;
-                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
-                if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
-                    out[qrow[half] * max_blocks + b] = v;
-            }
-        }
+        bf16_mma_and_store(ksm + buf * BF_NB * BF_KS, qa, b0, nq, max_blocks, gid, lid, nbid, qrow, out);
         if (more) store(1 - buf);
         __syncthreads();
         buf = 1 - buf;
     }
+}
+
+// Convert strided FP32 pooled keys [0, n_blocks) to contiguous BF16 rows using the same round-to-nearest-even rule as
+// block_scores_bf16_kernel.
+__device__ __forceinline__ void pooled_to_bf16_stage(const float* __restrict__ pooled, int64_t ps, int64_t n_blocks,
+                                                     uint16_t* __restrict__ dst, int64_t blk_x) {
+    const int64_t b = blk_x * 8 + (threadIdx.x >> 5);
+    if (b >= n_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const float4 v = *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4);
+    *reinterpret_cast<uint2*>(dst + b * IDX_DIM + lane * 4) = make_uint2(bf2(v.x, v.y), bf2(v.z, v.w));
+}
+
+__global__ void __launch_bounds__(256) pooled_to_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
+                                                             int64_t n_blocks, uint16_t* __restrict__ dst) {
+    pooled_to_bf16_stage(pooled, ps, n_blocks, dst, (int64_t) blockIdx.x);
+}
+
+// BF16 MMA block scorer reading pre-converted contiguous BF16 pooled keys directly into double-buffered shared memory
+// via cp.async, avoiding repeated strided FP32 loads, per-tile conversion, and register staging.
+__device__ __forceinline__ void block_scores_bf16_pre_stage(const uint16_t* __restrict__ pooled_bf16,
+                                                            const float* __restrict__ q_idx,
+                                                            const int32_t* __restrict__ steps, int64_t nq,
+                                                            int64_t max_blocks, int64_t reach,
+                                                            float* __restrict__ out, uint16_t* __restrict__ ksm,
+                                                            int blk_x, int grid_x, int blk_y) {
+    constexpr int CHUNKS = BF_NB * IDX_DIM / 8;
+    static_assert(CHUNKS % 256 == 0, "BF16 key stage must divide evenly across 256 threads");
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    const int64_t q0 = (int64_t) blk_y * BF_QT;
+    const int64_t hi = bf16_tile_hi(steps, nq, q0, reach, t);
+    const int64_t first = (int64_t) blk_x * BF_NB, stride = (int64_t) grid_x * BF_NB;
+    if (first >= hi) return;
+    uint32_t qa[IDX_DIM / 16][4];
+    int nbid[2];
+    int64_t qrow[2];
+    bf16_load_q_frags(q_idx, steps, nq, q0, warp, gid, lid, qa, nbid, qrow);
+    auto stage = [&](int buf, int64_t b0) {
+        uint16_t* dst = ksm + buf * BF_NB * BF_KS;
+#pragma unroll
+        for (int i = 0; i < CHUNKS / 256; ++i) {
+            const int e = i * 256 + t, row = e / (IDX_DIM / 8), c = (e % (IDX_DIM / 8)) * 8;
+            const bool valid = b0 + row < hi;
+            const unsigned sa = (unsigned) __cvta_generic_to_shared(dst + row * BF_KS + c);
+            const void* src = valid ? (pooled_bf16 + (b0 + row) * IDX_DIM + c) : pooled_bf16;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(src), "r"(valid ? 16 : 0)
+                         : "memory");
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    stage(0, first);
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncthreads();
+    int buf = 0;
+    for (int64_t b0 = first; b0 < hi; b0 += stride) {
+        const bool more = b0 + stride < hi;
+        if (more) stage(1 - buf, b0 + stride);
+        bf16_mma_and_store(ksm + buf * BF_NB * BF_KS, qa, b0, nq, max_blocks, gid, lid, nbid, qrow, out);
+        if (more) {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+            buf = 1 - buf;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) block_scores_bf16_pre_kernel(const uint16_t* __restrict__ pooled_bf16,
+                                                                       const float* __restrict__ q_idx,
+                                                                       const int32_t* __restrict__ steps, int64_t nq,
+                                                                       int64_t max_blocks, int64_t reach,
+                                                                       float* __restrict__ out) {
+    extern __shared__ __align__(16) uint16_t ksm[];
+    block_scores_bf16_pre_stage(pooled_bf16, q_idx, steps, nq, max_blocks, reach, out, ksm,
+                                (int) blockIdx.x, (int) gridDim.x, (int) blockIdx.y);
 }
 
 }  // namespace

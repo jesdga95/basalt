@@ -196,7 +196,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
     // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
     int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
-    if (basalt::kernels::qsa_block_scores_bf16_ready(s)) {
+    const bool bf_ready = basalt::kernels::qsa_block_scores_bf16_ready(s);
+    if (bf_ready) {
         const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
         // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
         constexpr int64_t kWindowScoreBytes = 24ll << 20;
@@ -206,6 +207,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             sel_stride = cols;
         }
     }
+    // Pre-convert pooled FP32 keys to contiguous BF16 once per layer-chunk in m.attn_h (m.attn holds
+    // qsa_block_topk_part scratch inside the scoring loop; m.attn_h is not written until attention runs below).
+    uint16_t* pooled_bf16 = nullptr;
+    const uint64_t pb_bytes = tp_nbid >= 1024 ? ((uint64_t) tp_nbid * (uint64_t) IDXD * sizeof(uint16_t) + 255ull) & ~255ull : 0;
+    if (bf_ready && !tp_check && T > 32 && tp_nbid >= 1024 && m.attn_h != nullptr &&
+        (uint64_t) m.T * (uint64_t) ZV * sizeof(uint16_t) >= pb_bytes &&
+        basalt::kernels::qsa_pooled_to_bf16(st.idx_pooled, st.idx_pooled_stride, tp_nbid, s, m.attn_h, m.cs)) {
+        pooled_bf16 = m.attn_h;
+    }
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
         const int64_t nb = std::min(sel_win, T - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
@@ -213,9 +223,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
                                                                 basalt::kernels::kStepNBid)] + 1;
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
-        const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
-                                                                    steps0, nb, sel_stride, s, m.sel_scores, m.cs,
-                                                                    active);
+        const bool bf_call =
+            (pooled_bf16 != nullptr &&
+             basalt::kernels::qsa_block_scores_bf16_pre(pooled_bf16, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
+                                                        sel_stride, s, m.sel_scores, m.cs, active - 1)) ||
+            basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                   steps0, nb, sel_stride, s, m.sel_scores, m.cs, active);
         if (!bf_call && !tp_tried) {
             tp_tried = true;
             tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&

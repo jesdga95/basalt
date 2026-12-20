@@ -77,7 +77,7 @@ struct Prefill::Impl {
     uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
     bool qsa_bf16 = false;
     uint64_t attn_bytes = 0;
-    uint16_t* attn_h = nullptr;
+    uint16_t* attn_h = nullptr;   // gated attention output (FP16); holds pre-converted BF16 pooled keys during QSA scoring
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
     int32_t* sel_ids = nullptr;
