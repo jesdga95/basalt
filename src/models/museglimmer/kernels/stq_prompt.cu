@@ -1,9 +1,7 @@
 // src/models/museglimmer/kernels/stq_prompt.cu - dense STQ-Trellis (PAIR1) prompt path for Muse Glimmer (M = 1..kChunk):
-//   - Prompt mode dispatch (BASALT_STQ_PROMPT_MODE={mxfp8,hybrid,fp16}, default Mxfp8All):
-//       Mxfp8All: Blackwell MXFP8 (mxf8f6f4) for both Attention and MLP (default: ~2.2x prefill, ~+0.0002-0.0004 KLD)
-//       Hybrid:   Attention in FP16 (2x sm_120 f16 block accum + f32 outer accum), MLP in Blackwell MXFP8 (mxf8f6f4)
-//       Fp16:     Exact FP16->FP32 path for both Attention and MLP (reference baseline)
-//   - Fused FP32 RMS norm + gate/up Hadamard-128 + FP16 block scaling (Stage-3 fusion for Fp16 mode)
+//   - Default prompt mode Mxfp8All: block-scaled MXFP8 (mxf8f6f4) for both Attention and MLP;
+//     Hybrid (FP16 Attention + MXFP8 MLP) and Fp16 (FP16->FP32 reference) are retained for parity tests.
+//   - Fused FP32 RMS norm + gate/up Hadamard-128 + FP16 block scaling (Fp16 path).
 //   - Row-invariant across M, chunk splits, and multi-GPU splits with zero persistent weight dequantization buffer.
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "stq_prompt_internal.cuh"
@@ -16,8 +14,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdlib>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -32,17 +28,7 @@ void check_cuda(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
-std::atomic<int> g_prompt_mode{-1};
-
-StqPromptMode parse_env_mode() {
-    const char* env = std::getenv("BASALT_STQ_PROMPT_MODE");
-    if (env && env[0]) {
-        if (std::strcmp(env, "fp16") == 0) return StqPromptMode::Fp16;
-        if (std::strcmp(env, "mxfp8") == 0) return StqPromptMode::Mxfp8All;
-        if (std::strcmp(env, "hybrid") == 0) return StqPromptMode::Hybrid;
-    }
-    return StqPromptMode::Mxfp8All;
-}
+std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 
@@ -534,12 +520,7 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
 }  // namespace
 
 StqPromptMode stq_prompt_mode() {
-    int v = g_prompt_mode.load(std::memory_order_acquire);
-    if (v < 0) {
-        v = (int) parse_env_mode();
-        g_prompt_mode.store(v, std::memory_order_release);
-    }
-    return static_cast<StqPromptMode>(v);
+    return static_cast<StqPromptMode>(g_prompt_mode.load(std::memory_order_acquire));
 }
 
 void stq_set_prompt_mode(StqPromptMode mode) { g_prompt_mode.store((int) mode, std::memory_order_release); }
