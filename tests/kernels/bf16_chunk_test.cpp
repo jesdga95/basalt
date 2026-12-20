@@ -216,8 +216,9 @@ int main() {
         const auto y1h = host(y1, (size_t) T * R * 4), y2h = host(y2, (size_t) T * R * 2);
         ok &= report("fp4 product_bf16", all_finite_f32(y1h) && all_finite_bf16(y2h) && round_rows(y1h) == y2h);
     }
-    {   // GDN: the gating projection, the conv and the recurrence on BF16 rows
-        const int64_t HV = 48, S = 128, C = 2 * 16 * S + HV * S, VD = HV * S;
+    // GDN: the gating projection, the conv and the recurrence on BF16 rows
+    for (const int HV : {48, 32}) {
+        const int64_t S = 128, C = 2 * 16 * S + HV * S, VD = HV * S;
         if (!k::gdn_prompt_supported((int) S, 16, (int) HV, 4)) return 77;
         std::vector<uint16_t> wab;
         std::vector<float> wabf;
@@ -254,14 +255,14 @@ int main() {
         float *s1 = dev(st0), *s2 = dev(st0), *dg = dev(gate), *db = dev(beta), *gm = dev(std::vector<float>(S, 1.0f));
         float *h1 = dev(hist), *h2 = dev(hist);
         float* y = dev_n<float>((size_t) T * VD);
-        void* work = dev_n<uint8_t>(k::gdn_work_bytes(T));
+        void* work = dev_n<uint8_t>(k::gdn_work_bytes(T, HV));
         void *e1 = dev_n<uint8_t>(fp8::act_bytes(T, VD)), *e2 = dev_n<uint8_t>(fp8::act_bytes(T, VD));
         const float* q1 = dev(qf);
         const uint16_t* q2 = dev(qb);
         k::gdn_recurrence(s1, h1, q1, dcw, dg, db, dev(zf), gm, 1e-6f, work, y, nullptr, T, nullptr, k::GdnGate::Silu, nullptr,
-                          (uint8_t*) e1, fp8::act_scales(e1, T, VD));
+                          (uint8_t*) e1, fp8::act_scales(e1, T, VD), HV);
         k::gdn_recurrence_bf16(s2, h2, q2, dcw, dg, db, dev(zb), gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu, (uint8_t*) e2,
-                               fp8::act_scales(e2, T, VD));
+                               fp8::act_scales(e2, T, VD), nullptr, nullptr, HV);
         const auto s1h = host(s1, st0.size() * 4), h1h = host(h1, C * 12);
         ok &= report("gdn_recurrence_bf16 history", all_finite_f32(h1h) && h1h == host(h2, C * 12));
         ok &= close("gdn_recurrence_bf16 (E4M3 out) state", s1h, host(s2, st0.size() * 4), 2e-2f) && all_finite_f32(s1h);
@@ -271,9 +272,10 @@ int main() {
         float* yn1 = dev_n<float>((size_t) T * VD);
         uint16_t* yn2 = dev_n<uint16_t>((size_t) T * VD);
         float* ymax = dev_n<float>(T);
-        k::gdn_recurrence(s3, h3, q1, dcw, dg, db, dev(zf), gm, 1e-6f, work, y, nullptr, T, nullptr, k::GdnGate::Silu, yn1);
+        k::gdn_recurrence(s3, h3, q1, dcw, dg, db, dev(zf), gm, 1e-6f, work, y, nullptr, T, nullptr, k::GdnGate::Silu, yn1,
+                          nullptr, nullptr, HV);
         k::gdn_recurrence_bf16(s4, h4, q2, dcw, dg, db, dev(zb), gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu, nullptr, nullptr,
-                               yn2, ymax);
+                               yn2, ymax, HV);
         const auto yn1h = host(yn1, (size_t) T * VD * 4), yn2h = host(yn2, (size_t) T * VD * 2);
         ok &= report("gdn_recurrence_bf16 (BF16 out) row amax as stored",
                      all_finite_f32(yn1h) && all_finite_bf16(yn2h) && row_amax(yn2h, T, VD) == host(ymax, T * 4));
