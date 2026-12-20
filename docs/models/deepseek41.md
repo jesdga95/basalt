@@ -149,6 +149,16 @@ modes it runs.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.
 
+## Tool calls
+
+With tools offered, the server discards a DSML call block whose first parameter has no enclosing invocation.
+Text after the block remains visible. An unrecognized opening marker can still arrive as text. Never execute
+tool syntax extracted from prose. Use the API's structured calls and validate the tool name and arguments.
+
+Use `tool_choice: "required"` only on turns that must call a tool. With automatic choice, prose remains valid.
+Setting `strict: true` enables the tools grammar when it is off. It adds no second grammar when already on.
+`--force-call-on-reopen` applies to block-based thinking dialects and has no effect here.
+
 ## Drafting
 
 On when the pack has the DSpark drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance. Under

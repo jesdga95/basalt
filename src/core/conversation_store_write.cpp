@@ -25,20 +25,13 @@ namespace {
 
 using Checks = std::vector<const ConversationCheckpoint*>;
 
-// The disk keeps a chat's root and the states of its last kTurnStates turn ends; the other checkpoints (a stride inside
-// a long prompt, older turn ends) live in RAM only, and a cut at one goes back to the nearest stored state before it.
-// The indices of the kept ones, in their order.
-std::vector<size_t> stored_checkpoints(const Checks& v) {
-    std::vector<size_t> turns;
-    for (size_t j = 0; j < v.size(); ++j)
-        if (v[j]->source == ConversationCheckpoint::kTurnEnd) turns.push_back(j);
-    std::sort(turns.begin(), turns.end(), [&](size_t a, size_t b) { return v[a]->ids.size() > v[b]->ids.size(); });
-    if (turns.size() > (size_t) kTurnStates) turns.resize((size_t) kTurnStates);
-    std::vector<size_t> kept;
-    for (size_t j = 0; j < v.size(); ++j)
-        if (v[j]->source == ConversationCheckpoint::kRoot || std::find(turns.begin(), turns.end(), j) != turns.end())
-            kept.push_back(j);
-    return kept;
+// The same live prefix can be saved with different checkpoint boundaries or kinds.
+std::string snapshot_name(uint64_t identity, uint64_t key, const Checks& checks) {
+    for (const auto* c : checks) {
+        const uint64_t boundary[] = {c->ids.size(), (uint64_t) c->source};
+        key = conversation_store_hash(boundary, sizeof boundary, key);
+    }
+    return conversation_name(identity, key);
 }
 
 Checks refs_of(const std::vector<ConversationCheckpoint>& v) {
@@ -51,7 +44,7 @@ Checks refs_of(const std::vector<ConversationCheckpoint>& v) {
 bool storable(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, const Checks& checks) {
     if (ids.empty()) return false;
     for (const ConversationCheckpoint* c : checks)
-        if (c->ids.size() > ids.size() || !std::equal(c->ids.begin(), c->ids.end(), ids.begin()) ||
+        if (c->ids.empty() || c->ids.size() > ids.size() || !std::equal(c->ids.begin(), c->ids.end(), ids.begin()) ||
             c->imgs != imgs_below(imgs, (int64_t) c->ids.size()) || !c->stage_parts.empty())
             return false;
     return true;
@@ -72,7 +65,7 @@ size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
 std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const ConversationSource& c, uint64_t bytes) const {
     auto e = std::make_unique<Entry>();
     e->key = key_of(*c.ids, *c.imgs, c.cvec);
-    e->name = conversation_name(identity_, e->key);
+    e->name = snapshot_name(identity_, e->key, c.checkpoints);
     e->bytes = bytes;
     e->cvec = c.cvec;
     e->ids = *c.ids;
@@ -84,57 +77,29 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const Conv
     return e;
 }
 
-// The entries `e` takes the place of: its own earlier copy and the same conversation a turn back.
-std::vector<const ConversationStore::Entry*> ConversationStore::superseded_locked(const Entry& e) const {
-    // the same conversation a turn back: its deepest checkpoint is one this chain holds
-    auto held = [&](const std::vector<int32_t>& eids, int64_t len) {
-        if ((size_t) len > e.ids.size() || std::memcmp(eids.data(), e.ids.data(), (size_t) len * 4) != 0) return false;
-        if ((size_t) len == e.ids.size()) return true;
-        return std::find(e.checks.begin(), e.checks.end(), len) != e.checks.end();
-    };
-    std::vector<const Entry*> out;
-    for (const auto& p : entries_) {
-        const Entry& old = *p;
-        int64_t deepest = 0;
-        for (int64_t k : old.checks) deepest = std::max(deepest, k);
-        const bool same = old.mine && old.key == e.key;
-        const bool superseded = old.mine && old.cvec == e.cvec && deepest > 0 && held(old.ids, deepest) &&
-                                imgs_below(old.imgs, deepest) == imgs_below(e.imgs, deepest);
-        if (same || superseded) out.push_back(&old);
-    }
-    return out;
-}
-
 // Indexes `e`.  With room for one more entry reserved, nothing here allocates.
 ConversationStore::Entry& ConversationStore::place_locked(std::unique_ptr<Entry> e) {
     ++revision_;
     e->used = ++clock_;
+    e->mtime = basalt::platform::file_time_now();
     e->id = ++next_id_;
     entries_.push_back(std::move(e));
     return *entries_.back();
 }
 
-// What `e` superseded leaves the index: its own earlier copy first (`own_file`: the file of its name is `e`'s already
-// and stays), then the same conversation a turn back (its block and state files stay while `e` uses them).
-void ConversationStore::supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file) {
-    std::partition(superseded.begin(), superseded.end(), [&](const Entry* old) { return old->key == e.key; });
-    for (const Entry* old : superseded)
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (entries_[i].get() == old) {
-                const bool same = old->key == e.key;
-                if (!same) ++stats_.dropped;
-                drop_locked(i, same && own_file);
-                break;
-            }
+// A rewrite replaces only the same snapshot. Other checkpoint sets still serve older branches.
+void ConversationStore::drop_previous_locked(const Entry& fresh, bool keep_file) {
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const Entry& old = *entries_[i];
+        if (&old != &fresh && old.mine && old.name == fresh.name) {
+            drop_locked(i, keep_file);
+            return;
+        }
+    }
 }
 
 bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     if (!open_ || !image.stage_images.empty()) return false;
-    {
-        std::vector<ConversationCheckpoint> kept;
-        for (size_t j : stored_checkpoints(refs_of(image.checkpoints))) kept.push_back(std::move(image.checkpoints[j]));
-        image.checkpoints = std::move(kept);
-    }
     const Checks checks = refs_of(image.checkpoints);
     if (!storable(image.live.ids, image.live.imgs, checks)) return false;
     if (const size_t end = stored_end(image.live.ids, checks); end > 0) {
@@ -178,9 +143,8 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     auto job = std::make_shared<Job>();
     job->image = std::move(image);
     auto fresh = entry_of(image_source(job->image), bytes);
-    std::vector<const Entry*> superseded = superseded_locked(*fresh);
     Entry& e = place_locked(std::move(fresh));
-    supersede_locked(superseded, e, false);
+    drop_previous_locked(e, false);
     job->key = e.key;
     job->name = e.name;
     job->bytes = bytes;
@@ -219,11 +183,9 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         ~Here() { t_writing = was; }
     } here{t_writing};
     t_writing = this;
-    // what put() stores of an image: the kept checkpoints, and the live end as of the last one when it is a reply
+    // what put() stores of an image: its checkpoints, and the live end as of the last one when it is a reply
     // past it
     ConversationSource img = src;
-    img.checkpoints.clear();
-    for (size_t j : stored_checkpoints(src.checkpoints)) img.checkpoints.push_back(src.checkpoints[j]);
     if (!storable(*src.ids, *src.imgs, img.checkpoints)) {
         error = "conversation store: its checkpoints are not prefixes of it";
         return false;
@@ -239,7 +201,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     }
     Job job;
     job.key = key_of(*img.ids, *img.imgs, img.cvec);
-    job.name = conversation_name(identity_, job.key);
+    job.name = snapshot_name(identity_, job.key, img.checkpoints);
     job.bytes = img.bytes();
     if (job.bytes > budget_) {   // the eviction after it would remove it again
         char text[160];
@@ -305,6 +267,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
                 st.unlink_unread_locked();
             } catch (const std::bad_alloc&) {
             }
+            basalt::platform::unlock_file(st.writer_lock_);
             st.cv_.notify_all();
         }
     } end{*this, job, staged};
@@ -331,14 +294,13 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     }
     std::unique_lock<std::shared_mutex> publication(publish_mu_);
     std::lock_guard<std::mutex> lk(mu_);
+    DirLock dl(*this);
     stats_.written_bytes += wrote;
     if (ok && revision != revision_) {
         ok = false;
         why = "the index changed during the write";
     }
-    std::vector<const Entry*> superseded;
     if (ok) {
-        superseded = superseded_locked(*fresh);
         entries_.reserve(entries_.size() + 1);
         // what the budget keeps once it has evicted every other conversation: this one's files against the whole
         // budget — the queued images count against it too, and files larger than it are not put in place
@@ -371,7 +333,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         stats_.streamed_bytes += wrote;
         stats_.whole_bytes += whole;
         try {   // indexed: an allocation that fails from here leaves the rest to a later write's eviction
-            supersede_locked(superseded, e, true);
+            drop_previous_locked(e, true);
             evict_locked();
         } catch (const std::bad_alloc&) {
         }
@@ -410,9 +372,16 @@ void ConversationStore::writer() {
             busy_ = true;
         }
         std::string why;
+        const char* oom = nullptr;
         uint64_t wrote = 0, whole = 0;
-        const bool ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
-        if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", why.c_str());
+        bool ok = false;
+        try {
+            ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
+        } catch (const std::bad_alloc&) {
+            ok = false;
+            oom = "conversation store: allocation failed";
+        }
+        if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", oom ? oom : why.c_str());
         std::unique_lock<std::mutex> lk(mu_);
         writing_bytes_ = 0;
         active_write_ = nullptr;
@@ -421,7 +390,9 @@ void ConversationStore::writer() {
         for (auto& e : entries_) if (e->job == job) mine = e.get();
         if (mine == nullptr) {
             // dropped while it was being written: the file is nobody's
-            if (ok) basalt::platform::remove_file(dir_ + "/" + job->name);
+            if (ok) {
+                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
+            }
             release_locked(job->held);
         } else if (!ok) {
             for (size_t i = 0; i < entries_.size(); ++i)
@@ -430,33 +401,42 @@ void ConversationStore::writer() {
             ++stats_.dropped;
         } else {
             // the index switches to the file: header and table as written
-            std::string why2;
-            ReadFd rf(dir_ + "/" + job->name);
-            uint64_t file_bytes = 0;
-            std::vector<uint64_t> hashes;
-            if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
-                read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
-                mine->bytes = file_bytes;
-                mine->blocks = job->blocks;
-                mine->check_keys = job->check_keys;
-                mine->refs = std::move(job->held);
-                mine->job.reset();
-                ++stats_.written;
-                over_said_ = false;
-                queue_said_ = false;
-                stats_.whole_bytes += whole;
-            } else {
+            bool indexed = false;
+            try {
+                std::string why2;
+                ReadFd rf(dir_ + "/" + job->name);
+                uint64_t file_bytes = 0;
+                std::vector<uint64_t> hashes;
+                if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
+                    read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
+                    mine->bytes = file_bytes;
+                    mine->blocks = std::move(job->blocks);
+                    mine->check_keys = std::move(job->check_keys);
+                    mine->refs = std::move(job->held);
+                    mine->job.reset();
+                    ++stats_.written;
+                    over_said_ = false;
+                    queue_said_ = false;
+                    stats_.whole_bytes += whole;
+                    indexed = true;
+                }
+            } catch (const std::bad_alloc&) {
+                indexed = false;
+            }
+            if (!indexed) {
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
-                rf.close();
-                basalt::platform::remove_file(dir_ + "/" + job->name);
+                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
                 release_locked(job->held);
                 ++stats_.dropped;
             }
         }
-        if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
-        evict_locked();
-        unlink_unread_locked();
+        try {
+            if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
+            evict_locked();
+            unlink_unread_locked();
+        } catch (const std::bad_alloc&) {}
+        basalt::platform::unlock_file(writer_lock_);
         lk.unlock();
         job.reset();   // its image's RAM is free before a flush returns
         lk.lock();
@@ -513,6 +493,19 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     const int64_t tail_from = nb * kBlockCells;
     Aligned stage(kStage);
     if (!stage.p) { error = "no write buffer"; return false; }
+    // One process writes at a time: from here until the index has the conversation (the caller then lets go), no other
+    // removes a file this one finds there.
+    {
+        basalt::platform::FileLock taken;
+        if (!basalt::platform::lock_file(dir_ + "/" + kWriterName, taken)) {
+            error = "cannot lock the conversation store for writing";
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        writer_lock_ = taken;
+        DirLock dl(*this);
+        refresh_locked();
+    }
     // A part file (block or state): named by its prefix and bytes; written unless it is there already.
     auto part = [&](char kind, Srcs& srcs, Header h, uint64_t& key) -> bool {
         number_blocks(srcs);
@@ -672,8 +665,13 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     uint64_t conv_bytes = 0;
     const std::string path = dir_ + "/" + job.name, tmp = temp_path(path);
     if (!write_container(tmp, h, srcs, nullptr, stage, conv_bytes, error)) return false;
-    if (staged) *staged = tmp;
-    else if (!place(tmp, path, error)) return false;
+    if (staged) {
+        *staged = tmp;
+    } else {   // placed under the directory's lock: another process's removal sees it or does not run meanwhile
+        std::lock_guard<std::mutex> lk(mu_);
+        DirLock dl(*this);
+        if (!place(tmp, path, error)) return false;
+    }
     wrote += conv_bytes;
     whole += conv_bytes;
     return true;

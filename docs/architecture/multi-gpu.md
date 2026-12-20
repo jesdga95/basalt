@@ -83,7 +83,7 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
-| split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer boundary nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start |
+| split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer boundary nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start; a model whose `GpuModes::split_main_first` is set (Muse Glimmer) fills the main card first and gives each later card what the cards before it cannot hold, and its start line names no shares |
 | peer, experts | the experts outside the main card, dealt hottest first to the peers by share; the main card always fills first | the peers' measured host links when the model gives one for every peer, otherwise their free VRAM |
 | peer, prompt stages | the layers of a long prompt's chunk: the main card reads the first part, each stage card the next part by share | memory bandwidth (a slow card must not take a large part of a chunk's layers); with two cards the cut then moves toward the main card by what long reads show (`model::StageTuner`) |
 | peer, the main card's hot share | only when `gpu-share` is given (Flash-Next): the hottest experts are interleaved between the main card and a peer by share | off: the main card keeps the hottest |
@@ -155,7 +155,9 @@ hold nothing, or whose part still does not fit, is refused. Then it calls `split
 | `split_part(card)` | The card's own part beside its layers for the start line; empty: nothing more to say. |
 
 `split_report(card)` prefixes `layers a-b` to the model's part. The cut is the layer boundary where the cumulative bytes come
-nearest the shares of every card's bytes, fixed included. Without `gpu-share`, when that cut does not fit, layers move onto a
+nearest the shares of every card's bytes, fixed included. With `GpuCards::main_first` (the model's `GpuModes::split_main_first`) and no `gpu-share`, the cut is made instead by filling
+each card in turn from the main one, every later card holding a layer at least: a dense model whose later cards are slower keeps
+its layers on the main card as far as they fit. Without `gpu-share`, when that cut does not fit, layers move onto a
 card with room. `gpu-share` and `--diag-gpu-cut` stay as given, and a part that does not fit is refused. A saved checkpoint
 does not record the layer placement. Restoring one after the cut has moved reads each card's GDN state and the drafter rings
 at the old sizes, so those bytes are swapped.
@@ -177,10 +179,12 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | ERNIE-5.5-Flash | 6 cards: experts by layer block | 2 cards | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
 | Inkling 2 Mini | 2 cards: the experts that spilled from the main card, held on the peer | 2 cards | refused |
+| Muse Glimmer 1.5 | refused (dense: no experts to lend) | 8 cards | refused |
 | Gemma 4 (single card only) | refused | refused | refused |
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
+| Mistral 5 Nano | 6 cards: experts by layer block | refused | refused |
 
-`peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
+`peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM, Mistral 5) share `core::ExpertTier`,
 which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
 and Inkling's `InklingModel` derive both hooks.
 
@@ -193,6 +197,13 @@ Model-specific peer behaviour worth knowing when extending:
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
   (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
   state on its card.
+- **Muse Glimmer** split: a window runs one graph per card, the fp32 residual and the next layer's bf16 input crossing in
+  mapped page-locked memory, the final-normed rows back to the main card for the head; a prompt chunk or a picture runs each
+  card's prompt path in turn. Its window products plan by the main card's SM count and a later card's prompt products run the
+  main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
+  without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
+  later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
+  there after the main card's own taps, in their order, so the drafts are those of one card.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

@@ -22,7 +22,8 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   one slot over the pool. The engine makes them on one card or several alike while the pool still holds one conversation of
   the whole context: single-stream context never shrinks for slots. Requests past the slots, or past the pool, queue. A slot's own memory comes
   from the pool when it first holds a position, never at start, so a start's placement (the expert tiers, the RAM floor) is the
-  one-slot placement.
+  one-slot placement. A frozen expert tier (`--diag-tier-frozen`) cannot lend its slots to a slot that starts later, so Mistral 5 keeps
+  every slot's state free at the start of a frozen tier instead.
 - **Batch windows sized by the slots.** Every model sizes its batch windows, and the buffers that hold a window's rows (the
   layers' scratch, the expert staging and its pinned rows, the head's logits, a second card's hand-off), from one rule,
   `model::batch_window_rows(slots, window, cap)`: every slot's whole draft window side by side, at most the model's widest
@@ -58,10 +59,9 @@ newest-first preemption with preempted requests resuming before new ones) with t
   ([batching.md](batching.md#lossless-identity)).
 - **Single-stream full context.** The pool always holds one conversation of `--max-context`; slots are only made beside it,
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
-- **Skip-ahead.** A long prompt read gives way at its next chunk boundary to a much shorter waiting request (`BYIELD`), so a
-  client's next short turn does not wait for another client's whole read; vLLM's running partial prefill takes the whole
-  leftover budget. Only requests under half its length pass a read that gave way; longer ones wait until it ends, so long
-  reads run one after another. The server and the shared engine do it for every model alike.
+- **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
+  [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
+  request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 

@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
@@ -11,6 +12,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <string>
 #include <vector>
@@ -21,6 +23,35 @@ using namespace detail;
 
 bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     const int64_t T = chunk_len(c0);
+    if (m.tp_sync != nullptr && m.tp_ple != nullptr) {
+        TpPleShare& sh = *m.tp_ple;
+        if (m.tp_sync->rank == 1) {
+            const float* src = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(sh.mu);
+                sh.cv.wait(lk, [&] { return sh.aborted || sh.r0_ready_c0[buf] >= c0; });
+                if (sh.aborted || !sh.r0_ok[buf] || sh.r0_ptr[buf] == nullptr) {
+                    e = "prefill (tp2): rank 0 PLE gather aborted";
+                    return false;
+                }
+                src = sh.r0_ptr[buf];
+            }
+            std::memcpy(m.ple_emb_host[buf], src, (size_t) T * (size_t) N * sizeof(float));
+            {
+                std::lock_guard<std::mutex> lk(sh.mu);
+                sh.r1_done_c0[buf] = c0;
+            }
+            sh.cv.notify_all();
+            return true;
+        }
+        // Rank 0: wait until Rank 1 finished copying the previous chunk out of this double-buffer slot.
+        std::unique_lock<std::mutex> lk(sh.mu);
+        sh.cv.wait(lk, [&] { return sh.aborted || sh.r0_ready_c0[buf] < 0 || sh.r1_done_c0[buf] >= sh.r0_ready_c0[buf]; });
+        if (sh.aborted) {
+            e = "prefill (tp2): PLE share aborted";
+            return false;
+        }
+    }
     constexpr int64_t kPerThread = 2048;
     const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
     int64_t batch = T;
@@ -47,16 +78,30 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
                                            m.ple_emb_host[buf] + i * N, pe)) return false;
         return true;
     };
-    if (nt == 1) return part(0, T, e);
-    std::vector<std::string> errs((size_t) nt);
-    std::vector<std::future<bool>> fut;
-    for (int w = 1; w < nt; ++w)
-        fut.push_back(std::async(std::launch::async, part, T * w / nt, T * (w + 1) / nt, std::ref(errs[(size_t) w])));
-    bool ok = part(0, T / nt, errs[0]);
-    for (std::future<bool>& f : fut) ok = f.get() && ok;
-    if (!ok)
-        for (const std::string& x : errs)
-            if (!x.empty()) { e = x; break; }
+    bool ok = true;
+    if (nt == 1) {
+        ok = part(0, T, e);
+    } else {
+        std::vector<std::string> errs((size_t) nt);
+        std::vector<std::future<bool>> fut;
+        for (int w = 1; w < nt; ++w)
+            fut.push_back(std::async(std::launch::async, part, T * w / nt, T * (w + 1) / nt, std::ref(errs[(size_t) w])));
+        ok = part(0, T / nt, errs[0]);
+        for (std::future<bool>& f : fut) ok = f.get() && ok;
+        if (!ok)
+            for (const std::string& x : errs)
+                if (!x.empty()) { e = x; break; }
+    }
+    if (m.tp_sync != nullptr && m.tp_ple != nullptr && m.tp_sync->rank == 0) {
+        TpPleShare& sh = *m.tp_ple;
+        {
+            std::lock_guard<std::mutex> lk(sh.mu);
+            sh.r0_ptr[buf] = m.ple_emb_host[buf];
+            sh.r0_ok[buf] = ok;
+            sh.r0_ready_c0[buf] = c0;
+        }
+        sh.cv.notify_all();
+    }
     return ok;
 }
 
@@ -72,19 +117,20 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
     // (a pinned buffer only: a pageable copy stages through the host)
     side = side && m.ple_go != nullptr && m.ple_pageable[ple_buf].empty();
     cudaStream_t const up = side ? m.copy : m.cs;
-    if ((side && (cudaEventRecord(m.ple_go, m.cs) != cudaSuccess || cudaStreamWaitEvent(m.copy, m.ple_go) != cudaSuccess)) ||
-        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, up) !=
-            cudaSuccess ||
-        cudaEventRecord(m.ple_copied[ple_buf], up) != cudaSuccess) {
-        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+    const size_t bytes = (size_t) T * N * sizeof(float);
+    const auto check = [&](cudaError_t status, const char* step) {
+        if (status == cudaSuccess) return true;
+        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(status) +
+              " (" + step + ", chunk at " + std::to_string(c0) + ", " + std::to_string(bytes) + " bytes)";
         return false;
-    }
+    };
+    if (side && (!check(cudaEventRecord(m.ple_go, m.cs), "record start") ||
+                 !check(cudaStreamWaitEvent(m.copy, m.ple_go), "wait for start"))) return false;
+    if (!check(cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, up), "copy") ||
+        !check(cudaEventRecord(m.ple_copied[ple_buf], up), "record completion")) return false;
     if (c0 + T < n) {
         // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
-        if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
-            err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
+        if (!check(cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]), "wait for previous buffer")) return false;
         ple_next = std::async(std::launch::async, [&run = run, c1 = c0 + T, b = ple_buf ^ 1] {
             return run.ple_gather(c1, b, run.ple_next_err);
         });
