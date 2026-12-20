@@ -84,6 +84,11 @@ struct Prefill::Run::Chunk {
     bool start_stream();
     bool publish_route(int64_t layer);
     bool layer(int64_t l);
+    const core::WeightRef* sliced_out = nullptr;
+    bool defer_output(const core::WeightRef* wo);
+    /// where a half's output product writes: under TP this rank's FP32 partial (tp_bo32), else the BF16 rows of bo
+    void* out_rows() const { return m.tp_sync != nullptr ? (void*) m.tp_bo32 : (void*) m.bo; }
+    i8::Epilogue out_epi() const { return m.tp_sync != nullptr ? i8::Epilogue::Store : i8::Epilogue::StoreBF16; }
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
     bool moe(int64_t l, const core::LayerView& v);
@@ -137,7 +142,7 @@ struct Prefill::Run::Chunk {
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
-    const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+    const bool stream_all = (m.tp_sync != nullptr || m.ring > STAGE) && T >= stream_all_min() && m.src != nullptr;
     // the peer takes the rows of a routed-only chunk up to its buffers' size
     PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
     std::vector<StreamEntry> seq;
@@ -171,13 +176,14 @@ struct Prefill::Run::Chunk {
         std::thread* t;
         ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
     } issuer_join{&a_stop, &issuer};
-    const bool threaded_issue = stream_all;
+    const bool threaded_issue = stream_all && m.tp_sync == nullptr;
     bool peer_async = false;
-    const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
+    const int ahead_n = !stream_all && m.tp_sync == nullptr && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
                                 m.guess_cap >= T * K
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
+    bool mixed_ready = false;   // TP=2: the sliced all-reduce also ran this half's hc down product and up-mix
 };
 
 }  // namespace basalt::prefill

@@ -80,6 +80,14 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             if (i + 1 >= argc) { err = std::string(what) + " needs a value"; return ""; }
             return argv[++i];
         };
+        auto next_int = [&] {
+            const auto v = next(a.c_str());
+            int n = 0;
+            const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+            if (err.empty() && (ec != std::errc{} || ptr != v.data() + v.size()))
+                err = a + " needs an integer within range";
+            return n;
+        };
         if (a == "--") {
             for (++i; i < argc; ++i) o.passthrough.push_back(argv[i]);
         } else if (a == "--help" || a == "-h") {
@@ -108,7 +116,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--logs") o.logs = next("--logs");
         else if (a == "--kld-base") { o.kld_base = next("--kld-base"); o.quality_mod_set = true; }
         else if (a == "--no-windows") o.no_windows = true;
-        else if (a == "-r") o.reps = std::atoi(next("-r").c_str());
+        else if (a == "-r") o.reps = next_int();
         else if (a == "--seed") {
             const std::string v = next("--seed");
             const auto res = std::from_chars(v.data(), v.data() + v.size(), o.seed);
@@ -116,9 +124,9 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
                 err = "--seed needs a positive unsigned 64-bit integer";
                 return false;
             }
-        } else if (a == "--kld-t") { o.kld_t = std::atoi(next("--kld-t").c_str()); o.quality_mod_set = true; }
+        } else if (a == "--kld-t") { o.kld_t = next_int(); o.quality_mod_set = true; }
         else if (a == "--smoke") { o.smoke = true; o.quality_mod_set = true; }
-        else if (a == "--quality-top") { o.quality_top = std::atoi(next("--quality-top").c_str()); o.quality_mod_set = true; }
+        else if (a == "--quality-top") { o.quality_top = next_int(); o.quality_mod_set = true; }
         else if (a == "--quality-role") {
             const std::string r = next("--quality-role");
             if (err.empty() && !basalt::program::quality::parse_role_filter(r, o.quality_role)) {
@@ -127,11 +135,11 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             }
             o.quality_mod_set = true;
         } else if (a == "--quality-max-context") {
-            o.quality_max_context = std::atoi(next("--quality-max-context").c_str());
+            o.quality_max_context = next_int();
             o.quality_max_context_set = true;
             o.quality_mod_set = true;
         } else if (a == "--quality-boot") {
-            o.quality_boot = std::atoi(next("--quality-boot").c_str());
+            o.quality_boot = next_int();
             o.quality_mod_set = true;
         }
         else if (a == "-p") {
@@ -152,7 +160,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             o.quality_ref = next("--quality");
         } else if (a == "--kld") {
             o.kld = true;
-            if (i + 1 < argc && all_digits(argv[i + 1])) o.kld_chunks = std::atoi(argv[++i]);
+            if (i + 1 < argc && all_digits(argv[i + 1])) o.kld_chunks = next_int();
         } else if (a == "--set") {
             const std::vector<std::string> w = split(next("--set"), ' ');
             if (w.size() % 2 != 0) { err = "--set takes FLAG VALUE pairs"; return false; }

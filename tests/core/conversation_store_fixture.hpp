@@ -364,6 +364,7 @@ void cleared_store(const std::string& dir, uint64_t id);
 void failed_write_keeps_stored(const std::string& dir, uint64_t id);
 void index_before_name(const std::string& dir, uint64_t id);
 void failed_allocation_in_load(const std::string& dir, uint64_t id);
+void failed_allocation_in_writer(const std::string& dir, uint64_t id);
 void stale_match(const std::string& dir, uint64_t id);
 void touched_evicted_last(const std::string& dir, uint64_t id);
 void written_within_budget(const std::string& dir, uint64_t id);
