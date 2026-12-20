@@ -126,6 +126,24 @@ class LiveRate(unittest.TestCase):
             self.assertEqual(eng.window_stats(), (1, 3))
             threads.local.assert_not_called()
 
+    def test_concurrent_first_windows_keep_both_counts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        eng = ProcessEngine.__new__(ProcessEngine)
+        both = threading.Barrier(2, timeout=10)
+
+        def local():
+            both.wait()  # both threads reached the first lookup before either stored a value
+            return threading.local()
+
+        def count(tokens):
+            eng._count_window(tokens)
+            both.wait()
+            return eng.window_stats()
+
+        with patch("serve.engine.process.threading", SimpleNamespace(local=local)), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(count, (3, 5))), [(1, 3), (1, 5)])
+
     def test_the_engine_counts_windows_per_thread(self):
         eng = ProcessEngine.__new__(ProcessEngine)
         eng._reset_windows()
