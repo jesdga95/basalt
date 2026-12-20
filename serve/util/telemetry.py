@@ -381,6 +381,11 @@ class Telemetry:
                     pass
             self._stopped.wait(1.0)
 
+    def current(self):
+        """The latest readings and machine details, without the chart history."""
+        with self.lock:
+            return self.now.copy(), self.static.copy()
+
     def snapshot(self):
         with self.lock:
             now = {k: v for k, v in self.now.items() if k not in SERIES and k != "slot_tok_s"}

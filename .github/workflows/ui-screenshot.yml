@@ -64,10 +64,12 @@ jobs:
               raise SystemExit(0)
           # The comment trigger has no path filter, so the files are checked here for both triggers.
           pages = api("--paginate", "--slurp", f"repos/{repo}/pulls/{pr}/files?per_page=100")
-          if not any(ui.search(f["filename"]) for page in pages for f in page):
+          has_ui = any(ui.search(f["filename"]) for page in pages for f in page)
+          labelled = "ui" in {l["name"] for l in info.get("labels", [])}
+          if not has_ui and not labelled:
               print("no UI files changed")
               raise SystemExit(0)
-          if "ui" not in {l["name"] for l in info.get("labels", [])}:
+          if has_ui and not labelled:
               api("-X", "POST", f"repos/{repo}/issues/{pr}/labels", "-f", "labels[]=ui")
               print("labelled ui")
 
@@ -79,10 +81,12 @@ jobs:
           ours = [c for c in comments
                   if (c.get("user") or {}).get("login") in bot_logins and (c["body"] or "").startswith(marker)]
 
-          if has_shot:
+          # A previously labelled PR can lose all UI files. Clear our notice but keep the label,
+          # which a maintainer may have applied manually.
+          if not has_ui or has_shot:
               for c in ours:
                   api("-X", "DELETE", f"repos/{repo}/issues/comments/{c['id']}")
-              print("screenshot found")
+              print("screenshot found" if has_ui else "no UI files changed")
           elif not ours:
               api("-X", "POST", f"repos/{repo}/issues/{pr}/comments", "-f",
                   f"body={marker}\nThis pull request changes the UI. All UI changes require a screenshot: "

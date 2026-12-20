@@ -381,12 +381,27 @@ struct Loader::Impl {
         return true;
     }
 
+    void free_out_staging() {
+        for (auto& w : workers)
+            for (Slot& s : w->slot) {
+                release(s.out_alloc);
+                s.out_alloc = nullptr;
+                s.out = nullptr;
+            }
+        out_cap = 0;
+    }
+
     // `n` workers' slots for pieces of up to `piece` bytes: sized to the plan, so a small phase takes small buffers
     bool staging(int n, uint64_t piece, uint64_t out_piece, bool want_pinned, std::string& err) {
         if (n <= 0) return true;
         const bool try_pinned = (want_pinned && !pinned_unavailable) || pinned;   // pinned memory serves host reads too
         if ((int) workers.size() >= n && pinned == try_pinned && piece <= cap && out_piece <= out_cap) return true;
-        if (pinned != try_pinned || piece > cap || out_piece > out_cap) free_staging();
+        if (pinned != try_pinned || piece > cap) {
+            free_staging();
+        } else if (out_piece > out_cap) {
+            // Keep already-allocated raw staging intact and only grow conversion buffers.
+            free_out_staging();
+        }
         const uint64_t want_cap = std::max(cap, piece);
         const uint64_t want_out = std::max(out_cap, out_piece);
         const size_t want_workers = std::max(workers.size(), (size_t) n);
@@ -463,6 +478,9 @@ bool Loader::prepare(const std::vector<int>& devices, std::string& err) {
             }
     (void) cudaSetDevice(prev);
     return true;
+}
+bool Loader::preallocate_staging(std::string& err) {
+    return impl_->staging(impl_->threads, kChunk, 0, /*want_pinned=*/true, err);
 }
 Loader::~Loader() = default;
 void Loader::release_staging() {
