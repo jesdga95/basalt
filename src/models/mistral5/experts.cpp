@@ -309,7 +309,7 @@ struct TierExperts::Impl {
             // The window in flight may still read that slot through its tables (the doorbell's pool), so wait for its
             // merge on this layer first. A layer the window has not reached yet keeps the rest overlapped.
             if (refill) {
-                if (const cudaError_t ce = core::window_sync::host_sync(done_ev[(size_t) l]); ce != cudaSuccess) {
+                if (const cudaError_t ce = core::window_sync::host_sync(done_ev[(size_t) (l / layers_per_event)]); ce != cudaSuccess) {
                     err = std::string("merge fence: ") + cudaGetErrorString(ce);
                     return false;
                 }
