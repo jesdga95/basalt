@@ -176,6 +176,7 @@ int main() {
         {"short sel T2", {2, 200, 128, 300, false, {128, 20}}},
         {"window only T4", {4, 0, 128, 10, false, {128, 5, 77, 1}}},
         {"nothing visible T2", {2, 64, 128, 100, true, {0, 3}}},
+        {"score tile tails", {4, 33, 128, 512, true, {1, 31, 32, 33}}},
     };
     for (auto& r : rows) {
         const auto res = run(r.c, 100 + (uint32_t) (&r - &rows[0]), false, r.name);

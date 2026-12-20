@@ -144,11 +144,12 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 cf[0] += f0.x; cf[1] += f0.y; cf[2] += f1.x; cf[3] += f1.y;
             }
             const int row = rg * 16 + (lane >> 2);
-            const int col = cp * 8 + (lane & 3) * 2;
-            sp[(kh * M + row) * 32 + col] = cf[0];
-            sp[(kh * M + row) * 32 + col + 1] = cf[1];
-            sp[(kh * M + row + 8) * 32 + col] = cf[2];
-            sp[(kh * M + row + 8) * 32 + col + 1] = cf[3];
+            // The four 8-score groups would otherwise start each row in the same bank.
+            // XOR with the low two row bits so 16 lanes write 16 distinct pairs.
+            // Row + 8 has the same permutation. Both destinations start at an even column.
+            const int col = (cp ^ (row & 3)) * 8 + (lane & 3) * 2;
+            *reinterpret_cast<float2*>(sp + (kh * M + row) * 32 + col) = make_float2(cf[0], cf[1]);
+            *reinterpret_cast<float2*>(sp + (kh * M + row + 8) * 32 + col) = make_float2(cf[2], cf[3]);
         }
         __syncthreads();
 
@@ -157,7 +158,9 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
             const int h = w * 2 + hh;
-            const float sc = valid_lane ? (sp[h * 32 + lane] + sp[(M + h) * 32 + lane]) : -INFINITY;
+            // Undo the group permutation before combining the two score planes.
+            const int col = lane ^ ((h & 3) * 8);
+            const float sc = valid_lane ? (sp[h * 32 + col] + sp[(M + h) * 32 + col]) : -INFINITY;
             float mx = sc;
 #pragma unroll
             for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
