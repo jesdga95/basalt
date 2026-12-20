@@ -172,15 +172,17 @@ void* PromptBuffers::take(size_t bytes, bool& ok) {
     return base + left;
 }
 
-cudaError_t PromptPath::alloc_all(uint64_t& before_work) {
+cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
     const int64_t R = rows_, P = R * g.n_used;
-    // Place the largest buffer first. Leave a zeroed page past the last blob for the products' reads.
-    const size_t bytes = 2 * (size_t) stage_n_ * m_.stage_slot() + 4096;
+    // When both fit in the loan, put work at the deep end. The first layers have many
+    // copies there and we can read them before work starts. On a smaller loan take staging first.
+    const size_t bytes = staging_bytes();   // includes a zeroed page past the last blob
+    const bool deep = stage_n_ > 0 && bufs_.left >= bytes + prompt_work_bytes(g, rows_, m_.context(), true);
     bool ok = true;
-    if (stage_n_ > 0) staging_ = (uint8_t*) bufs_.take(bytes, ok);
-    before_work = bufs_.left;
+    if (stage_n_ > 0 && !deep) staging_ = (uint8_t*) bufs_.take(bytes, ok);
     if (ok) ok = work_layout(*w_, g, rows_, m_.context(), bufs_);
+    if (ok && deep) staging_ = (uint8_t*) bufs_.take(bytes, ok);
     const auto a = [&](size_t b) { return bufs_.take(b, ok); };
     act_ = (uint16_t*) a(input_bytes(g, R, true));
     bounds1_ = (int32_t*) a(8);
@@ -329,8 +331,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const bool protect = loan && loan <= savings();
     bufs_.left = protect ? 0 : loan;
     stage_n_ = most;
-    uint64_t before_work = 0;
-    const cudaError_t status = alloc_all(before_work);
+    const cudaError_t status = alloc_all();
     if (status != cudaSuccess) {
         cudaGetLastError();
         if (status == cudaErrorMemoryAllocation) return fallback();
@@ -387,7 +388,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 // Before the first pass writes its work buffers, save any experts they
                 // would cover directly in the two layers of staging. Later passes refill them.
                 if (l < 2 && x.host) {
-                    if (const uint8_t* src_ptr = tier->lent_copy(l, e, before_work)) {
+                    // The initial clear has already consumed any slot overlapping staging.
+                    const uint8_t* src_ptr = tier->lent_copy(l, e, loan);
+                    const uintptr_t src_addr = (uintptr_t) src_ptr, begin = (uintptr_t) staging_;
+                    if (src_ptr && (src_addr + x.bytes <= begin || src_addr >= begin + staging_bytes())) {
                         if (cudaMemcpyAsync(to, src_ptr, x.bytes, cudaMemcpyDeviceToDevice, copy_) != cudaSuccess) {
                             free_all();
                             err = "cannot stage a displaced expert";
@@ -435,7 +439,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 
 uint64_t PromptPath::held_bytes() const {
     if (!began_) return 0;
-    return work_bytes(rows_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
+    return work_bytes(rows_) + (staging_ ? staging_bytes() : 0);
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
