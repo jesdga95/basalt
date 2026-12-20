@@ -57,7 +57,10 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t front = std::max({(int64_t) ((planes + 255) / 256 * 64), att + (int64_t) 2 * R * g.head_dim, 2 * hidden});
     const int64_t tail = std::max({att, pairs, hidden});
     const bool split = share && front % 64 == 0 && front + tail <= (int64_t) (proj / sizeof(float));
-    w.conv = f(share ? std::max(g.gdp.history_floats(R), split ? int64_t(0) : tail) : std::max(conv, chunk ? att : 0));
+    // The last read of xa is the decay projection. The convolution history dies before the scan writes go.
+    const int64_t history = g.gdp.history_floats(R);
+    if (split) w.conv = temp(history, w.xa);
+    else w.conv = f(share ? std::max(history, tail) : std::max(conv, chunk ? att : 0));
     float* scratch = split && w.proj ? w.proj + front : w.conv;
     if (share) w.hn = scratch;
     // The mixer consumes xa and xr before the scan output and gate or the indexer's projected queries.
