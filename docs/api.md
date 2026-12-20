@@ -16,6 +16,11 @@ check that both pages still render.
 - On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
   `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
   A snapshot alone returns HTTP 400.
+- On `/v1/messages` and `/v1/messages/count_tokens`, tools with `defer_loading: true` stay out of the prompt
+  prefix. A client-side search returns `{"type": "tool_reference", "tool_name": "read_file"}` blocks inside
+  `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
+  include the matching schemas. Expanded references together may take up to 64 MiB per request.
+  The grammar and reply parser use the full tool list.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.

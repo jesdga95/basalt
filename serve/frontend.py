@@ -12,6 +12,7 @@ import json
 import re
 import threading
 from collections import OrderedDict
+from itertools import groupby
 from pathlib import Path
 
 import jinja2
@@ -650,7 +651,7 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
         if isinstance(schema, dict) and schema.get("properties") is not None and not isinstance(schema["properties"], dict):
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}.properties" must be an object, '
                              f'not {type(schema["properties"]).__name__}')
-    return stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
+    return tools
 
 
 def _order_chat_tool_results(messages: list[dict]) -> None:
@@ -729,8 +730,9 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
-    tools = [t.get("function", t) if t.get("type") == "function" else t
-             for t in _tool_list(req.get("tools"), "function")] or None
+    functions = [t.get("function", t) if t.get("type") == "function" else t
+                 for t in _tool_list(req.get("tools"), "function")]
+    tools = stable_tool_order(functions, lambda t: t["name"]) or None
     # Thinking, strongest first: off from any field (enable_thinking false, an effort of none, reasoning_budget 0,
     # a "reasoning": {"enabled": false}), then chat_template_kwargs.reasoning_effort, "reasoning_effort" or
     # Responses-style "reasoning": {"effort": ...}, and last the level a reasoning_budget implies
@@ -787,9 +789,58 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
+MAX_TOOL_REFERENCE_BYTES = 64 << 20   # all definitions expanded from tool references in one request
+
+
+class ToolsWithDeferred(list):
+    """The grammar and reply parser take every tool. Only the eager ones go in the template's tool list."""
+
+    def __init__(self, eager, deferred):
+        super().__init__(eager)
+        self.extend(deferred)
+        self.eager = eager or None
+        self._by_name = {t["name"]: t for t in deferred}
+        self._remaining = MAX_TOOL_REFERENCE_BYTES
+
+    def result(self, content):
+        """Replace adjacent tool references with the definitions the search found, in result order."""
+        if isinstance(content, dict):
+            content = [content]
+        if not isinstance(content, list):
+            return _parts_of(content)
+        out = []
+        for refs, group in groupby(content, lambda p: isinstance(p, dict) and p.get("type") == "tool_reference"):
+            if not refs:
+                out.extend(group)
+                continue
+            found = []
+            for part in group:
+                name = part.get("tool_name")
+                if not isinstance(name, str) or name not in self._by_name:
+                    continue
+                # A short request can name the same large schema many times. Bound it before joining the result.
+                text = json.dumps(self._by_name[name], ensure_ascii=False)
+                self._remaining -= len(text.encode("utf-8")) + 2   # brackets or separator
+                if self._remaining < 0:
+                    raise ValueError("tool_reference blocks expand to too much text")
+                found.append(text)
+            if found:
+                out.append({"type": "text", "text": "[" + ", ".join(found) + "]"})
+        return _parts_of(out)
+
+
 def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, tools, kwargs). `think_unasked`: a request that asks nothing about
     thinking gets the template default; False renders it without thinking."""
+    eager, deferred = [], []
+    for t in _tool_list(req.get("tools"), None):
+        target = deferred if t.get("defer_loading") is True else eager
+        target.append({"name": t["name"], "description": t.get("description") or "",
+                       "parameters": t.get("input_schema") or {}})
+    # A search can add many tools at once. Only the names in the prompt prefix decide its stable order.
+    eager = stable_tool_order(eager, lambda t: t["name"])
+    tools = ToolsWithDeferred(eager, deferred) if deferred else eager or None
+    tool_result = tools.result if deferred else _parts_of
     messages = []
     system = req.get("system")
     if system:
@@ -825,7 +876,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 calls.append({"function": {"name": block.get("name"), "arguments": block.get("input") or {}},
                               "_call_id": block.get("id")})
             elif kind == "tool_result":
-                messages.append({"role": "tool", "content": _parts_of(block.get("content")),
+                messages.append({"role": "tool", "content": tool_result(block.get("content")),
                                  "_call_id": block.get("tool_use_id")})
         if parts or calls or reasoning:
             out = {"role": role, "content": _parts_of(parts)}
@@ -834,8 +885,6 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             if calls:
                 out["tool_calls"] = [_checked_tool_call(c, "tool_use block") for c in calls]
             messages.append(out)
-    tools = [{"name": t["name"], "description": t.get("description") or "", "parameters": t.get("input_schema") or {}}
-             for t in _tool_list(req.get("tools"), None)] or None
     kwargs = {}
     # "thinking": {"type": "disabled" | "enabled", "budget_tokens"} and "output_config": {"effort"}
     thinking = req.get("thinking")
