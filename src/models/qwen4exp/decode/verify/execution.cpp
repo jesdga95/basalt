@@ -70,6 +70,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (tp_peer_ != nullptr) {
         {
             const OnDevice on0(device_);
+            // the last window's deferred commit lands on both ranks before rank 1 takes this window's rows
+            if (!commit_flush(err)) return false;
             if (!refresh_ar(err)) return false;
             if (!capture(T, err) || !capture_commit(err)) return false;
         }
