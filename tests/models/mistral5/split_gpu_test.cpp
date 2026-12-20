@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -78,7 +79,7 @@ std::string resolve_pack(int argc, char** argv) {
     // there the test skips (77) unless BASALT_MISTRAL5_PACK names a pack.
 
 #ifdef MISTRAL5_SRC_DIR
-    const std::string out = "/tmp/mistral5_tiny.basalt";
+    const std::string out = (std::filesystem::temp_directory_path() / "mistral5_tiny.basalt").string();
     const std::vector<std::string> pythons = {
         "python3",
         std::string(MISTRAL5_SRC_DIR) + "/.venv/bin/python",

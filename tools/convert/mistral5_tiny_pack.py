@@ -4,7 +4,7 @@ Reuses the release builder and converter test fixtures from test_checkpoint_mist
 engine accepts (2048-wide rows, the narrowest width the MTP draft screen runs): 6 blocks in the release's pattern
 (M*EME-: DeltaProduct, sparse attention, MoE, MLP), an MTP block and a two-layer Pixtral vision tower. The weights are random, so the pack checks structure and bitwise mechanics, not quality.
 
-    python3 tools/convert/mistral5_tiny_pack.py [out.basalt]   # default /tmp/mistral5_tiny.basalt
+    python3 tools/convert/mistral5_tiny_pack.py [out.basalt]   # default in the system temp directory
 """
 from __future__ import annotations
 
@@ -82,7 +82,7 @@ def build(out: pathlib.Path) -> pathlib.Path:
 
 
 def main(argv: list[str]) -> None:
-    out = build(pathlib.Path(argv[1] if len(argv) > 1 else "/tmp/mistral5_tiny.basalt"))
+    out = build(pathlib.Path(argv[1]) if len(argv) > 1 else pathlib.Path(tempfile.gettempdir()) / "mistral5_tiny.basalt")
     print(f"tiny Mistral 5 pack -> {out}  ({out.stat().st_size} bytes), 6 blocks M*EME-, MTP, vision, dim 2048")
 
 
