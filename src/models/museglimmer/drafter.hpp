@@ -215,6 +215,14 @@ inline void note_commit(DraftState& ds, int64_t pos, int n) {
     ds.end = pos + n;
 }
 
+// Whether a block can reach rows pos .. pos + n - 1 of a read that goes on to `stop` before anything drafts: a block
+// reads the window below its anchor, so rows a ring's cells or more below the stop are out of every block's reach, and
+// the rows read after them take their cells.
+inline bool draft_reaches(const DraftState& ds, int64_t pos, int n, int64_t stop) { return pos + n + ds.cells > stop; }
+
+// What the rings hold once rows pos .. pos + n - 1 have passed uncommitted: nothing below the row after them.
+inline void note_skip(DraftState& ds, int64_t pos, int n) { ds.from = ds.end = pos + n; }
+
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
 template <class A>
 void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
