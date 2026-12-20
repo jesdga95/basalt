@@ -16,7 +16,7 @@ namespace {
 // Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits; `head`: the head's rows (a split's
 // later card runs no head).
 template <class A>
-void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true) {
+void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false) {
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -28,7 +28,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
-    if (head && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
+    if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
@@ -57,8 +57,9 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& 
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
+uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions, bool drafter) {
     const Geometry& g = pack.geo;
+    const bool use_draft = drafter && g.draft.layers > 0;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -67,18 +68,18 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
     };
     {
         Shared s;
-        lay_shared(s, g, window_rows(sessions), sessions > 1, count);
-        if (sessions > 1) lay_shared(s, g, kRows, false, count);   // the side scratch
+        lay_shared(s, g, window_rows(sessions), sessions > 1, count, true, use_draft);
+        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft);   // the side scratch
     }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
-    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, &ds, g, count);
+    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, use_draft ? &ds : nullptr, g, count);
     return sum;
 }
 
-uint64_t later_card_bytes(const Geometry& g, int sessions) {
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -86,8 +87,8 @@ uint64_t later_card_bytes(const Geometry& g, int sessions) {
         return mark;
     };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g));
+    lay_shared(s, g, window_rows(sessions), false, count, false, false);
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
@@ -102,7 +103,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head);
+    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter());
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {

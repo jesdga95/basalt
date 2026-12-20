@@ -4,6 +4,8 @@
 // full per-layer prompt sequence (quantize_tokens + product + latent_combine) at 14,856 rows.
 #pragma once
 
+#include "kernel_test.hpp"
+
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
@@ -32,43 +34,10 @@ constexpr double kBlobBytes = 3342336.0;
 constexpr double kFlopPerPair = 12583948.0;
 static_assert(kF % 16 == 0, "act_bytes packs scales 16-byte aligned after codes only when cols is 16-aligned");
 
-struct DeviceGuard {
-    int prev = 0;
-    explicit DeviceGuard(int d) {
-        if (cudaGetDevice(&prev) != cudaSuccess) throw std::runtime_error("cudaGetDevice failed");
-        if (prev != d && cudaSetDevice(d) != cudaSuccess) throw std::runtime_error("cudaSetDevice failed");
-    }
-    ~DeviceGuard() {
-        if (prev >= 0) cudaSetDevice(prev);
-    }
-};
-
-void ck(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
-}
-
-uint64_t fnv1a64(const void* data, size_t len) {
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    uint64_t h = 14695981039346656037ull;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ull;
-    }
-    return h;
-}
-
-struct Rng {
-    uint64_t s;
-    explicit Rng(uint64_t seed) : s(seed ? seed : 0x9e3779b97f4a7c15ull) {}
-    uint64_t next() {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        return s;
-    }
-    float unit() { return (float) ((next() >> 40) & 0xFFFFFFu) / 16777216.0f; }
-};
+using kernel_test::DeviceGuard;
+using kernel_test::Rng;
+using kernel_test::ck;
+using kernel_test::fnv1a64;
 
 inline void run_prompt_prefill_bench() {
     DeviceGuard dev(0);
