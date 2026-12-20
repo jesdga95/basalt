@@ -848,7 +848,7 @@ static void by_width(int n_embd, int max_t, L launch) {
     else by_rows<K, 10>(max_t, launch);
 }
 // The over-48-KB dynamic smem opt-in of cudaFuncSetAttribute holds per (kernel, device): one process-wide flag
-// skips it on a second card, where the launch then fails, so remember it per device (as inkling2's attn.cu does).
+// skips it on a second card, where the launch then fails, so remember it per device.
 constexpr int kSmemOptInDevices = 64;   // device ordinals the remembered arrays cover
 template <class K>
 void opt_in_smem(K kernel, size_t smem, bool* seen) {
