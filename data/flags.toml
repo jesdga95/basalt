@@ -421,6 +421,7 @@ diag-logits.flag = {value = "FILE", type = "string"}
 diag-logits.doc = {binary = "CLI", text = "Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting."}
 diag-main-card-bits.flag = {models = ["qwen4exp"]}
 diag-main-card-bits.doc = {binary = "CLI, serve", text = "Flash-Next: the other cards' stages run the main card's cuBLAS algorithms and plan by its SM count, so a peer's prompt stages and a split are bitwise against the main card (and `--diag-gpu-same`). A normal run lets each card use its own, which costs nothing and keeps the BF16 KLD level; the flag costs a little prefill speed."}
+diag-prompt-budget-mib.flag = {value = "N", type = "int"}
 diag-rows.flag = {value = "N", type = "int", default = 0, models = ["hy4flash", "ernie55"]}
 diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."}
 diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a step through the decode path."}
