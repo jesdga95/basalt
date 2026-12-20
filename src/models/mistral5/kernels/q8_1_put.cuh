@@ -18,12 +18,10 @@ static_assert(sizeof(Q81) == 36, "q8_1 block");
 
 /// Value i of a q8_1 row set from the warp's lanes, lane l holding value i - i % 32 + l (every lane calls it).
 __device__ __forceinline__ void q8_1_put(float xi, Q81* y, int64_t i) {
-    float amax = fabsf(xi), sum = xi;
+    const float amax = basalt::kernels::q8_1_amax(xi);
+    float sum = xi;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    }
+    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
     const float d = basalt::kernels::q8_1_finite(amax / 127.0f);
     y[i / 32].qs[i % 32] = basalt::kernels::q8_1_quant(xi, d, amax);
     if (i % 32 == 0) y[i / 32].ds = basalt::kernels::q8_1_ds(d, sum);

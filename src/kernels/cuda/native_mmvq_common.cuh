@@ -130,13 +130,5 @@ __device__ __forceinline__ float warp_sum(float x) {
     return x;
 }
 
-__device__ __forceinline__ float warp_max(float x) {
-#pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) {
-        x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
-    }
-    return x;
-}
-
 }  // namespace
 }  // namespace basalt::kernels

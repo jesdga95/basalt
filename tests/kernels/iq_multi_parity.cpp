@@ -667,6 +667,15 @@ void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
     for (int i = 0; i < 32; ++i) x[(size_t) 9 * 32 + i] = i == 3 ? -70000.0f : 0.5f;   // sum -69,984.5
     for (int i = 0; i < 32; ++i) x[(size_t) 13 * 32 + i] = 2000.0f + i;            // sum 64,496: finite, kept
     x[(size_t) n + 40] = 2.0e7f;                                                    // amax / 127 overflowed too
+    // Every lane supplies the maximum once. Also exercise mixed NaNs, all NaNs and signed zeros.
+    for (int b = 32; b < 64; ++b)
+        for (int i = 0; i < 32; ++i)
+            x[b * 32 + i] = i == b - 32 ? (i & 1 ? -127.f : 127.f) : (float) i;
+    for (int i = 0; i < 32; ++i) {
+        x[64 * 32 + i] = i == 15 ? -127.f : NAN;
+        x[65 * 32 + i] = NAN;
+        x[66 * 32 + i] = i & 1 ? -0.f : 0.f;
+    }
     float* dx = dalloc<float>(x.size());
     ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
     uint8_t* dq = dalloc<uint8_t>((size_t) rows * nb * 36);
@@ -691,6 +700,14 @@ void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
             uint16_t gd, gs;
             std::memcpy(&gd, g, 2);
             std::memcpy(&gs, g + 2, 2);
+            if (b == 64 || b == 65) {
+                const float scale = k::f32_from_f16(gd);
+                if (!std::isnan(k::f32_from_f16(gs)) || (b == 64 ? scale != 1.f : !std::isnan(scale))) {
+                    std::printf("  q8_1 path %d block %d: wrong scale or sum with NaN lanes\n", path, b);
+                    ++bad;
+                }
+                continue;
+            }
             const uint16_t od = k::f16_from_f32(d), os = k::f16_from_f32(sum);
             const bool finite_before = (od & 0x7c00) != 0x7c00 && (os & 0x7c00) != 0x7c00;
             if (finite_before) {
