@@ -545,6 +545,14 @@ void ExpertTier::close_fetch_scratch() {
     fetch_scratch_used_ = false;
 }
 
+static constexpr uint64_t kPromoCap = 64ull << 20;
+static constexpr uint64_t promo_stride(uint64_t bytes) {
+    return bytes > kPromoCap ? 0 : (bytes + 255ull) & ~uint64_t(255u);
+}
+static_assert(promo_stride(0) == 0 && promo_stride(1) == 256);
+static_assert(promo_stride(kPromoCap - 1) == kPromoCap && promo_stride(kPromoCap) == kPromoCap);
+static_assert(promo_stride(kPromoCap + 1) == 0 && promo_stride(UINT64_MAX) == 0);
+
 // Small pinned host ring for staging async VRAM promotions from pageable RAM layers (when host registration hits a pin
 // cap such as WDDM or RLIMIT_MEMLOCK). Allocated only when at least one RAM layer is not CUDA-pinned and dynamic copy
 // slots exist, keeping host memory overhead bounded and falling back cleanly if allocation fails.
@@ -558,11 +566,10 @@ void ExpertTier::open_promo_stage() {
         ++unpinned;
         max_blob = std::max<uint64_t>(max_blob, s_.layers[(size_t) l].blob_bytes);
     }
-    if (unpinned == 0 || max_blob == 0) return;
-    const uint64_t stride = (max_blob + 255ull) & ~uint64_t(255u);
-    constexpr uint64_t kCapBytes = 64ull << 20;
+    const uint64_t stride = promo_stride(max_blob);
+    if (stride == 0) return;
     constexpr int kMaxSlots = 32;
-    int n = (int) std::clamp<uint64_t>(kCapBytes / stride, 1, (uint64_t) kMaxSlots);
+    int n = (int) std::min<uint64_t>(kPromoCap / stride, kMaxSlots);
     while (n >= 1) {
         void* p = nullptr;
         if (cudaHostAlloc(&p, (size_t) n * (size_t) stride, cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
