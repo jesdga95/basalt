@@ -114,6 +114,7 @@ pass; the server's queue is not counted.
 | `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows. |
 | `--diag-tree-verify` | CLI | Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two. |
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |
+| `--diag-tensor-link host\|p2p` | CLI, serve | With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box. |
 | `--diag-tier-frozen` | CLI, serve | Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model. |
 | `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek: the card the drafter runs on. |
 | `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
@@ -165,7 +166,7 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 | `-t conv,struct,prose[,grammar]` | `conv,struct,prose` | Decode fixtures, run in that order. `grammar` is opt-in: runs `conv.ids` under a multi-field JSON-object schema and passes `--grammar on` unless overridden. |
 | `-p DEPTHS` | `-p 16384` with no `-t` or `-p` | Prefill depths, e.g. `32k`. |
 | `-r N` | 1 | Repetitions; above 1 the table shows mean and deviation. |
-| `--seed N` | | Seed every decode request. |
+| `--seed N` | | Seed decode requests and the random part of prefill prompts. `-o json` records the explicit seed as a decimal string for these runs. It does not control quality or KLD checks. |
 | `--config FILE` | | Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`. |
 | `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |
 | `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |

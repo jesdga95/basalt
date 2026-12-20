@@ -434,6 +434,36 @@ int main() {
                     for (int e = 0; e < 16; ++e)
                         CHECK(tier.locate(l, e).dev != nullptr);
             }
+            // Leave just the first segment. Slots are interleaved across layers, so the
+            // first empty layer must recall even the expert retained by the preceding layer.
+            // A scratch loan restores from recall alone, without the ranked refill fallback.
+            const uint64_t seg = sp.lend_segment;
+            const int first_empty = (int) (seg / ((L_big.bytes + 255) / 256 * 256));
+            if (first_empty > 0 && first_empty < 32) {
+                sp.n_layers = first_empty + 1;
+                sp.layers.assign((size_t) sp.n_layers, mlayers.front());
+                core::ExpertTier loan(sp);
+                core::LoadPlan load;
+                core::Loader loader;
+                if (loan.open(res, h_rows, load, err) && loader.run(load, err) && loan.attach(err)) {
+                    uint64_t avail = 0, total = 0;
+                    CHECK(core::device_memory(-1, avail, total, err));
+                    const uint64_t mapped = loan.slots_by_card()[0].bytes;
+                    CHECK(loan.lend(avail - loan.free_floor() + mapped - seg, /*scratch=*/true));
+                    CHECK(loan.slots() == first_empty);
+                    int retained = 0;
+                    for (int e = 0; e < kExperts; ++e) {
+                        if (loan.locate(first_empty - 1, e).dev) ++retained;
+                        CHECK(loan.locate(first_empty, e).dev == nullptr);
+                    }
+                    CHECK(retained == 1);
+                    CHECK(loan.reclaim(err, /*restore=*/true));
+                    for (int e = 0; e < kExperts; ++e)
+                        CHECK(loan.locate(first_empty, e).dev != nullptr);
+                } else {
+                    CHECK(false);
+                }
+            }
             platform::close_fd(mfd);
         }
 

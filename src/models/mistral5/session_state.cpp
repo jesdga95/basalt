@@ -2,11 +2,13 @@
 // (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -91,6 +93,7 @@ bool Session::take_back(std::string& err) {
     std::string r;
     if (!tier->reclaim(r, true))
         basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
+    tier->grow();
     return m_.experts()->prompt_begin(stream_, err) && cudaStreamSynchronize(stream_) == cudaSuccess;
 }
 
@@ -103,6 +106,23 @@ model::Result Session::ensured(int64_t positions) {
 
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
+uint64_t Session::kv_room_wanted(int64_t positions) {
+    if (prompt_->began()) return 0;
+    core::ExpertTier* const t = m_.tier();
+    if (!t) return 0;
+    const core::OnDevice on(m_.device());
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
+    const uint64_t after = free_b > grow ? free_b - grow : 0;
+    if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
+    if (!t->frozen() && grow > 0 && free_b < t->free_floor() + grow) return t->free_floor() + grow - free_b;
+    return 0;
+}
+
 void Session::kv_trim(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
@@ -110,6 +130,16 @@ void Session::kv_trim(int64_t positions) {
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+}
+
+void Session::kv_room_take() {
+    if (prompt_->began()) return;
+    core::ExpertTier* const t = m_.tier();
+    if (!t || !m_.experts() || t->closed_wanted(0) == 0) return;
+    const core::OnDevice on(m_.device());
+    cudaDeviceSynchronize();
+    std::string e;
+    if (!take_back(e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
 }
 
 std::string Session::kv_pool_line() const {

@@ -54,14 +54,14 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t tail = std::max({att, pairs, hidden});
     const bool split = share && front % 64 == 0 && front + tail <= (int64_t) (proj / sizeof(float));
     // The router and MLP finish reading their inputs before their products write the hidden planes.
-    // Keep xr beyond QKV and the MTP concat, before the final rows. The scan and gate then share xa.
+    // Keep xr beyond QKV and the MTP concat, before the final rows. The two indexer buffers then share xa.
     const bool pack = split && prefix % 64 == 0 && prefix + hidden <= front && out % 64 == 0 && 2 * out <= hidden;
     // Once the experts have been combined their rows can hold the update. Keep it past both
     // the sparse attention output and the final rows, which can be live with the update.
     const int64_t offset = std::max(att, hidden), history = g.gdp.history_floats(R);
     const int64_t records = (int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n());
     const bool overlay = split && offset % 64 == 0 && offset + hidden <= tail && (hidden - records) % 64 == 0 &&
-                         std::max(history, out) + records <= hidden;
+                         std::max({history, out, hidden / 2}) + records <= hidden;
     w.xa = f(hidden), w.xr = pack ? nullptr : f(hidden);
     if (!share) w.xf = f(hidden);
     w.upd = overlay ? nullptr : f(hidden), w.routed = f(hidden);
@@ -76,13 +76,14 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     float* scratch = split && w.proj ? w.proj + front : w.conv;
     if (share) w.hn = scratch;
     if (overlay && scratch) w.upd = scratch + offset;
-    // The decay product consumes xa into BF16 planes first. Its records then fit past
-    // the history and scan output, and are dead before the gate runs.
+    // Keep the decay records past the BF16 input in the first half of xa, the history and the scan output.
+    // The MXFP8 input in the second half is dead by the time the decay product writes its records.
     w.ab = overlay && w.xa ? w.xa + (hidden - records) : temp(records, w.upd);
-    w.go = temp(out, w.xa), w.gn = pack && w.xa ? w.xa + out : temp(out, w.xr);
+    w.go = temp(out, w.xa);
     w.xln = share ? w.xr : f(hidden);
     w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
-    w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
+    w.qf = chunk ? (pack && w.xa ? w.xa + out : temp(out, w.xr)) : f(idx);
+    w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? scratch : f(att);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
@@ -263,6 +264,33 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
     return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
 }
 
+uint64_t scratch_bytes(const Geometry& g, int rows, int64_t context, bool mtp) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    Work w;
+    lay_work(w, g, kRows, context, count);
+    if (mtp) {
+        Drafts d;
+        lay_drafts(d, g, context, count);
+    }
+    count(lp_floats(g) * 4);
+    if (rows > 0) {
+        lay_work(w, g, rows, context, count, true);
+        count((size_t) rows * g.n_vocab * 4);
+        if (mtp) {
+            BatchScratch b;
+            lay_batch_drafts(b, g, rows, count);
+        }
+        BatchScratch b;
+        lay_row_kv(b, g, count);
+    }
+    return sum;
+}
+
 BatchScratch::~BatchScratch() {
     for (cudaEvent_t& e : stage_ev)
         if (e) cudaEventDestroy(e);
@@ -332,8 +360,11 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
 bool Mistral5Model::shared_init(std::string& err) {
     int prio_least = 0, prio_greatest = 0;
     cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_greatest) != cudaSuccess) {
+    // On one card let the mixer's short kernels run between waves of the routed products.
+    // A peer tier keeps the side stream at high priority for its handoffs.
+    const bool peer = experts_->peer();
+    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
@@ -456,10 +487,15 @@ bool Session::settle(int64_t pos, std::string& err) {
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols();
-    if (n == win_rows_)
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
-    else
+    if (n < win_rows_) {
         gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
+    } else if (graphs_.empty()) {
+        // Batch windows read both addresses from the segment table staged each time.
+        // Once a solo graph captures them the two buffers must stay in their roles.
+        std::swap(gs_, gs_win_);
+    } else {
+        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+    }
     gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
