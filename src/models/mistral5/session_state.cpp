@@ -2,6 +2,7 @@
 // (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/kv_ensure.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -39,15 +40,18 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
     }
-    // the card short of room: the tier's grown slots close, then it lends part of its copies, then all of them; what the
-    // cells leave it takes back (a prompt's lend stays until the prompt ends)
+    // the card short of room: the tier's grown slots close, then copies-only tiers lend part or all of their copies;
+    // when expert homes keep nothing lendable, KV growth eats into the soft prompt reserve down to free_floor() rather
+    // than refusing the conversation (what the cells leave a copies-only tier takes back).
     core::ExpertTier* const tier = m_.tier();
-    bool lent = false;
-    for (int attempt = 0;; ++attempt) {
+    const bool has_homes = tier->main_card_homes() > 0;
+    KvEnsureState st;
+    for (;;) {
         bool short_pool = false;
         std::string e;
         const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
-        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor() + prompt_room)) break;
+        const uint64_t keep_free = kv_ensure_keep_free(tier->free_floor(), prompt_room, st);
+        if (pk_.back(positions, pool, stream_, short_pool, e, keep_free)) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);
@@ -58,8 +62,13 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
         }
-        if (tier->frozen() || attempt == 3) {
-            if (lent && !take_back(err)) return false;
+        const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
+        if (step == KvEnsureStep::DropPromptRoom) {
+            st.keep_prompt = false;
+            continue;
+        }
+        if (step == KvEnsureStep::Refuse) {
+            if (st.lent && !take_back(err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
             if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
@@ -69,22 +78,24 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
-        if (attempt == 0) {
+        if (step == KvEnsureStep::Shrink) {
             tier->shrink();
-        } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions) + prompt_room)) {
-            lent = true;
+            st.attempt = 1;
+        } else if (step == KvEnsureStep::PartialLend && tier->lend(pk_.growth(positions) + (st.keep_prompt ? prompt_room : 0))) {
+            st.lent = true;
+            st.attempt = 2;
         } else {
             std::string r;
-            if (lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
+            if (st.lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
             tier->lend_all();
-            lent = true;
-            attempt = 2;
+            st.lent = true;
+            st.attempt = 3;
         }
         tier->settle();   // the slots given up are unmapped once their experts' copies landed
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    return !lent || take_back(err);
+    return !st.lent || take_back(err);
 }
 
 // The tier's copies back where the card has room for them (they refill), its tables rebuilt.
