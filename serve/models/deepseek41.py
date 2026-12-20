@@ -80,6 +80,7 @@ class DeepseekParser:
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
+        self.tools_offered = bool(tools)
         self.stream_tools = stream_tools
         self.sub = "between"            # inside a call block: between | invoke | value
         self.call: ToolCall | None = None
@@ -188,11 +189,26 @@ class DeepseekParser:
                 if self.pstring and self.stream_tools:
                     out.append(Event("tool_args", _encode_str(text)[1:-1], self.call))
             return False
+        if self.sub == "orphan":
+            end = self.buf.find(CALLS_END)
+            if end < 0:
+                keep = frontend.hold_back(self.buf, (CALLS_END,))
+                self.buf = self.buf[-keep:] if keep else ""
+                return False
+            self.buf, self.state = self.buf[end + len(CALLS_END):], "content"
+            return True
         if self.sub == "between":
             s = self.buf.lstrip()
             if s.startswith(CALLS_END):
                 self.buf, self.state = s[len(CALLS_END):], "content"
                 return True
+            # A parameter outside an invoke has no recipient. Never infer a tool from its arguments.
+            if self.tools_offered and s:
+                if s.startswith(PARAM_PREFIX):
+                    self.sub = "orphan"
+                    return True
+                if PARAM_PREFIX.startswith(s):
+                    return False
             m = INVOKE_HEAD.match(s)
             if m:
                 self.call = ToolCall(name=m.group(1), arguments={})
@@ -279,7 +295,7 @@ class DeepseekParser:
                     self._pvalue_parts = []
                 self._args(out, "}")
                 self.call = None
-            elif not self.block_called:
+            elif not self.block_called and self.sub != "orphan":
                 out.append(Event("content", CALLS_START + self.buf))
         elif self.buf:
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))
