@@ -6,6 +6,7 @@ import unittest
 import urllib.error
 import urllib.request
 
+from serve.api import logprobs
 from serve.engine.mock import MockEngine
 from serve.handler import serve
 from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
@@ -141,6 +142,41 @@ class Replies(Base):
         self.assertEqual(len({c["id"] for c in calls}), 2)
         streamed = self.streamed({"messages": self.MSG, "tools": TOOLS})[2]
         self.assertEqual([(n, json.loads(a)) for n, a in streamed], [("get_weather", {"city": "Paris"}), ("time", {})])
+
+    def test_a_call_cut_at_max_tokens_is_no_answer_text(self):
+        reply = '[THINK]ok[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris, the capital of France"}'
+        for cap in (12, 17, 30):            # inside the name, right after [ARGS], inside the arguments
+            with self.subTest(cap=cap):
+                self.serve(reply)
+                c = self.post({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})["choices"][0]
+                self.assertEqual(c["finish_reason"], "length")
+                self.assertFalse(c["message"].get("content"))
+                self.assertFalse(c["message"].get("tool_calls"))
+                self.serve(reply)
+                _, content, calls, finish = self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})
+                self.assertEqual((content, calls, finish), ("", [], "length"))
+
+    def test_a_dropped_call_leaves_no_logprobs(self):
+        reply = '[THINK]ok[/THINK]Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        for cap in (18, 30, 200):
+            with self.subTest(cap=cap):
+                self.serve(reply)
+                run = self.engine.generate
+                self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, [])) for t in run(*a, **k))
+                c = self.post({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap, "logprobs": True})["choices"][0]
+                self.assertEqual("".join(e["token"] for e in c["logprobs"]["content"]), "Looking.")
+                self.assertEqual((c["message"]["content"], bool(c["message"].get("tool_calls"))), ("Looking.", cap == 200))
+
+    def test_a_call_cut_before_its_arguments_is_not_announced(self):
+        reply = '[THINK]ok[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        self.serve(reply)
+        self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": 17})[2], [])
+        body = {"model": "m5", "messages": self.MSG, "max_tokens": 17, "stream": True, "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "tools": [{"name": t["function"]["name"], "input_schema": t["function"]["parameters"]} for t in TOOLS]}
+        self.serve(reply)
+        with urllib.request.urlopen(urllib.request.Request(self.base + "/v1/messages", data=json.dumps(body).encode(),
+                                                           headers={"Content-Type": "application/json"}), timeout=20) as r:
+            self.assertNotIn("tool_use", r.read().decode())
 
     def test_tool_results_in_a_follow_up_turn(self):
         self.serve(ONE, "[THINK]Done.[/THINK]Sunny in Paris.")

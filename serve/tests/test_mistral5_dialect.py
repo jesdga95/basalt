@@ -39,12 +39,12 @@ cases = {
 }
 
 
-def parse(pieces, **kw):
+def parse(pieces, capped=False, **kw):
     p = Mistral5Parser(**kw)
     events = []
     for piece in pieces:
         events += p.feed(piece)
-    events += p.finish()
+    events += p.finish(capped=True) if capped else p.finish()
     return events
 
 
@@ -153,6 +153,26 @@ class ParserTests(unittest.TestCase):
                 calls = [e.call for e in ev if e.kind == "tool_call"]
                 self.assertEqual([c.name for c in calls], ["get_weather", "f"])
                 self.assertEqual(calls[0].arguments, {"city": "Paris"})
+
+    def test_a_call_the_token_cap_cuts_is_dropped_not_text(self):
+        head, call = "[THINK]t[/THINK]Looking.", '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        content = lambda ev: "".join(e.text for e in ev if e.kind == "content")
+        for end in (len("[TOOL_CALLS]"), call.index("ather"), call.index("{"), call.index("Paris") + 2, len(call) - 1):
+            for step in (1, 7, len(head) + end):
+                for stream in (True, False):
+                    with self.subTest(end=end, step=step, stream=stream):
+                        text = head + call[:end]
+                        ev = parse([text[i:i + step] for i in range(0, len(text), step)], capped=True, stream_tools=stream)
+                        self.assertEqual(content(ev), "Looking.")
+                        self.assertFalse([e for e in ev if e.kind in ("tool_start", "tool_args", "tool_call")])
+        # a call that is whole at the cap is a call, and the calls before a cut one are kept
+        whole = parse([head + call], capped=True)
+        self.assertEqual([(e.call.name, e.call.arguments) for e in whole if e.kind == "tool_call"], [("get_weather", {"city": "Paris"})])
+        two = parse([head + call + '[TOOL_CALLS]f[ARGS]{"a": '], capped=True)
+        self.assertEqual([e.kind for e in two if e.kind.startswith("tool_")], ["tool_start", "tool_args", "tool_call"])
+        self.assertEqual(([e.call.name for e in two if e.kind == "tool_call"], content(two)), (["get_weather"], "Looking."))
+        # at a stop the arguments that do not parse are still the model's own text
+        self.assertEqual(content(parse([head + call[:-3]])), 'Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Pari')
 
     def test_dialect_is_registered(self):
         self.assertIsInstance(dialect_for("mistral5"), Mistral5)
