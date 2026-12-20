@@ -148,6 +148,7 @@ struct CommonOptions {
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
     bool diag_sleep_refuse = false;    ///< --diag-sleep-refuse: a SLEEP is refused after the peer tiers sleep
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
+    int diag_prompt_budget_mib = 0;
     /// --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
     int diag_tier_ram = model::flag_default::diag_tier_ram, diag_tier_vram = model::flag_default::diag_tier_vram;
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time

@@ -42,6 +42,7 @@ BASALT_FLAG(diag_gpu_same, "--diag-gpu-same", Switch, true, false, 0x0, 0x0, 0, 
 BASALT_FLAG(diag_gpu_trace, "--diag-gpu-trace", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_logits, "--diag-logits", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_main_card_bits, "--diag-main-card-bits", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_prompt_budget_mib, "--diag-prompt-budget-mib", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_rows, "--diag-rows", Int, false, false, 0x50, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_serial_prompt, "--diag-serial-prompt", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_sleep_refuse, "--diag-sleep-refuse", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")

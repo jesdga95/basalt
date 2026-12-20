@@ -52,6 +52,13 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::max_context: o.max_context = v.number; break;
     case Flag::diag_dump: o.diag_dump = text; break;
     case Flag::diag_tier_ram: o.diag_tier_ram = (int) v.number; break;
+    case Flag::diag_prompt_budget_mib:
+        if (v.number <= 0 || v.number > 2147483647) {
+            basalt::log::error("basalt", "--diag-prompt-budget-mib needs a positive MiB count");
+            return 2;
+        }
+        o.diag_prompt_budget_mib = (int) v.number;
+        break;
     case Flag::diag_tier_vram: o.diag_tier_vram = (int) v.number; break;
     case Flag::diag_tier_frozen: o.diag_tier_frozen = true; break;
     case Flag::diag_sleep_refuse: o.diag_sleep_refuse = true; break;

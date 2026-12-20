@@ -188,3 +188,19 @@ conversations per kind (no long ones) to try the settings and the speed.
 A change to numerics is judged by the bar in [contributing](../../CONTRIBUTING.md): the full-set assistant-row KLD and top-1 are the
 same or better than the previous build's, within the error bar (use the paired mode). Report the KLD, top-1 and PPL ratio with their
 error bars, the reference file's model and checksum, and the command.
+
+## Controlling prompt headroom in Mistral 5 comparisons
+
+Equal initial expert counts do not guarantee equal placement after a long prompt.
+A change in free memory can move a segment across the lending threshold. This
+changes which experts run on the CPU and can affect later conversations too.
+
+For a diagnostic comparison only, pass the same positive `--diag-prompt-budget-mib`
+value to both engines. This caps the headroom above the reserve with the tier full.
+It allocates nothing. Released segments raise the cap; mapped scratch is usable
+in addition to the capped free memory. A lower live reading still wins.
+Omitting the flag leaves the planner uncapped.
+
+Compare the initial placement, each loan and the chunk and pass sizes. Check for
+`live limited` before attributing differences to arithmetic. Report this control
+separately from the default-path quality comparison.

@@ -489,12 +489,12 @@ const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) 
     return p >= base && p + blob_bytes_at(layer, expert) <= base + untouched ? p : nullptr;
 }
 
-bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
+bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers, uint64_t free_ceiling) {
     if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
-    free_b += lent_bytes_;
+    free_b = std::min(free_b, free_ceiling) + lent_bytes_;
     if (free_b >= bytes + free_floor_) return true;
     const uint64_t miss = bytes + free_floor_ - free_b;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;

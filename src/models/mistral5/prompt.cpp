@@ -258,6 +258,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         return most;
     };
+    // Cap the headroom of the fully populated tier. Each segment already returned to the driver
+    // raises this cap. Mapped loans are credited separately. The live reading always wins if it is lower.
+    const auto ceiling = [&]() -> uint64_t {
+        if (!m_.prompt_budget()) return UINT64_MAX;
+        return tier->free_floor() + m_.prompt_budget() + tier->closed_wanted(tier->free_floor());
+    };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
     const auto savings = [&] {
@@ -275,15 +281,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "cannot query free memory for the prompt path";
             return false;
         }
-        free_b += tier->lent_bytes();
-        const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        const uint64_t cap = ceiling();
+        const uint64_t room = std::min<uint64_t>(free_b, cap) + tier->lent_bytes();
+        const uint64_t avail = room > tier->free_floor() ? room - tier->free_floor() : 0;
+        if (m_.prompt_budget())
+            basalt::log::info("basalt mistral5", "prompt budget: rows %d, live %llu, cap %llu, available %llu, need %llu MiB%s",
+                              rows_, (unsigned long long) (free_b >> 20), (unsigned long long) (cap >> 20),
+                              (unsigned long long) (avail >> 20), (unsigned long long) (need >> 20), free_b < cap ? " (live limited)" : "");
         if (avail >= need) break;
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, 2);
+        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, 2, cap);
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
@@ -319,8 +330,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             return false;
         }
         const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
-        free_b += tier->lent_bytes();
-        const uint64_t spare = free_b > need ? free_b - need : 0;
+        const uint64_t room = std::min<uint64_t>(free_b, ceiling()) + tier->lent_bytes();
+        const uint64_t spare = room > need ? room - need : 0;
         pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
                                         (uint64_t) ((rows + rows_ - 1) / rows_)});
     }

@@ -95,6 +95,7 @@ struct LoadRequest {
     std::vector<std::string> paths;   ///< pack or GGUF shards
     std::string diag_dump;            ///< diagnostic: directory for per-layer tensor dumps (empty = off)
     int diag_tier_ram = -1;           ///< diagnostic: fixed RAM-tier experts per layer (-1 = sized from free memory)
+    int diag_prompt_budget_mib = 0;  ///< diagnostic headroom above the reserve before borrowing expert slots
     int diag_tier_vram = -1;          ///< diagnostic: fixed VRAM-tier experts per layer (-1 = sized from free memory)
     GpuCards gpus;                    ///< the cards, main first, their mode and shares (multi_gpu.hpp)
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
