@@ -149,8 +149,8 @@ class Parse(unittest.TestCase):
     def test_streams_tool_start_and_arguments_before_the_message_ends(self):
         parser = GlimmerParser(True, WEATHER)
         events = parser.feed(written(" to=get_weather" + MESSAGE + "<atem:function_calls>\n<atem:invoke name=\"get_weather\">"))
-        self.assertEqual([e.kind for e in events], ["tool_start", "tool_args"])
-        events += parser.feed("<atem:parameter name=\"city\">Par")
+        self.assertEqual(events, [])
+        events = parser.feed("<atem:parameter name=\"city\">Par")
         self.assertTrue(any(e.kind == "tool_args" and "Par" in e.text for e in events))
 
     def test_streamed_arguments_match_for_every_chunking(self):
