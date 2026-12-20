@@ -1,6 +1,7 @@
 """Muse Glimmer 1.5's dialect: the template rendered with the dialect's variables, the effort levels, and the reply's
 recipient blocks parsed into reasoning, content and Atem tool calls, whole and streamed. Text only: no engine, no pack.
 Test cases follow PierpaoloPernici's community port."""
+import json
 import unittest
 from pathlib import Path
 
@@ -22,12 +23,12 @@ def written(text):
     return text
 
 
-def parse(text, chunk=None, tools=None, thinking=True):
-    return parse_written(written(text), chunk, tools, thinking)
+def parse(text, chunk=None, tools=None, thinking=True, stream_tools=True):
+    return parse_written(written(text), chunk, tools, thinking, stream_tools=stream_tools)
 
 
-def parse_written(text, chunk=None, tools=None, thinking=True):
-    p = GlimmerParser(thinking, tools)
+def parse_written(text, chunk=None, tools=None, thinking=True, stream_tools=True):
+    p = GlimmerParser(thinking, tools, stream_tools=stream_tools)
     events = []
     if chunk is None:
         events += p.feed(text)
@@ -134,11 +135,88 @@ class Parse(unittest.TestCase):
         whole = ("<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n"
                  "</atem:invoke>\n</atem:function_calls>")
         head = " to=commentary" + MESSAGE + "Looking." + EOM + START + "assistant to=get_weather" + MESSAGE
-        for end in (0, 10, whole.index("Paris") + 2, whole.index("</atem:invoke>")):
-            for chunk in (None, 1, 7):
-                events = parse(head + whole[:end], chunk, WEATHER)
-                self.assertEqual(merged(events), [("content", "Looking.")], (end, chunk))
-                self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args", "tool_call")], (end, chunk))
+        for stream_tools in (True, False):
+            for end in (0, 10, whole.index("Paris") + 2, whole.index("</atem:invoke>")):
+                for chunk in (None, 1, 7):
+                    events = parse(head + whole[:end], chunk, WEATHER, stream_tools=stream_tools)
+                    self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Looking.",
+                                     (stream_tools, end, chunk))
+                    self.assertFalse([e for e in events if e.kind == "tool_call"], (stream_tools, end, chunk))
+                    if not stream_tools:
+                        self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args")],
+                                         (stream_tools, end, chunk))
+
+    def test_streams_tool_start_and_arguments_before_the_message_ends(self):
+        parser = GlimmerParser(True, WEATHER)
+        events = parser.feed(written(" to=get_weather" + MESSAGE + "<atem:function_calls>\n<atem:invoke name=\"get_weather\">"))
+        self.assertEqual([e.kind for e in events], ["tool_start", "tool_args"])
+        events += parser.feed("<atem:parameter name=\"city\">Par")
+        self.assertTrue(any(e.kind == "tool_args" and "Par" in e.text for e in events))
+
+    def test_streamed_arguments_match_for_every_chunking(self):
+        reply = (" to=get_weather" + MESSAGE + "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+                 "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+                 "<atem:parameter name=\"n\">3</atem:parameter>\n"
+                 "<atem:parameter name=\"opts\">{\"a\": 1}</atem:parameter>\n"
+                 "</atem:invoke>\n</atem:function_calls>" + EOT)
+        for chunk in range(1, len(reply) + 1):
+            events = parse(reply, chunk, WEATHER)
+            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+            call = next(e.call for e in events if e.kind == "tool_call")
+            self.assertEqual(json.loads(streamed), call.arguments, chunk)
+            self.assertEqual(streamed, json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":")), chunk)
+
+    def test_first_parameter_close_wins_inside_a_string_value(self):
+        tools = [{"name": "get_weather", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}}}}]
+        reply = (" to=get_weather" + MESSAGE + "<atem:function_calls><atem:invoke name=\"get_weather\">"
+                 "<atem:parameter name=\"city\">before</atem:parameter>after</atem:parameter>"
+                 "</atem:invoke></atem:function_calls>" + EOT)
+        for chunk in (None, *range(1, len(reply) + 1)):
+            events = parse(reply, chunk, tools)
+            calls = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual([call.arguments for call in calls], [{"city": "before"}], chunk)
+            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+            self.assertEqual(streamed, json.dumps(calls[0].arguments, ensure_ascii=False, separators=(",", ":")), chunk)
+            self.assertFalse([e for e in events if e.kind == "content"], chunk)
+
+    def test_multiple_calls_nullable_and_verbatim_strings(self):
+        tools = [{"name": "get_weather", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}, "maybe": {"type": ["string", "null"]}, "n": {"type": "integer"}}}}]
+        reply = (" to=get_weather" + MESSAGE + "<atem:function_calls>\n"
+                 "<atem:invoke name=\"get_weather\">\n"
+                 "<atem:parameter name=\"city\">A \"quoted\" \\ path\nnext</atem:parameter>\n"
+                 "<atem:parameter name=\"maybe\">null</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "<atem:invoke name=\"get_weather\">\n"
+                 "<atem:parameter name=\"n\">3</atem:parameter>\n"
+                 "</atem:invoke>\n</atem:function_calls>" + EOT)
+        for chunk in (None, *range(1, len(reply) + 1)):
+            events = parse(reply, chunk, tools)
+            calls = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual([c.arguments for c in calls],
+                             [{"city": "A \"quoted\" \\ path\nnext", "maybe": None}, {"n": 3}], chunk)
+            streamed = {}
+            for e in events:
+                if e.kind == "tool_start":
+                    streamed[e.call.id] = ""
+                elif e.kind == "tool_args":
+                    streamed[e.call.id] += e.text
+            for call in calls:
+                self.assertEqual(json.loads(streamed[call.id]), call.arguments, chunk)
+                self.assertEqual(streamed[call.id], json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":")), chunk)
+
+    def test_non_streaming_keeps_whole_call_events(self):
+        reply = (" to=get_weather" + MESSAGE + "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+                 "<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" + EOT)
+        parser = GlimmerParser(True, WEATHER, stream_tools=False)
+        events = parser.feed(written(reply)) + parser.finish()
+        self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args")])
+        self.assertEqual(merged(events)[-1], ("call", "get_weather", {"city": "Paris"}))
+
+    def test_no_invoke_is_content(self):
+        events = parse(" to=get_weather" + MESSAGE + "<atem:function_calls>hello</atem:function_calls>" + EOT, tools=WEATHER)
+        self.assertEqual(merged(events), [("content", "<atem:function_calls>hello</atem:function_calls>")])
 
     def test_plain_text_and_cut_off(self):
         self.assertEqual(merged(parse("plain words")), [("content", "plain words")])
