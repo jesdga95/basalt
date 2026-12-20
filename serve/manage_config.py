@@ -16,6 +16,7 @@ from pathlib import Path
 
 from serve.config import (build_parser, check_engine_flags, config_dir, engine_flags_of, engine_groups,
                           load_config_file, read_config, without_secrets)
+from serve.engine.vision import model_plan
 
 BACKUPS = 3                                 # the rolling <config>.bak-N kept beside the file
 # a pack file's name as the catalog lists it: one path step, nothing above the models folder (serve/manage.py reads
@@ -100,6 +101,10 @@ def _validate(raw: dict, config_path: str, engine_bin: str | None) -> None:
         Path(tmp).unlink(missing_ok=True)
 
 
+def _entries_of(raw: dict) -> list:
+    return raw.get("models") or []
+
+
 def _changed(old: dict, new: dict) -> list[str]:
     """What a save touches, as the pending-changes names the page lists."""
     out = []
@@ -134,6 +139,9 @@ def save(config_path: str | None, raw, engine_bin: str | None) -> dict:
     _validate(raw, config_path, engine_bin)
     if _text(raw) == _text(before):
         return {"status": "saved", "changed": []}
+    for a, b in zip(_entries_of(before), _entries_of(raw)):
+        if isinstance(a, dict) and isinstance(b, dict) and (a.get("gpu") != b.get("gpu") or a.get("gpu-mode") != b.get("gpu-mode")):
+            _probe_candidate(config_path, str(b.get("model")), b.get("gpu"), b.get("gpu-mode"), engine_bin)
     backup = _backup(config_path)
     _write(config_path, raw)
     return {"status": "saved", "backup": str(backup), "changed": _changed(before, raw)}
@@ -164,6 +172,7 @@ def register(config_path: str | None, pack_file: str, models_dir: str, alias, se
         raise ValueError("settings: an object of entry keys")
     raw = {**before, "models": [*entries, entry]}
     _validate(raw, config_path, engine_bin)
+    _probe_candidate(config_path, entry["model"], entry.get("gpu"), entry.get("gpu-mode"), engine_bin)
     backup = _backup(config_path)
     _write(config_path, raw)
     return {"status": "registered", "alias": alias, "model": entry["model"], "backup": str(backup),
@@ -184,6 +193,62 @@ def remove_entry(config_path: str | None, alias: str, engine_bin: str | None) ->
     out = save(config_path, raw, engine_bin)
     out["status"] = "removed"
     return out
+
+
+def pack_capabilities(engine_bin: str, path: str, gpu: str) -> dict:
+    """What the engine itself says this pack runs: the KV formats with their default, the spec default, the context
+    ceiling, and each gpu-mode's verdict on the intended cards, with the engine's own refusal text. Three --gpu-plan
+    runs that parse the pack by the model's own rules and load nothing. A mode refused with "does not run" reads
+    unsupported; a verdict of any other kind (a capacity answer while the cards are busy, say) reads allowed, so a
+    settings page never narrows a choice on a verdict it does not understand."""
+    def one(mode: str) -> dict:
+        try:
+            model_plan(engine_bin, path, gpu or None, [], mode=mode)
+            return {"ok": True, "reason": None}
+        except ValueError as e:
+            reason = str(e)
+            return {"ok": "does not run" not in reason, "reason": reason}
+    modes = {mode: one(mode) for mode in ("peer", "split")}
+    try:
+        plan = model_plan(engine_bin, path, None, [])
+    except ValueError as e:
+        return {"modes": modes, "kv_supported": [], "kv_default": None, "spec_default": None,
+                "max_context": None, "arch": None, "error": str(e)}
+    kv = plan.get("kv") if isinstance(plan.get("kv"), dict) else {}
+    return {"modes": modes, "kv_supported": kv.get("supported") or [], "kv_default": kv.get("default"),
+            "spec_default": plan.get("spec"), "max_context": plan.get("max_context"), "arch": plan.get("arch")}
+
+
+def _probe_candidate(config_path: str, model_str: str, gpu, gpu_mode, engine_bin: str | None) -> None:
+    """A candidate the engine itself would refuse at start is refused here, with the engine's own words: the gpu-mode
+    verdict comes from the same --gpu-plan probe the start runs. Only "does not run" class answers block a save; a
+    capacity answer while the cards are busy is the start's to make."""
+    if not engine_bin or not gpu_mode:
+        return
+    path = Path(config_dir(config_path) / os.path.expanduser(str(model_str)))
+    if not path.is_file():
+        return
+    verdict = pack_capabilities(engine_bin, str(path), str(gpu or ""))["modes"].get(str(gpu_mode))
+    if verdict is not None and verdict["ok"] is False:
+        raise ValueError(verdict["reason"])
+
+
+def entry_probe_inputs(config_path: str | None, alias: str) -> dict | None:
+    """What a registered entry needs for a capability probe: its pack's absolute path, the file's mtime and the cards
+    it names. None when no config, no such alias, or no file."""
+    if not config_path:
+        return None
+    try:
+        raw = read_config(config_path)
+    except ValueError:
+        return None
+    entry = next((e for e in raw.get("models") or [] if isinstance(e, dict) and e.get("alias") == alias), None)
+    if entry is None or not isinstance(entry.get("model"), str):
+        return None
+    path = Path(config_dir(config_path) / os.path.expanduser(entry["model"]))
+    if not path.is_file():
+        return None
+    return {"path": str(path), "mtime": path.stat().st_mtime, "gpu": str(entry.get("gpu") or "")}
 
 
 def _write(config_path: str, raw: dict) -> None:

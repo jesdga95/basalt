@@ -270,6 +270,12 @@ def page_routes(router, shared):
                                             "models_dir": str(m.models_dir),
                                             "options": m.option_catalog(),
                                             "restart": "every setting here applies when the server restarts"})
+                if path == "/api/manage/probe":
+                    q = parse_qs(urlsplit(self.path).query)
+                    alias = (q.get("alias") or [None])[0]
+                    if not alias:
+                        return self._json(400, {"error": {"message": "alias: the model to ask the engine about"}})
+                    return self._json(200, m.capabilities(alias) or {"none": True})
             except ValueError as e:
                 return self._json(400, {"error": {"message": str(e)}})
 

@@ -18,6 +18,7 @@ import json
 import os
 import psutil
 import re
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -27,6 +28,7 @@ from pathlib import Path
 from serve import ROOT
 from serve import manage_config
 from serve.config import config_dir, engine_flags_of
+from serve.manage_config import pack_capabilities
 from serve.manage_config import FILE_RE, PACK_RE
 
 HF = "https://huggingface.co"
@@ -435,9 +437,27 @@ class Manage:
         self.config_path = config_path
         self.engine_bin = engine_bin
         self.restart_argv: list[str] | None = None
-        self._options: dict | None = None                  # the flag table's catalog, once the engine's list is read
+        self._options: dict | None = None
+        self._capabilities: dict = {}                  # the flag table's catalog, once the engine's list is read
         self.catalog = Catalog(lambda: manage_config.configured_paths(config_path), models_dir)
         self.puller = Puller(self.catalog, models_dir)
+
+    def capabilities(self, alias: str) -> dict | None:
+        """The engine's word on a registered entry's pack: its gpu-mode verdicts and KV list, probed once per file.
+        None when there is nothing to ask (no engine binary, no config, no such alias or file)."""
+        raw = manage_config.entry_probe_inputs(self.config_path, alias)
+        if raw is None:
+            return None
+        key = (raw["path"], raw["mtime"], self.engine_bin)
+        cached = self._capabilities.get(alias)
+        if cached is not None and cached.get("_key") == key:
+            return cached
+        if not self.engine_bin:
+            return None
+        cap = pack_capabilities(self.engine_bin, raw["path"], raw["gpu"])
+        cap["_key"] = key
+        self._capabilities[alias] = cap
+        return cap
 
     def delete_plan(self, name: str) -> dict:
         return delete_plan(self.models_dir, self.config_path, name)

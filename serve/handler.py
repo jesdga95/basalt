@@ -118,7 +118,7 @@ WEB_PATHS = frozenset({
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
     "/api/config/merge", "/api/config/save",
-    "/api/manage/catalog", "/api/manage/config", "/api/manage/pull", "/api/manage/pull/cancel",
+    "/api/manage/catalog", "/api/manage/config", "/api/manage/probe", "/api/manage/pull", "/api/manage/pull/cancel",
     "/api/manage/pull/status", "/api/manage/register", "/api/manage/restart", "/api/manage/delete",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",

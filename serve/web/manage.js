@@ -20,6 +20,7 @@ let deleting = null;                   // a delete being confirmed: {file, step,
 let settingsSel = 0;                   // which model entry the settings tab edits
 let pending = [];                      // saved changes that wait for the restart to take effect
 let unreg = null;                      // an unregister armed for its second click: {alias, until}
+let caps = {};                         // the engine's word on a pack: {alias: {modes, kv_supported}}
 let timer = 0, catalogRound = 0, cfgRound = 0;   // one guard per refresher: they run side by side, not in each other's way
 
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -178,21 +179,29 @@ function registerCard() {
 const EDITABLE = new Set(["alias", "kv", "max-context", "spec", "gpu", "gpu-mode", "gpu-share", "max-running",
   "vision", "drafter", "kv-pool", "idle-unload", "idle-sleep", "min-free-vram-mib", "temperature", "top-p", "top-k",
   "min-p", "seed", "reasoning-effort"]);
-function field(sector, path, key, value) {
+function field(sector, path, key, value, choices) {
   const id = `mgr-f-${sector}-${path}-${key}`.replace(/[^\w-]/g, "_");
   const name = `${sector}${path !== "" ? `[${path}]` : ""}.${key}`;
-  const control = typeof value === "boolean"
-    ? `<input id="${id}" type="checkbox" data-key="${esc(name)}" ${value ? "checked" : ""}>`
-    : `<input id="${id}" type="text" data-key="${esc(name)}" data-was="${esc(JSON.stringify(value ?? ""))}"
-        value="${esc(value == null ? "" : String(value))}" autocomplete="off" spellcheck="false">`;
+  let control;
+  if (choices && choices.values && choices.values.length) {
+    if (!choices.values.includes(String(value ?? ""))) choices.values.unshift(String(value ?? ""));
+    control = `<select id="${id}" data-key="${esc(name)}" data-was="${esc(JSON.stringify(value ?? ""))}">
+      ${choices.values.map(v => `<option value="${esc(v)}"${String(value ?? "") === v ? " selected" : ""}>${esc(v)}</option>`).join("")}</select>`;
+  } else if (typeof value === "boolean") {
+    control = `<input id="${id}" type="checkbox" data-key="${esc(name)}" ${value ? "checked" : ""}>`;
+  } else {
+    control = `<input id="${id}" type="text" data-key="${esc(name)}" data-was="${esc(JSON.stringify(value ?? ""))}"
+      value="${esc(value == null ? "" : String(value))}" autocomplete="off" spellcheck="false">`;
+  }
   const rm = key === "alias" ? "" :
     `<button type="button" class="mgr-rm" data-do="rm-setting" data-key="${esc(name)}" title="${esc(BTI18N.t("manage.remove"))}" aria-label="${esc(BTI18N.t("manage.remove") + " " + key)}">×</button>`;
   return `<div class="mgr-field"><span class="mgr-lab"><label for="${id}">${esc(key)}</label></span>
-    <span class="mgr-val">${control}${rm}</span></div>`;
+    <span class="mgr-val">${control}${rm}</span>${choices && choices.refused
+      ? `<p class="mgr-err">${esc(choices.refused)}</p>` : ""}</div>`;
 }
-function objectRows(sector, obj, path = "", skip = ["model"]) {
+function objectRows(sector, obj, path = "", skip = ["model"], choices) {
   return Object.keys(obj || {}).filter(k => !skip.includes(k) && EDITABLE.has(k)).sort()
-    .map(k => field(sector, path, k, obj[k])).join("");
+    .map(k => field(sector, path, k, obj[k], choices ? choices(k) : null)).join("");
 }
 /* the options catalog the server sends with the config: a section's add-a-setting list is what the section may hold
    and does not hold yet, each with the type, choices and default the flag table spells */
@@ -209,6 +218,33 @@ function addControl(sector, path, obj) {
     <span class="add"><select id="${id}" data-add-sector="${sector}" data-add-path="${path}">
       ${missing.map(o => `<option value="${esc(o.key)}">${esc(o.key)}</option>`).join("")}</select>
     <button type="button" class="btn q sm" data-do="add-setting" data-sector="${sector}" data-path="${path}">${esc(BTI18N.t("manage.add"))}</button></span></div>`;
+}
+async function fetchCaps(alias) {
+  caps[alias] = null;                                  // asked: the rows draw as text until the answer lands
+  try {
+    const r = await get(`api/manage/probe?alias=${encodeURIComponent(alias)}`);
+    if (!r.none) caps[alias] = r;
+  } catch (_) { /* the rows stay free-text */ }
+  if (tab === "settings") drawSettings();
+}
+function choicesFor(alias, key, current) {
+  const cap = caps[alias];
+  if (!cap) return null;
+  if (key === "kv" && cap.kv_supported && cap.kv_supported.length) {
+    const values = [...cap.kv_supported];
+    if (cap.kv_default && !values.includes(cap.kv_default)) values.unshift(cap.kv_default);
+    if (current && !values.includes(current)) values.unshift(current);
+    return { values, refused: current && !cap.kv_supported.includes(current) ? current : null };
+  }
+  if (key === "gpu-mode") {
+    const modes = cap.modes || {};
+    const ok = Object.keys(modes).filter(k => modes[k].ok);
+    const refused = current && !ok.includes(current) ? cap.modes[current].reason : null;
+    const values = [...ok];
+    if (current && !values.includes(current)) values.unshift(current);
+    return { values: values.length ? values : [current || "peer"], refused };
+  }
+  return null;
 }
 function drawSettings() {
   const el = $("#mgr-settings");
@@ -228,12 +264,13 @@ function drawSettings() {
        <select id="mgr-model-sel">${models.map((e, i) =>
          `<option value="${i}"${i === settingsSel ? " selected" : ""}>${esc(e.alias || `#${i + 1}`)}</option>`).join("")}</select></div>`
     : "";
+  if (m && !caps[m.alias]) fetchCaps(m.alias);
   let h = modelPick;
   if (m) {
     const extra = Object.keys(m).filter(k => !EDITABLE.has(k) && k !== "model");
     h += section(BTI18N.t("manage.modelN", { alias: m.alias || `#${settingsSel + 1}` }),
       `<p class="mgr-note mono">${esc(m.model || "")}</p>`
-      + objectRows("models", m, String(settingsSel))
+      + objectRows("models", m, String(settingsSel), ["model"], k => choicesFor(m.alias, k, m[k]))
       + addControl("models", String(settingsSel), m)
       + (extra.length ? `<p class="mgr-note">${esc(BTI18N.t("manage.otherKeys", { keys: extra.join(", ") }))}</p>` : ""));
   }
@@ -491,7 +528,7 @@ document.addEventListener("click", async e => {
 document.addEventListener("input", e => { if (e.target.closest("#mgr-settings") && e.target.dataset.key) onEdit(e.target); });
 document.addEventListener("change", e => {
   if (e.target.id === "mgr-model-sel") { settingsSel = +e.target.value; drawSettings(); return; }
-  if (e.target.closest("#mgr-settings") && e.target.type === "checkbox") onEdit(e.target);
+  if (e.target.closest("#mgr-settings") && e.target.dataset.key && (e.target.type === "checkbox" || e.target.tagName === "SELECT")) onEdit(e.target);
 });
 
 /* ---- a language switch redraws every tab from the state held ---- */

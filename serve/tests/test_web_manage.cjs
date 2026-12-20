@@ -58,8 +58,13 @@ function bootManage({ posts, models } = {}) {
             bytes: 9, quant: "NVFP4", official: false, model: "", model_id: "", max_context: null, input: [], guide: "",
             part_count: 1, local: true, installed: true, path: "/m/Converted-2-Mini-NVFP4-MX8.basalt", alias: "caveling" }], read_at: 0, owners: ["jesdga"] });
         if (_url === "api/manage/pull/status") return ok({ job: null });
+        if (_url.startsWith("api/manage/probe"))
+          return ok({ modes: { peer: { ok: false, reason: "gpu-mode peer: this model does not run it" },
+                                split: { ok: true, reason: null } },
+                      kv_supported: ["fp8", "int8"], kv_default: "fp8", spec_default: 4, max_context: 32768,
+                      arch: "mistral5" });
         if (_url === "api/manage/config")
-          return ok({ config: { version: 2, server: {}, engine: {}, models: [{ alias: "m1", model: "models/m1.basalt" }] },
+          return ok({ config: { version: 2, server: {}, engine: {}, models: [{ alias: "m1", model: "models/m1.basalt", "gpu-mode": "peer", kv: "fp8" }] },
                       path: "/m/basalt_config.json",
                       options: { entry: [{ key: "alias", type: "", choices: null, default: "", action: null },
                                          { key: "temperature", type: "sampling", choices: null, default: "", action: null }],
@@ -95,7 +100,7 @@ function bootManage({ posts, models } = {}) {
   };
   const source = web("manage.js")
     .replace("return { start, stop, unlocked, state };", `
-    globalThis.mgr = { drawCatalog, deleteCard, setDeleting: d => { deleting = d; }, deleting: () => deleting };
+    globalThis.mgr = { drawCatalog, deleteCard, setDeleting: d => { deleting = d; }, deleting: () => deleting, setCaps: (a, c) => { caps[a] = c; } };
     return { start, stop, unlocked, state };`);
   vm.runInNewContext(source, ctx);
   const view = ctx.BTViews.manage;
@@ -170,8 +175,6 @@ async function main() {
     await t.settle();
     const html = t.getEl("#mgr-catalog").innerHTML;
     assert.ok(html.includes('id="mgr-alias"'), "the register card is on the pane");
-    console.log("HTML-HEAD:", JSON.stringify(html.slice(0, 260)));
-    console.log("alias at:", html.indexOf('id="mgr-alias"'), "| q-basalt at:", html.indexOf(">Q-Basalt<"));
     assert.ok(html.indexOf('id="mgr-alias"') < html.indexOf(">Q-Basalt<"), "the card sits at the top, not below the list");
     t.click({ do: "dismiss" });
     assert.ok(!t.getEl("#mgr-catalog").innerHTML.includes('id="mgr-alias"'), "later clears the card");
@@ -206,6 +209,26 @@ async function main() {
     await t.settle();
     assert.ok(!t.getEl("#mgr-settings").innerHTML.includes('data-key="models[0].kv"'), "the removed key is off the entry");
     assert.ok(t.getEl("#mgr-settings").innerHTML.includes('data-key="models[0].alias"'), "the alias stays");
+  }
+
+  // ---- the engine's probe turns gpu-mode into a select of the modes it accepted, with the refused one named
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    t.ctx.mgr.setCaps("m1", { modes: { peer: { ok: false, reason: "gpu-mode peer: this model does not run it" },
+                                       split: { ok: true, reason: null } },
+                              kv_supported: ["fp8", "int8"], kv_default: "fp8" });
+    t.click({ do: "settings", t: "settings" });          // open the Settings tab: its rows draw from the caps
+    await t.settle(); await t.settle();
+    const html = t.getEl("#mgr-settings").innerHTML;
+    const at = html.indexOf('data-key="models[0].gpu-mode"');
+    assert.ok(at >= 0, "the gpu-mode row is drawn");
+    const rowTail = html.slice(at, at + 500);
+    assert.ok(rowTail.includes("<select"), "gpu-mode is a select, the engine having answered");
+    assert.ok(html.includes(">split<"), "the accepted mode is an option");
+    assert.ok(html.includes("this model does not run it"), "the refused current mode carries the engine's reason");
+    assert.ok(html.includes('data-key="models[0].kv"'), "kv drawn");
   }
 
   // ---- a failed model's own refusal is on its row, not behind a blanket word
