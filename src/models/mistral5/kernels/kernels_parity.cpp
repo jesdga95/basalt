@@ -11,12 +11,12 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "bench_mma_peak.hpp"
 #include "decode_bench.hpp"
+#include "kernel_test.hpp"
 #include "prompt_prefill_bench.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +29,7 @@
 
 namespace {
 using namespace basalt::models::mistral5;
+using namespace basalt::models::mistral5::kernel_test;
 
 int g_fail = 0;
 
@@ -37,74 +38,6 @@ void expect(bool ok, const char* what) {
         std::printf("FAIL %s\n", what);
         ++g_fail;
     }
-}
-
-std::vector<float> rnd(size_t n, float lo, float hi, unsigned seed) {
-    std::mt19937 g(seed);
-    std::uniform_real_distribution<float> d(lo, hi);
-    std::vector<float> v(n);
-    for (float& x : v) x = d(g);
-    return v;
-}
-
-template <class T>
-T* dev(const std::vector<T>& h) {
-    T* p = nullptr;
-    cudaMalloc(&p, std::max<size_t>(h.size() * sizeof(T), 16));
-    cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
-    return p;
-}
-template <class T>
-T* zeros(size_t n) {
-    T* p = nullptr;
-    cudaMalloc(&p, std::max<size_t>(n * sizeof(T), 16));
-    cudaMemset(p, 0, std::max<size_t>(n * sizeof(T), 16));
-    return p;
-}
-template <class T>
-std::vector<T> host(const T* p, size_t n) {
-    std::vector<T> h(n);
-    cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
-    return h;
-}
-
-// The largest |got - ref| / (|ref| + floor) over the values.
-double rel_err(const std::vector<float>& got, const std::vector<double>& ref, double floor) {
-    double m = 0;
-    for (size_t i = 0; i < ref.size(); ++i) m = std::max(m, std::fabs(got[i] - ref[i]) / (std::fabs(ref[i]) + floor));
-    return m;
-}
-
-float bf16_round(float x) {
-    uint32_t u;
-    std::memcpy(&u, &x, 4);
-    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
-    std::memcpy(&x, &u, 4);
-    return x;
-}
-
-double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }
-
-float e4m3(uint8_t c) {
-    const int s = c >> 7, e = (c >> 3) & 15, m = c & 7;
-    const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
-    return (float) (s ? -v : v);
-}
-float bf16(uint16_t b) {
-    const uint32_t u = (uint32_t) b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-template <class F>
-double time_us(F&& f, int reps = 20) {
-    f();
-    cudaDeviceSynchronize();
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < reps; ++i) f();
-    cudaDeviceSynchronize();
-    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
 }
 
 // ---- 1. the wide residual and the glue -------------------------------------------------------------------------------
@@ -271,7 +204,7 @@ void test_gdp_commit() {
     constexpr int layers = 32;
     const int C = s.conv_cols(), A = s.heads * (1 + s.n);
     const size_t S = (size_t) s.heads * kGdpV * kGdpK;
-    prefill_bench_detail::Rng rng(73);
+    Rng rng(73);
     const auto random_rows = [&](size_t n, float scale, float bias) {
         std::vector<float> v(n);
         for (float& x : v) x = scale * rng.unit() + bias;
@@ -297,7 +230,7 @@ void test_gdp_commit() {
         gdp_commit(conv, ab, got, layers, n, s, nullptr);
         const auto expected = host(ref, layers * S), actual = host(got, layers * S);
         expect(std::memcmp(actual.data(), expected.data(), bytes) == 0, "gdp_commit: the bits of separate layers");
-        expect(prefill_bench_detail::fnv1a64(actual.data(), bytes) == hashes[i++], "gdp_commit: frozen state");
+        expect(fnv1a64(actual.data(), bytes) == hashes[i++], "gdp_commit: frozen state");
         if (n <= 3) {
             const double before = time_us([&] { serial(n); });
             const double after = time_us([&] { gdp_commit(conv, ab, got, layers, n, s, nullptr); });
