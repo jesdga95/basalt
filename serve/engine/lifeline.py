@@ -91,21 +91,16 @@ def _runnable(args, cwd, env=None, executable=None) -> bool:
     instead of a wrapper that exits 1 with a message nobody reads."""
     if executable is not None:
         return False
-    prog = os.fspath(args[0])
+    prog = os.fsdecode(args[0])
+    cwd = os.fsdecode(cwd) if cwd else None
     if os.sep in prog:
-        prog = os.path.join(os.fspath(cwd), prog) if cwd and not os.path.isabs(prog) else prog
+        prog = os.path.join(cwd, prog) if cwd and not os.path.isabs(prog) else prog
         return os.path.isfile(prog) and os.access(prog, os.X_OK)
-    path = None
-    if env is not None:
-        path = env.get("PATH")
-        if path is None and env is not os.environ:
-            for k, v in env.items():
-                if k == b"PATH":
-                    path = os.fsdecode(v)
-                    break
-        if path is None:
-            path = os.defpath
-    return shutil.which(prog, path=path) is not None
+    # Popen changes directory before searching PATH. An empty component means that directory.
+    path = next((os.fsdecode(v) for k, v in (os.environ if env is None else env).items()
+                 if k in ("PATH", b"PATH")), os.defpath)
+    dirs = (os.path.join(cwd or "", entry) or "." for entry in path.split(os.pathsep))
+    return shutil.which(prog, path=os.pathsep.join(dirs)) is not None
 
 
 def _with_death_signal(args, parent: int, strip_coerce: bool = False) -> list:
@@ -176,9 +171,8 @@ def popen(args, **kw) -> subprocess.Popen:
     kw["process_group"] = 0                             # its own group, set by the C fork-exec code
     if _prctl is not None and _runnable(args, kw.get("cwd"), kw.get("env"), kw.get("executable")):
         # In the C locale Python exports LC_CTYPE=C.UTF-8 (PEP 538); the engine must not inherit what the caller never set.
-        raw_env = kw.get("env")
-        env = os.environ if raw_env is None else raw_env
-        strip = "LC_CTYPE" not in env and (raw_env is None or not any(k == b"LC_CTYPE" for k in raw_env))
+        env = os.environ if kw.get("env") is None else kw["env"]
+        strip = not any(k in ("LC_CTYPE", b"LC_CTYPE") for k in env)
         args = _with_death_signal(args, os.getpid(), strip)
     return _remember(_the_anchor().call(lambda: subprocess.Popen(args, **kw)))
 
