@@ -148,6 +148,9 @@ public:
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+    // the drafter away (model.hpp): idle conversations leave VRAM until it can come back, then it does
+    uint64_t kv_room_wanted(int64_t) override { return m_.draft_room_wanted(); }
+    void kv_room_take() override { m_.draft_return(); }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
@@ -260,6 +263,7 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    int draft_returns_ = 0;                  // the model's draft_returns() its drafter context belongs to
 };
 
 }  // namespace basalt::models::museglimmer

@@ -20,6 +20,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
+#include <chrono>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -36,6 +37,7 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
 constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMiB;   // the default reserve
+constexpr uint64_t kDraftSpare = 512 * kMiB;   // the pool keeps this much free beside a returned drafter (no yield at once)
 
 // --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
 KvType kv_type_of(const std::string& kv) {
@@ -164,9 +166,10 @@ MuseGlimmerModel::~MuseGlimmerModel() {
     if (embd_host_) cudaFreeHost(embd_host_);
     if (draft_va_) {
         const core::OnDevice on(device_);
-        core::vmm::unmap(draft_va_, draft_map_, draft_handle_);
+        if (draft_handle_) core::vmm::unmap(draft_va_, draft_map_, draft_handle_);
         core::vmm::release_range(draft_va_, draft_map_);
     }
+    if (draft_host_) cudaFreeHost(draft_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -465,6 +468,14 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         }
     }
     if (std::string e; !floors.empty() && !core::check_kv_floors(floors, e)) return {model::Status::Error, e};
+    // the drafter's weights in page-locked RAM, so its range can leave the card under pool pressure (draft_yield)
+    if (draft_va_ && (cudaHostAlloc(&draft_host_, draft_bytes_, cudaHostAllocDefault) != cudaSuccess ||
+                      cudaMemcpy(draft_host_, draft_va_, draft_bytes_, cudaMemcpyDeviceToHost) != cudaSuccess)) {
+        cudaGetLastError();
+        if (draft_host_) cudaFreeHost(draft_host_);
+        draft_host_ = nullptr;
+        basalt::log::warn("basalt museglimmer", "drafter: no page-locked copy of its weights, so it stays on the card");
+    }
     int64_t positions = INT64_MAX;   // the card that fills first
     for (int c = 0; c < cards; ++c)
         if (const uint64_t pb = position_bytes(c)) positions = std::min(positions, (int64_t) (kv_pool(c).pool.budget() / pb));
@@ -472,6 +483,45 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                       "%lld positions in all (%.1f KiB each)", (double) all / (double) kGiB, cards > 1 ? " over the cards" : "",
                       (double) least_ / (double) kMiB, (long long) (positions == INT64_MAX ? 0 : positions), (double) position_bytes() / 1024.0);
     return {};
+}
+
+bool MuseGlimmerModel::draft_yield() {
+    if (!draft_host_ || draft_away_) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const core::OnDevice on(device_);
+    cudaDeviceSynchronize();   // no window, draft or prompt chunk reads the range any more
+    if (!core::vmm::unmap(draft_va_, draft_map_, draft_handle_)) return false;
+    draft_handle_ = 0, draft_away_ = true;
+    kv_pool(0).pool.set_budget(kv_pool(0).pool.budget() + draft_map_);
+    basalt::log::info("basalt museglimmer", "drafter: yielded %llu bytes to the KV pool in %.1f ms (undrafted windows until it returns; pool %llu MiB free)",
+                      (unsigned long long) draft_map_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                      (unsigned long long) (kv_pool(0).pool.free() >> 20));
+    return true;
+}
+
+uint64_t MuseGlimmerModel::draft_room_wanted() const {
+    const uint64_t need = draft_map_ + kDraftSpare, free = kv_pool(0).pool.free();
+    return draft_away_ && free < need ? need - free : 0;
+}
+
+void MuseGlimmerModel::draft_return() {
+    core::KvPool& pool = kv_pool(0).pool;
+    if (draft_room_wanted() > 0 || !draft_away_) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const core::OnDevice on(device_);
+    pool.set_budget(pool.budget() - draft_map_);
+    if (!(draft_handle_ = core::vmm::map(draft_va_, draft_map_)) ||
+        cudaMemcpy(draft_va_, draft_host_, draft_bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError();
+        if (draft_handle_) core::vmm::unmap(draft_va_, draft_map_, draft_handle_);
+        draft_handle_ = 0;
+        pool.set_budget(pool.budget() + draft_map_);
+        basalt::log::warn("basalt museglimmer", "drafter: cannot map its %llu bytes back yet", (unsigned long long) draft_map_);
+        return;
+    }
+    draft_away_ = false, ++draft_returns_;
+    basalt::log::info("basalt museglimmer", "drafter: back on the card, %llu bytes from the KV pool in %.1f ms", (unsigned long long) draft_map_,
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
 uint64_t MuseGlimmerModel::position_bytes(int card) const {

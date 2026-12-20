@@ -35,7 +35,7 @@ void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const
 }  // namespace
 
 void Session::drafter_tap(int j, const float* x, int rows) {
-    if (!m_.has_drafter() || (view_ && no_context(*view_))) return;
+    if (!m_.drafting() || (view_ && no_context(*view_))) return;
     DraftScratch& d = x_->draft;
     tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_);
 }
@@ -43,7 +43,7 @@ void Session::drafter_tap(int j, const float* x, int rows) {
 // A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
 // attention's): only the drafts depend on them.
 void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
-    if (!m_->has_drafter()) return;
+    if (!m_->drafting()) return;
     const int E = m_->geo().n_embd;
     if (main_) {   // [split] a later card: the rows to the main card, whose path runs the tap (the staging free once it has)
         int dev = 0;
@@ -66,7 +66,7 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
 }
 
 void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st) {
-    if (!m_->has_drafter()) return;
+    if (!m_->drafting()) return;
     const Geometry& g = m_->geo();
     const DraftWeights& w = m_->drafter();
     struct Ops {   // spec::dflash2::context_layers' products: the prompt path's
@@ -93,7 +93,7 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
 }
 
 void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s) {
-    if (!ds_) return;
+    if (!ds_ || !m_.drafting()) return;
     DraftScratch& d = x_->draft;
     upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
     commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);

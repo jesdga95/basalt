@@ -92,7 +92,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     at += x;
     tap.assign(kTaps, nullptr);
     for (int j = 0; j < kTaps; ++j)
-        if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
+        if (m.drafting() && m.card_of(kTapLayers[j]) > 0) {
             tap[(size_t) j] = reinterpret_cast<float*>(at);
             at += x;
         }

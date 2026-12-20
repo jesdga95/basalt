@@ -78,6 +78,14 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
     bool has_drafter() const { return draft_ != nullptr; }
+    /// The drafter runs: loaded and its range on the card. Under pool pressure the range goes (draft_yield: the pool takes
+    /// its memory, the windows run undrafted) and comes back once the pool can spare it again (draft_return).
+    bool drafting() const { return draft_ && !draft_away_; }
+    bool draft_away() const { return draft_away_; }
+    int draft_returns() const { return draft_returns_; }   ///< returns so far: a session's drafter context older than the last restarts
+    bool draft_yield();
+    void draft_return();
+    uint64_t draft_room_wanted() const;   ///< what the pool lacks for the drafter's return (0: present, or room enough)
     const DraftWeights& drafter() const { return *draft_; }
     /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
@@ -142,6 +150,9 @@ private:
     uint64_t draft_bytes_ = 0, draft_at_ = 0, draft_map_ = 0;   ///< its pieces' bytes, the next piece, the mapped bytes
     unsigned long long draft_handle_ = 0;
     uint64_t draft_reg_[3] = {};   ///< the scratch regions' offsets in the range (draft_region)
+    void* draft_host_ = nullptr;   ///< page-locked: the weights' bytes as the range holds them, to map back (storage only)
+    bool draft_away_ = false;
+    int draft_returns_ = 0;
     uint64_t host_embd_bytes_ = 0;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;

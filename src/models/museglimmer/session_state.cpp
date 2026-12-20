@@ -142,14 +142,27 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
-    for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
-        bool refused = false;
-        std::string err;
-        const core::OnDevice on(m_.device_of(c));
-        if (!pooled_[(size_t) c].back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(c), m_.clear_stream(c), refused, err))
-            return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
+    m_.draft_return();   // the drafter back once the pool can spare its memory (model.hpp)
+    // the pages in pieces of kStep positions: a trim to a shorter conversation gives whole pieces back (core::ElasticArray),
+    // which a single piece from the start would keep; a refused back keeps none of the pieces it took
+    constexpr int64_t kStep = 65536;
+    const int64_t want = std::min<int64_t>(positions, m_.context()), had = pooled_.empty() ? 0 : pooled_[0].backed();
+    for (int64_t at = std::min(want, had - had % kStep + kStep);; at = std::min(want, at + kStep)) {
+        for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
+            bool refused = false;
+            std::string err;
+            const core::OnDevice on(m_.device_of(c));
+            if (!pooled_[(size_t) c].back(at, m_.kv_pool(c), m_.clear_stream(c), refused, err)) {
+                if (refused && c == 0 && m_.draft_yield()) {   // the main card's pool short: the drafter's memory, then again
+                    --c;
+                    continue;
+                }
+                for (int k = 0; k < m_.cut().cards(); ++k) pooled_[(size_t) k].trim(had, m_.kv_pool(k));
+                return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
+            }
+        }
+        if (at >= want) return {};
     }
-    return {};
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
@@ -166,6 +179,7 @@ void Session::kv_trim(int64_t positions) {
         const core::OnDevice on(m_.device_of(c));
         pooled_[(size_t) c].trim(positions, m_.kv_pool(c));
     }
+    m_.draft_return();   // what the trim gave back may make room for the drafter again
 }
 
 std::string Session::kv_pool_line() const {

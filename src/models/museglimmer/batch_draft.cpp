@@ -31,16 +31,17 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (int i = 0; i < count; ++i) {
         Session& x = *ss[i];
         DraftState& ds = *x.ds_;
+        if (x.draft_returns_ != m_.draft_returns()) x.draft_reset(pos[i]), x.draft_returns_ = m_.draft_returns();   // its rings missed the away windows
         ds.pending = 0;
         ds.tree_ready = false;
-        if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
+        if (!m_.drafting() || n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
         if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
             return b;
         }
         act.push_back(i);
     }
-    if (act.empty()) return {};
+    if (act.empty() || !m_.drafting()) return {};   // (a session's kv_back may have yielded the drafter)
     // the passes run on the first block's session's stream, after every other session's own work; the main scratch's
     // drafter buffers take one pass at a time
     Shared& sh = *sh_;
