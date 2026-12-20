@@ -424,6 +424,19 @@ int main(int argc, char** argv) {
             // 64-cell tile (half a step of 1/255 of the tile's largest product each), summed exactly in int32
             if (p8q.abs > 2e-2 || p8.abs > 3e-2) ++fails;
         }
+        // Extending the prompt across a key tile must not change the rows whose causal mask hid the new cells.
+        std::vector<float> all((size_t) TP * NH * HD), prefix(all.size());
+        basalt::kernels::gqa_prompt_attn(d_q, nullptr, nullptr, NH, NKV, 0, TP, d_ob, nullptr, q8);
+        ck(cudaMemcpy(all.data(), d_ob, all.size() * sizeof(float), cudaMemcpyDeviceToHost), "full prompt");
+        for (int n : {1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257}) {
+            const size_t bytes = (size_t) n * NH * HD * sizeof(float);
+            basalt::kernels::gqa_prompt_attn(d_q, nullptr, nullptr, NH, NKV, 0, n, d_ob, nullptr, q8);
+            ck(cudaMemcpy(prefix.data(), d_ob, bytes, cudaMemcpyDeviceToHost), "prompt prefix");
+            if (std::memcmp(prefix.data(), all.data(), bytes) != 0) {
+                std::printf("int8 cache: the first %d prompt rows differ in a longer call\n", n);
+                ++fails;
+            }
+        }
         cudaFree(d_qb);
         cudaFree(d_ob);
         cudaFree(d_split);
