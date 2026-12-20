@@ -3,7 +3,7 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The squared ReLU of the MLPs
+// card's from the tier, the others copied from the RAM tier into two alternating staging buffers. The squared ReLU of the MLPs
 // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
@@ -29,6 +29,14 @@ namespace basalt::models::mistral5 {
 class Session;
 struct Work;
 
+/// A prompt can borrow the tail of the expert arena. Only the allocations outside it need freeing.
+struct PromptBuffers {
+    std::vector<void*> owned;
+    uint8_t* base = nullptr;
+    size_t left = 0;
+    void* take(size_t bytes, bool& ok);
+};
+
 /// The device buffers of a run of routed-expert products over up to max_pairs (row, slot) pairs.
 struct ExpertBufs {
     void* sort_scr = nullptr;
@@ -50,6 +58,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
+    static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
 
     explicit PromptPath(Mistral5Model& m);
@@ -57,6 +66,10 @@ public:
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
+    /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
+    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
+    /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
+    static uint64_t reserve_bytes(const Geometry& g, int64_t context);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
@@ -77,11 +90,13 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
+    uint64_t held_bytes() const;
     Work& work() { return *w_; }
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    /// The first two MoE layers' staging copies, at a chunk's start.
+    /// Prepare the staging buffers for a pass.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
@@ -95,12 +110,9 @@ public:
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
-    /// A MoE layer's latent rows `lat` [rows][n_latent] rounded to its experts' MXFP8 input planes (lat_planes()).
-    void latent(const float* lat, int rows, cudaStream_t st);
-    const void* lat_planes() const { return xq_lat_; }
-    /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
+    /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
-    void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -118,19 +130,17 @@ private:
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
-    std::vector<void*> bufs_;
+    PromptBuffers bufs_;
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;
-    void* xq_ = nullptr;                             // MXFP8 planes of a product's input
-    uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
+    uint16_t* act_ = nullptr;                        // BF16 rows or MXFP8 planes of the current product's input
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
-    void* xq_lat_ = nullptr;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
@@ -161,7 +171,7 @@ private:
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
-    bool hold_ = false;
+    bool hold_ = false, first_pending_ = false;
     // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;

@@ -1,0 +1,38 @@
+{
+  "submitter": "sootyhun",
+  "date": "2026-12-19",
+  "commit": "e013a79b3a",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 4000 Blackwell",
+      "vram_gib": 24,
+      "power_w": 145,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.5,
+      "sm_mhz": 2062,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 30,
+  "cpu": "AMD Ryzen 7 7800X3D, 8 cores",
+  "ram_gbps": 60.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 11751.9,
+  "prefill_64k_tps": 12090.2,
+  "decode_tps": 505.2,
+  "decode_conv_tps": 340.5,
+  "decode_struct_tps": 644.7,
+  "decode_prose_tps": 255.9,
+  "accept_conv_pct": 64.0,
+  "accept_struct_pct": 93.6,
+  "accept_prose_pct": 53.0,
+  "draft_len_conv": 3.2,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

@@ -140,6 +140,18 @@ class ParserTest(unittest.TestCase):
         r, c, _ = split(events("Hello.", thinking=False))
         self.assertEqual((r, c), ("", "Hello."))
 
+    def test_native_calls_are_text_without_tools(self):
+        call = "<tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
+        for tools in (None, []):
+            for thinking, reasoning, content in ((False, "", "Before\n" + call + "\nAfter"),
+                                                 (True, "checking\n" + call, "Answer."),
+                                                 (True, "checking", call + "\nDone.")):
+                text = reasoning + "</think>" + content if thinking else content
+                for cuts in ((), range(1, len(controls(text)))):
+                    evs = events(text, thinking, tools, cuts)
+                    self.assertTrue(all(e.kind in ("reasoning", "content") for e in evs), evs)
+                    self.assertEqual(split(evs), (reasoning, content, []), cuts)
+
     def test_a_call_straight_after_the_thinking(self):
         text = ("need the file</think><tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n"
                 "<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>")
