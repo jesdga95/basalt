@@ -1,0 +1,429 @@
+// src/models/mistral5/split_plan.cpp - see split_plan.hpp.
+#include "models/mistral5/split_plan.hpp"
+
+#include "models/mistral5/prompt.hpp"
+#include "models/mistral5/session_internal.hpp"
+
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/window_segs.hpp"
+
+#include <algorithm>
+#include <iterator>
+#include <limits>
+
+namespace basalt::models::mistral5 {
+namespace bk = basalt::kernels;
+
+namespace {
+
+constexpr uint64_t kMiB = 1ull << 20;
+// The card's kernel modules and first launches beside the plan's other bytes.
+constexpr uint64_t kModuleRoom = 256ull << 20;
+// A session's pick buffer (32 int32) as lay_own's 256-byte bump lays it.
+constexpr uint64_t kSessionPickBytes = 256;
+// The tier's per-layer expert copy weights (the model's 28 routed blocks and the MTP block last), as open_tier assigns
+// them when the pack has those layers. Other layer counts are weighted equally.
+constexpr float kExpertLayerWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f, 1.294f, 1.0f,   0.971f, 1.088f, 0.824f,
+                                           0.882f, 0.824f, 0.912f, 0.853f, 1.0f,   0.735f, 0.971f, 0.794f, 1.059f, 1.0f,
+                                           0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
+
+uint64_t align16(uint64_t v) { return (v + 15) / 16 * 16; }
+uint64_t bump_align(uint64_t v) { return (std::max<uint64_t>(v, 16) + 255) & ~255ull; }
+
+uint64_t tensor_bytes(const Pack& pack, const char* name) {
+    const TensorRef* t = pack.find(name);
+    return t ? t->bytes : 0;
+}
+
+uint64_t prefix_bytes(const Pack& pack, const std::string& prefix) {
+    uint64_t n = 0;
+    for (const auto& [name, t] : pack.tensors)
+        if (name.rfind(prefix, 0) == 0) n += t.bytes;
+    return n;
+}
+
+int count_kind(const Geometry& g, int begin, int end, Kind kind) {
+    int n = 0;
+    for (int i = begin; i < end; ++i)
+        n += g.blocks[(size_t) i].kind == kind;
+    return n;
+}
+
+uint64_t gdp_layer_state_bytes(const Geometry& g, int slots) {
+    const GdpShape& s = g.gdp;
+    if (s.heads <= 0 || s.n <= 0) return 0;
+    const int64_t cc = s.conv_cols(), ab = (int64_t) s.heads * (1 + s.n);
+    const int64_t sf = (int64_t) s.heads * kGdpV * kGdpK;
+    const int64_t conv = std::max(0, s.conv - 1);
+    const int64_t floats = 2 * sf + conv * cc + (int64_t) kRows * (2 * cc + ab);
+    if (floats <= 0) return 0;
+    return (uint64_t) floats * 4 * (uint64_t) std::max(1, slots);
+}
+
+uint64_t mtp_cell_bytes(const Geometry&, KvFmt, int64_t context) {
+    if (context <= 0) return 0;
+    const uint64_t cell = align16(kv_row_bytes(KvFmt::Bf16)) + align16(kIdxRowBytes);
+    return cell * (uint64_t) context;
+}
+
+// The device bytes of the image encoder's largest picture, as ImageEncoder::region_bytes carves them from the geometry.
+uint64_t vision_region_bytes(const Geometry& g) {
+    if (!g.vision || g.v_layers <= 0 || g.v_width <= 0 || g.v_ff <= 0 || g.v_heads <= 0 || g.v_patch <= 0 || g.v_image <= 0 ||
+        g.n_embd <= 0)
+        return 0;
+    const uint64_t W = (uint64_t) g.v_width, F = (uint64_t) g.v_ff, E = (uint64_t) g.n_embd;
+    const uint64_t patch = (uint64_t) g.v_patch, heads = (uint64_t) g.v_heads;
+    const uint64_t pp = 3ull * patch * patch;
+    uint64_t g_bytes = 0;
+    g_bytes += bump_align(W * pp * 4);   // the patch embedding widened to fp32
+    g_bytes += bump_align(W * 4);
+    g_bytes += bump_align(W * 4);
+    g_bytes += bump_align(W * W * 4 * 2);
+    g_bytes += bump_align(E * W * 2);
+    g_bytes += bump_align(E * E * 2);
+    uint64_t layer = 0;
+    for (const uint64_t b : std::vector<uint64_t>{(uint64_t) 3 * W * W * 2, W * W * 2, (uint64_t) 2 * F * W * 2, W * F * 2, W * 4,
+                                                  W * 4})
+        layer += bump_align(b);
+    const int side = (g.v_image - 1) / 28 + 1;
+    const uint64_t n = (uint64_t) side * side * 4;
+    const uint64_t big = std::max({n * 3 * W * 4, heads * std::min<uint64_t>(n, 256) * n * 6, n * 3 * patch * patch * 4 * 2,
+                                   n * (E + 1024) * 4});
+    uint64_t r = 0;
+    r += bump_align(n * W * 4);
+    for (int i = 0; i < 4; ++i) r += bump_align(n * W * 2);
+    r += bump_align(big);
+    r += bump_align(g_bytes);
+    r += bump_align(layer);
+    r += bump_align(layer);
+    r += bump_align(32ull << 20);   // the products' cuBLAS workspace
+    return r;
+}
+
+// What card 0 holds besides its blocks and the common per-card part: the embedding, head, norm, readout, the MTP block,
+// the drafter, and the vision encoder's room when it runs.
+uint64_t main_card_bytes(const Pack& pack, const Geometry& g, KvFmt kv, int64_t ctx, bool mtp, bool vision) {
+    uint64_t n = 0;
+    for (const char* name : {"token_embd", "output", "output_norm", "readout"}) n += tensor_bytes(pack, name);
+    if (mtp) {
+        n += prefix_bytes(pack, "mtp.");
+        n += mtp_cell_bytes(g, kv, ctx);
+        n += tensor_bytes(pack, "output");   // the draft head's rows at most the whole head
+        n += (uint64_t) std::max(g.n_vocab, 0) * 4;   // its token map
+        if (g.n_embd > 0 && g.n_vocab > 0)
+            n += (uint64_t) bk::mx_screen_bytes(g.n_embd, g.n_vocab);   // its 2-bit copy
+    }
+    if (vision) n += vision_region_bytes(g);
+    return n;
+}
+
+// The bytes `batch_bytes` counts for its batch-window pieces (a reference's alignment per allocation).
+uint64_t alloc_count(uint64_t bytes) { return core::cuda_malloc_bytes(std::max<uint64_t>(bytes, 16)); }
+
+uint64_t batch_row_tables_bytes(int caches) {
+    return alloc_count((uint64_t) std::max(caches, 0) * kBatchCap * sizeof(void*)) +
+           alloc_count((uint64_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+}
+
+uint64_t batch_drafts_bytes(const Geometry& g, int rows) {
+    const uint64_t E = (uint64_t) std::max(g.n_embd, 0), V = (uint64_t) std::max(g.n_vocab, 0), R = (uint64_t) rows;
+    uint64_t n = 0;
+    n += alloc_count((uint64_t) (2 * kMaxDrafts + 1) * R * 4);
+    n += alloc_count(R * E * 4);
+    n += alloc_count(R * 2 * E * 4);
+    n += alloc_count(R * E * 4);
+    n += alloc_count(R * E * 4);
+    n += alloc_count((uint64_t) kMaxDrafts * R * bk::kLogprobStride * 4);
+    n += alloc_count((uint64_t) bk::row_logprobs_scratch_floats(rows, (int) V) * 4);
+    return n;
+}
+
+// The batch window's work buffers alone, as batch_bytes counts them less the solo window, the logits, the batched drafter,
+// the row tables and the graph room.
+uint64_t batch_work_bytes(const Geometry& g, int rows, int64_t ctx) {
+    if (rows <= 0) return 0;
+    uint64_t all0 = batch_bytes(g, 0, ctx), all = batch_bytes(g, rows, ctx);
+    uint64_t extra = all > all0 ? all - all0 : 0;
+    uint64_t rest = (256ull << 20) + alloc_count((uint64_t) rows * (uint64_t) std::max(g.n_vocab, 0) * 4);
+    rest += batch_drafts_bytes(g, rows);
+    rest += batch_row_tables_bytes(g.sdsa_layers() + 1);
+    rest += alloc_count((uint64_t) 2 * kBatchCap * sizeof(uint64_t));
+    rest += alloc_count((uint64_t) kBatchCap * sizeof(int32_t));
+    return extra > rest ? extra - rest : 0;
+}
+
+// The shared scratch of one card's windows: a session window's, a batch window's when rows batch, and its row tables.
+uint64_t work_scratch_bytes(const Geometry& g, int64_t ctx, int batch_rows, bool card0) {
+    uint64_t sum = 0;
+    Work w;
+    work_layout(w, g, kRows, ctx, nullptr, &sum);
+    if (batch_rows > 0) {
+        sum += batch_work_bytes(g, batch_rows, ctx);
+        const int caches = g.sdsa_layers() + (card0 ? 1 : 0);
+        sum += batch_row_tables_bytes(caches);
+    }
+    return sum;
+}
+
+
+// Card 0's shared scratch outside the windows: the log probabilities' scratch and the MTP chain's shared buffers.
+uint64_t main_shared_scratch_bytes(const Geometry& g, int64_t ctx, int batch_rows, bool mtp) {
+    const uint64_t lp = (uint64_t) (bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4;
+    uint64_t sum = core::cuda_malloc_bytes(lp);
+    if (batch_rows > 0) {
+        sum += alloc_count((uint64_t) 2 * kBatchCap * sizeof(uint64_t));
+        sum += alloc_count((uint64_t) kBatchCap * sizeof(int32_t));
+    }
+    if (!mtp) return sum;
+    Work w;
+    work_layout(w, g, 1, ctx, nullptr, &sum);
+    const uint64_t E = (uint64_t) std::max(g.n_embd, 0), V = (uint64_t) std::max(g.n_vocab, 0);
+    sum += core::cuda_malloc_bytes(E * 4);
+    sum += core::cuda_malloc_bytes(2 * E * 4);
+    sum += core::cuda_malloc_bytes(E * 4);
+    sum += core::cuda_malloc_bytes(E * 4);
+    sum += core::cuda_malloc_bytes(V * 4);
+    sum += core::cuda_malloc_bytes((uint64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab) * 4);
+    if (g.n_vocab > 0) sum += core::cuda_malloc_bytes(bk::mx_screen_scratch_bytes(g.n_vocab));
+    return sum;
+}
+
+// A session's fixed state on its card: its pick on every card, and card 0's logits, tap and last hidden state and, with
+// the MTP block, the drafter's own buffers.
+uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0) {
+    uint64_t b = kSessionPickBytes;
+    if (!card0) return b;
+    const uint64_t E = (uint64_t) std::max(g.n_embd, 0), V = (uint64_t) std::max(g.n_vocab, 0);
+    b += bump_align((uint64_t) kRows * V * 4);
+    b += bump_align((uint64_t) kRows * E * 4);
+    b += bump_align(E * 4);
+    if (mtp) {
+        b += bump_align((uint64_t) kMaxDrafts * bk::kLogprobStride * 4);
+        b += bump_align((uint64_t) (2 * kMaxDrafts + 1) * 4);
+    }
+    return b;
+}
+
+}  // namespace
+
+BlockRange card_block_range(const std::vector<int>& first, int blocks, int card) {
+    if (card < 0 || first.empty()) return {0, 0};
+    const int begin = card < (int) first.size() ? first[(size_t) card] : blocks;
+    const int end = card + 1 < (int) first.size() ? first[(size_t) card + 1] : blocks;
+    return {std::clamp(begin, 0, blocks), std::clamp(end, std::clamp(begin, 0, blocks), blocks)};
+}
+
+int block_owner(const std::vector<int>& first, int blocks, int block) {
+    if (block < 0 || block >= blocks) return -1;
+    if (first.empty()) return 0;
+    for (int c = 0; c < (int) first.size(); ++c) {
+        const BlockRange r = card_block_range(first, blocks, c);
+        if (block >= r.begin && block < r.end) return c;
+    }
+    return -1;
+}
+
+int moe_lo_of(const Geometry& g, const std::vector<int>& first, int card) {
+    const BlockRange r = card_block_range(first, (int) g.blocks.size(), card);
+    int n = 0;
+    for (int i = 0; i < r.begin; ++i)
+        n += g.blocks[(size_t) i].moe >= 0;
+    return n;
+}
+
+int tier_block_layers(const Geometry& g, const std::vector<int>& first, int card) {
+    const int blocks = (int) g.blocks.size();
+    const BlockRange r = card_block_range(first, blocks, card);
+    int n = 0;
+    for (int i = r.begin; i < r.end; ++i)
+        n += g.blocks[(size_t) i].moe >= 0;
+    return n;
+}
+
+int tier_layers_of(const Geometry& g, const std::vector<int>& first, int card, bool mtp) {
+    return tier_block_layers(g, first, card) + (card == 0 && mtp ? 1 : 0);
+}
+
+int tier_layer_of_block(const Geometry& g, const std::vector<int>& first, int block) {
+    if (block < 0 || block >= (int) g.blocks.size()) return -1;
+    const Block& b = g.blocks[(size_t) block];
+    if (b.moe < 0) return -1;
+    const int card = block_owner(first, (int) g.blocks.size(), block);
+    if (card < 0) return -1;
+    const int local = b.moe - moe_lo_of(g, first, card);
+    return local >= 0 && local < tier_block_layers(g, first, card) ? local : -1;
+}
+
+int moe_local(const Geometry& g, const std::vector<int>& first, int moe) {
+    if (moe < 0) return -1;
+    for (int i = 0; i < (int) g.blocks.size(); ++i) {
+        if (g.blocks[(size_t) i].moe != moe) continue;
+        const int card = block_owner(first, (int) g.blocks.size(), i);
+        if (card < 0) return -1;
+        const int local = moe - moe_lo_of(g, first, card);
+        return local >= 0 && local < tier_block_layers(g, first, card) ? local : -1;
+    }
+    return -1;
+}
+
+int mtp_tier_layer(const Geometry& g, const std::vector<int>& first) {
+    return tier_block_layers(g, first, 0);
+}
+
+int gdp_lo_of(const Geometry& g, const std::vector<int>& first, int card) {
+    const BlockRange r = card_block_range(first, (int) g.blocks.size(), card);
+    return count_kind(g, 0, r.begin, Kind::Gdp);
+}
+
+int gdp_n_of(const Geometry& g, const std::vector<int>& first, int card) {
+    const BlockRange r = card_block_range(first, (int) g.blocks.size(), card);
+    return count_kind(g, r.begin, r.end, Kind::Gdp);
+}
+
+int sdsa_lo_of(const Geometry& g, const std::vector<int>& first, int card) {
+    const BlockRange r = card_block_range(first, (int) g.blocks.size(), card);
+    return count_kind(g, 0, r.begin, Kind::Sdsa);
+}
+
+int sdsa_n_of(const Geometry& g, const std::vector<int>& first, int card) {
+    const BlockRange r = card_block_range(first, (int) g.blocks.size(), card);
+    return count_kind(g, r.begin, r.end, Kind::Sdsa);
+}
+
+uint64_t block_weight_bytes(const Pack& pack, const Block& b) {
+    return prefix_bytes(pack, "blk." + std::to_string(b.layer) + ".");
+}
+
+uint64_t block_kv_state_bytes(const Geometry& g, KvFmt kv, const Block& b, int64_t context, int slots) {
+    if (b.kind == Kind::Sdsa) {
+        const uint64_t cell = align16(kv_row_bytes(kv)) + align16(kIdxRowBytes);
+        return cell * (uint64_t) std::max<int64_t>(context, 0);
+    }
+    if (b.kind == Kind::Gdp) return gdp_layer_state_bytes(g, slots);
+    return 0;
+}
+
+std::vector<uint64_t> cell_sizes_for_card(const Geometry& g, KvFmt kv, bool mtp, int block_begin, int block_end) {
+    std::vector<uint64_t> per;
+    const int n = (int) g.blocks.size();
+    const int begin = std::clamp(block_begin, 0, n);
+    const int end = std::clamp(block_end, begin, n);
+    for (int i = begin; i < end; ++i)
+        if (g.blocks[(size_t) i].kind == Kind::Sdsa)
+            per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
+    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
+    return per;
+}
+
+uint64_t cell_bytes_for_card(const Geometry& g, KvFmt kv, bool mtp, int block_begin, int block_end) {
+    uint64_t sum = 0;
+    for (const uint64_t b : cell_sizes_for_card(g, kv, mtp, block_begin, block_end)) sum += align16(b);
+    return sum;
+}
+
+SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,
+                        int slots, int batch_rows, bool mtp, const std::vector<uint64_t>& free_per_card,
+                        const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib) {
+    SplitPlan plan;
+    const int n = (int) cards.size();
+    const int L = (int) g.blocks.size();
+    const bool card0_has_mtp = mtp;
+    const bool vision = flags.vision && g.vision;
+
+    plan.spec.layer.assign((size_t) std::max(L, 0), 0);
+    for (int i = 0; i < L; ++i)
+        plan.spec.layer[(size_t) i] = block_weight_bytes(pack, g.blocks[(size_t) i]) +
+                                      block_kv_state_bytes(g, kv, g.blocks[(size_t) i], ctx, slots);
+
+    const int sess = std::max(1, slots);
+    for (int c = 0; c < n; ++c) {
+        const bool card0 = c == 0;
+        const uint64_t fixed = PromptPath::reserve_bytes(g, ctx) +
+                               work_scratch_bytes(g, ctx, batch_rows, card0) +
+                               (uint64_t) sess * session_fixed_bytes(g, mtp, card0) +
+                               kModuleRoom +
+                               (card0 ? main_card_bytes(pack, g, kv, ctx, card0_has_mtp, vision) +
+                                            main_shared_scratch_bytes(g, ctx, batch_rows, card0_has_mtp)
+                                      : 0);
+        plan.spec.fixed.push_back(fixed);
+        const uint64_t keep = kSplitMargin + (card0 && reserve_mib > 0 ? (uint64_t) reserve_mib * kMiB : 0);
+        const uint64_t free = c < (int) free_per_card.size() ? free_per_card[(size_t) c] : cards[(size_t) c].free;
+        const uint64_t room = free > keep ? free - keep : 0;
+        plan.room.push_back(room);
+        plan.spec.room.push_back(room);
+    }
+
+    // With room past the mandatory bytes, a share of the spare goes to the MoE layers by the tier's copy weights.
+    model::GpuCards gpus = flags.gpus;
+    gpus.mode = program::GpuMode::Split;
+    gpus.cards = cards;
+    for (int c = 0; c < n && c < (int) free_per_card.size(); ++c) gpus.cards[(size_t) c].free = free_per_card[(size_t) c];
+    const bool same = diag_same || flags.gpus.diag_same;
+    plan.diag_same = same;
+    gpus.diag_same = same;
+    if (same) {
+        if (n != 2 || gpus.diag_cut <= 0) {
+            plan.cut.error = "--diag-gpu-same needs two cards and --diag-gpu-cut L, the layer the second part starts at";
+            return plan;
+        }
+        plan.spec.room.assign((size_t) n, std::numeric_limits<uint64_t>::max());
+    }
+
+    const int moe_layers = (int) pack.experts.size();
+    if (gpus.diag_cut <= 0 && !same && g.n_expert > 0 && moe_layers > 0) {
+        uint64_t mandatory = 0, room_total = 0;
+        for (const uint64_t b : plan.spec.fixed) mandatory += b;
+        for (const uint64_t b : plan.spec.layer) mandatory += b;
+        for (const uint64_t b : plan.room) room_total += b;
+        if (room_total > mandatory) {
+            const bool weighted = moe_layers == (int) std::size(kExpertLayerWeights) ||
+                                  moe_layers == (int) std::size(kExpertLayerWeights) - 1;
+            auto layer_weight = [&](int moe) -> double {
+                if (moe < 0 || moe >= moe_layers) return 0.0;
+                double w = 1.0;
+                if (weighted && moe < 28) w = kExpertLayerWeights[moe];
+                else if (weighted && moe == 28) w = kExpertLayerWeights[28];
+                return w * (double) pack.experts[(size_t) moe].blob_bytes;
+            };
+            double wsum = 0.0;
+            for (const Block& b : g.blocks) wsum += layer_weight(b.moe);
+            const bool mtp_experts = mtp && g.n_moe >= 0 && g.n_moe < moe_layers;
+            if (mtp_experts) wsum += layer_weight(g.n_moe);
+            if (wsum > 0.0) {
+                const double budget = (double) (room_total - mandatory) * 3.0 / 4.0;
+                for (size_t i = 0; i < g.blocks.size(); ++i) {
+                    const int moe = g.blocks[i].moe;
+                    if (moe < 0 || moe >= moe_layers) continue;
+                    const uint64_t full = pack.experts[(size_t) moe].blob_bytes * (uint64_t) g.n_expert;
+                    const uint64_t want = (uint64_t) (budget * layer_weight(moe) / wsum);
+                    plan.spec.layer[i] += std::min(want, full);
+                }
+                if (mtp_experts && !plan.spec.fixed.empty()) {
+                    const uint64_t full = pack.experts[(size_t) g.n_moe].blob_bytes * (uint64_t) g.n_expert;
+                    const uint64_t want = (uint64_t) (budget * layer_weight(g.n_moe) / wsum);
+                    plan.spec.fixed[0] += std::min(want, full);
+                }
+            }
+        }
+    }
+
+    plan.cut = model::split_cut(gpus, plan.spec);
+    if (!plan.cut.error.empty()) return plan;
+
+    for (int c = 0; c < n; ++c) {
+        const BlockRange r = card_block_range(plan.cut.first, L, c);
+        plan.block_begin.push_back(r.begin);
+        plan.block_end.push_back(r.end);
+        plan.moe_lo.push_back(moe_lo_of(g, plan.cut.first, c));
+        plan.tier_n.push_back(tier_block_layers(g, plan.cut.first, c));
+        plan.gdp_lo.push_back(gdp_lo_of(g, plan.cut.first, c));
+        plan.gdp_n.push_back(gdp_n_of(g, plan.cut.first, c));
+        plan.sdsa_lo.push_back(sdsa_lo_of(g, plan.cut.first, c));
+        plan.sdsa_n.push_back(sdsa_n_of(g, plan.cut.first, c));
+    }
+    return plan;
+}
+
+}  // namespace basalt::models::mistral5

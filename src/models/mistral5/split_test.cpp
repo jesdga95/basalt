@@ -1,0 +1,472 @@
+// src/models/mistral5/split_test.cpp - host tests of split planning: the blocks' ranges, bytes and cells, the local MoE
+// and state indices, the cut's refusals and flags, and the room and need accounting, over synthetic geometries.
+#include "models/mistral5/model.hpp"
+#include "models/mistral5/split_plan.hpp"
+
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <vector>
+
+using namespace basalt::models::mistral5;
+namespace model = basalt::model;
+namespace program = basalt::program;
+
+namespace {
+
+int fail = 0;
+void check(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "ok" : "FAIL", what.c_str());
+    if (!ok) ++fail;
+}
+
+constexpr uint64_t kMiB = 1ull << 20;
+constexpr uint64_t kGiB = 1ull << 30;
+constexpr uint64_t kBlockBytes = 64 * kMiB;
+
+Geometry base_geometry() {
+    Geometry g;
+    g.n_embd = 2048;
+    g.n_ff = 2048;
+    g.n_vocab = 1024;
+    g.context_length = 4096;
+    g.n_head = 8;
+    g.head_dim = 256;
+    g.idx_heads = 4;
+    g.idx_dim = 128;
+    g.top_k = 256;
+    g.gdp.heads = 4;
+    g.gdp.n = 2;
+    g.gdp.conv = 3;
+    g.n_expert = 8;
+    g.n_used = 2;
+    g.n_ff_exp = 512;
+    g.n_latent = 512;
+    g.n_moe = 0;
+    g.mtp_layers = 0;
+    g.mtp_depth = 0;
+    return g;
+}
+
+void add_block(Geometry& g, Kind kind, bool moe) {
+    Block b;
+    b.layer = (int) g.blocks.size();
+    b.kind = kind;
+    if (moe) b.moe = g.n_moe++;
+    g.blocks.push_back(b);
+}
+
+void add_tensor(Pack& p, const std::string& name, uint64_t bytes) {
+    TensorRef t;
+    t.name = name;
+    t.bytes = bytes;
+    p.tensors[name] = t;
+}
+
+Pack make_pack(const Geometry& g, uint64_t block_bytes) {
+    Pack p;
+    p.geo = g;
+    for (const Block& b : g.blocks) add_tensor(p, "blk." + std::to_string(b.layer) + ".ffn_up", block_bytes);
+    return p;
+}
+
+std::vector<model::GpuCards::Card> make_cards(int n, uint64_t free_b) {
+    std::vector<model::GpuCards::Card> cards((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        cards[(size_t) i].device = i;
+        cards[(size_t) i].index = i;
+        cards[(size_t) i].label = "GPU " + std::to_string(i);
+        cards[(size_t) i].free = free_b;
+        cards[(size_t) i].info.name = "test";
+        cards[(size_t) i].info.smi = i;
+    }
+    return cards;
+}
+
+model::LoadRequest equal_request(int n) {
+    model::LoadRequest req;
+    req.gpus.mode = program::GpuMode::Split;
+    req.gpus.given.assign((size_t) n, 1.0 / (double) n);
+    return req;
+}
+
+std::vector<uint64_t> equal_free(int n, uint64_t free_b) { return std::vector<uint64_t>((size_t) n, free_b); }
+
+bool ranges_cover(const SplitPlan& p, int blocks, int cards) {
+    if ((int) p.block_begin.size() != cards || (int) p.block_end.size() != cards) return false;
+    int at = 0;
+    for (int c = 0; c < cards; ++c) {
+        if (p.block_begin[(size_t) c] != at || p.block_end[(size_t) c] < p.block_begin[(size_t) c]) return false;
+        at = p.block_end[(size_t) c];
+    }
+    return at == blocks;
+}
+
+SplitPlan plan_for(const Pack& pack, const Geometry& g, const model::LoadRequest& req, KvFmt kv, int64_t ctx, int slots,
+                   int batch_rows, bool mtp, uint64_t free_b, const std::vector<model::GpuCards::Card>& cards,
+                   bool diag_same, int reserve_mib) {
+    return split_spec_of(pack, g, req, kv, ctx, slots, batch_rows, mtp, equal_free((int) cards.size(), free_b), cards,
+                         diag_same, reserve_mib);
+}
+
+void test_index_helpers() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);    // 0: Gdp, MoE 0
+    add_block(g, Kind::Sdsa, false);  // 1: Sdsa
+    add_block(g, Kind::Gdp, false);   // 2: Gdp
+    add_block(g, Kind::Sdsa, true);   // 3: Sdsa, MoE 1
+    add_block(g, Kind::Mlp, false);   // 4: dense MLP
+    add_block(g, Kind::Gdp, true);    // 5: Gdp, MoE 2
+    const std::vector<int> first = {0, 2, 4};
+    const int blocks = (int) g.blocks.size();
+
+    const BlockRange r0 = card_block_range(first, blocks, 0), r1 = card_block_range(first, blocks, 1);
+    const BlockRange r2 = card_block_range(first, blocks, 2);
+    check(r0.begin == 0 && r0.end == 2 && r1.begin == 2 && r1.end == 4 && r2.begin == 4 && r2.end == 6,
+          "card_block_range gives each card its contiguous range");
+    check(block_owner(first, blocks, 0) == 0 && block_owner(first, blocks, 1) == 0 && block_owner(first, blocks, 2) == 1 &&
+              block_owner(first, blocks, 4) == 2 && block_owner(first, blocks, 5) == 2 && block_owner(first, blocks, 6) == -1,
+          "block_owner maps every block to its card");
+
+    check(moe_lo_of(g, first, 0) == 0 && moe_lo_of(g, first, 1) == 1 && moe_lo_of(g, first, 2) == 2, "moe_lo_of per card");
+    check(tier_block_layers(g, first, 0) == 1 && tier_block_layers(g, first, 1) == 1 && tier_block_layers(g, first, 2) == 1,
+          "tier_block_layers per card");
+    check(tier_layers_of(g, first, 0, false) == 1 && tier_layers_of(g, first, 0, true) == 2 &&
+              tier_layers_of(g, first, 1, true) == 1 && tier_layers_of(g, first, 2, true) == 1,
+          "tier_layers_of adds the MTP layer on card 0 only");
+    check(tier_layer_of_block(g, first, 0) == 0 && tier_layer_of_block(g, first, 3) == 0 &&
+              tier_layer_of_block(g, first, 5) == 0 && tier_layer_of_block(g, first, 1) == -1,
+          "tier_layer_of_block gives each block's local tier layer");
+    check(moe_local(g, first, 0) == 0 && moe_local(g, first, 1) == 0 && moe_local(g, first, 2) == 0 &&
+              moe_local(g, first, 3) == -1,
+          "moe_local maps each global MoE layer to its card's local layer");
+    check(mtp_tier_layer(g, first) == 1, "the MTP layer follows card 0's block MoE layers");
+
+    check(gdp_lo_of(g, first, 0) == 0 && gdp_lo_of(g, first, 1) == 1 && gdp_lo_of(g, first, 2) == 2 &&
+              gdp_n_of(g, first, 0) == 1 && gdp_n_of(g, first, 1) == 1 && gdp_n_of(g, first, 2) == 1,
+          "the Gdp state ranges are contiguous and cover every layer");
+    check(sdsa_lo_of(g, first, 0) == 0 && sdsa_lo_of(g, first, 1) == 1 && sdsa_lo_of(g, first, 2) == 2 &&
+              sdsa_n_of(g, first, 0) == 1 && sdsa_n_of(g, first, 1) == 1 && sdsa_n_of(g, first, 2) == 0,
+          "the Sdsa cache ranges are contiguous and cover every layer");
+
+    const uint64_t total_cells = cell_bytes(g, KvFmt::Fp8, true);
+    const uint64_t sum = cell_bytes_for_card(g, KvFmt::Fp8, true, r0.begin, r0.end) +
+                         cell_bytes_for_card(g, KvFmt::Fp8, false, r1.begin, r1.end) +
+                         cell_bytes_for_card(g, KvFmt::Fp8, false, r2.begin, r2.end);
+    check(sum == total_cells, "per-card cell bytes sum to the single-card cell_bytes");
+    check(cell_sizes_for_card(g, KvFmt::Fp8, true, r0.begin, r0.end).size() == 4 &&
+              cell_sizes_for_card(g, KvFmt::Fp8, false, r1.begin, r1.end).size() == 2 &&
+              cell_sizes_for_card(g, KvFmt::Fp8, false, r2.begin, r2.end).empty() &&
+              cell_bytes_for_card(g, KvFmt::Fp8, false, 10, 20) == 0,
+          "cell_sizes_for_card lists a card's sparse caches, the MTP block's only with mtp, and is empty when none");
+    check(cell_bytes_for_card(g, KvFmt::Int8, true, 0, blocks) == cell_bytes(g, KvFmt::Int8, true),
+          "cell_bytes_for_card at the whole range equals cell_bytes");
+}
+
+void test_block_bytes() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, false);
+    add_block(g, Kind::Mlp, false);
+    Pack p = make_pack(g, 1234);
+    add_tensor(p, "blk.0.attn_norm", 56);
+    add_tensor(p, "blk.0.moe_norm", 78);
+    add_tensor(p, "blk.10.ffn_up", 9999);
+    check(block_weight_bytes(p, g.blocks[0]) == 1234 + 56 + 78, "block_weight_bytes sums the block's blk.<layer>.* tensors");
+    check(block_weight_bytes(p, g.blocks[1]) == 1234, "block_weight_bytes does not take a longer layer number's tensors");
+    const uint64_t cell = ((kv_row_bytes(KvFmt::Fp8) + 15) / 16 * 16) + ((kIdxRowBytes + 15) / 16 * 16);
+    check(block_kv_state_bytes(g, KvFmt::Fp8, g.blocks[1], 2048, 3) == cell * 2048,
+          "an Sdsa block's cells scale with the context");
+    const uint64_t dp1 = block_kv_state_bytes(g, KvFmt::Fp8, g.blocks[0], 2048, 1);
+    const uint64_t dp2 = block_kv_state_bytes(g, KvFmt::Fp8, g.blocks[0], 2048, 2);
+    check(dp1 > 0 && dp2 == 2 * dp1, "a Gdp block's state is kept per slot");
+    check(block_kv_state_bytes(g, KvFmt::Fp8, g.blocks[2], 2048, 2) == 0, "a dense MLP block has no cache or state");
+}
+
+void test_plan_maps_and_accounting() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);    // 0
+    add_block(g, Kind::Sdsa, false);  // 1
+    add_block(g, Kind::Gdp, true);    // 2
+    add_block(g, Kind::Sdsa, false);  // 3
+    add_block(g, Kind::Mlp, false);   // 4
+    add_block(g, Kind::Gdp, true);    // 5
+    Pack pack = make_pack(g, kBlockBytes);
+    add_tensor(pack, "token_embd", 1 * kMiB);
+    add_tensor(pack, "output", 2 * kMiB);
+    add_tensor(pack, "output_norm", 4096);
+    add_tensor(pack, "readout", 12);
+    add_tensor(pack, "mtp.enorm", 4096);
+    add_tensor(pack, "mtp.eh_proj", 1 * kMiB);
+
+    const int cards_n = 3;
+    const auto cards = make_cards(cards_n, 8 * kGiB);
+    const model::LoadRequest req = equal_request(cards_n);
+    const int64_t ctx = 1024;
+    const int slots = 2;
+    const int reserve_mib = 256;
+    const SplitPlan pl = plan_for(pack, g, req, KvFmt::Fp8, ctx, slots, 0, true, 8 * kGiB, cards, false, reserve_mib);
+    check(pl.ok(), "a 3-card split plans");
+    if (!pl.ok()) return;
+    check(ranges_cover(pl, (int) g.blocks.size(), cards_n), "the card ranges cover all blocks without overlap");
+    check(pl.spec.layer.size() == g.blocks.size() && pl.spec.fixed.size() == (size_t) cards_n &&
+              plan_for(pack, g, req, KvFmt::Fp8, ctx, slots, 0, true, 8 * kGiB, cards, false, reserve_mib).room.size() ==
+                  (size_t) cards_n,
+          "the spec has a layer per block and fixed, room and need per card");
+
+    bool need_ok = pl.cut.need.size() == (size_t) cards_n;
+    for (int c = 0; c < cards_n && need_ok; ++c) {
+        uint64_t need = pl.spec.fixed[(size_t) c];
+        for (int l = pl.block_begin[(size_t) c]; l < pl.block_end[(size_t) c]; ++l) need += pl.spec.layer[(size_t) l];
+        need_ok = pl.cut.need[(size_t) c] == need;
+    }
+    check(need_ok, "each card's need is its fixed bytes plus its blocks' layers");
+
+    const uint64_t keep0 = kSplitMargin + (uint64_t) reserve_mib * kMiB;
+    check(pl.room[0] == 8 * kGiB - keep0 && pl.room[1] == 8 * kGiB - kSplitMargin && pl.room[2] == 8 * kGiB - kSplitMargin &&
+              pl.spec.room == pl.room,
+          "each card's room is its free memory past the reserve and margin");
+
+    bool layer_ok = true;
+    for (int l = 0; l < (int) g.blocks.size(); ++l) {
+        const uint64_t want = block_weight_bytes(pack, g.blocks[(size_t) l]) +
+                              block_kv_state_bytes(g, KvFmt::Fp8, g.blocks[(size_t) l], ctx, slots);
+        layer_ok = layer_ok && pl.spec.layer[(size_t) l] == want;
+    }
+    check(layer_ok, "a block's layer is its weights plus its cells or state (no experts in this pack)");
+    check(pl.spec.fixed[0] > pl.spec.fixed[1] && pl.spec.fixed[1] == pl.spec.fixed[2],
+          "card 0's fixed part carries the main card's tensors and the later cards' do not");
+
+    int tier_sum = 0, gdp_sum = 0, sdsa_sum = 0;
+    bool maps_ok = true;
+    for (int c = 0; c < cards_n; ++c) {
+        const std::vector<int> first = pl.cut.first;
+        const BlockRange r = card_block_range(first, (int) g.blocks.size(), c);
+        maps_ok = maps_ok && r.begin == pl.block_begin[(size_t) c] && r.end == pl.block_end[(size_t) c] &&
+                  moe_lo_of(g, first, c) == pl.moe_lo[(size_t) c] &&
+                  tier_block_layers(g, first, c) == pl.tier_n[(size_t) c] &&
+                  gdp_lo_of(g, first, c) == pl.gdp_lo[(size_t) c] && gdp_n_of(g, first, c) == pl.gdp_n[(size_t) c] &&
+                  sdsa_lo_of(g, first, c) == pl.sdsa_lo[(size_t) c] && sdsa_n_of(g, first, c) == pl.sdsa_n[(size_t) c];
+        tier_sum += pl.tier_n[(size_t) c];
+        gdp_sum += pl.gdp_n[(size_t) c];
+        sdsa_sum += pl.sdsa_n[(size_t) c];
+    }
+    check(maps_ok, "the plan stores each card's ranges and local index bases");
+    check(tier_sum == g.n_moe && gdp_sum == g.gdp_layers() && sdsa_sum == g.sdsa_layers(),
+          "the per-card MoE, Gdp and Sdsa counts partition the model's layers");
+    check(pl.tier_n[0] == mtp_tier_layer(g, pl.cut.first) && tier_layers_of(g, pl.cut.first, 0, true) == pl.tier_n[0] + 1,
+          "card 0's tier has its blocks' MoE layers, then the MTP layer");
+
+    // Each global MoE and state index maps once, in block order, to its card's local range.
+    bool moe_bijective = true, gdp_bijective = true, sdsa_bijective = true;
+    std::vector<int> moe_seen((size_t) g.n_moe, 0), gdp_seen((size_t) g.gdp_layers(), 0), sdsa_seen((size_t) g.sdsa_layers(), 0);
+    int gdp_at = 0, sdsa_at = 0;
+    for (int b = 0; b < (int) g.blocks.size(); ++b) {
+        const int card = block_owner(pl.cut.first, (int) g.blocks.size(), b);
+        const Block& blk = g.blocks[(size_t) b];
+        if (blk.moe >= 0) {
+            const int local = tier_layer_of_block(g, pl.cut.first, b);
+            moe_bijective = moe_bijective && card >= 0 && local == blk.moe - pl.moe_lo[(size_t) card] && local >= 0 &&
+                            local < pl.tier_n[(size_t) card] && moe_local(g, pl.cut.first, blk.moe) == local;
+            if (blk.moe >= 0 && blk.moe < g.n_moe) moe_seen[(size_t) blk.moe]++;
+        }
+        if (blk.kind == Kind::Gdp) {
+            gdp_bijective = gdp_bijective && card >= 0 && gdp_at >= pl.gdp_lo[(size_t) card] &&
+                            gdp_at - pl.gdp_lo[(size_t) card] < pl.gdp_n[(size_t) card];
+            if (gdp_at < g.gdp_layers()) gdp_seen[(size_t) gdp_at]++;
+            ++gdp_at;
+        }
+        if (blk.kind == Kind::Sdsa) {
+            sdsa_bijective = sdsa_bijective && card >= 0 && sdsa_at >= pl.sdsa_lo[(size_t) card] &&
+                             sdsa_at - pl.sdsa_lo[(size_t) card] < pl.sdsa_n[(size_t) card];
+            if (sdsa_at < g.sdsa_layers()) sdsa_seen[(size_t) sdsa_at]++;
+            ++sdsa_at;
+        }
+    }
+    for (int v : moe_seen) moe_bijective = moe_bijective && v == 1;
+    for (int v : gdp_seen) gdp_bijective = gdp_bijective && v == 1;
+    for (int v : sdsa_seen) sdsa_bijective = sdsa_bijective && v == 1;
+    check(moe_bijective, "the local MoE indices are bijective and follow block order");
+    check(gdp_bijective, "the local Gdp state indices are bijective and follow block order");
+    check(sdsa_bijective, "the local Sdsa cache indices are bijective and follow block order");
+
+    uint64_t card_cells = 0;
+    for (int c = 0; c < cards_n; ++c)
+        card_cells += cell_bytes_for_card(g, KvFmt::Fp8, c == 0, pl.block_begin[(size_t) c], pl.block_end[(size_t) c]);
+    check(card_cells == cell_bytes(g, KvFmt::Fp8, true), "the plan's per-card cells sum to cell_bytes with the MTP block");
+    {
+        const SplitPlan b = plan_for(pack, g, req, KvFmt::Fp8, ctx, slots, 32, true, 8 * kGiB, cards, false, reserve_mib);
+        check(b.ok() && b.spec.fixed[0] > pl.spec.fixed[0] && b.spec.fixed[1] > pl.spec.fixed[1],
+              "batch rows add their shared scratch to every card");
+    }
+
+    // Main-card-only bytes: embedding, head, norm, readout, MTP block and drafter.
+    {
+        Pack q = make_pack(g, kBlockBytes);
+        const SplitPlan base = plan_for(q, g, req, KvFmt::Fp8, ctx, slots, 0, false, 8 * kGiB, cards, false, reserve_mib);
+        add_tensor(q, "token_embd", 1 * kMiB);
+        add_tensor(q, "output", 2 * kMiB);
+        const SplitPlan emb = plan_for(q, g, req, KvFmt::Fp8, ctx, slots, 0, false, 8 * kGiB, cards, false, reserve_mib);
+        check(emb.ok() && emb.spec.fixed[0] == base.spec.fixed[0] + 3 * kMiB &&
+                  emb.spec.fixed[1] == base.spec.fixed[1] && emb.spec.fixed[2] == base.spec.fixed[2],
+              "the embedding and head bytes add to card 0's fixed part only");
+        const SplitPlan mtp = plan_for(q, g, req, KvFmt::Fp8, ctx, slots, 0, true, 8 * kGiB, cards, false, reserve_mib);
+        check(mtp.ok() && mtp.spec.fixed[0] > emb.spec.fixed[0] && mtp.spec.fixed[1] == emb.spec.fixed[1],
+              "the MTP block and drafter bytes add to card 0's fixed part only");
+        add_tensor(q, "mtp.eh_proj", 1 * kMiB);
+        const SplitPlan mtp2 = plan_for(q, g, req, KvFmt::Fp8, ctx, slots, 0, true, 8 * kGiB, cards, false, reserve_mib);
+        check(mtp2.ok() && mtp2.spec.fixed[0] == mtp.spec.fixed[0] + 1 * kMiB && mtp2.spec.fixed[1] == mtp.spec.fixed[1],
+              "the MTP weights add to card 0's fixed part only");
+    }
+
+    // Vision room is card 0's.
+    {
+        Geometry gv = g;
+        gv.vision = true;
+        gv.v_layers = 2;
+        gv.v_width = 768;
+        gv.v_ff = 2048;
+        gv.v_heads = 12;
+        gv.v_patch = 14;
+        gv.v_image = 1540;
+        gv.v_merge = 2;
+        const Pack q = make_pack(gv, 1024 * kMiB);
+        model::LoadRequest no_vis = req;
+        no_vis.vision = false;
+        const SplitPlan p0 = plan_for(q, gv, no_vis, KvFmt::Fp8, ctx, slots, 0, false, 8 * kGiB, cards, false, reserve_mib);
+        model::LoadRequest vis = req;
+        vis.vision = true;
+        const SplitPlan p1 = plan_for(q, gv, vis, KvFmt::Fp8, ctx, slots, 0, false, 8 * kGiB, cards, false, reserve_mib);
+        check(p0.ok() && p1.ok() && p1.spec.fixed[0] > p0.spec.fixed[0] && p1.spec.fixed[1] == p0.spec.fixed[1] &&
+                  p1.spec.fixed[2] == p0.spec.fixed[2],
+              "the vision room adds to card 0's fixed part only");
+    }
+}
+
+void test_refusals_and_flags() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Mlp, false);
+    add_block(g, Kind::Mlp, false);
+    Pack p = make_pack(g, kBlockBytes);
+
+    // Blocks fewer than cards.
+    {
+        const auto cards = make_cards(3, 8 * kGiB);
+        const model::LoadRequest req = equal_request(3);
+        const SplitPlan pl = plan_for(p, g, req, KvFmt::Fp8, 1024, 1, 0, false, 8 * kGiB, cards, false, 256);
+        check(!pl.ok() && pl.cut.error.find("layers over") != std::string::npos,
+              "a cut with fewer blocks than cards is refused");
+    }
+
+    // --diag-gpu-cut.
+    {
+        Geometry g6 = base_geometry();
+        for (int i = 0; i < 6; ++i) add_block(g6, Kind::Mlp, false);
+        Pack p6 = make_pack(g6, kBlockBytes);
+        const auto cards = make_cards(2, 8 * kGiB);
+        model::LoadRequest req = equal_request(2);
+        req.gpus.diag_cut = 3;
+        const SplitPlan pl = plan_for(p6, g6, req, KvFmt::Fp8, 1024, 1, 0, false, 8 * kGiB, cards, false, 256);
+        check(pl.ok() && pl.cut.first.size() == 2 && pl.cut.first[0] == 0 && pl.cut.first[1] == 3 &&
+                  pl.block_begin.size() == 2 && pl.block_begin[0] == 0 && pl.block_begin[1] == 3 && pl.block_end[0] == 3 &&
+                  pl.block_end[1] == 6,
+              "--diag-gpu-cut sets the two cards' cut");
+        req.gpus.diag_cut = 6;
+        const SplitPlan bad = plan_for(p6, g6, req, KvFmt::Fp8, 1024, 1, 0, false, 8 * kGiB, cards, false, 256);
+        check(!bad.ok() && bad.cut.error.find("--diag-gpu-cut") != std::string::npos,
+              "--diag-gpu-cut past the last block is refused");
+
+        // --diag-gpu-same: one device holds both parts, the cut given by --diag-gpu-cut.
+        model::LoadRequest same = equal_request(2);
+        same.gpus.diag_cut = 2;
+        same.gpus.diag_same = true;
+        const SplitPlan ok = plan_for(p6, g6, same, KvFmt::Fp8, 1024, 1, 0, false, 0, cards, true, 256);
+        check(ok.ok() && ok.diag_same && ok.cut.first.size() == 2 && ok.cut.first[1] == 2 &&
+                  ok.spec.room[0] == std::numeric_limits<uint64_t>::max() &&
+                  ok.spec.room[1] == std::numeric_limits<uint64_t>::max() && ok.room[0] == 0 && ok.room[1] == 0,
+              "--diag-gpu-same leaves the card fit to the model and takes the given cut");
+        model::LoadRequest no_cut = equal_request(2);
+        no_cut.gpus.diag_same = true;
+        const SplitPlan bad_same = plan_for(p6, g6, no_cut, KvFmt::Fp8, 1024, 1, 0, false, 0, cards, true, 256);
+        check(!bad_same.ok() && bad_same.cut.error.find("--diag-gpu-same") != std::string::npos,
+              "--diag-gpu-same without --diag-gpu-cut is refused");
+    }
+
+    // A gpu-share cut that does not fit its card is refused.
+    {
+        Geometry g6 = base_geometry();
+        for (int i = 0; i < 6; ++i) add_block(g6, Kind::Mlp, false);
+        Pack p6 = make_pack(g6, kBlockBytes);
+        const auto cards = make_cards(2, 8 * kGiB);
+        model::LoadRequest req = equal_request(2);
+        std::vector<uint64_t> free = {8 * kGiB, 64 * kMiB};
+        const SplitPlan pl = split_spec_of(p6, g6, req, KvFmt::Fp8, 1024, 1, 0, false, free, cards, false, 256);
+        check(!pl.ok() && pl.cut.error.find("gpu-mode split:") != std::string::npos,
+              "a card whose part does not fit its room is refused with the numbers");
+    }
+}
+
+void test_equal_six_card_cut() {
+    Geometry g = base_geometry();
+    for (int i = 0; i < 18; ++i) add_block(g, Kind::Mlp, false);
+    Pack p = make_pack(g, kBlockBytes);
+    const int cards_n = 6;
+    const auto cards = make_cards(cards_n, 8 * kGiB);
+    const model::LoadRequest req = equal_request(cards_n);
+    const SplitPlan pl = plan_for(p, g, req, KvFmt::Fp8, 1024, 1, 0, false, 8 * kGiB, cards, false, 256);
+    check(pl.ok(), "an equal-share 6-card split plans");
+    if (!pl.ok()) return;
+    bool even = pl.cut.first.size() == (size_t) cards_n;
+    for (int c = 0; c < cards_n && even; ++c) {
+        const int begin = pl.block_begin[(size_t) c], end = pl.block_end[(size_t) c];
+        even = begin == 3 * c && end == 3 * (c + 1);
+    }
+    check(even, "an equal-share 6-card cut splits 18 blocks evenly, 3 to each card");
+}
+
+void test_zero_moe_and_state_cards() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Mlp, false);
+    add_block(g, Kind::Gdp, false);
+    add_block(g, Kind::Sdsa, false);
+    add_block(g, Kind::Mlp, false);
+    Pack p = make_pack(g, kBlockBytes);
+    const int cards_n = 4;
+    const auto cards = make_cards(cards_n, 8 * kGiB);
+    const model::LoadRequest req = equal_request(cards_n);
+    const SplitPlan pl = plan_for(p, g, req, KvFmt::Fp8, 1024, 1, 0, false, 8 * kGiB, cards, false, 256);
+    check(pl.ok(), "a 4-card split with cards holding no MoE, Gdp or Sdsa layers plans");
+    if (!pl.ok()) return;
+    check(ranges_cover(pl, 4, cards_n), "the zero-state split still covers every block");
+    bool empty_cards = true, zero_tiers = true;
+    int gdp_sum = 0, sdsa_sum = 0;
+    for (int c = 0; c < cards_n; ++c) {
+        empty_cards = empty_cards && (pl.gdp_n[(size_t) c] == 0 || pl.sdsa_n[(size_t) c] == 0);
+        zero_tiers = zero_tiers && pl.tier_n[(size_t) c] == 0 && pl.moe_lo[(size_t) c] == 0;
+        gdp_sum += pl.gdp_n[(size_t) c];
+        sdsa_sum += pl.sdsa_n[(size_t) c];
+        if (pl.sdsa_n[(size_t) c] == 0)
+            check(cell_sizes_for_card(g, KvFmt::Fp8, false, pl.block_begin[(size_t) c], pl.block_end[(size_t) c]).empty() &&
+                      cell_bytes_for_card(g, KvFmt::Fp8, false, pl.block_begin[(size_t) c], pl.block_end[(size_t) c]) == 0,
+                  "a card without sparse attention layers has no cells");
+    }
+    check(empty_cards, "the split has cards with no state kind");
+    check(zero_tiers, "cards without MoE layers have zero tier layers and base 0");
+    check(gdp_sum == 1 && sdsa_sum == 1, "the Gdp and Sdsa layers are counted once");
+    uint64_t cells = 0;
+    for (int c = 0; c < cards_n; ++c)
+        cells += cell_bytes_for_card(g, KvFmt::Fp8, false, pl.block_begin[(size_t) c], pl.block_end[(size_t) c]);
+    check(cells == cell_bytes(g, KvFmt::Fp8, false), "the zero-state cards' cells sum to cell_bytes");
+}
+
+}  // namespace
+
+int main() {
+    test_index_helpers();
+    test_block_bytes();
+    test_plan_maps_and_accounting();
+    test_refusals_and_flags();
+    test_equal_six_card_cut();
+    test_zero_moe_and_state_cards();
+    return fail ? 1 : 0;
+}

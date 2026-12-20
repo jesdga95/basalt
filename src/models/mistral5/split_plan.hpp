@@ -1,0 +1,91 @@
+// src/models/mistral5/split_plan.hpp - pure planning and indexing for gpu-mode split: the blocks divided between the
+// cards in order, the bytes each block and each card needs, the cells and state they hold, and the local MoE, DeltaProduct
+// and sparse-attention indices of each card. No GPU calls.
+#pragma once
+
+#include "basalt/model/adapter.hpp"
+#include "basalt/model/multi_gpu.hpp"
+#include "basalt/models/mistral5/kernels.hpp"
+#include "models/mistral5/pack.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace basalt::models::mistral5 {
+
+/// The bytes every card keeps free past its part.
+constexpr uint64_t kSplitMargin = 512ull << 20;
+
+/// Card `card`'s blocks: [begin, end). `first` is the cut's first block per card (model::SplitCut::first).
+struct BlockRange {
+    int begin = 0, end = 0;
+};
+BlockRange card_block_range(const std::vector<int>& first, int blocks, int card);
+/// The card that runs `block`, -1 when a cut does not cover it.
+int block_owner(const std::vector<int>& first, int blocks, int block);
+
+/// The global MoE layer (Block::moe) of each card's first MoE block: the MoE blocks before it. `pack.experts` uses the same
+/// indices, with the MTP layer last when the model has one.
+int moe_lo_of(const Geometry& g, const std::vector<int>& first, int card);
+/// The MoE layers of `card`'s blocks (not counting the MTP layer).
+int tier_block_layers(const Geometry& g, const std::vector<int>& first, int card);
+/// The tier's layers on `card`: its MoE blocks' layers, plus the MTP layer after them on card 0 when `mtp`.
+int tier_layers_of(const Geometry& g, const std::vector<int>& first, int card, bool mtp);
+/// The tier layer of block `block` on its card, -1 when the block has no MoE layer.
+int tier_layer_of_block(const Geometry& g, const std::vector<int>& first, int block);
+/// The tier layer of global MoE layer `moe` on the card that runs it, -1 when no block has it. The MTP layer's local
+/// index is tier_block_layers of card 0.
+int moe_local(const Geometry& g, const std::vector<int>& first, int moe);
+/// The MTP block's tier layer on card 0: after card 0's block MoE layers.
+int mtp_tier_layer(const Geometry& g, const std::vector<int>& first);
+
+/// The first DeltaProduct state of `card`: the Gdp blocks before it.
+int gdp_lo_of(const Geometry& g, const std::vector<int>& first, int card);
+/// The DeltaProduct layers of `card`.
+int gdp_n_of(const Geometry& g, const std::vector<int>& first, int card);
+/// The first sparse-attention cache of `card`: the Sdsa blocks before it.
+int sdsa_lo_of(const Geometry& g, const std::vector<int>& first, int card);
+/// The sparse-attention layers of `card`.
+int sdsa_n_of(const Geometry& g, const std::vector<int>& first, int card);
+
+/// The pack's `blk.<layer>.*` tensor bytes of `b`.
+uint64_t block_weight_bytes(const Pack& pack, const Block& b);
+/// The bytes `b` needs beside its weights for one conversation at `context` and `slots` slots: a sparse-attention
+/// block's cells at the context (one conversation's, as the KV pool budgets), a DeltaProduct block's kept states,
+/// convolution history and window records for every slot; 0 for a dense MLP block.
+uint64_t block_kv_state_bytes(const Geometry& g, KvFmt kv, const Block& b, int64_t context, int slots);
+
+/// The per-position cell sizes of `card`'s blocks in block order: each sparse-attention layer's key/value row and indexer
+/// row, then the MTP block's when `mtp`.
+std::vector<uint64_t> cell_sizes_for_card(const Geometry& g, KvFmt kv, bool mtp, int block_begin, int block_end);
+/// The per-position cell bytes of `card`'s blocks: the aligned sum of cell_sizes_for_card.
+uint64_t cell_bytes_for_card(const Geometry& g, KvFmt kv, bool mtp, int block_begin, int block_end);
+
+/// A split start's plan: the byte spec and cut model::split_cut makes, and the maps each card's blocks use.
+struct SplitPlan {
+    model::SplitSpec spec;              ///< per-block and per-card bytes; spec.room is unlimited when diag_same
+    model::SplitCut cut;                ///< the cut and each card's need; cut.error non-empty: no run
+    std::vector<uint64_t> room;         ///< per card: bytes free for the model past its reserve and margin
+    std::vector<int> block_begin;       ///< per card: its first block
+    std::vector<int> block_end;         ///< per card: one past its last block
+    std::vector<int> moe_lo;            ///< per card: its first global MoE layer
+    std::vector<int> tier_n;            ///< per card: its block MoE layers (the MTP layer follows on card 0)
+    std::vector<int> gdp_lo, gdp_n;     ///< per card: its first DeltaProduct state and its count
+    std::vector<int> sdsa_lo, sdsa_n;   ///< per card: its first sparse-attention cache and its count
+    bool diag_same = false;             ///< every part runs on the main card
+    bool ok() const { return cut.error.empty(); }
+};
+
+/// Plans a split over `cards` with `free_per_card` bytes free on each. `spec.layer` counts each block's weights plus its
+/// cells and state; `spec.fixed` counts the prompt floor, window and batch scratch, the slots' fixed state, the module
+/// room and, on card 0, the embedding, head, norm, readout, MTP block, drafter and vision room. When the cards' room
+/// exceeds the mandatory bytes, a share of the spare room is added to the MoE blocks' layers (the MTP layer's to card 0's
+/// fixed part) by the tier's layer weights. `flags.gpus` supplies the mode's shares, cut and direction; `cards` the
+/// devices and labels. With `diag_same` (or `flags.gpus.diag_same`), the cut must be a two-card --diag-gpu-cut and the
+/// rooms are left to the model's fit.
+SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,
+                        int slots, int batch_rows, bool mtp, const std::vector<uint64_t>& free_per_card,
+                        const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib);
+
+}  // namespace basalt::models::mistral5
