@@ -304,14 +304,10 @@ void Session::glu(Work& w, float* h, int64_t n) {
     relu2_q8_1(h, h, w.xq, n, g_.clamp, stream_);
 }
 
-void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq) {
-    if (prompt_rows(rows)) {
-        prompt_->mlp(mw.sh_up, mw.sh_down, x, rows, out, stream_);
-        return;
-    }
-    mx8(w, mw.sh_up, x, rows, w.ffh, !xq);
-    glu(w, w.ffh, (int64_t) rows * mw.sh_up.rows);
-    mx8(w, mw.sh_down, w.ffh, rows, out, false);
+void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
+    mx8(w, up, w.xf, rows, w.ffh, !xq);
+    glu(w, w.ffh, (int64_t) rows * up.rows);
+    mx8(w, down, w.ffh, rows, w.upd, false);
 }
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
@@ -332,20 +328,23 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
     };
+    // Both dense and shared MLPs consume the read in its product's activation format.
+    const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down) {
+        if (xq) {
+            step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+            window_mlp(w, up, down, rows, true);
+        } else {
+            step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->mlp_input()}, {}, 1);
+            prompt_->mlp(up, down, rows, w.upd, stream_);
+        }
+    };
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
     for (size_t bi = first; bi < end; ++bi) {
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
-            step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
-            if (prompt_rows(rows)) {
-                prompt_->mlp(b.up, b.down, w.xf, rows, w.upd, stream_);
-            } else {
-                mx8(w, b.up, w.xf, rows, w.ffh, !xq);
-                glu(w, w.ffh, (int64_t) rows * b.up.rows);
-                mx8(w, b.down, w.ffh, rows, w.upd, false);
-            }
+            ffn(b, b.up, b.down);
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
@@ -377,8 +376,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
-        step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
-        shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
+        ffn(b, b.moe.sh_up, b.moe.sh_down);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;

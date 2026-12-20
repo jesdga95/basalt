@@ -60,7 +60,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
         bk::add_rms_norm(b.dr.x, w.upd, nullptr, mt.ffn_norm, rows, E, eps, b.dr.res, w.xf, stream_);
-        shared_expert(w, mt.moe, w.xf, rows, w.upd);
+        window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, rows);
         moe(w, mt.moe, w.xr, rows, false, w.routed);
         bk::add_rms_norm(w.routed, w.upd, b.dr.res, mt.norm, rows, E, eps, nullptr, w.hn, stream_);
         const Mx8& head = m_.draft_head();
@@ -170,7 +170,7 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
         bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
-        shared_expert(w, mt.moe, w.xf, 1, w.upd);
+        window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
         moe_finish(w, mt.moe, 1, false, w.routed);
         bk::add_rms_norm(w.routed, w.upd, ds_.res, mt.norm, 1, E, eps, nullptr, w.hn, stream_);
