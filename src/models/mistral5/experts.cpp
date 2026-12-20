@@ -418,6 +418,10 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
             std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert))
             return true;
     }
+    // When experts spill to disk (reads_open()), learn() starts async SSD->RAM refills that overwrite victim slots
+    // in ram_[] in place. Running it here after log_done (inside learn()) guarantees the prior window's doorbell
+    // thread is done reading p.blob[], and ready() settles those reads and rebuilds p.blob[] before the next window.
+    if (p.tier->reads_open() && !p.learn(err)) return false;
     return p.ready(stream, err, true);
 }
 
@@ -471,6 +475,9 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
     if (!p.off) return;
+    // Defer learn() when file-backed experts are active so read_misses() cannot overwrite a RAM victim slot while
+    // the active window's doorbell thread is concurrently reading p.blob[].
+    if (p.tier->reads_open()) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     if (std::string err; !p.learn(err)) p.fail(err);
     for (int l = 0; l < p.learn_layers; ++l)
@@ -505,6 +512,7 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
+    if (p.tier->reads_open()) return p.learn(err) && p.ready(stream, err);
     return p.ready(stream, err) && p.learn(err);
 }
 
