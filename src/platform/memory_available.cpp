@@ -490,6 +490,7 @@ RamGuardEpoch g_guard_epoch;
 std::mutex g_guard_mu;   // the reading behind the level
 uint64_t g_guard_avail = 0;
 uint64_t g_guard_sample_floor = 0;
+bool g_guard_cgroup = false;
 MemoryStalls g_guard_stalls;
 std::mutex g_judge_mu;   // one judgement at a time: the guard's thread, or an unpause
 RamLevel g_judged = RamLevel::Ok;   // the level the last judgement left (under g_judge_mu)
@@ -518,6 +519,7 @@ void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0
         std::lock_guard<std::mutex> lock(g_guard_mu);
         g_guard_avail = avail;
         g_guard_sample_floor = floor;
+        g_guard_cgroup = sample.cgroup;
         g_guard_stalls = stalls;
         if (was == RamLevel::Ok && level != RamLevel::Ok) g_guard_drops.fetch_add(1);
         g_guard_level = level;
@@ -633,12 +635,13 @@ void start_ram_guard(uint64_t floor_bytes) {
     }).detach();   // runs for the life of the process
 }
 
-RamLevel ram_guard_level(uint64_t* avail, uint64_t* floor, MemoryStalls* stalls) {
-    if (avail || stalls) {
+RamLevel ram_guard_level(uint64_t* avail, uint64_t* floor, MemoryStalls* stalls, bool* cgroup) {
+    if (avail || stalls || cgroup) {
         std::lock_guard<std::mutex> lock(g_guard_mu);
         if (avail) *avail = g_guard_avail;
         if (floor) *floor = g_guard_sample_floor;
         if (stalls) *stalls = g_guard_stalls;
+        if (cgroup) *cgroup = g_guard_cgroup;
         return g_guard_level.load(std::memory_order_relaxed);
     }
     if (floor) *floor = g_guard_floor.load();

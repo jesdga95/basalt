@@ -184,13 +184,26 @@ int cgroup_reserve_cases() {
         const HostMemory m = mk(100.0, 80.0, 71.5);
         check("CMA + cgroup: pinned 48G, unpinned 68G",
               ram_usable(m, gib(32.0), true) == gib(48.0) && ram_usable(m, gib(32.0), false) == gib(68.0));
+        // usable == 0 on pinned host while unpinned host and cgroup still have headroom
+        const HostMemory m0 = mk(25.0, 10.0, 14.0);
+        check("CMA usable==0 pinned: effective_ram_reserve == 12G (not 2G)",
+              ram_usable(m0, gib(12.0), true) == 0 && effective_ram_reserve(m0, gib(12.0), true) == gib(12.0));
+        check("CMA usable>0 unpinned: effective_ram_reserve == 2G",
+              ram_usable(m0, gib(12.0), false) == gib(12.0) && effective_ram_reserve(m0, gib(12.0), false) == gib(2.0));
     }
-    // extra > 0 (e.g. disk_floor = guard + 1 GiB)
+    // extra > 0 (e.g. disk_floor = guard + 1 GiB) and domain reporting
     {
         const RamGuardReading g1 = ram_guard_reading(mk(115.0, 115.0, 3.5), gib(32.0), gib(1.0));
         const RamGuardReading g2 = ram_guard_reading(mk(115.0, 115.0, 2.5), gib(32.0), gib(1.0));
         check("extra 1G: cg_floor 3G, Ok at 3.5G and Low at 2.5G",
-              g1.available == gib(3.5) && g1.floor == gib(3.0) && g2.available == gib(2.5) && g2.floor == gib(3.0));
+              g1.available == gib(3.5) && g1.floor == gib(3.0) && g1.cgroup &&
+                  g2.available == gib(2.5) && g2.floor == gib(3.0) && g2.cgroup);
+        const RamGuardReading host_win = ram_guard_reading(mk(35.0, 35.0, 30.0), gib(40.0));
+        check("host breach reports cgroup == false even when host > cg",
+              host_win.available == gib(35.0) && host_win.floor == gib(40.0) && !host_win.cgroup);
+        const RamGuardReading sep = ram_guard_reading_for(mk(115.0, 115.0, 72.0), gib(16.0), gib(8.0));
+        check("separate floors: 115G host / 72G cg -> cg wins with 8G floor",
+              sep.available == gib(72.0) && sep.floor == gib(8.0) && sep.cgroup);
     }
     // critical beats low even when low has a larger raw deficit
     {
@@ -651,10 +664,12 @@ int guard_pause_cases() {
     const uint64_t drops = ram_guard_drops();
     ram_guard_pause(false);
     sampled_floor = 0;
-    const RamLevel unpaused_level = ram_guard_level(&avail, &sampled_floor);
+    bool sampled_cgroup = true;
+    const RamLevel unpaused_level = ram_guard_level(&avail, &sampled_floor, nullptr, &sampled_cgroup);
     check("unpaused below the floor: low at once", unpaused_level != RamLevel::Ok);
     check("... counted as one drop", ram_guard_drops() == drops + 1);
     check("... sampled floor changes to high", sampled_floor == high_floor);
+    check("... sampled domain is host when uncontainerized", !sampled_cgroup || sampled_floor <= kDefaultRamReserveBytes);
     start_ram_guard(0);
     ram_guard_pause(true);
     ram_guard_pause(false);

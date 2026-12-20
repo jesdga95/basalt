@@ -41,7 +41,8 @@ void Runtime::run_park_prefault() {
         park_prefault_disabled_.store(true);
         return;
     }
-    const uint64_t floor = std::max(untiered_park_floor(), disk.enabled() ? disk_floor : 0);
+    const auto floor = basalt::core::ConversationFloor::combine(
+        untiered_park_floor(), disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
     bool logged = false;
     for (;;) {
         const uint64_t wake = park_prefault_wake_.load();
@@ -241,7 +242,7 @@ void Runtime::start_guard() {
     basalt::platform::stop_memory_watchdog();
     guard_floor = basalt::platform::ram_reserve();
     if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);
-    disk_floor = guard_floor + (1ull << 30);
+    disk_floor = basalt::core::ConversationFloor::from_reserve(guard_floor, 1ull << 30);
     shed_drop = 0;
     // Shed stale RAM right after the start when the load left the box below its floor, so the
     // RAM guard does not flag a dip that the load itself caused: parked conversations,
@@ -283,7 +284,14 @@ void Runtime::start_guard() {
                           (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
     }
     // what a stop's error compares against, to tell the engine's own growth from other programs'
-    ready_avail = basalt::platform::available_memory();
+    basalt::platform::HostMemory ready_hm;
+    if (basalt::platform::host_available_memory(ready_hm)) {
+        ready_avail = ready_hm.host_available > 0 ? ready_hm.host_available : ready_hm.available;
+        ready_cgroup_avail = ready_hm.cgroup_available != ~uint64_t{0} ? ready_hm.cgroup_available : ready_avail;
+    } else {
+        ready_avail = basalt::platform::available_memory();
+        ready_cgroup_avail = ready_avail;
+    }
     {
         const basalt::platform::ProcessMemory pm = basalt::platform::process_memory();
         ready_footprint = (uint64_t) pm.footprint_mib << 20;
@@ -357,8 +365,14 @@ void Runtime::release_park_heap() {
     basalt::platform::release_free_heap();
 }
 
-bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
-    if (capture_admit(need, floor, verdict)) return true;
+bool Runtime::admit_streamed(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict) {
+    basalt::core::Admission last;
+    auto check = [&] {
+        const bool ok = capture_admit(need, floor, &last);
+        if (verdict) *verdict = last;
+        return ok;
+    };
+    if (check()) return true;
     if (!disk.enabled() || !conversations) return false;
     const auto t0 = Clock::now();
     const auto beat = [] { basalt::core::progress_beat(); };
@@ -375,13 +389,14 @@ bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admiss
         [&] {   // with what was just given up back at the OS
             (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
             basalt::platform::release_free_heap();
-            return capture_admit(need, floor, verdict);
+            return check();
         },
         beat);
     if (moved.left > 0) {
+        const uint64_t shown_floor = last.floor > 0 ? last.floor : floor.host;
         basalt::log::info("basalt serve", "conversation cache: %zu parked conversations (%zu MiB) leave RAM to admit "
                           "%llu MiB above the %llu MiB floor, %zu of them written to disk in %.0f ms", moved.left,
-                          moved.bytes >> 20, (unsigned long long) (need >> 20), (unsigned long long) (floor >> 20),
+                          moved.bytes >> 20, (unsigned long long) (need >> 20), (unsigned long long) (shown_floor >> 20),
                           moved.written, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         // Conversations this wrote to disk are counted in the store, and the store's figures leave the engine only on
         // report_conversations()'s line: without this the RAM tier's pressure emptying itself onto the disk tier is

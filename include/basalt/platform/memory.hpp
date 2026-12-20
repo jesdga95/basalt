@@ -260,35 +260,47 @@ inline uint64_t ram_usable(const HostMemory& m, uint64_t reserve, bool pinned = 
 struct RamGuardReading {
     uint64_t available = 0;
     uint64_t floor = 0;
+    bool cgroup = false;
 };
 
-/// Picks the tighter of the host reading against `floor + extra` and any finite cgroup reading against
-/// `cgroup_ram_reserve(floor) + extra`: prefers critical over low, then the larger deficit, then the smaller margin.
-inline RamGuardReading ram_guard_reading(const HostMemory& m, uint64_t floor, uint64_t extra = 0) {
-    auto sat_add = [](uint64_t a, uint64_t b) { return a > ~uint64_t{0} - b ? ~uint64_t{0} : a + b; };
+/// Picks the tighter of the host reading against `host_floor` and any finite cgroup reading against `cg_floor`:
+/// prefers critical over low, then the larger deficit, then the smaller margin.
+inline RamGuardReading ram_guard_reading_for(const HostMemory& m, uint64_t host_floor, uint64_t cg_floor) {
     const uint64_t host = m.host_available > 0 ? m.host_available : m.available;
-    const uint64_t host_floor = sat_add(floor, extra);
-    if (m.cgroup_available == ~uint64_t{0}) return {host, host_floor};
+    if (m.cgroup_available == ~uint64_t{0}) return {host, host_floor, false};
     const uint64_t cg = m.cgroup_available;
-    const uint64_t cg_floor = sat_add(cgroup_ram_reserve(floor), extra);
     const uint64_t host_def = host < host_floor ? host_floor - host : 0;
     const uint64_t cg_def = cg < cg_floor ? cg_floor - cg : 0;
     if (host_def > 0 || cg_def > 0) {
         const bool host_crit = host_def > 0 && host < ram_hard_floor(host_floor);
         const bool cg_crit = cg_def > 0 && cg < ram_hard_floor(cg_floor);
-        if (cg_crit != host_crit) return cg_crit ? RamGuardReading{cg, cg_floor} : RamGuardReading{host, host_floor};
-        return cg_def >= host_def ? RamGuardReading{cg, cg_floor} : RamGuardReading{host, host_floor};
+        if (cg_crit != host_crit) return cg_crit ? RamGuardReading{cg, cg_floor, true} : RamGuardReading{host, host_floor, false};
+        return cg_def >= host_def ? RamGuardReading{cg, cg_floor, true} : RamGuardReading{host, host_floor, false};
     }
     const uint64_t host_margin = host - host_floor;
     const uint64_t cg_margin = cg - cg_floor;
-    return cg_margin <= host_margin ? RamGuardReading{cg, cg_floor} : RamGuardReading{host, host_floor};
+    return cg_margin <= host_margin ? RamGuardReading{cg, cg_floor, true} : RamGuardReading{host, host_floor, false};
+}
+
+/// Picks the tighter of the host reading against `floor + extra` and any finite cgroup reading against
+/// `cgroup_ram_reserve(floor) + extra`.
+inline RamGuardReading ram_guard_reading(const HostMemory& m, uint64_t floor, uint64_t extra = 0) {
+    auto sat_add = [](uint64_t a, uint64_t b) { return a > ~uint64_t{0} - b ? ~uint64_t{0} : a + b; };
+    return ram_guard_reading_for(m, sat_add(floor, extra), sat_add(cgroup_ram_reserve(floor), extra));
 }
 
 /// Effective reserve deducted from `m.pinnable` (or `m.available` when `!pinned`).
 inline uint64_t effective_ram_reserve(const HostMemory& m, uint64_t reserve, bool pinned = true) {
     const uint64_t avail = pinned ? m.pinnable : m.available;
     const uint64_t usable = ram_usable(m, reserve, pinned);
-    if (usable == 0) return ram_guard_reading(m, reserve).floor;
+    if (usable == 0) {
+        const uint64_t host = m.host_available > 0 ? (pinned ? m.host_pinnable : m.host_available)
+                                                   : (pinned ? m.pinnable : m.available);
+        HostMemory domain = m;
+        domain.host_available = host;
+        domain.available = host;
+        return ram_guard_reading(domain, reserve).floor;
+    }
     return avail > usable ? avail - usable : 0;
 }
 
@@ -416,9 +428,10 @@ std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, cons
 /// While serving: polls available_memory() against `floor_bytes` (and, below it, memory_stalls()) and keeps the
 /// level for ram_guard_level. Nothing is shrunk or exited here; the serve loop acts on the level.
 void start_ram_guard(uint64_t floor_bytes);
-/// The level of the guard's last reading. Requesting `avail` or `stalls` returns fields from that sample.
+/// The level of the guard's last reading. Requesting `avail`, `stalls`, or `cgroup` returns fields from that sample.
 /// A floor-only read returns the configured floor.
-RamLevel ram_guard_level(uint64_t* avail = nullptr, uint64_t* floor = nullptr, MemoryStalls* stalls = nullptr);
+RamLevel ram_guard_level(uint64_t* avail = nullptr, uint64_t* floor = nullptr, MemoryStalls* stalls = nullptr,
+                         bool* cgroup = nullptr);
 /// How many times the reading has gone below the floor since the guard started: the serve loop sheds once per drop.
 uint64_t ram_guard_drops();
 /// Pauses the guard (`paused`): its readings are not judged, and the level stays the last one judged; for a sleeping
