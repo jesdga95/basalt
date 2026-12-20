@@ -958,6 +958,14 @@ int main() {
         CHECK(holds_exact(24, 4, 20));    // 4 base + 20 ext honours an exact 24 per layer
         CHECK(!holds_exact(30, 4, 20));   // 24 per layer short of an exact 30: the start refuses, never trims
     }
+    // the slot state a start keeps free beside the tier: one slot's for a tier that learns, every slot's for a frozen one,
+    // and one slot's in both when there is one slot
+    CHECK(slot_state_room(200, 1, false) == 200);
+    CHECK(slot_state_room(200, 1, true) == 200);
+    CHECK(slot_state_room(200, 8, false) == 200);
+    CHECK(slot_state_room(200, 8, true) == 1600);
+    CHECK(slot_state_room(200, 64, true) == 12800);
+    CHECK(slot_state_room(200, 0, true) == 200);
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");

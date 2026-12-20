@@ -324,13 +324,31 @@ int main() {
         tier.grow();
         tier.lend_all();
         CHECK(tier.slots() == 0);
-        CHECK(tier.reclaim(err, /*restore=*/false));
+        // Simulate a full card without allocating the remaining VRAM. The lend must survive until a later retry.
+        tier.set_free_floor(1LL << 20);
+        bool no_room = false;
+        CHECK(!tier.reclaim(err, /*restore=*/true, &no_room));
+        CHECK(no_room && !err.empty() && !tier.tier_failed() && tier.slots() == 0);
+        CHECK(tier.closed_wanted(0) > tier.free_floor());
+        CHECK(tier.locate(0, 0).dev == nullptr && tier.locate(0, 0).pinned != nullptr);
+        tier.set_free_floor(-1);
+        err.clear();
+        CHECK(tier.reclaim(err, /*restore=*/false, &no_room));
+        CHECK(!no_room);
         tier.grow_start();
         tier.grow_finish();
         CHECK(tier.slots() == full_slots);
         int n_res = 0;
         CHECK(verify_all_resident(tier, 0, data, blob, n_res));
         CHECK(n_res == full_slots);
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+        // A failed restore with enough room must never be reported as a capacity shortfall.
+        tier.lend_all();
+        no_room = true;
+        fail_bulk_sync = true;
+        CHECK(!tier.reclaim(err, /*restore=*/true, &no_room));
+        CHECK(!fail_bulk_sync && !no_room && !err.empty());
+#endif
     }
 
     // 4. Two-card overlapped grow_start/grow_finish.

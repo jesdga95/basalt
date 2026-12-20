@@ -1,0 +1,28 @@
+"""The bench keeps each verify width and excludes suffix windows from the mix."""
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def main(bench, engine):
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "windows.log"
+        log.write_text("R temp=0.6 S=32\n"
+                       "W 16 0 0 0 8 0\n"
+                       "W 17 0 0 0 20 0\n"
+                       "W 17 0 0 0 6 0\n"
+                       "W 17 0 0 0 12 0\n"
+                       "W 32 0 0 0 17 0\n"
+                       "W 32 0 1 0 90 0\n")
+        out = subprocess.check_output([bench, "--engine", engine, "-t", "prose", "-o", "json",
+                                       "--power-label", "test", "--", "windows", log])
+    row = json.loads(out)["results"][0]
+    assert row["verify_ms_by_t"] == {"16": 8, "17": 12, "32": 17}, row
+    assert row["window_share_by_t"] == {"16": 0.2, "17": 0.6, "32": 0.2}, row
+    assert row["mix_verify_ms"] == 12.2, row
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

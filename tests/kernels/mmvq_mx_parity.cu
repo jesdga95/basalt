@@ -163,13 +163,14 @@ double cold_us(F&& call, cudaStream_t s, int reps = 15) {
     return t[t.size() / 2];
 }
 
-void native_case(const Matrix& m, int max_cols, bool bench) {
+void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0) {
     const int n_in = m.cols, n_out = m.rows;
     if (bench) max_cols = std::max(max_cols, 8);
     std::mt19937 rng(7 + n_in);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x((size_t) max_cols * n_in);
-    for (float& f : x) f = nd(rng);
+    // The frozen case uses exact binary fractions independent of the standard library's normal distribution.
+    for (float& f : x) f = frozen ? (int(rng() % 2049) - 1024) * (1.0f / 512) : nd(rng);
     uint8_t* d_w = dev(m.bytes);
     float* d_x = dev(x);
     const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1);
@@ -215,8 +216,19 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
     std::snprintf(what, sizeof what, "%s [%d x %d] vs exact, %d cols (abs %.2e, rel %.2e)", tn, n_out, n_in,
                   max_cols, worst_abs, worst);
     check(worst < std::ldexp(1.0, -20), what);
+    if (frozen) {
+        uint64_t hash = 14695981039346656037ULL;
+        for (const auto& col : single) {
+            for (float f : col) {
+                uint32_t word;
+                std::memcpy(&word, &f, sizeof word);
+                hash = (hash ^ word) * 1099511628211ULL;
+            }
+        }
+        check(hash == frozen, "MXFP8 shared up: frozen single-column output");
+    }
     bool same = true;
-    for (int T : {2, 3, 6, 8, 9, 16, 17, 31, 33, 40}) {
+    for (int T : {2, 3, 4, 6, 8, 9, 16, 17, 31, 33, 40}) {
         if (T > max_cols) continue;
         native_mmvq(m.type, d_w, d_q, d_y, n_in, n_out, T, s);
         const std::vector<float> y = host(d_y, (size_t) n_out * T);
@@ -764,6 +776,8 @@ int main(int argc, char** argv) {
     // DeepSeek-V4.1's projections: q_a [1280 x 5120], kv [512 x 5120], sh_down [5120 x 2304], q_b [32768 x 1280],
     // o_b [5120 x 8192], and multi-wave long-K [6144 x 5120] covering 8/16/32-warp and 8/16-row dispatches.
     edge_scale_case();
+    // Mistral 5 Nano's shared up projection. Nine columns also exercise the general two-tile loop.
+    native_case(make_matrix(46, 4096, 3072, 16), 9, false, 0xbd55a2ab3fcffc45ULL);
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);
     native_case(make_matrix(46, 5120, 2304, 11), 17, bench);     // 16-warp single-wave path with non-multiple-of-16 nb tail
@@ -782,6 +796,13 @@ int main(int argc, char** argv) {
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);
         native_case(make_matrix(46, 25600, 6144, 13), 1, true);  // multi-wave long-K (engram_kv shape)
         native_case(make_matrix(30, 129280, 5120, 7), 1, true);   // the output head
+        // Mistral 5 Nano's decode projections: gdp_in, gdp_out, shared up, shared down, sdsa qkv, dense up
+        native_case(make_matrix(46, 18432, 3072, 14), 1, true);
+        native_case(make_matrix(46, 3072, 1536, 15), 1, true);
+        native_case(make_matrix(46, 4096, 3072, 16), 1, true);
+        native_case(make_matrix(46, 3072, 4096, 17), 1, true);
+        native_case(make_matrix(46, 4608, 3072, 18), 1, true);
+        native_case(make_matrix(46, 12288, 3072, 19), 1, true);
     }
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
     mmq_case(1280, 5120, 300, false);

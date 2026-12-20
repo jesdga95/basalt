@@ -19,17 +19,22 @@
 # sidecar beside itself. The top directory is the same fixed path in both stages
 # because the venv's own scripts name it absolutely.
 #
+# The server runs as the unprivileged user basalt (uid and gid 1000) and writes
+# only to /data and /tmp, so the image runs with a read-only root
+# (--read-only --tmpfs /tmp). See docs/platforms.md#container-image.
+#
 # Mounts:
 #   /data    basalt_config.json (v2; tools/migrations/config_v1_to_v2.py converts
-#            an older file) and, since HOME is pinned there, the server's folder
-#            per model under ~/.cache/basalt: its engine log and, when the
-#            conversation disk tier is on, that tier
-#   /models  the .basalt model files
+#            an older file), its totals file beside it and, since HOME is pinned
+#            there, the server's folder per model under ~/.cache/basalt: its
+#            engine log and, when the conversation disk tier is on, that tier.
+#            Writable by uid 1000.
+#   /models  the .basalt model files, read-only
 
 ARG CUDA_TAG=13.4.3
 
 # ------------------------------------------------------------------ build stage
-FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
+FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
 # Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
 # architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
@@ -50,7 +55,7 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MOD
        cmake --build build -j"$(nproc)"
 
 # ----------------------------------------------------------------- final stage
-FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
+FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
 
 # The base already carries cuBLAS, the one CUDA library the engine loads (the
 # CUDA runtime is linked into it). python3 is what the venv's python points at;
@@ -76,9 +81,26 @@ COPY --from=builder /opt/basalt/LICENSE \
                   /opt/basalt/THIRD_PARTY_LICENSES \
                   /opt/basalt/
 
+# The bytecode is compiled here, as the read-only tree cannot take it at run
+# time; unchecked-hash keeps it valid whatever the files' times.
+RUN python3 -m compileall -q -j 0 --invalidation-mode unchecked-hash \
+        /opt/basalt/serve /opt/basalt/tools /opt/basalt/.venv/lib
+
+# The ubuntu base's own uid 1000 user gives way to basalt, which owns /data and
+# nothing else: the tree under /opt/basalt stays root's.
+RUN if getent passwd ubuntu >/dev/null; then userdel ubuntu && rm -rf /home/ubuntu; fi \
+    && if getent group ubuntu >/dev/null; then groupdel ubuntu; fi \
+    && groupadd --gid 1000 basalt \
+    && useradd --uid 1000 --gid basalt --home-dir /data --no-create-home --shell /usr/sbin/nologin basalt \
+    && mkdir -p /data /models \
+    && chown basalt:basalt /data
+
 ENV HOME=/data \
+    PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH=/opt/basalt/bin:$PATH
+
+USER 1000:1000
 
 # Serve the config from the /data mount, bound to 0.0.0.0 so a mapped port
 # reaches the server (loopback is the built-in default). Arguments given after
