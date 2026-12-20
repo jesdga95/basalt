@@ -17,7 +17,7 @@ struct ReplyForm {
     bool reply_opens_think = false;   ///< true when the model itself emits think_open (not prefilled by the prompt)
     /// A reply of messages, each with its recipient in front: the text that opens the answer's message. The grammar of a
     /// JSON answer starts there, so the thinking and the headers before it are the model's own.
-    std::string answer_header;
+    std::string answer_header = "";
 };
 
 /// The running model's form (the default until a model sets its own); vocab_from_pack reads it.
