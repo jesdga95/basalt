@@ -99,8 +99,9 @@ struct HostMemory {
     std::string ple_mode;          ///< --ple-io for a model with an n-gram table: "direct" (read from the file per token) or "ram"
     uint64_t ple = 0;              ///< the table's RAM (ram mode; direct mode reads it from the drive)
     uint64_t pinned = 0;           ///< other page-locked buffers: the token embedding, codebooks, checkpoints
+    uint64_t pageable = 0;         ///< ordinary (non page-locked) host RAM the start takes, counted apart from `pinned`
     uint64_t available = 0;        ///< RAM available before the start
-    uint64_t total() const { return expert_bytes + ple + pinned; }
+    uint64_t total() const { return expert_bytes + ple + pinned + pageable; }
 };
 
 /// The dry run's answer. An empty `reason` holds a plan; otherwise `reason` says why the model has none.

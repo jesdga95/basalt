@@ -115,7 +115,8 @@ struct SchemaDocument {
 
 /// Builds the tree for `schema`; `root` is the document that local $refs point into (the schema itself when null).
 /// Throws std::runtime_error with llama.cpp's message when the schema is outside the supported subset.
-SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root = nullptr);
+// tool_params: the schema is a tool's whole parameter list, where "properties": {} means it takes none (#3492)
+SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root = nullptr, bool tool_params = false);
 
 /// GBNF text for a literal string, quoted and escaped.
 std::string gbnf_format_literal(const std::string& literal);

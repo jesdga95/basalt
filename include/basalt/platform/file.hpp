@@ -156,6 +156,20 @@ bool remove_file(const std::string& path);
 /// Sets a file's last write time to now. False when the file cannot be touched.
 bool touch_file(const std::string& path);
 
+/// An exclusive lock several processes take on one path: held from `lock_file` until `unlock_file` (or the end of the
+/// process), by one holder at a time, threads of the same process included. The file is created when missing and
+/// holds no data. A holder that takes it again on the same path waits for itself: callers keep it at one level.
+struct FileLock {
+    intptr_t handle = -1;
+};
+/// Takes the lock on `path`, waiting while another holds it. False when the file cannot be opened or locked.
+bool lock_file(const std::string& path, FileLock& out);
+/// Takes the lock on `path` if nobody holds it. False when another holder has it (or the file cannot be opened):
+/// how a process tells whether the one that took a lock file is still there.
+bool try_lock_file(const std::string& path, FileLock& out);
+/// Lets go of a lock `lock_file` took; a lock not held is left alone.
+void unlock_file(FileLock& lock);
+
 /// The present on the clock `list_files` gives write times on, in seconds.
 int64_t file_time_now();
 

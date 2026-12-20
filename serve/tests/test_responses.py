@@ -168,7 +168,8 @@ class Parsing(unittest.TestCase):
                     {"type": kind, "id": "cmp_old", "encrypted_content": "opaque-provider-history"},
                     {"type": "message", "role": "user", "content": "continue"},
                 ]})
-                self.assertEqual(msgs, [{"role": "user", "content": "retained request"},
+                self.assertEqual(msgs, [{"role": "system", "content": "[Compacted context unavailable]"},
+                                        {"role": "user", "content": "retained request"},
                                         {"role": "user", "content": "continue"}])
 
     def test_foreign_compaction_separates_tool_call_turns(self):
@@ -179,6 +180,7 @@ class Parsing(unittest.TestCase):
             {"type": "function_call", "name": "read_note", "call_id": "note", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "note", "output": "release note"},
         ]})
+        self.assertEqual(msgs.pop(0)["role"], "system")
         self.assertEqual(msgs[1], {"role": "assistant", "content": "I checked the changelog."})
         self.assertEqual(msgs[2]["tool_calls"][0]["function"]["name"], "read_note")
         self.assertEqual(msgs[3], {"role": "tool", "content": "release note"})
@@ -328,6 +330,8 @@ class OverHttp(Server):
         self.assertEqual(code, 200, r)
         self.assertEqual(r["status"], "completed")
         prompt = self.tok.decode(self.engine.last_prompt)
+        self.assertEqual(prompt.count("[Compacted context unavailable]"), 1)
+        self.assertNotIn("foreign snapshot", prompt)
         self.assertIn("The release notes say Thursday.", prompt)
         self.assertIn("[Encrypted part unavailable]", prompt)
         self.assertNotIn("private-provider-blob", prompt)

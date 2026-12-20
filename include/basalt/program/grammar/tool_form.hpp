@@ -16,6 +16,10 @@ struct ToolForm {
     std::string param_close_text;                     ///< optional close for text/string parameters (defaults to param_close)
     std::string param_sep;                            ///< optional separator between parameters (e.g. "," for Gemma 4)
     std::string text_end;                             ///< what ends a parameter's free text
+    /// Optional, for a model that writes each call as a message of its own: what ends one call's message and opens the next
+    /// up to the tool's name (call_join NAME call_join_end, then the call). The header of the first call is no part of the
+    /// grammar, which starts at the trigger.
+    std::string call_join, call_join_end;
     std::string text_reopen;                          ///< CDATA opener for XML parameters accepting plain and wrapped values
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
