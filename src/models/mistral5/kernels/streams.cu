@@ -11,7 +11,6 @@
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -229,16 +228,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
             const int i = base + tt + k * kThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
             if constexpr (MX) {
-                // Each warp owns 32 consecutive columns, one block in the activation planes.
-                float amax = fabsf(y);
-#pragma unroll
-                for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
-                float scale;
-                const uint8_t code = prefill::mxfp8::block_scale(amax, scale);
-                auto* dst = static_cast<uint8_t*>(rd.out_mx);
-                const size_t col = (size_t) r * W + i;
-                dst[col] = (uint8_t) __nv_cvt_float_to_fp8(y * scale, __NV_SATFINITE, __NV_E4M3);
-                if ((i & 31) == 0) dst[prefill::mxfp8::scale_off(gridDim.x, W) + col / 32] = code;
+                prefill::mxfp8::put_block(y, rd.out_mx, (size_t) r * W + i, gridDim.x, W);
             } else {
                 rd.out[(size_t) r * W + i] = y;
                 if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);

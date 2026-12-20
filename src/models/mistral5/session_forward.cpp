@@ -99,12 +99,12 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     return ok && check(err) && !ex->failed(err);
 }
 
-void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
+void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
     if (prompt_rows(rows)) {   // a prompt chunk: the tensor cores
         prompt_->mx8(m, x, rows, y, stream_);
         return;
     }
-    if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
@@ -124,7 +124,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
-    mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
+    mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
     const bool batch = !segs_.empty();
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
@@ -151,8 +151,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
-    mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
+    const bool chunk = prompt_rows(rows);
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
+                  chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
+    mx8(w, b.gdp.out, nullptr, rows, w.upd);
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -167,7 +169,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    mx8(w, s.qkv, x, rows, w.proj, !xq);
+    mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
     bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
@@ -228,7 +230,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
                          m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
-    mx8(w, s.out, w.att, rows, out, !use_q8);
+    mx8(w, s.out, use_q8 ? nullptr : w.att, rows, out);
 }
 
 // The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the
@@ -305,9 +307,9 @@ void Session::glu(Work& w, float* h, int64_t n) {
 }
 
 void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
-    mx8(w, up, w.xf, rows, w.ffh, !xq);
+    mx8(w, up, xq ? nullptr : w.xf, rows, w.ffh);
     glu(w, w.ffh, (int64_t) rows * up.rows);
-    mx8(w, down, w.ffh, rows, w.upd, false);
+    mx8(w, down, nullptr, rows, w.upd);
 }
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
@@ -334,7 +336,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             window_mlp(w, up, down, rows, true);
         } else {
-            step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->mlp_input()}, {}, 1);
+            step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
             prompt_->mlp(up, down, rows, w.upd, stream_);
         }
     };

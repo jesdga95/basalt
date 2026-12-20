@@ -42,7 +42,7 @@ struct Work {
     float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
     float *proj = nullptr;                                      // [R][max(gdp_in, attn_qkv) rows]
     float *conv = nullptr, *ab = nullptr;                       // a prompt slice's convolution and decay rows
-    float *go = nullptr, *gn = nullptr;                         // [R][gdp out]
+    float* go = nullptr;                                        // [R][gdp out]
     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
     float *att = nullptr, *ffh = nullptr;
     void* xq = nullptr;                                         // q8_1 rows of the widest product input
@@ -229,7 +229,8 @@ private:
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
     bool check(std::string& err);
-    void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
+    /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
+    void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);

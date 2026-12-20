@@ -592,7 +592,7 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
-    mx::quantize_tokens(x, rows, m.K, m.K, act_, st);
+    if (x) mx::quantize_tokens(x, rows, m.K, m.K, act_, st);
     mx::Product p = one(m, act_, rows);
     p.dst = y;
     p.ld_dst = m.rows;
