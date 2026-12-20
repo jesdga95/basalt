@@ -1,6 +1,6 @@
 # cmake/python_env.cmake - the server's Python environment as part of the build: the `python_env` target runs
 # `uv sync --locked --inexact` in the source tree, which makes .venv/ there with the packages uv.lock pins (and a Python
-# 3.12+ when the machine has none). `basalt serve` runs the server with that interpreter. --inexact leaves packages
+# 3.12-3.14 when the machine has none). `basalt serve` runs the server with that interpreter. --inexact leaves packages
 # someone added to .venv in place.
 #
 # uv is the one on PATH, or -DBASALT_UV=/path/to/uv. A machine without it gets the pinned release below, downloaded at

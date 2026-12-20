@@ -43,8 +43,8 @@ ReplyForm g_reply_form;
 bool in_tool_form(const ToolForm& tf, const std::string& key) {
     if (key.size() < 2) return false;
     for (const std::string* s : {&tf.call_open, &tf.call_close, &tf.fn_open, &tf.fn_mid, &tf.fn_close,
-                                 &tf.param_open, &tf.param_mid_text, &tf.param_mid_value, &tf.param_close,
-                                 &tf.text_end, &tf.trigger}) {
+                                 &tf.fn_close_empty, &tf.param_open, &tf.param_mid_text, &tf.param_mid_value,
+                                 &tf.param_close, &tf.text_end, &tf.trigger, &tf.call_join, &tf.call_join_end}) {
         if (!s->empty() && s->find(key) != std::string::npos) return true;
     }
     return false;
@@ -559,13 +559,38 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
     };
     const uint32_t* bits = nullptr;
     size_t n_words = 0;
+    std::vector<int32_t> prefs;
+    std::vector<uint32_t> fp_buf;
+    auto cap_forced_prefix = [&](const uint32_t*& bits_ptr, std::vector<uint32_t>& buf) {
+        // Before a reply may open its own thinking, the grammar's forced prefix is only one legal continuation.
+        if (!has_grammar_ || state_.thinking || state_.can_open_think ||
+            (state_.blocks && state_.phase != Phase::answer)) return;
+        const std::string fp = state_.st.forced_prefix(64);
+        if (fp.empty()) return;
+        pv_.vocab->prefix_matches(fp, prefs);
+        const size_t n = pv_.vocab->size();
+        const bool has_user = user_bias.size() == n;
+        buf.assign(n_words, 0u);
+        bool any = false;
+        for (int32_t id : prefs) {
+            if (id < 0 || (size_t) id >= n) continue;
+            const size_t uid = (size_t) id;
+            if (((bits_ptr[uid >> 5] >> (unsigned) (uid & 31u)) & 1u) == 0u) continue;
+            if (has_user && !(user_bias[uid] > -INFINITY)) continue;
+            buf[uid >> 5] |= 1u << (unsigned) (uid & 31u);
+            any = true;
+        }
+        if (any) bits_ptr = buf.data();
+    };
     if (!mask_bits(user_bias, true, bits, n_words)) return dead();
+    cap_forced_prefix(bits, fp_buf);
     int32_t t = 0;
     if (!draw(bits, n_words, t)) return done(Redraw::failed);
     if (feed(t)) { token = t; return done(Redraw::drawn); }
     basalt::log::warn("basalt grammar", "a masked draw was refused by the grammar (token %d, %s); drawing again", (int) t,
                       describe().c_str());
     if (!mask_bits(user_bias, false, bits, n_words)) return dead();
+    cap_forced_prefix(bits, fp_buf);
     if (!draw(bits, n_words, t)) return done(Redraw::failed);
     if (feed(t)) { token = t; return done(Redraw::drawn); }
     // still refused: the likeliest token the grammar accepts, tried best first (a few, in case the mask and accept differ)

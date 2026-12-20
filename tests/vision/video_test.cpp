@@ -94,6 +94,32 @@ void rules() {
     check(p[(size_t) 4 * 1536] == px(2, 0, 0, 0) && p[(size_t) 4 * 1536 + 256] == px(2, 0, 0, 0), "the odd last frame is repeated");
 }
 
+// The request line of an encoder process: a path with a space comes quoted, one without as it is.
+void request_line() {
+    struct Line { const char *line, *video, *output; double fps; int max_frames; };
+    const Line good[] = {
+        {"ENCV a.vid a.part", "a.vid", "a.part", 2.0, 768},
+        {"ENCV a.vid a.part fps=4 max_frames=16", "a.vid", "a.part", 4.0, 16},
+        {"ENCV C:\\tmp\\a.vid C:\\tmp\\a.part", "C:\\tmp\\a.vid", "C:\\tmp\\a.part", 2.0, 768},
+        {"ENCV \"/tmp/a b/c.vid\" \"/tmp/a b/c.part\" fps=4", "/tmp/a b/c.vid", "/tmp/a b/c.part", 4.0, 768},
+        {"ENCV \"C:\\\\a b\\\\c.vid\" a.part", "C:\\a b\\c.vid", "a.part", 2.0, 768},
+        {"ENCV a.vid \"a \\\"b\\\".part\" max_frames=8", "a.vid", "a \"b\".part", 2.0, 8},
+    };
+    for (const Line& g : good) {
+        std::string video, output, err;
+        VideoOptions o;
+        const bool ok = parse_encv(g.line, video, output, o, err);
+        check(ok && video == g.video && output == g.output && o.fps == g.fps && o.max_frames == g.max_frames,
+              std::string("reads ") + g.line + (err.empty() ? "" : ": " + err));
+    }
+    for (const char* line : {"ENCV", "ENCV a.vid", "ENCV \"a b.vid\"", "ENCV \"a b.vid a.part", "ENCV \"a.vid\"b a.part",
+                             "ENCV \"\" a.part", "ENC a.vid a.part", "ENCV a b.vid a.part", "ENCV a.vid a.part fps=0"}) {
+        std::string video, output, err;
+        VideoOptions o;
+        check(!parse_encv(line, video, output, o, err) && !err.empty(), std::string("refuses ") + line);
+    }
+}
+
 // Uploads are saved under a name that says nothing of their format, so FFmpeg goes by the content. The clip saved that
 // way still decodes. A concatenation script and a DASH manifest, which name a file for FFmpeg to open, are refused: the
 // script by the container check, the manifest by it where this FFmpeg has the DASH demuxer, else as unreadable.
@@ -158,7 +184,24 @@ void fixture(const std::string& clip) {
                      std::to_string(got[1]) + "," + std::to_string(got[2]) + ")");
     Video bad;
     check(!read_video(clip + ".missing", VideoOptions{}, bad, err) && !err.empty(), "a missing file is refused with a reason");
+    check(read_video(clip, VideoOptions{}, v, err) && v.groups() == 3 && err.empty(), "the clip decodes after a refusal left its reason");
     uploads(clip);
+    // Two 3 s browser recordings beside it: no frame count and no frame rate, and in the second no length either. Their
+    // frames are counted and the rate is what their times say.
+    for (const char* name : {"recording.webm", "recording_slices.webm"}) {
+        const std::string rec = clip.substr(0, clip.find_last_of("/\\") + 1) + name;
+        err.clear();
+        const bool decoded = read_video(rec, VideoOptions{}, v, err);
+        check(decoded, std::string(name) + " decodes" + (err.empty() ? "" : ": " + err));
+        if (!decoded) continue;
+        const std::vector<double> t = group_times(v.indices, v.fps);
+        check(v.total > 60 && v.total < 110 && v.fps > 20 && v.fps < 35, std::string(name) + ": " + std::to_string(v.total) + " frames at " + std::to_string(v.fps));
+        check(v.groups() == 3 && v.indices.back() == v.total - 1 && t.back() > 2.5 && t.back() < 3.3, std::string(name) + ": sampled to its end");
+        VideoOptions two;
+        two.max_seconds = 2;
+        const bool refused = !read_video(rec, two, bad, err);
+        check(refused && err.find("the limit is 2 s") != std::string::npos, std::string(name) + " is refused past the length limit: " + err);
+    }
 }
 
 // Parity with a reference dump: sampling and canvas exact, pixels within one uint8 step after normalisation.
@@ -220,6 +263,7 @@ int parity(const std::string& clip, const std::string& dir) {
 int main(int argc, char** argv) {
     if (argc >= 3) return parity(argv[1], argv[2]);
     rules();
+    request_line();
     if (argc >= 2) fixture(argv[1]);
     return failures ? 1 : 0;
 }

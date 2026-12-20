@@ -141,11 +141,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+    const bool all_devices = !peers_.empty();
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
@@ -366,8 +367,9 @@ bool ExpertTier::land_ram(std::string& err) {
             return false;
         }
     }
-    // what the load left in the page cache goes
-    platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
+    // Drop the experts' file pages on small ranges or when memory is tight; keep them cached when plenty of RAM remains free.
+    if (!should_keep_page_cache(s_.range.size()))
+        platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
     for (int l = 0; l < n_layers_; ++l)

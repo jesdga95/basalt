@@ -98,7 +98,7 @@ bool cpu_avxvnni_int8_ok() {
 
 bool cpu_avx1_ok() {
     // AVX (Sandy Bridge, 2011): AVX + OSXSAVE with the OS saving the YMM state; FMA, F16C and AVX2 not needed.
-    // From the upstream fork (rwkeyes).
+    // From rwkeyes' Strata fork.
     static const bool ok = [] {
         if (cpu_isa_cap() < 1) return false;
         unsigned r[4] = {0, 0, 0, 0};
@@ -346,6 +346,41 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     }
     L.total = at;
     g_layout = L;
+    return true;
+}
+
+static bool can_halve_ff() {
+    if (!g_layout.native || g_layout.fmt.empty()) return false;
+    for (const auto& f : g_layout.fmt) {
+        if (f.gu_type != 40 || f.up_type != 40 || f.d_type != 40) return false;
+        if (f.n_embd != 2048 || f.n_ff != 512) return false;
+        if (f.tail != 16) return false;
+    }
+    return true;
+}
+
+bool expert_layout_halve_ff(std::string& err) {
+    if (!can_halve_ff()) {
+        err = "the experts are not all NVFP4 2048 x 512, the only experts it splits";
+        return false;
+    }
+    ExpertLayout L = g_layout;
+    L.max_blob = 0;
+    uint64_t at = 0;
+    const uint64_t ne = (uint64_t) L.n_expert;
+    for (int64_t l = 0; l < L.n_layers; ++l) {
+        const auto& old = g_layout.fmt[(size_t) l];
+        NativeFmt f;
+        if (!native_fmt(old.gu_type, old.d_type, old.n_embd, old.n_ff / 2, f, err, old.swiglu_limit, old.up_type))
+            return false;
+        L.fmt[(size_t) l] = f;
+        L.offset[(size_t) l] = at;
+        L.bytes[(size_t) l] = f.bytes;
+        if (f.bytes > L.max_blob) L.max_blob = f.bytes;
+        at += f.bytes * ne;
+    }
+    L.total = at;
+    g_layout = std::move(L);
     return true;
 }
 

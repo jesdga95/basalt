@@ -9,7 +9,6 @@ import json
 import re
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -180,6 +179,32 @@ class VerifyPackTest(unittest.TestCase):
         pack = self.t / f"{stem}.basalt"
         convert.convert(self._args([str(gguf)], pack, compat_bf16=quantized_gate))
         return gguf, pack
+
+    def test_tensor_comparison_reads_windows_without_retaining_file_maps(self):
+        gguf, pack = self._build_pack("bounded")
+        m = ModelFile(str(pack))
+        layers, _, _ = verify_pack.parse_layout(m.read("experts.layout"))
+        _, _, _, off, blob = layers[0]
+        bad_pack = self.t / "bad_window.basalt"
+
+        def mutate(name, data):
+            if name != "experts":
+                return data
+            damaged = bytearray(data)
+            # The last expert falls outside the first group or the first 64-byte slice.
+            damaged[off + (N_EXPERT - 1) * blob + 97] ^= 1
+            return bytes(damaged)
+
+        rewrite_pack(pack, bad_pack, mutate)
+        for chunk in (64, 2 * blob):
+            with self.subTest(chunk=chunk), mock.patch.object(verify_pack, "CMP_CHUNK", chunk), \
+                    mock.patch.object(np, "memmap", side_effect=AssertionError("verifier mapped an entire file")):
+                ok, out = run_verify(pack, str(gguf), workers=2)
+                self.assertTrue(ok, out)
+                ok, out = run_verify(bad_pack, str(gguf), workers=2)
+                self.assertFalse(ok, out)
+                self.assertNotIn("sha256 MISMATCH", out)
+                self.assertIn("blk.0.ffn_gate_exps.weight: bytes differ", out)
 
     def test_contiguous_pass_and_multi_chunk_single_byte_mismatches(self):
         gguf, pack = self._build_pack("big", big_ple=True)
@@ -369,7 +394,7 @@ class VerifyPackTest(unittest.TestCase):
         self.assertNotIn("sha256 MISMATCH", out)
         self.assertIn("blk.0.ffn_gate_inp.weight: bytes differ from the source", out)
 
-    def test_workers_parameter_and_main_thread_memmap_prewarm(self):
+    def test_workers_parameter_and_sharded_reads(self):
         rng = np.random.default_rng(13)
         g1, g2 = GGUFWriter(), GGUFWriter()
         g1.add("general.architecture", "qwen")
@@ -397,27 +422,19 @@ class VerifyPackTest(unittest.TestCase):
         n_sections = len(ModelFile(str(pack)).names())
 
         real_pool = verify_pack.ThreadPoolExecutor
-        real_memmap = np.memmap
         for req_workers, expected_w in ((0, 1), (1, 1), (4, 4)):
             pool_sizes = []
-            memmap_on_main = []
 
             def tracked_pool(max_workers=None, *a, **kw):
                 pool_sizes.append(max_workers)
                 return real_pool(max_workers, *a, **kw)
 
-            def tracked_memmap(*a, **kw):
-                memmap_on_main.append(threading.current_thread() is threading.main_thread())
-                return real_memmap(*a, **kw)
-
             with mock.patch.object(verify_pack, "ThreadPoolExecutor", side_effect=tracked_pool), \
-                    mock.patch.object(np, "memmap", side_effect=tracked_memmap):
+                    mock.patch.object(np, "memmap", wraps=np.memmap) as memmap:
                 ok, out = run_verify(pack, [str(s1), str(s2)], workers=req_workers)
             self.assertTrue(ok, (req_workers, out))
             self.assertEqual(pool_sizes, [min(n_sections, expected_w), expected_w], req_workers)
-            # 2 source shards + 1 pack file, all mapped on the main thread
-            self.assertEqual(len(memmap_on_main), 3, req_workers)
-            self.assertTrue(all(memmap_on_main), req_workers)
+            memmap.assert_not_called()
 
 
 def same_report(out: str) -> str:
@@ -518,9 +535,11 @@ class BoundedPathTest(unittest.TestCase):
                     calls.append(raw.size)
                 return real_convert(n, ty, raw, *args)
 
-            # Force several conversion chunks for both float and quantized source tensors.
+            # Force several conversion chunks for both float and quantized source tensors. Patch with the plain
+            # function, not a Mock: a Mock keeps every call's arguments, and in the stock path `raw` is a view of the
+            # shard's memmap, which then stays open and Windows cannot delete the temp folder in tearDown.
             with mock.patch.object(verify_pack, "CONVERT_VALUES", 8), \
-                    mock.patch.object(verify_pack.S, "convert_tensor", side_effect=tracked):
+                    mock.patch.object(verify_pack.S, "convert_tensor", tracked):
                 ok, out = self.both(pack, str(gguf))
             self.assertTrue(ok, out)
             self.assertGreater(len(calls), 2)

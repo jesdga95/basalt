@@ -95,7 +95,6 @@ bool FileExpertSource::plan_cache_complement(
     std::vector<std::pair<int32_t, int32_t>> primary_gpu_pairs;
     std::vector<int32_t> pair_slot;
     std::vector<uint64_t> slot_bytes((size_t) std::max<int64_t>(n_slots, 0), 0);
-    std::vector<uint8_t> on_gpu((size_t) n_layers_ * (size_t) n_expert_, 0);   // held by the cache (counted when filled)
     primary_gpu_pairs.reserve((size_t) cache.resident());
     pair_slot.reserve((size_t) cache.resident());
     for (int64_t layer = 0; layer < n_layers_; ++layer) {
@@ -103,7 +102,6 @@ bool FileExpertSource::plan_cache_complement(
             const int32_t slot = cache.slot_of(layer, expert);
             if (slot == kNotResident) continue;
             primary_gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
-            on_gpu[(size_t) layer * (size_t) n_expert_ + (size_t) expert] = 1;
             pair_slot.push_back(slot);
             if (slot >= 0 && slot < n_slots) slot_bytes[(size_t) slot] = size_at(layer, expert);
         }
@@ -370,11 +368,12 @@ bool FileExpertSource::plan_cache_complement(
         spare_sizes.clear();
     } else bytes += spare_bytes;
 
-    // The experts the GPU cache was filled from sit in the file cache and the mapping; give them back first, so the
-    // arena below does not have to reclaim them while the drive is being read.
+    // The experts the GPU cache was filled from sit in the file cache and the mapping; give them back first when memory
+    // is tight or the range is small, so the arena below does not have to reclaim them while the drive is being read.
     if (bytes > 0) {
         (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
-        basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+        if (!should_keep_page_cache(mapped_bytes_, bytes))
+            basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
     }
 
     // The copy is allocated here and given its pages by the reads that fill it; it is pinned once they have landed
@@ -401,7 +400,7 @@ bool FileExpertSource::plan_cache_complement(
             if (!huge)
                 basalt::log::info("basalt", "FileExpertSource: the complement reaches into the CMA pageblocks: base "
                                             "pages, so its pin moves no huge page");
-            if (allocation.allocate(bytes, true, huge)) arena = allocation.data();
+            if (allocation.allocate(bytes, true, huge, complement_all_devices_)) arena = allocation.data();
             if (arena != nullptr) {
                 register_arena = true;
             } else {
@@ -441,8 +440,8 @@ bool FileExpertSource::plan_cache_complement(
     }
     // Experts are read straight into the arena with unbuffered reads, so the file cache neither copies them nor
     // evicts anything; ranges that are not block-aligned, or a file system without unbuffered reads, take the mapped copy.
-    // The GPU cache's experts kept here for the prompt path's loan are counted by its fill; experts left on the file are
-    // not placed at all.
+    // Every placed expert counts its bytes — the copy lands beside the card's own copy of the same range; experts left
+    // on the file are not placed at all.
     const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);   // the path when the descriptor did not open
     uint64_t read_bytes = 0;
     for (int64_t layer = 0; layer < n_layers_; ++layer)
@@ -454,7 +453,7 @@ bool FileExpertSource::plan_cache_complement(
             it.off = file_off_ + blob_off_at(layer, expert);
             it.bytes = blob_bytes_at(layer, expert);
             it.host = (uint8_t*) host + offsets[index];
-            it.count = on_gpu[index] ? 0 : it.bytes;
+            it.count = it.bytes;
             read_bytes += it.bytes;
             load_plan.add(it);
         }
@@ -577,7 +576,8 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     const bool pin = pc.pin;
     const bool lend = pc.lend;
     const int64_t n_slots = pc.n_slots, lend_from_slot = pc.lend_from_slot;
-    if (!unbuffered) basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+    if (!unbuffered && !should_keep_page_cache(mapped_bytes_))
+        basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: cache complement: allocation %.1f s, registration %.1f s, %.2f GB read in "
                  "the start's pass (%s)", pc.alloc_s, pc.reg_s, (double) pc.read_bytes / 1e9, unbuffered ? "unbuffered" : "buffered");
     // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.

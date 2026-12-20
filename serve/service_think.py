@@ -111,7 +111,7 @@ class ServiceThink:
             print("[server] the model ended while thinking, closing it for an answer", flush=True)
         elif wrap:
             close = self.dialect.reasoning_close if looped or asked else \
-                (self.dialect.reasoning_wrap_up or self.dialect.reasoning_close)
+                (self.wrap_up_text() or self.dialect.reasoning_close)
 
             def closing(text):
                 if self.dialect.thinks_in_blocks and force:
@@ -145,7 +145,7 @@ class ServiceThink:
         else:
             # the thinking closed itself: the call opens after the blank line the template puts
             # before a call (or after closing an open block on a block-structured dialect)
-            if self.dialect.thinks_in_blocks and parser.state == "content":
+            if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and parser.state == "content":
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)

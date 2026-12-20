@@ -21,7 +21,7 @@ The converter and kernels support integer K from 1 through 8 and half-integer K 
 trellis bits per weight. Gate and up share a K. Down may use a different K. Each pair applies to every expert in
 the layer. [File layout](../model-file/qwen38-flash-next.md#flash-next-exl3-pack)
 
-Basalt refuses EXL3 experts on Arm64 builds and with a second GPU in peer or split mode.
+EXL3 experts run on Arm64 with NEON kernels and on x86-64 with AVX kernels. Basalt refuses EXL3 experts with a second GPU in peer or split mode.
 
 | Path | Weights | Activations and accumulation |
 |---|---|---|

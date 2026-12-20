@@ -609,6 +609,24 @@ void descriptor(const TestFile& f) {
     basalt::platform::close_fd(fd);
 }
 
+void page_cache_policy() {
+    constexpr uint64_t GiB = 1ull << 30;
+    constexpr uint64_t kUnlimited = ~uint64_t{0};
+    check(!page_cache_fits(kPageCacheMinBytes - 1, 0, 512 * GiB, kUnlimited), "page cache policy rejects < 1 GiB");
+    check(page_cache_fits(kPageCacheMinBytes, 0, kPageCacheMinBytes + kPageCacheMarginBytes, kUnlimited),
+          "page cache policy accepts exact 1 GiB + margin");
+    check(!page_cache_fits(kPageCacheMinBytes, 0, kPageCacheMinBytes + kPageCacheMarginBytes - 1, kUnlimited),
+          "page cache policy rejects 1 byte short of available headroom");
+    check(!page_cache_fits(kPageCacheMinBytes, 0, 512 * GiB, kPageCacheMinBytes + kPageCacheMarginBytes - 1),
+          "page cache policy respects cgroup limit");
+    check(page_cache_fits(50 * GiB, 30 * GiB, 80 * GiB + kPageCacheMarginBytes, 80 * GiB + kPageCacheMarginBytes),
+          "page cache policy accounts for extra host allocations");
+    check(!page_cache_fits(50 * GiB, 30 * GiB, 80 * GiB + kPageCacheMarginBytes - 1, kUnlimited),
+          "page cache policy rejects insufficient headroom with host allocations");
+    check(!page_cache_fits(UINT64_MAX - 10, 20, UINT64_MAX, UINT64_MAX), "page cache policy guards sum overflow");
+    check(!page_cache_fits(UINT64_MAX - GiB, 0, UINT64_MAX, UINT64_MAX), "page cache policy guards margin overflow");
+}
+
 }  // namespace loader_test
 
 using namespace loader_test;
@@ -631,8 +649,10 @@ int main() {
     memory_sources(f);
     steps(f);
     descriptor(f);
+    page_cache_policy();
     device(f);
     pinned_fallback(f);
+    preallocated_staging(f);
     cards_first(f);
     std::printf("loader_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
