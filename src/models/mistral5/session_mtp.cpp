@@ -40,15 +40,13 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
 
 // A draft_batch settles its slots one after the other: each slot's MTP rows join one call instead of a call of their own
 // (about ten small kernels each). The rows' states are copied now, before the slot's last-state copy overwrites h_last_.
-bool Session::history_queue(int64_t pos0, int rows, const int32_t* next, bool first_from_last, const float* tap_rows) {
+bool Session::history_queue(int64_t pos0, int rows, const int32_t* next, const float* h) {
     BatchScratch& b = m_.batch();
     BatchScratch::History& q = b.hist;
     if (!q.on || q.rows + rows > q.cap || (int) q.items.size() >= bk::kWindowSegsMax) return false;
     const size_t E = (size_t) g_.n_embd;
     float* dst = b.dr.cat + (size_t) q.rows * E;
-    const int lead = first_from_last ? 1 : 0;
-    if (lead) cudaMemcpyAsync(dst, h_last_, E * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (rows > lead) cudaMemcpyAsync(dst + (size_t) lead * E, tap_rows, (size_t) (rows - lead) * E * 4, cudaMemcpyDeviceToDevice, stream_);
+    cudaMemcpyAsync(dst, h, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     for (int i = 0; i < rows; ++i) {
         q.tok.push_back(next[i]);
         q.pos.push_back((int32_t) (pos0 + i));

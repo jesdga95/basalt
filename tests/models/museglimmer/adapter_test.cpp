@@ -50,6 +50,8 @@ int main(int argc, char** argv) {
     const program::grammar::ToolForm tf = a->tool_form();
     check(tf.trigger == "<atem:function_calls>" && tf.text_end == "</atem:parameter>",
           "the Atem call form names its trigger and raw-value close");
+    check(tf.call_join == "<|eom|><|start|>assistant to=" && tf.call_join_end == "<|message|>",
+          "a later call is a message of its own, after <|eom|>");
     check(a->max_slots() > 1, "slots");
     {
         program::CommonOptions o;   // no pack: no drafter, so --spec falls back to plain decode

@@ -3,7 +3,7 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The squared ReLU of the MLPs
+// card's from the tier, the others copied from the RAM tier into two alternating staging buffers. The squared ReLU of the MLPs
 // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
@@ -28,6 +28,14 @@ namespace basalt::models::mistral5 {
 
 class Session;
 struct Work;
+
+/// A prompt can borrow the tail of the expert arena. Only the allocations outside it need freeing.
+struct PromptBuffers {
+    std::vector<void*> owned;
+    uint8_t* next = nullptr;
+    size_t left = 0;
+    void* take(size_t bytes, bool& ok);
+};
 
 /// The device buffers of a run of routed-expert products over up to max_pairs (row, slot) pairs.
 struct ExpertBufs {
@@ -88,7 +96,7 @@ public:
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    /// The first two MoE layers' staging copies, at a chunk's start.
+    /// Prepare the staging buffers for a pass.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
@@ -125,7 +133,7 @@ private:
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
-    std::vector<void*> bufs_;
+    PromptBuffers bufs_;
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
@@ -168,7 +176,7 @@ private:
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
-    bool hold_ = false;
+    bool hold_ = false, first_pending_ = false;
     // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;
