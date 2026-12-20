@@ -12,10 +12,302 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
 
+#include <charconv>
 #include <cstdlib>
+#include <string_view>
 #include <iterator>
 
 namespace basalt::program::serve {
+
+// In a repeating record, even when the anchor varies, three confident neural
+// picks can identify a fixed span ahead. Look only at committed output from
+// this request, bounding the search independently of prompt length. Every
+// proposed extra token must agree in all three most recent occurrences.
+static int consensus_tail(const std::vector<int32_t>& ids, int64_t produced, const int32_t* pick, int room, int32_t* tail) {
+    const int recent = (int)std::min<int64_t>({1024, produced - 1, (int64_t)ids.size()});
+    if (recent < 12 || room < 2) return 0;
+    const int32_t* base = ids.data() + (ids.size() - (size_t)recent);
+    const int32_t* source = nullptr;
+    int n = std::min(room, 12), found = 0;
+    for (int i = recent - 3; i >= 0; --i) {
+        if (base[i] != pick[0] || base[i + 1] != pick[1] || base[i + 2] != pick[2]) continue;
+        const int32_t* after = base + i + 3;
+        n = std::min(n, recent - i - 3);
+        if (!source)
+            source = after;
+        else {
+            int j = 0;
+            while (j < n && source[j] == after[j]) ++j;
+            n = j;
+        }
+        if (n < 2) return 0;
+        if (++found == 3) {
+            // Limit the number of new verification shapes.
+            n = n >= 12 ? 12 : n >= 8 ? 8 : n >= 4 ? 4 : 2;
+            std::copy_n(source, n, tail);
+            return n;
+        }
+    }
+    return 0;
+}
+
+// A regular column may advance by a fixed integer step or repeat a short
+// cycle. Numeric equivalence is only for finding prior events. Every proposed
+// token remains an ordinary id checked by a fresh target draw.
+static int decimal_value(std::string_view bytes) {
+    if (bytes.empty() || bytes.size() > 3 || (bytes.size() > 1 && bytes.front() == '0')) return -1;
+    int value = 0;
+    for (char c : bytes) {
+        if (c < '0' || c > '9') return -1;
+        value = value * 10 + (c - '0');
+    }
+    return value;
+}
+
+// Use the model's read-only plain-piece map. No vocabulary scan or mutation
+// of the input thread's tokenizer buffers.
+static int32_t decimal_id(const Runtime& rt, int value) {
+    if (value < 0 || value > 999) return -1;
+    char digits[3];
+    const auto result = std::to_chars(digits, digits + sizeof digits, value);
+    const int32_t id = rt.text_tokenizer.whole_id({digits, (size_t)(result.ptr - digits)});
+    return id >= 0 && id < rt.n_vocab && decimal_value(rt.token_bytes(id)) == value ? id : -1;
+}
+
+static int predict_tail(const Runtime& rt, const std::vector<int32_t>& ids, int64_t produced, const int32_t* pick, int room, int32_t* tail,
+                        bool pair) {
+    const int exact = pair ? 0 : consensus_tail(ids, produced, pick, room, tail);
+    const int recent = (int)std::min<int64_t>({1024, produced - 1, (int64_t)ids.size()});
+    const int cap = std::min(room, pair ? 13 : 12);
+    if (recent < 12 || cap < 2 || exact == cap) return exact;
+    const int32_t* base = ids.data() + (ids.size() - (size_t)recent);
+    auto number = [&](int32_t id) { return decimal_value(rt.token_bytes(id)); };
+    const bool digits[3] = {number(pick[0]) >= 0, number(pick[1]) >= 0, number(pick[2]) >= 0};
+    int next[16];
+    int count = 0;
+    for (int i = recent - 4; i >= 0 && count < 16; --i) {
+        int j = 0;
+        while (j < 3 && (base[i + j] == pick[j] || (digits[j] && number(base[i + j]) >= 0))) ++j;
+        if (j == 3) next[count++] = i + 3;
+    }
+    int32_t candidate[13];
+    int n = 0;
+    for (; n < cap; ++n) {
+        // Ignore an occurrence if its continuation has not been committed.
+        int from = 0;
+        while (from < count && next[from] + n >= recent) ++from;
+        if (count - from < 3) break;
+        auto at = [&](int age) { return base[next[from + age] + n]; };
+        if (at(0) == at(1) && at(1) == at(2)) {
+            candidate[n] = at(0);
+            continue;
+        }
+        const int a = number(at(0)), b = number(at(1)), c = number(at(2));
+        if (a >= 0 && b >= 0 && c >= 0 && a - b == b - c) {
+            const int32_t id = decimal_id(rt, a + (a - b));
+            if (id >= 0) {
+                candidate[n] = id;
+                continue;
+            }
+        }
+        // Two complete repeats of the shortest matching period, newest first.
+        int period = 2;
+        for (; 2 * period <= count - from; ++period) {
+            int j = 0;
+            while (j < period && at(j) == at(j + period)) ++j;
+            if (j == period) break;
+        }
+        if (2 * period > count - from) break;
+        candidate[n] = at(period - 1);
+    }
+    // Use only the existing 6, 8, 12 and 16 row shapes.
+    const int adjust = pair ? 1 : 0;
+    n = n >= 12 + adjust ? 12 + adjust : n >= 8 + adjust ? 8 + adjust : n >= 4 + adjust ? 4 + adjust : n >= 2 + adjust ? 2 + adjust : 0;
+    // Never replace an existing exact proposal with a conflicting extrapolation.
+    if (n <= exact || !std::equal(tail, tail + exact, candidate)) return exact;
+    std::copy_n(candidate, n, tail);
+    return n;
+}
+
+// Keep control tokens, empty entries and out-of-model ids out of copied
+// tails, including a continuation found by the older exact match.
+static int record_tail(const Runtime& rt, const std::vector<int32_t>& ids, int64_t produced, const int32_t* pick, int room, int32_t* tail,
+                       bool pair) {
+    const int n = predict_tail(rt, ids, produced, pick, room, tail, pair);
+    for (int j = 0; j < n; ++j)
+        if (tail[j] < 0 || tail[j] >= rt.n_vocab || rt.token_bytes(tail[j]).empty()) return 0;
+    return n;
+}
+
+// A file edit can change the same single token many times. Require two
+// demonstrations in an aligned run before predicting any of the next
+// ordinary tokens. No cursor or edit rule survives a verification pass.
+template <class Slot> static int edit_forecast(const Runtime& rt, const Slot& sl, int cap, int32_t* out) {
+    if (sl.produced < 24 || cap < 8 || (sl.guard && sl.guard->on()) || sl.produced - 1 > (int64_t)sl.ids.size()) return 0;
+    const int64_t prompt = (int64_t)sl.ids.size() - sl.produced + 1;
+    if (prompt < 31) return 0;
+    const auto* ids = sl.ids.data();
+    const auto* end = ids + sl.ids.size();
+    const int history = (int)std::min<int64_t>(sl.produced, 96);
+    const int64_t floor = std::max<int64_t>(24, prompt - 4096);
+    int tried = 0;
+    for (int64_t i = prompt - 7; i >= floor; --i) {
+        // Three spaced anchors allow a substitution at the current token.
+        if ((ids[i - 1] == sl.x) + (ids[i - 4] == end[-3]) + (ids[i - 8] == end[-7]) < 2) continue;
+        if (++tried > 12) break;
+        int32_t before = -1, after = -1;
+        int changed = 0, n = 0;
+        for (; n < history && n < i; ++n) {
+            const int32_t src = ids[i - 1 - n], dst = n ? end[-n] : sl.x;
+            if (src == dst) continue;
+            if (!changed) before = src, after = dst;
+            if (src != before || dst != after) break;
+            ++changed;
+        }
+        if (n < 24 || changed < 2 || 5 * changed > n) continue;
+        // Reject inconsistent substitutions in the same span.
+        bool consistent = true;
+        for (int j = 0; j < n; ++j)
+            if (ids[i - 1 - j] == before && (j ? end[-j] : sl.x) != after) {
+                consistent = false;
+                break;
+            }
+        if (!consistent) continue;
+        const int bound = (int)std::min<int64_t>({15, cap - 1, prompt - i});
+        int k = 0;
+        for (; k < bound; ++k) {
+            const int32_t id = ids[i + k] == before ? after : ids[i + k];
+            if (id < 0 || id >= rt.n_vocab || rt.token_bytes(id).empty()) break;
+            out[k] = id;
+        }
+        if (k >= 7) return k >= 15 ? 15 : k >= 11 ? 11 : 7;
+    }
+    return 0;
+}
+
+// Three prior occurrences of a suffix can agree on a long continuation
+// even if the fields between records have different lengths. Stop before
+// the first unknown field. Only propose ids from this request's output.
+template <class Slot> static int span_forecast(const Runtime& rt, const Slot& sl, int cap, int32_t* out) {
+    const int n = (int)std::min<int64_t>({sl.produced, (int64_t)sl.ids.size() + 1, 384});
+    if (n < 33 || cap < 8) return 0;
+    const auto* ids = sl.ids.data() + sl.ids.size() - (n - 1);
+    int pos[3], count = 0;
+    for (int i = n - 13; i >= 2 && count < 3; --i) {
+        if (ids[i] != sl.x || ids[i - 1] != ids[n - 2] || ids[i - 2] != ids[n - 3]) continue;
+        pos[count++] = i + 1;
+        i -= 9;
+    }
+    if (count < 3) return 0;
+    int k = 0;
+    const int bound = std::min({15, cap - 1, n - 1 - pos[0]});
+    for (; k < bound; ++k) {
+        const int32_t id = ids[pos[0] + k];
+        if (id != ids[pos[1] + k] || id != ids[pos[2] + k] || id < 0 || id >= rt.n_vocab || rt.token_bytes(id).empty()) break;
+        out[k] = id;
+    }
+    if (k >= 7 && sl.guard && sl.guard->on()) k = sl.guard->refine_drafts(out, k, k, false, false, false).kept;
+    return k >= 15 ? 15 : k >= 11 ? 11 : k >= 7 ? 7 : 0;
+}
+
+// A stable record layout can leave a whole verification pass predictable
+// before the neural draft is needed. Recompute from committed history rather
+// than retaining a prediction across a stop, preemption or new request.
+template <class Slot> static int row_forecast(const Runtime& rt, const Slot& sl, int cap, int32_t* out) {
+    // A long repeated series can cover all 31 proposals from committed history.
+    // Only ordinary unmasked rows can use the extra space. One additional
+    // group of 32 positions covers repeated cycles across changing widths.
+    const bool wide = cap >= 32 && (!sl.guard || !sl.guard->on());
+    const int n = (int)std::min<int64_t>({sl.produced, (int64_t)sl.ids.size() + 1, wide ? 3 * 160 : 3 * 128});
+    if (n < 24 || cap < 8) return 0;
+    auto last = [&](int back) -> int32_t { return back ? sl.ids[sl.ids.size() - back] : sl.x; };
+    auto number = [&](int32_t id) { return decimal_value(rt.token_bytes(id)); };
+    for (int stride = 8; stride <= n / 3; ++stride) {
+        int constants = 0, irregular = -1;
+        bool ok = true;
+        for (int i = 0; i < stride; ++i) {
+            const int32_t a = last(i), b = last(i + stride), c = last(i + 2 * stride);
+            if (a == b && b == c) {
+                ++constants;
+                continue;
+            }
+            const int x = number(a), y = number(b), z = number(c);
+            if (x < 0 || y < 0 || z < 0) {
+                ok = false;
+                break;
+            }
+            if (x - y != y - z) {
+                if (irregular >= 0) {
+                    ok = false;
+                    break;
+                }
+                irregular = i;
+            }
+        }
+        if (!ok || constants < 6) continue;
+        // A single varying numeric field can follow an enumerated input.
+        // Use only an unambiguous run of ordinary numeric token ids from
+        // this prompt, never a previous request's draft or a live grammar.
+        int32_t next = -1;
+        if (irregular >= 0) {
+            if (sl.produced < 1 || (int64_t)sl.ids.size() < sl.produced - 1) return 0;
+            const int64_t end = (int64_t)sl.ids.size() - sl.produced + 1;
+            int32_t x = -1, y = -1, z = -1;
+            for (int64_t j = std::max<int64_t>(0, end - 2048); j < end; ++j) {
+                const int32_t id = sl.ids[(size_t)j];
+                if (rt.token_bytes(id).empty()) {
+                    x = y = z = -1;
+                    continue;
+                }
+                if (number(id) < 0) continue;
+                if (x == last(irregular + 2 * stride) && y == last(irregular + stride) && z == last(irregular)) {
+                    if (next >= 0 && next != id) return 0;
+                    next = id;
+                }
+                x = y;
+                y = z;
+                z = id;
+            }
+            if (next < 0) break;
+        }
+        int k = 0;
+        for (; k < std::min(wide ? 31 : 15, cap - 1); ++k) {
+            const int back = stride - 1 - k % stride;
+            const int32_t a = last(back), b = last(back + stride);
+            int32_t id = a;
+            if (back == irregular) {
+                if (k >= stride) break;
+                id = next;
+            } else if (a != b) {
+                const int x = number(a), y = number(b);
+                id = decimal_id(rt, x + (1 + k / stride) * (x - y));
+            }
+            if (id < 0 || id >= rt.n_vocab || rt.token_bytes(id).empty()) break;
+            out[k] = id;
+        }
+        if (k >= 7 && sl.guard && sl.guard->on()) k = sl.guard->refine_drafts(out, k, k, false, false, false).kept;
+        return k >= 31 ? 31 : k >= 15 ? 15 : k >= 11 ? 11 : k >= 7 ? 7 : 0;
+    }
+    const int span = span_forecast(rt, sl, cap, out);
+    return span ? span : edit_forecast(rt, sl, cap, out);
+}
+
+// A matching suffix or repeated record proposes plain ids, never draws from
+// the draft distribution. The target still samples each row at its absolute
+// counter and discards the suffix starting at the first disagreement.
+template <class Slot> static bool verify_plain_ids(const Slot& sl, const basalt::kernels::SamplerParams& sp) {
+    if (sp.greedy) return true;
+    return sp.temperature > 0.f && sp.temperature <= 1.f && sp.think_temperature < 0.f &&
+           ((sp.top_k > 0 && sp.top_k <= basalt::kernels::kSamplerNarrowMax) ||
+            (sp.top_k <= 0 && sp.top_p == 1.f && sp.min_p > 0.f && sp.min_p <= 1.f && sp.penalty_last_n == 0 && sp.smooth_factor == 0.f)) &&
+           sp.xtc_prob <= 0.f && sp.dyna_low == sp.dyna_high && (!sl.guard || !sl.guard->on());
+}
+
+template <class Slot, class Session> static bool plain_forecast(const Slot& sl, Session& s) {
+    return sl.sfx && sl.produced >= 24 && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty() &&
+           s.max_window() == 4 && s.max_verify_window() >= WideVerify::kRows && s.copy_drafts() && s.measured_rounds() &&
+           s.batch_rows() == 0;
+}
 
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
 // own length rule keeps, or in a confident window as many as the limit).
@@ -64,6 +356,27 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             }
         }
     }
+    // A long, trusted copy has already replaced the neural chain. Verify more of the
+    // same source on the single-slot path. The target still draws and checks every
+    // row. Keep the three-proposal limit for neural work, and respect all caller caps.
+    constexpr int copy_rows = 16;
+    static_assert(copy_rows <= basalt::spec::DraftPolicy::kMaxT);
+    if (w.from_sfx && w.T == 4 && sl.n_dr == 0 && w.match >= 24 && lone_round && bs.size() == 1 &&
+        !o.reproducible && limit >= copy_rows && (own_limit <= 0 || own_limit >= copy_rows) &&
+        slot_context(b) - sl.p >= copy_rows && sl.max_new - sl.produced >= copy_rows &&
+        sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty() &&
+        (!sl.guard || !sl.guard->on()) && verify_plain_ids(sl, slot_sampling[(size_t) b]) &&
+        s.max_window() == 4 && s.max_verify_window() >= WideVerify::kRows && s.copy_drafts() &&
+        s.measured_rounds() && s.batch_rows() == 0 && bpolicy->lookup_rate(w.match) >= 0.90) {
+        constexpr int wide_rows = WideVerify::kRows;
+        static_assert(wide_rows <= basalt::spec::DraftPolicy::kMaxT);
+        const bool wide = w.match >= 32 && limit >= wide_rows && (own_limit <= 0 || own_limit >= wide_rows) &&
+                          slot_context(b) - sl.p >= wide_rows && sl.max_new - sl.produced >= wide_rows &&
+                          s.max_verify_window() >= wide_rows;
+        const int got = sl.sfx->propose((wide ? wide_rows : copy_rows) - 1, sl.sbuf);
+        if (got == wide_rows - 1) w.T = wide_rows;
+        else if (got >= copy_rows - 1) w.T = copy_rows;
+    }
     int T = w.T;
     std::copy(sl.dprob, sl.dprob + std::min(T - 1, sl.n_dr), w.chance);
     w.win.assign((size_t) std::max(T, most), 0);
@@ -93,6 +406,62 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             if (!w.from_sfx) w.n_neural = gr.kept;
         }
     }
+    // The greedy target checks the entire chain and stops at the first
+    // mismatch. Keep MTP's probability calibration separate from the tail.
+    bool appended = false;
+    // At width three, match the committed anchor plus both neural picks.
+    const bool pair = T == 3 && sl.n_dr >= 2 && sl.n_dr <= 3;
+    if ((pair || (T == 4 && sl.n_dr == 3)) && !w.from_sfx && !w.from_grammar && !is_tree && sl.sfx &&
+        lone_round && bs.size() == 1 && !o.reproducible && sp.greedy &&
+        sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty() &&
+        s.max_window() == 4 && s.max_verify_window() >= WideVerify::kRows && s.copy_drafts() &&
+        s.measured_rounds() && s.batch_rows() == 0 &&
+        (pair ? sl.dprob[0] * sl.dprob[1] >= 0.90f : sl.dprob[0] * sl.dprob[1] * sl.dprob[2] >= 0.80f)) {
+        const int cap = (int) std::min<int64_t>({16, limit, own_limit > 0 ? own_limit : 16,
+                                                 slot_context(b) - sl.p, sl.max_new - sl.produced, s.max_verify_window()});
+        int n = record_tail(*this, sl.ids, sl.produced, w.win.data() + T - 3, cap - T, sl.sbuf, pair);
+        if (n && sl.guard && sl.guard->on()) {
+            // Prune the complete speculative chain on a copy of the grammar state.
+            // Never add forced tokens here. The normal scan and masked redraw
+            // still check each emitted row against the live guard.
+            int32_t chain[15];
+            const int neural = T - 1;
+            std::copy_n(sl.dr, neural, chain);
+            std::copy_n(sl.sbuf, n, chain + neural);
+            const int offered = neural + n;
+            const auto legal = sl.guard->refine_drafts(chain, offered, offered, false, false, false);
+            const int rows = 1 + legal.kept;
+            n = rows >= 16 ? 16 - T : rows >= 12 ? 12 - T : rows >= 8 ? 8 - T : rows >= 6 ? 6 - T : 0;
+        }
+        if (n) {
+            // The policy can choose three while the allocated window still holds four.
+            w.win.resize((size_t) T);
+            w.win.insert(w.win.end(), sl.sbuf, sl.sbuf + n);
+            std::fill_n(w.chance + T - 1, n, 0.0f);
+            w.T = T += n;
+            appended = true;
+        }
+    }
+    if (!sl.n_dr && T < 8 && lone_round && bs.size() == 1 && !o.reproducible && verify_plain_ids(sl, sp) && plain_forecast(sl, s)) {
+        const int cap = (int)std::min<int64_t>(
+            {32, limit, own_limit > 0 ? own_limit : 32, slot_context(b) - sl.p, sl.max_new - sl.produced, s.max_verify_window()});
+        const int n = row_forecast(*this, sl, cap, sl.sbuf);
+        if (n) {
+            w.win.resize(1);
+            w.win.insert(w.win.end(), sl.sbuf, sl.sbuf + n);
+            w.T = T = 1 + n;
+            w.n_neural = 0;
+            w.from_sfx = false;
+            std::fill_n(w.chance, n, 0.0f);
+            appended = true;
+        }
+    }
+    // Both forms of long history proposal keep the same prefix. Trim before
+    // building the sampler history, decode request and draft accounting.
+    if (T == WideVerify::kRows && s.max_window() == 4) {
+        const bool low_ram = basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok;
+        w.T = T = sl.wide_verify.rows(sl.windows, low_ram);
+    }
     w.win.resize((size_t) T);
     w.out.assign((size_t) T, -1);
     w.d = {};
@@ -101,9 +470,16 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.d.pos = sl.p;
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
     w.tree_acc = -1;
-    if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
+    if (T > 1 && !w.from_sfx && !w.from_grammar && !appended) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
-    w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
+    // Permission for the next drafter only. Leave deterministic, constrained
+    // and batched workloads on their original uninterrupted graph.
+    w.d.probe_first_draft = lone_round && bs.size() == 1 && !w.confident && !o.reproducible &&
+        !sp.greedy && sp.temperature > 0.0f && sp.think_temperature < 0.0f && !is_tree &&
+        !w.from_grammar && (!sl.guard || !sl.guard->on()) && sl.imgs.empty() &&
+        sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty() && s.batch_rows() == 0 &&
+        s.max_window() == 4 && s.max_verify_window() >= WideVerify::kRows && s.measured_rounds() && s.copy_drafts();
+    w.d.drawn_drafts = !w.from_sfx && !grammar_added && !appended && T > 1;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -298,6 +674,13 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.line = line;
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
+    // A fully matched short window may offer a third step. The drafter
+    // decides whether to use it after seeing the second pick.
+    if (w.want == 2 && T == 2 && a == 1 && w.d.probe_first_draft && ctx - sl.p >= 4 &&
+        sl.max_new - sl.produced >= 4 && s.max_window() == 4) {
+        const int bound = s.window_limit(sl.p);
+        if ((bound <= 0 || bound >= 4) && s.next_drafts(2, T, a) == 3) w.want = 3;
+    }
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
     // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
     // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
@@ -313,6 +696,13 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             w.sfx_skip_k = k;
         }
     }
+    if (w.want > 0 && lone_round && bs.size() == 1 && !o.reproducible && verify_plain_ids(sl, slot_sampling[(size_t)b]) &&
+        plain_forecast(sl, s)) {
+        const int bound = s.window_limit(sl.p);
+        const int cap =
+            (int)std::min<int64_t>({32, bound > 0 ? bound : 32, slot_context(b) - sl.p, sl.max_new - sl.produced, s.max_verify_window()});
+        if (row_forecast(*this, sl, cap, sl.sbuf)) w.want = 0;
+    }
     w.drafting = false;
     return true;
 }
@@ -327,7 +717,7 @@ void Runtime::slot_window_emit(int b, SlotWin& w) {
         if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
     }
     gap_emit_ms += emit_ms_w;
-    if (auto& timing = bs[(size_t) b].decode_timing) timing->emit_ms += emit_ms_w;
+    if (auto& timing = bs[(size_t)b].decode_timing) timing->emit_ms += emit_ms_w;
     if (auto& first = bs[(size_t) b].first_token_timing; first && !first->emitted && !w.line.empty()) {
         // the time before this window's round is the wait for a batch round
         if (w.round0 >= first->last) first->mark(FirstTokenTiming::Other, w.round0);
@@ -361,6 +751,14 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         return true;
     }
     slot_window_emit(b, w);
+    if (T == WideVerify::kRows && s.max_window() == 4 && !s.window_cold() && s.window_capture_ms() == 0) {
+        // Expert counts can trail the router by a window. Use the request's
+        // observed misses, including work on a separate expert thread.
+        if (const auto* tally = stats.slot(b)) {
+            const auto& look = tally->look;
+            sl.wide_verify.observe(sl.windows, w.win_ms, look.lookups > look.hits || look.files > 0);
+        }
+    }
     if (auto& timing = sl.decode_timing) {
         timing->rows += w.T;
         timing->verify_ms += w.win_ms;
@@ -430,9 +828,10 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
+        const bool mixed = w.from_grammar || (!w.from_sfx && w.n_neural < T - 1);
         if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
-            if (!w.from_grammar) {
+            if (!mixed) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
                 else bpolicy->observe_window(w.chance, T, a, ms);
             } else {
@@ -440,7 +839,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
             }
         } else if (!w.from_sfx) {
-            if (!w.from_grammar) bpolicy->observe_chances(w.chance, T, a);
+            if (!mixed) bpolicy->observe_chances(w.chance, T, a);
             else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }
     }

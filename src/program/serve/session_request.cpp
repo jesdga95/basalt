@@ -62,9 +62,12 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
 }
 
 void SessionRequest::fill_drafts(int T, bool from_sfx) {
-    for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
     own_drafts_ = !from_sfx;
     grammar_mutated_ = false;
+    // Forced prompt and quality rows come from the input and can exceed the drafter's capacity.
+    if (first_window || (ppl != nullptr && req_ppl_force == 0)) return;
+    const auto& proposal = from_sfx ? sbuf_ : drafts_;
+    std::copy_n(proposal.begin(), T - 1, window.begin() + 1);
 }
 
 int SessionRequest::grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const {
