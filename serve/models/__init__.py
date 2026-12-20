@@ -42,6 +42,7 @@ class Dialect:
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
+    late_system = False                     # a system message after the first keeps its role (else it is sent as the user's)
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}

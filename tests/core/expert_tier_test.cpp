@@ -332,13 +332,28 @@ int main() {
             // borrowed range must leave every retained expert intact.
             CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
             const uint64_t need = (uint64_t) free_b - tier.free_floor() + arena / 2;
-            CHECK(tier.lend(need, true));
+            // The first two layers can fill staging before scratch overwrites even a fully used loan.
+            CHECK(tier.lend(need, true, 0, 2));
             CHECK(tier.slots() == kept);
             CHECK(!tier.lend(need));   // the same pages cannot be lent to an allocation and scratch together
             const uint64_t lent = tier.lent_bytes();
             CHECK(lent >= arena / 2 && tier.lent_data() != nullptr);
-            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + lent + spec.lend_segment, true));
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + lent + spec.lend_segment, true, arena));
             CHECK(tier.slots() > 0 && tier.slots() < kept && tier.lent_bytes() > lent);
+            int first_layer = 0;
+            std::vector<uint8_t> back(blob);
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e) {
+                    const uint8_t* p = tier.lent_copy(l, e, tier.lent_bytes());
+                    if (!p) continue;
+                    if (l == 0) ++first_layer;
+                    const size_t end = (size_t) (p - tier.lent_data()) + blob;
+                    CHECK(!tier.locate(l, e).dev && tier.lent_copy(l, e, end) == p && !tier.lent_copy(l, e, end - 1));
+                    CHECK(cudaMemcpy(back.data(), p, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    CHECK(!std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + e) * blob, blob));
+                }
+            // Each lend can lose its first displacement before a vacated slot is available.
+            CHECK(first_layer > 0 && held(0) + first_layer >= before[0] - 2);
             CHECK(cudaMemset(tier.lent_data(), 0x5a, tier.lent_bytes()) == cudaSuccess);
             CHECK(cudaDeviceSynchronize() == cudaSuccess);
             CHECK(bytes_right());

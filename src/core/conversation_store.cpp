@@ -547,6 +547,10 @@ ConversationStore::PutRoom ConversationStore::put_room(uint64_t bytes, uint64_t 
     if (!open_) return PutRoom::Closed;
     if (bytes > budget_) return PutRoom::Budget;
     if (bytes > queue_cap) return PutRoom::QueueCap;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!projected_budget_locked(bytes, counted_bytes_locked())) return PutRoom::Budget;
+    }
     const uint64_t queued = queued_bytes();
     if (!within_volume(bytes, queued, basalt::platform::disk_free_bytes(dir_))) return PutRoom::Volume;
     if (!conversation_queue_takes(queued, bytes, queue_cap)) return PutRoom::QueueFull;
