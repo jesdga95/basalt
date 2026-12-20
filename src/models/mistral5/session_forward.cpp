@@ -455,7 +455,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     TierExperts& ex = *m_.experts();
-    int32_t* ids = ring && ex.off_card() ? ex.choices(mw.layer) : w.ids;
+    int32_t* ids = ring && ex.off_card() ? ex.choices(mw.layer, rows) : w.ids;
     if (((rows >= 1 && rows <= 4) || rows == 6 || rows == 8 || rows == 12 || rows == 16 || rows == 32) &&
         k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
         !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
