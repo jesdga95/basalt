@@ -32,7 +32,7 @@ struct Work;
 /// A prompt can borrow the tail of the expert arena. Only the allocations outside it need freeing.
 struct PromptBuffers {
     std::vector<void*> owned;
-    uint8_t* next = nullptr;
+    uint8_t* base = nullptr;
     size_t left = 0;
     void* take(size_t bytes, bool& ok);
 };
