@@ -41,6 +41,10 @@ bool cut_reads_own_caches(int cut, int n_layers) {
 }  // namespace
 
 int main() {
+    CHECK(pool_refusal(0, 4096, 1).find("CUDA1") != std::string::npos);
+    CHECK(!pool_refusal(4095, 4096, 0).empty());
+    CHECK(pool_refusal(4096, 4096, 0).empty());
+    CHECK(pool_refusal(0, 0, 0).empty());
     const std::vector<int> ratios = {2, 2, 2, 1};   // the kv-source layers 2, 8, 14 and 20
     constexpr int64_t kNative = 1048576;
     constexpr uint64_t GiB = 1ull << 30;

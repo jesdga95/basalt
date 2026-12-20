@@ -310,10 +310,16 @@ def _decode_param(value: str, schema) -> object:
     return decoded
 
 
+def _starts_json_object(value: str) -> bool:
+    """Whether a parameter value begins a JSON object (`{` followed by `"` or `}`, whitespace aside)."""
+    s = value.lstrip(" \t\r\n")
+    return s.startswith("{") and s[1:].lstrip(" \t\r\n")[:1] in ('"', "}")
+
+
 def _may_reopen(schema, value: str) -> bool:
     """Text may contain a repeated parameter tag; a JSON object may not."""
     return (schema is None or _text_kinds(schema)[0]
-            or _string_object_union(schema) and not value.lstrip(" \t\r\n").startswith("{"))
+            or _string_object_union(schema) and not _starts_json_object(value))
 
 
 def _deref(root: dict, schema):
@@ -327,7 +333,7 @@ def _deref(root: dict, schema):
         cur = root
         for part in ref[2:].split("/"):
             if isinstance(cur, dict):
-                cur = cur.get(part)
+                cur = cur.get(part.replace("~1", "/").replace("~0", "~"))
             elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
                 cur = cur[int(part)]
             else:
@@ -393,9 +399,13 @@ def _tool_properties(tool: dict | None) -> dict:
     """A tool's parameter schemas by name. Parameters sent as a union ({"properties": {}, "oneOf": [...]}) take the
     properties of every variant, string enums united, as the tool-call grammar does."""
     params = (tool or {}).get("parameters") or {}
-    props = params.get("properties") if isinstance(params, dict) else None
-    if props or not isinstance(params, dict):
-        return {k: _resolve_mixed_parameter(params, v) for k, v in (props or {}).items()}
+    if not isinstance(params, dict):
+        return {}
+    props = params.get("properties")
+    if isinstance(props, dict) and props:
+        return {k: _resolve_mixed_parameter(params, v) for k, v in props.items()}
+    if props is not None and not isinstance(props, dict):
+        return {}
     variants = []
     for k in ("oneOf", "anyOf"):
         for alt in params.get(k) if isinstance(params.get(k), list) else []:

@@ -55,33 +55,39 @@ bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
     return moe(l, R, err, fuse_tail);
 }
 
-// The expert tier, opened by the first session while the model starts and shared by the rest: the sessions run one at a
-// time over the same pinned rows. With a split, every card gets the tier of its own layers, opened on its own device.
-bool Session::ensure_tier(std::string& err) {
-    if (tier_) return true;
+// Small pinned staging (h_x, h_rows) for the current card, separated so split loads allocate every card's staging
+// before any card's ExpertTier pins host RAM.
+bool Session::ensure_tier_staging(std::string& err) {
+    if (d_rows_ && d_x_) return true;
     const int card = card_;
     Hy4Model::SharedTier& shared = m_.shared_tier(card);
     constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
     const int rows = m_.batch_rows();
-    if (!shared.tier) {
-        if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_latent * 4, kMapped) != cudaSuccess) ||
-            (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) rows * kMaxUsed * g_.n_latent * 4, kMapped) != cudaSuccess)) {
-            cudaGetLastError();
-            err = "cannot allocate the pinned expert staging";
-            return false;
-        }
+    if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_latent * 4, kMapped) != cudaSuccess) ||
+        (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) rows * kMaxUsed * g_.n_latent * 4, kMapped) != cudaSuccess)) {
+        cudaGetLastError();
+        err = "cannot allocate the pinned expert staging";
+        return false;
     }
-    // Establish both mappings before the tier spends the available pin budget.
-    // A failed map must leave tier_ empty so a retry cannot skip setup.
-    const auto map = [&](void** dst, void* host, const char* name) {
-        const auto status = cudaHostGetDevicePointer(dst, host, 0);
-        if (status == cudaSuccess) return true;
+    const auto map = [&](float*& dst, float* host, const char* name) {
+        void* mapped = nullptr;
+        const auto status = cudaHostGetDevicePointer(&mapped, host, 0);
+        if (status == cudaSuccess) { dst = static_cast<float*>(mapped); return true; }
         err = std::string("cannot map the expert ") + name + ": " + cudaGetErrorString(status);
         return false;
     };
-    if (!map((void**) &d_rows_, shared.h_rows, "rows") || !map((void**) &d_x_, shared.h_x, "inputs"))
-        return false;
+    return map(d_rows_, shared.h_rows, "rows") && map(d_x_, shared.h_x, "inputs");
+}
+
+// The expert tier, opened by the first session while the model starts and shared by the rest: the sessions run one at a
+// time over the same pinned rows. With a split, every card gets the tier of its own layers, opened on its own device.
+bool Session::ensure_tier(std::string& err) {
+    if (tier_) return true;
+    if (!ensure_tier_staging(err)) return false;
+    const int card = card_;
+    Hy4Model::SharedTier& shared = m_.shared_tier(card);
     if (!shared.tier) {
+        const int rows = m_.batch_rows();
         core::PeerExperts::set_capacity((int64_t) rows * g_.n_used);   // a batch window's entries on a second card
         auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card));
         const core::ExpertTier::Reserve r = tier_reserve();
@@ -91,8 +97,8 @@ bool Session::ensure_tier(std::string& err) {
             return false;
         }
         if (!t->open(r, shared.h_rows, *reads, err)) return false;
-        if (t->pool() && t->pool()->groups() == 0) t->pool()->split_by_groups(platform::cpu_l3_groups());   // the split's
-        // two tiers share one pool: the first tier to open pins it, the second joins it
+        // The split's two tiers share one pool: the first tier to open pins it, the second joins it.
+        if (t->pool() && t->pool()->groups() == 0) t->pool()->split_by_groups(platform::cpu_l3_groups(/*respect_affinity=*/true));
         shared.tier = std::move(t);
     }
     tier_ = shared.tier;

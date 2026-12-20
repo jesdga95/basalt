@@ -46,6 +46,10 @@ struct MachineReport {
 constexpr unsigned long long kRamWarnMib = 8192;
 Finding check_ram(unsigned long long total_mib, unsigned long long available_mib);
 
+/// The WSL2 advisory: its guest kernel limits CUDA page-locked host memory far below the guest's RAM. An empty
+/// `Finding` (no line) on any other host.
+Finding check_wsl(const std::string& os_name);
+
 /// The report as one JSON object: {"driver", "gpus", "cuda", "ram", "checks"}; see docs/configuration/doctor-json.md.
 std::string machine_json(const MachineReport& r);
 

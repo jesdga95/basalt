@@ -218,10 +218,24 @@ class Vision(Tmp):
 
     def test_in_engine_vision_names_the_engine_for_its_scratch_dir(self):
         path = self.build(vision=True)                      # a dialect whose encoder always lives in the engine
-        with mock.patch("serve.engine.modelfile.dialect_for", return_value=mock.Mock(in_engine_vision=True)):
+        with mock.patch("serve.engine.modelfile.dialect_for", return_value=mock.Mock(in_engine_vision=True, vision_layers_key="")):
             cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
         self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # the encoder is the engine process
         self.assertEqual(cfg["vision"]["mode"], "dynamic")
+
+    def test_mistral5_embedded_vision(self):
+        kv = {"general.architecture": "mistral5", "mistral5.vision.block_count": 30}
+        path = self.build(meta={"gguf_kv": kv})
+        cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
+        self.assertEqual(cfg["args"], ["--model", path, "--vision"])
+        with self.assertRaisesRegex(ValueError, "dynamic"):
+            modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(self.engine_bin))
+
+    def test_mistral5_text_pack_rejects_vision(self):
+        path = self.build(meta={"gguf_kv": {"general.architecture": "mistral5"}})
+        with self.assertRaisesRegex(ValueError, "no image encoder"):
+            modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
 
     def test_error_when_the_sidecar_is_missing(self):
         path = self.build(vision=True)
@@ -259,6 +273,7 @@ class Cli(Tmp):
             real_sleep(0.01)
         # port 0: the start's port probe never meets a server already running on the box
         with mock.patch.object(sys, "argv", ["server", "--port", "0", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
+                mock.patch.object(server, "signal"), \
                 mock.patch.object(server, "Registry", Spy), mock.patch.object(server.time, "sleep", sleep):
             try:
                 return types.SimpleNamespace(code=server.main())

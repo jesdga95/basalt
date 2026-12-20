@@ -249,6 +249,9 @@ ProcessMemory process_memory() {
         m.commit_mib = pmc.PrivateUsage > pmc.WorkingSetSize ? (pmc.PrivateUsage - pmc.WorkingSetSize) >> 20 : 0;
         m.footprint_mib = pmc.PrivateUsage >> 20;
     }
+    PERFORMANCE_INFORMATION pi{};
+    pi.cb = sizeof pi;
+    if (K32GetPerformanceInfo(&pi, sizeof pi)) m.file_cache_mib = (unsigned long long) pi.SystemCache * pi.PageSize >> 20;
     return m;
 }
 

@@ -7,6 +7,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -116,6 +117,7 @@ void Verifier::order_after_commit(bool solo) {
 // The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
 // blocks that claim them one at a time (the next window's finisher claims what is left).
 bool Verifier::capture_commit(std::string& err) {
+    const OnDevice on_device(device_);
     cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0];
     bool& stale_c = stale_commit_[lazy_on() ? 1 : 0];
     if (exec_c != nullptr && !stale_c) return true;
@@ -231,7 +233,7 @@ bool Verifier::commit_flush(std::string& err) {
 bool Verifier::commit_early(std::string& err) {
     static const bool on = basalt::core::exp_flag("commit_early", 0) != 0;
     // the previous epoch's graph has read h_commit_ once its begin kernel ran (h_pend_)
-    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || !g_commit_async || gs_split_ ||
+    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || tp_peer_ != nullptr || !g_commit_async || gs_split_ ||
         commit_deferred_ != 0 || commit_exec_[lazy_on() ? 1 : 0] == nullptr || !commit_begun())
         return true;
     if (!commit(1, err, 1)) return false;
@@ -241,6 +243,7 @@ bool Verifier::commit_early(std::string& err) {
 
 bool Verifier::commit(int n_keep, std::string& err, int parts) {
     if (!commit_flush(err)) return false;
+    const int orig_parts = parts;
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const bool go_recorded = go_recorded_ && (parts & 1);
@@ -321,7 +324,13 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if ((orig_parts & 1) && ss_->kv_disk != nullptr && next_ == nullptr) {
+        const int64_t complete_blocks = (fl_.pos0 + n_keep) / shapes_of(*g_).page_size;
+        if (!ss_->kv_disk->flush_all_layers(complete_blocks, err, 64)) return false;
+    }
     ms_commit += ms_since(t0);
+    // tensor mode: rank 1's verifier commits the same rows (its own KV and states) in the same call
+    if (tp_peer_ != nullptr && !tp_peer_->commit(n_keep, err, orig_parts)) return false;
     return next_ == nullptr || next_->commit(n_keep, err, parts);
 }
 
@@ -341,6 +350,7 @@ bool Verifier::wait_commit(std::string& err) {
         if (pe != cudaSuccess) { err = std::string("verify: peer commit: ") + cudaGetErrorString(pe); return false; }
     }
     if (gs_live_ && !gs_move(false, err)) return false;
+    if (tp_peer_ != nullptr && !tp_peer_->wait_commit(err)) return false;
     return next_ == nullptr || next_->wait_commit(err);
 }
 
