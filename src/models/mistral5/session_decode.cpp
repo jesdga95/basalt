@@ -13,7 +13,19 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+// The serving loop calls end_prompt even when a cached prefix leaves only the anchor.
+void Session::end_prompt() {
+    ds_.cached_anchor.clear();
+    if (m_.slots() == 1) m_.experts()->new_request();
+}
+
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    // A single attempt may use the previous chain, and only at the same
+    // settled state. An intervening settle, trim or restore invalidates it.
+    const bool cached = ds_.cached_anchor.matches(r.pos, r.tokens, r.n_tokens) &&
+                        win_rows_ == 0 && win_pos_ == r.pos && mtp_next_ == r.pos - 1;
+    ds_.cached_anchor.clear();
+    ds_.probe = r.probe_first_draft;   // every window, including reads, replaces a skipped launch's permission
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
@@ -23,8 +35,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     stale_ = true;   // until the window is in
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
-        const int n = std::min(kRows, r.n_tokens - t0);
+    for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
+        const int n = std::min(w_.R, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
@@ -33,8 +45,16 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
-        const int32_t* p = draw(r, t0, head, stream_, err);
+        bool compact = false;
+        const int32_t* p = draw(r, t0, head, stream_, err, &compact);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
+        // Invalid or overfull rows request a complete resample before any
+        // token reaches the caller. The original parameters include the counter.
+        if (compact && std::find(p, p + head, -1) != p + head) {
+            p = draw(r, t0, head, stream_, err);
+            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: full sampler retry failed"};
+        }
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -43,6 +63,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             return {model::Status::Error, "mistral5: copying the logits failed"};
     }
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the window failed"};
+    // Settle will still commit the target state and write every other row.
+    if (cached) mtp_next_ = r.pos;
     stale_ = false;
     return {};
 }
@@ -58,7 +80,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
     int32_t t = 0;
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
+    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_, &t, e)) return {model::Status::Error, "mistral5: " + e};
     token = t;
     return {};
 }
@@ -68,7 +90,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
+    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "mistral5: the log probabilities failed"};
     return {};
 }
@@ -92,7 +114,7 @@ std::string Session::info_words() const {
 
 Session::ExpertCounts Session::expert_counts() const {
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    if (t && m_.experts()->off_card()) return {t->hits() + m_.experts()->routed_hits(), t->lookups(), t->offloaded(), t->file_lookups()};
     return {lookups_, lookups_, 0, 0};
 }
 

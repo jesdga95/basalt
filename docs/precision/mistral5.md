@@ -24,11 +24,19 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations in
   the shared CPU kernels. The card and the CPU sum the same product in a different order, so a greedy reply can depend on which
   experts sit where.
-- **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
-  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
-  fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
-  a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
-  FP32 bits; both are within 1e-6 of an FP64 reference.
+- **Prompt chunks** run the MXFP8 projections (W8A8) and grouped MXFP4 experts (W4A8) on the FP8 block-scaled tensor
+  cores. Both round activations to E4M3 per 32 values. A [shared pass](../models/mistral5.md#prompt-and-decode)
+  can include a final chunk as short as 81 rows. A separate single-slot text read of up to 400 rows
+  (768 with all four priority layers replicated) can
+  use q8_1 windows with the draft experts replicated when the read ends within the first 1,024 positions.
+  This can change greedy output. The DeltaProduct scan also sums each
+  row's dot products in a different order from a window's scan. Both scans are within 1e-6 of an FP64 reference.
+- **Small host intervals in prompt chunks** use the same E4M3 inputs, E2M1 weights and E4M3 intermediate
+  as the GPU prompt product. The host kernel models the observed SM 12.0 mixed instruction by
+  aligning signed integer terms over 32 columns, truncating at 25 fractional bits and normalizing toward
+  zero to FP32 after each block. The GPU supplies the breakpoints for the capped squared ReLU and its
+  intermediate quantization. The implementation declines a nonzero group outside its scale or finite
+  range. The correspondence is empirical on this device and build. Other GPU architectures bypass it.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows.
 - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in

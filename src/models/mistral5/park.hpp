@@ -1,0 +1,124 @@
+// A parked branch still owns every byte. Reuse spare checkpoint memory
+// during the copy, then return it before admitting any new checkpoints.
+#pragma once
+#include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <memory>
+
+namespace basalt::models::mistral5::park {
+
+// Only full, already funded segments are lent. The next MTP key
+// depends on the next token, so the final matching row stays private.
+inline size_t lendable(int64_t positions, int64_t kept, int64_t stride, size_t warm) {
+    if (stride <= 0 || positions < kept || kept < 4096 || uint64_t(kept - 1) > SIZE_MAX / size_t(stride)) return 0;
+    constexpr size_t page = core::ConversationBuffer::segment_bytes;
+    return std::min(warm / page, size_t(kept - 1) * size_t(stride) / page) * page;
+}
+
+// Materialize only the portion a write or unmap could destroy. The
+// unmaterialized interval [0, shared) always shrinks. On a failed
+// transfer even previously written bytes cease to be a valid image.
+template<class Read>
+bool preserve(core::ConversationPrefix& p, size_t at, Read read) {
+    if (!p.valid) return false;
+    if (at >= p.shared) return true;
+    if (!p.storage.visit(at, p.shared - at, read)) {
+        p.valid = false;
+        return false;
+    }
+    p.shared = at;
+    return true;
+}
+
+inline bool usable(const core::ConversationKv& k, size_t bytes, size_t resident,
+                   const std::weak_ptr<core::ConversationPrefix>& owner) {
+    if (!k.prefix || !k.prefix->valid) return false;
+    const size_t n = k.prefix->storage.size(), same = k.prefix->shared;
+    return n && n % core::ConversationBuffer::segment_bytes == 0 && n < bytes &&
+           k.k.size() == bytes - n && same <= n && same <= resident &&
+           (!same || owner.lock() == k.prefix);
+}
+
+// The caller has proved ownership and synchronized the writing stream.
+template<class Write>
+bool restore(const core::ConversationKv& k, Write write) {
+    const size_t start = k.prefix->shared, base = k.prefix->storage.size();
+    return k.prefix->storage.visit(start, base - start, write) &&
+           k.k.visit(0, k.k.size(), [&](const uint8_t* p, size_t bytes, size_t at) {
+               return write(p, bytes, base + at);
+           });
+}
+
+using Alloc = core::CheckpointBytes::allocator_type;
+using Workers = kernels::cpu::ExpertPool;
+constexpr size_t kHalf = 8 * 1024 * 1024;
+constexpr size_t kSlice = 256 * 1024;
+
+struct GiveBack {
+    size_t size;
+    void operator()(uint8_t* p) const { Alloc().deallocate(p, size); }
+};
+using Scratch = std::unique_ptr<uint8_t, GiveBack>;
+
+struct Part {
+    uint8_t* dst;
+    const uint8_t* src;
+    size_t bytes;
+    static void copy(void* arg, int i, int, const std::atomic<bool>&) {
+        const auto& x = *static_cast<const Part*>(arg);
+        const size_t off = size_t(i) * kSlice;
+        std::memcpy(x.dst + off, x.src + off, std::min(kSlice, x.bytes - off));
+    }
+    void start(Workers& workers) {
+        workers.idle_start(copy, this, int((bytes + kSlice - 1) / kSlice));
+    }
+    void finish(Workers& workers) {
+        // A preempted batch is drained. Repeat the entire bounded piece.
+        if (!workers.idle_finish(this)) std::memcpy(dst, src, bytes);
+    }
+};
+
+inline bool read(core::ConversationBuffer& to, const uint8_t* cells, cudaStream_t stream,
+                 Workers* workers, size_t reservation, size_t warm = 0) {
+    const size_t bytes = to.size();
+    // The pool supplies whole ready segments first. They can use a
+    // direct read. Warmth only selects a copy path, never any saved data.
+    constexpr size_t segment = core::ConversationBuffer::segment_bytes;
+    warm = std::min(warm, bytes) / segment * segment;
+    const bool eligible = workers && workers->active_workers() > 1 &&
+                          bytes - warm >= 2 * kHalf && reservation >= 2 * kHalf;
+    Scratch scratch(eligible ? Alloc::try_locked_block(reservation) : nullptr, GiveBack{reservation});
+    const size_t direct = scratch ? warm : bytes;
+    if (direct && !to.visit(0, direct, [&](uint8_t* p, size_t n, size_t at) {
+            return core::device_copy(p, cells + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        })) return false;
+    if (!scratch) return true;
+    // After a stream sync, the CPU can consume the previous half while
+    // the next transfer fills the other. No references outlive this call.
+    Part pending{};
+    int slot = 0;
+    bool ok = to.visit(direct, bytes - direct, [&](uint8_t* p, size_t n, size_t at) {
+        for (size_t j = 0; j < n; j += kHalf) {
+            const size_t count = std::min(kHalf, n - j);
+            uint8_t* head = scratch.get() + slot * kHalf;
+            const auto sent = cudaMemcpyAsync(head, cells + at + j, count, cudaMemcpyDeviceToHost, stream);
+            if (pending.bytes) pending.start(*workers);
+            const auto done = cudaStreamSynchronize(stream);
+            if (pending.bytes) pending.finish(*workers);
+            if (sent != cudaSuccess || done != cudaSuccess) return false;
+            pending = {p + j, head, count};
+            slot ^= 1;
+        }
+        return true;
+    });
+    if (ok && pending.bytes) {
+        pending.start(*workers);
+        pending.finish(*workers);
+    }
+    return ok;
+}
+} // namespace basalt::models::mistral5::park

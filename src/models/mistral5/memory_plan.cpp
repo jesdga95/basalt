@@ -176,9 +176,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
-    c.kv_full = sz.cells + (uint64_t) sz.slots * slot_bytes(g, mtp);
+    c.kv_full = sz.pool;
     c.kv_per_token = cell_bytes(g, kv, mtp);
-    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
+    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot, req.gpus.cards.size() <= 1, req.expert_cache <= 0);
 
     model::TierAsk t;
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
@@ -200,7 +200,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
     peers.rooms = ask.cards;
-    core::PeerExperts::set_capacity(std::max(sz.batch_rows, kRows) * g.n_used);   // a second card takes a whole window's pairs in one launch
+    core::PeerExperts::set_capacity((sz.batch_rows ? sz.batch_rows : kSoloRows) * g.n_used);   // a second card takes a whole window's pairs in one launch
     peers.keep = core::PeerExperts::device_overhead_bytes(g.n_latent, g.n_ff_exp) + kContextBytes;
     peers.reserve = (uint64_t) req.peer_reserve_mib << 20;
     for (size_t i = 0; i < req.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) std::max(req.peer_reserves_mib[i], 0) << 20);

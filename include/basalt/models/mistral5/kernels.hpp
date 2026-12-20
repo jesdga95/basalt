@@ -14,7 +14,9 @@
 
 namespace basalt::models::mistral5 {
 
-constexpr int kRows = 16;            ///< rows of a decode window
+constexpr int kRows = 16;            ///< ordinary window and per-session batch stride
+constexpr int kSoloRows = 2 * kRows; ///< a single session can use both record regions for one long window
+static_assert(kSoloRows <= 32);      // host and device pick buffers
 constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
@@ -49,6 +51,16 @@ struct StreamRead {
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 
+/// A full-width prompt router and mixer. The first output holds high and
+/// low BF16 planes, the second holds a BF16 plane followed by MXFP8 for
+/// GDP and stays FP32 for sparse attention.
+void stream_route(float* streams, const float* update, const float* update2, const float* write, const float* retain,
+                  float max_forget, const StreamRead* reads, float eps, int rows, bool gdp, void* stream);
+/// One 3072-wide prompt read with a feed-forward consumer. The destination
+/// holds rows * (3072 + 96) MXFP8 bytes. The residual streams stay FP32.
+void stream_feed(float* streams, const float* update, const float* update2, const float* write, const float* retain,
+                 float max_forget, const float* logit, const float* norm, float eps, int rows, void* planes, void* stream);
+
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
@@ -65,6 +77,10 @@ void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);
 
+/// Fused stable on-card plan and latent quantization. 1-32 rows, 10 routes per row, 512 experts, width 768.
+void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
+                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream);
+
 // ---- the experts off the card: a decode window's hand-off to the host through mapped memory
 
 /// The hand-off's words (mapped host memory): `ring` is 1 | layer << 8 | rows << 16 once a layer's rows and choices are
@@ -76,7 +92,7 @@ struct MoeBell {
     alignas(64) uint32_t done;
     uint32_t abort;
 };
-constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
+constexpr int kMoePairs = kSoloRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
 constexpr int kPeerRows = 64;                ///< rows of a window the card-to-card exchange takes (wider windows use the host)
 constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
 // ---- the peer card's experts without the host: flags and rows go card to card
@@ -169,6 +185,7 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream);
 /// gdp_conv (with `in_copy`) and gdp_prep of the rows in one launch, the same bits.
+/// On a window replay, a null ab omits the decay work whose output is already saved.
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                    void* stream);
@@ -188,6 +205,9 @@ void gdp_commit(const float* conv, const float* ab, float* state, int layers, in
 /// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the prepared rows in `conv` (`ld` apart), in 16 floats at
 /// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).
 void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
+/// Prepare the convolution and scan records together for an unscored prompt and commit its raw history.
+void gdp_prepare_prompt(const float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
+                        float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream);
 /// gdp_scan of a prompt slice from the inner products gdp_gram wrote: the same recurrence, each row's dots with the state
 /// reduced together in one pass and the steps' coupling from the inner products, so a row costs one reduction chain rather
 /// than one a step (the sums associate differently from gdp_scan's).
@@ -253,6 +273,18 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
                  void* stream);
+/// Gather the indexer keys and their scales without changing their representation.
+void idx_gather(const SdsaCache& c, int count, uint8_t* dest, void* stream);
+/// A contiguous chunk of four-head queries and its causal index keys. The key buffer holds
+/// ceil(count/128)*128 rows of kIdxRowBytes. The query buffer holds rows*4*128 bytes.
+/// Both are 16-byte aligned. Rows are a positive multiple of 32.
+void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream);
+/// Score a 32-aligned subrange of the prepared queries. The dense stride ld is even and live bounds pos[r]+1.
+void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
+                      const uint32_t* keys, int live, float* scores, int ld, void* stream);
+/// Exactly 32 prompt rows, four heads, score stride max_keys. Requires 16 KiB of separate query scratch.
+void idx_scores_packed(const float* qf, const float* qw, const int32_t* pos, int top_k, const SdsaCache& c,
+                       int64_t max_keys, float* scores, float* packed, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,

@@ -51,7 +51,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   beside a shared expert.
 - **Head:** the final norm and an untied output head.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
-  layer of its own, the same head; it chains up to three drafts.
+  layer of its own and the same head. It chains up to three drafts. Solo timed decoding can shorten a
+  chain after a miss or a weak first pick. The target checks each proposed token.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
@@ -59,17 +60,22 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
-  streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions.
-  A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
-  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
-  int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
-  as decode windows.
-- **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
-  expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
-  rows beside it: drafting gives plain decoding's tokens.
+- **Prompt processing** normally switches from decode windows to chunks above 320 rows with off-card
+  experts or 32 rows with every expert on the card. Chunks have at most 16,384 rows. Adjacent chunks can
+  share one pass over the expert weights when their separate residual streams fit in memory. A short text
+  read may keep a ready set of decode copies instead. Grouping a tail into a prompt pass can change
+  [where rounding occurs](../precision/mistral5.md#where-each-stage-rounds).
+- **Prompt reuse** saves intermediate checkpoints for repeated text, appends and edits. An in-memory
+  conversation can share complete KV segments with its matching prefix. Before a write or unmap, the engine
+  preserves any bytes the parked conversation still needs. An early edit can require reading the entire prompt.
+- **Verification** can use 32 positions for a single text session at `--spec 4`. A long suffix match or a
+  repeating record supplies up to 31 history proposals after the anchor. The neural draft limit stays at
+  three. A partial acceptance replays only the kept prefix from the recorded inputs. The remaining proposals
+  are discarded. Batched sessions retain the ordinary per-session width.
+- **Memory pressure** limits long history windows to 16 positions while the RAM guard is active. If a cached
+  32-position window takes over 1.5 times its rolling average after off-card misses, the next four windows
+  also use that limit. Then the engine retries full width. The policy uses request-local observations.
+  It cannot prevent the first stall or distinguish paging from other delays.
 
 ## Memory
 
@@ -80,26 +86,21 @@ tier can give some experts a permanent home on the card.
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
 
-- **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
-  through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
-  routing to can replace cached copies of experts it stopped using.
-- **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
-  two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
-  otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
-  sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
-  cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
-  returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
-  When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging of
-  the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and
-  elastic KV growth leaves that room free above `--vram-reserve-mib`, less what an open prompt's buffers already hold;
-  16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
-  expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
-  exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
+- **Decode** runs the resident experts on the card while the worker pool handles the remaining rows.
+  With one slot, one GPU and automatic placement, spare VRAM can hold extra copies of draft experts and
+  frequently missed routed experts. The main table changes only after the transfers complete. A prompt or
+  growing KV cache can reclaim the copies. A fixed expert placement disables the extra copies.
+- **Prompt staging** normally copies off-card experts two layers ahead. An eligible single text chunk can
+  reuse complete layers from decode and transfer only the missing experts it needs. With enough independent
+  transfers, a pool with AVX-512, VNNI and VBMI can compute small groups using the device's quantized inputs.
+  The host takes up to eight rows per active worker, capped at 128 rows per layer. Unsupported groups and
+  interrupted batches run on the GPU. Peer devices and file spill retain the ordinary staging path.
+  The engine can shrink the chunk size or fall back to decode windows when staging space runs out.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
-  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
-  of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
+  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, plus the fixed state of each slot.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. As the context grows,
+  the engine can release expert copies to make room for KV cells.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -164,7 +165,7 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 ## Flags
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
-- `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
+- `--spec N`: the neural draft window (default 4, including the anchor); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 

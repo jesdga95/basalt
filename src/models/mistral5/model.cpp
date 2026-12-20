@@ -17,6 +17,7 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
@@ -67,8 +68,8 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.slots = std::max(1, slots);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
-    z.pool = z.cells + (uint64_t) z.slots * slot_bytes(g, mtp);
-    z.need = z.cells + core::policy::slot_state_room(slot_bytes(g, mtp), z.slots, frozen) + batch_bytes(g, z.batch_rows, context) + kModuleRoom;
+    z.pool = z.cells + (uint64_t) z.slots * slot_bytes(g, mtp, z.slots == 1 ? kSoloRows : kRows);
+    z.need = z.cells + core::policy::slot_state_room(slot_bytes(g, mtp, z.slots == 1 ? kSoloRows : kRows), z.slots, frozen) + batch_bytes(g, z.batch_rows, context) + kModuleRoom;
     return z;
 }
 
@@ -78,15 +79,17 @@ uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
     return slot;
 }
 
-core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot) {
+core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot,
+                                        bool single_card, bool automatic) {
     core::ExpertTier::Reserve res;
-    res.copies = sizing.need;
-    // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
-    res.homes = sizing.need + PromptPath::reserve_bytes(g, context);
-    res.per_off = 2 * slot;
-    // attach() still needs the full sum for plan_ext(). On reclaim the session is already
-    // backed, so a copies-only tier needs just the module allowance above its free floor.
-    res.beside_homes = res.homes - kModuleRoom;
+    res.homes = res.copies = sizing.need;
+    const bool solo = sizing.slots == 1 && single_card;
+    if (!solo || automatic) {
+        // In automatic mode, the long-context prompt may borrow the extension slots.
+        res.homes += PromptPath::reserve_bytes(g, context, solo) + (solo ? 128 * kMiB : 0);
+        res.per_off = 2 * slot;
+    }
+    res.beside_homes = (solo ? sizing.need : res.homes) - kModuleRoom;
     res.modules = kModuleRoom;
     return res;
 }
@@ -455,7 +458,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
+                      (double) slot_bytes(g, mtp_, slots_ == 1 ? kSoloRows : kRows) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
@@ -544,7 +547,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     }
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
-    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot);
+    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot, req.gpus.cards.size() <= 1, req.expert_cache <= 0);
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
@@ -552,14 +555,21 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
-    if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
+    const auto& geo = pack_.geo;
+    const bool sectors = slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && geo.n_moe == 28 &&
+                         pack_.experts.size() == 29 && geo.n_expert == 512 && geo.n_used == 10 &&
+                         (req.expert_cache <= 0 || req.diag_tier_frozen);
+    if (!tier_->attach(err) || (sectors && !tier_->resident_mxfp4(geo.n_moe, err)) ||
+        !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, req.expert_cache <= 0, err)))
         return {model::Status::Error, "mistral5: " + err};
     // With homes on the card nothing can be lent, so the KV growth keeps the prompt's room free beside them. Copies-only,
     // a prompt borrows the copies (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts
     // the card holds no copy of now: copies beside the homes that a shrink drops free far more than their staging takes
     // (every layer against two).
-    prompt_reserve_bytes_ = 0;
-    if (tier_->main_card_homes() > 0) {
+    const bool solo = slots_ == 1 && req.gpus.cards.size() <= 1;
+    prompt_reserve_bytes_ = prompt_loan_slot_ = 0;
+    // Match tier_reserve: solo fixed placement can fall back to reading windows.
+    if (tier_->main_card_homes() > 0 && (!solo || req.expert_cache <= 0)) {
         int max_off = 0;
         const int layers = (int) pack_.experts.size();
         for (int l = 0; l < layers; ++l) {
@@ -568,11 +578,17 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 off += tier_->locate(l, e).dev == nullptr;
             max_off = std::max(max_off, off);
         }
-        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
+        if (solo && req.expert_cache <= 0 && !tier_->frozen()) {
+            // With the extensions closed, two more sets of off-card rows may need
+            // staging. Count them up front and credit only currently open copies.
+            max_off = std::max(max_off, pack_.geo.n_expert - tier_->main_card_homes());
+            prompt_loan_slot_ = stage_slot_;
+            for (const auto& l : pack_.experts) prompt_loan_slot_ = std::min<uint64_t>(prompt_loan_slot_, l.blob_bytes);
+        }
+        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_, solo) + 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
-    (void) req;
     if (dmap_) {   // the head's rows are on the card now
         kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
@@ -582,6 +598,25 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
+    if (sectors && geo.n_embd == 3072 && geo.n_ff == 12288 && batch_->solo.R == kSoloRows) {
+        // This is the only writer. Use the idle index scratch before the
+        // first session and retain a single copy of every matrix.
+        const auto pair = [this](Mx8& m) {
+            Work& w = batch_->solo;
+            return m.rows == 3072 && kernels::native_mxfp8_pairs(const_cast<uint8_t*>(m.w), (int) m.K, w.scores,
+                                                                w.score_cap * sizeof(float), m.pairs);
+        };
+        for (BlockWeights& b : blocks_) {
+            // Shared features in the middle layers are much denser.
+            const int layer = b.moe.layer;
+            const bool outer = layer >= 0 && layer < 28 && (layer < 8 || layer >= 24);
+            if ((b.b.kind == Kind::Mlp && !pair(b.down)) ||
+                (outer && b.moe.sh_down.K == 4096 && !pair(b.moe.sh_down)))
+                return {model::Status::Error, "mistral5: cannot arrange the resident down projections"};
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess)
+            return {model::Status::Error, "mistral5: cannot finish arranging the resident down projections"};
+    }
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};
@@ -589,11 +624,17 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
+    if (sectors && req.expert_cache <= 0 && !experts_->prepare_copies(stream_, err))
+        return {model::Status::Error, "mistral5: " + err};
     return {};
 }
 
 uint64_t Mistral5Model::prompt_room() const {
-    const uint64_t held = prompt_->held_bytes();
+    uint64_t held = prompt_->held_bytes();
+    if (prompt_loan_slot_) {
+        const int64_t permanent = (int64_t) pack_.experts.size() * tier_->main_card_homes();
+        held += (uint64_t) std::max<int64_t>(0, tier_->slots() - permanent) * prompt_loan_slot_;
+    }
     return prompt_reserve_bytes_ > held ? prompt_reserve_bytes_ - held : 0;
 }
 
