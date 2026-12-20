@@ -34,5 +34,6 @@
   "draft_len_conv": 3.5,
   "draft_len_struct": 6.9,
   "draft_len_prose": 1.8,
-  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Qwen4-35B-A3B Unbound NVFP4 pack."
 }
