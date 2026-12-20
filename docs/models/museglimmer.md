@@ -155,6 +155,16 @@ room for at the context and the later cards the rest, so a model that nearly fit
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
 with fp16 cells), or two 16 GB cards for the pack.
 
+`--gpu 0,1 --gpu-mode tensor` uses exactly two cards and splits every layer 50/50 (an explicit `--gpu-share` is refused):
+each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms and input
+scales are repeated on both cards. The embedding, head, final norm and drafter stay on the main card; the image encoder runs
+there. Decode windows run both cards with their partial sums combined through mapped page-locked memory, and prompt chunks run
+both cards over the sharded W4A4 projections. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
+values (`fp16`, `int8`, `fp8` and
+`nvfp4`); the halves' partial sums meet with a different rounding, so it is not bitwise against one card. The sharded
+projections need NVFP4 tile boundaries: the heads, KV heads and MLP width must divide in half, and `n_embd`, the local query
+width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be multiples of 256; other shapes are refused.
+
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that
@@ -237,4 +247,4 @@ Prompt read, tok/s (`-p`, one run):
 
 ## Not supported
 
-- `--gpu-mode peer`: a dense model has no experts to lend; it runs split.
+- `--gpu-mode peer`: a dense model has no experts to lend; it runs split or tensor.
