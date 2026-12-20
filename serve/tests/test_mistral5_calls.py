@@ -3,8 +3,10 @@
 streamed, the tool results of a follow-up turn in the prompt, tool_choice, and the effort mapping."""
 import json
 import unittest
+import urllib.error
 import urllib.request
 
+from serve.api import logprobs
 from serve.engine.mock import MockEngine
 from serve.handler import serve
 from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
@@ -99,6 +101,41 @@ class Replies(Base):
         streamed = self.streamed({"messages": self.MSG, "tools": TOOLS})[2]
         self.assertEqual([(n, json.loads(a)) for n, a in streamed], [("get_weather", {"city": "Paris"}), ("time", {})])
 
+    def test_a_call_cut_at_max_tokens_is_no_answer_text(self):
+        reply = '[THINK]ok[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris, the capital of France"}'
+        for cap in (12, 17, 30):            # inside the name, right after [ARGS], inside the arguments
+            with self.subTest(cap=cap):
+                self.serve(reply)
+                c = self.post({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})["choices"][0]
+                self.assertEqual(c["finish_reason"], "length")
+                self.assertFalse(c["message"].get("content"))
+                self.assertFalse(c["message"].get("tool_calls"))
+                self.serve(reply)
+                _, content, _, finish = self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})
+                self.assertEqual((content, finish), ("", "length"))
+
+    def test_a_dropped_call_leaves_no_logprobs(self):
+        reply = '[THINK]ok[/THINK]Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        for cap in (18, 30, 200):
+            with self.subTest(cap=cap):
+                self.serve(reply)
+                run = self.engine.generate
+                self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, [])) for t in run(*a, **k))
+                c = self.post({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap, "logprobs": True})["choices"][0]
+                self.assertEqual("".join(e["token"] for e in c["logprobs"]["content"]), "Looking.")
+                self.assertEqual((c["message"]["content"], bool(c["message"].get("tool_calls"))), ("Looking.", cap == 200))
+
+    def test_a_call_cut_before_its_arguments_is_not_announced(self):
+        reply = '[THINK]ok[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        self.serve(reply)
+        self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": 17})[2], [])
+        body = {"model": "m5", "messages": self.MSG, "max_tokens": 17, "stream": True, "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "tools": [{"name": t["function"]["name"], "input_schema": t["function"]["parameters"]} for t in TOOLS]}
+        self.serve(reply)
+        with urllib.request.urlopen(urllib.request.Request(self.base + "/v1/messages", data=json.dumps(body).encode(),
+                                                           headers={"Content-Type": "application/json"}), timeout=20) as r:
+            self.assertNotIn("tool_use", r.read().decode())
+
     def test_tool_results_in_a_follow_up_turn(self):
         self.serve(ONE, "[THINK]Done.[/THINK]Sunny in Paris.")
         first = self.post({"messages": self.MSG, "tools": TOOLS})["choices"][0]["message"]
@@ -129,6 +166,8 @@ class Replies(Base):
                                "chat_template_kwargs": {"enable_thinking": False}})["choices"][0]
                 self.assertEqual(c["finish_reason"], "tool_calls", c)
                 self.assertEqual(json.loads(c["message"]["tool_calls"][0]["function"]["arguments"]), {"city": "Rome"})
+                self.assertEqual(len(self.engine.requests), 1)
+                self.assertFalse(c["message"].get("content"))
                 self.assertTrue(self.prompt().endswith(ends), self.prompt()[-60:])
 
     def test_tool_choice_none_offers_no_tools(self):
@@ -156,6 +195,56 @@ class Effort(Base):
         self.serve(ANSWER)
         with self.assertRaises(Exception):
             self.post({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": 5})
+
+
+class Format(Base):
+    """A JSON response format's schema in the prompt's settings, on each route that renders a request."""
+    USER = [{"role": "user", "content": "x"}]
+    SCHEMA = {"type": "object", "properties": {"z": {"type": "string"}, "a": {"type": "number"}},
+              "required": ["z", "a"], "additionalProperties": False}
+    CHAT = {"response_format": {"type": "json_schema", "json_schema": {"name": "w", "schema": SCHEMA}}}
+    RESPONSES = {"text": {"format": {"type": "json_schema", "name": "w", "schema": SCHEMA}}}
+    ANTHROPIC = {"output_config": {"format": {"type": "json_schema", "schema": SCHEMA}}}
+    WANT = {"json_schema": SCHEMA, "reasoning_effort": "high"}
+
+    def to(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps({"model": "m5", **body}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode())
+
+    @staticmethod
+    def settings(prompt):
+        return json.loads(prompt.split("[MODEL_SETTINGS]")[1].split("[/MODEL_SETTINGS]")[0])
+
+    def test_the_schema_is_in_the_settings_on_each_route(self):
+        self.serve('{"z": "x", "a": 1}')
+        for path, body in (("/v1/chat/completions", {"messages": self.USER, "max_tokens": 50, **self.CHAT}),
+                           ("/v1/responses", {"input": "x", **self.RESPONSES}),
+                           ("/v1/messages", {"messages": self.USER, "max_tokens": 50, **self.ANTHROPIC})):
+            with self.subTest(path=path):
+                self.engine.last_prompt = None
+                self.to(path, body)
+                self.assertEqual(self.settings(self.prompt()), self.WANT)
+        rendered = self.to("/apply-template", {"messages": self.USER, **self.CHAT})["prompt"]
+        self.assertEqual(self.settings(rendered), self.WANT)
+
+    def test_the_token_count_is_the_prompt_with_its_schema(self):
+        self.serve('{"z": "x", "a": 1}')
+        count = self.to("/v1/messages/count_tokens", {"messages": self.USER, **self.ANTHROPIC})["input_tokens"]
+        self.assertGreater(count, self.to("/v1/messages/count_tokens", {"messages": self.USER})["input_tokens"])
+        self.to("/v1/messages", {"messages": self.USER, "max_tokens": 50, **self.ANTHROPIC})
+        self.assertEqual(count, len(self.engine.last_prompt))
+
+    def test_an_invalid_format_is_refused_where_it_is_rendered(self):
+        self.serve("x")
+        bad = {"type": "json_schema"}                    # no schema: a 400 on the chat route and on /v1/messages
+        for path, body in (("/apply-template", {"messages": self.USER, "response_format": bad}),
+                           ("/v1/messages/count_tokens", {"messages": self.USER, "output_config": {"format": bad}})):
+            with self.subTest(path=path):
+                with self.assertRaises(urllib.error.HTTPError) as e:
+                    self.to(path, body)
+                self.assertEqual(e.exception.code, 400)
 
 
 class Prompt(unittest.TestCase):

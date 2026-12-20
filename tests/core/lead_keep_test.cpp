@@ -68,6 +68,21 @@ int main() {
     std::stable_sort(plain.begin(), plain.end(), [](const Copy& a, const Copy& b) { return copy_first(a.ram_homed, a.stamp, b.ram_homed, b.stamp); });
     for (size_t i = 0; i < plain.size(); ++i) CHECK(plain[i].stamp == by_use[i].stamp);
 
+    // seeded with seed_stamp (hottest newest) before any decode, a lend keeps RAM-homed experts in rank order
+    // and fills the remaining slots with the hottest duplicated peer experts
+    {
+        const uint64_t top = 1000;
+        std::vector<Copy> seeded;
+        for (int r = 0; r < 208; ++r) seeded.push_back({r < 106, seed_stamp(top, r)});
+        CHECK(seeded[0].stamp > seeded[1].stamp);
+        CHECK(kept_ram_homed(seeded, 150, true) == 106);
+        CHECK(kept_ram_homed(seeded, 80, true) == 80);
+        // even if a peer duplicate is stamped newer than the RAM head, copy_first keeps all RAM-homed experts
+        for (int r = 106; r < 208; ++r) seeded[(size_t) r].stamp = top + (uint64_t) (r - 105);
+        CHECK(kept_ram_homed(seeded, 150, true) == 106);
+        CHECK(kept_ram_homed(seeded, 150, false) == 48);
+    }
+
     if (g_fail) return 1;
     std::printf("lead_keep_test: ok\n");
     return 0;

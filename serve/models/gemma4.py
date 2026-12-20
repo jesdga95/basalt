@@ -38,6 +38,7 @@ OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOS
               RESPONSE, "<tool_response|>", QUOTE, IMAGE, IMAGE_PAD, IMAGE_END, "<|audio>", "<|audio|>", "<audio|>", "<|video|>")
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
+_UNICODE_ESCAPE = re.compile(r"u[0-9a-fA-F]{0,4}")
 _WORDS = {"true": True, "false": False, "null": None}
 
 
@@ -64,6 +65,9 @@ def _json_str(s: str, i: int):
         return json.JSONDecoder().raw_decode(s, i)
     except json.JSONDecodeError as e:
         if e.pos >= len(s) or "Unterminated string" in e.msg:
+            return None
+        # At a chunk boundary the decoder can require one more character even after the fourth hex digit.
+        if e.msg == r"Invalid \uXXXX escape" and _UNICODE_ESCAPE.fullmatch(s, e.pos):
             return None
         raise ValueError(f"invalid JSON string: {e.msg}") from e
 

@@ -19,7 +19,7 @@ extern int64_t g_cap;   // entries per layer: MAXT tokens x up to 16 routed expe
 
 size_t scratch_bytes(int64_t n_ff);
 
-constexpr int64_t kMetaMax = 1024;      // the most entries a tier can be asked to take (set_capacity)
+constexpr int64_t kMetaMax = 1280;      // the most entries a tier can be asked to take (set_capacity): the widest batch window's rows times the experts a row uses
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[kMetaMax];
