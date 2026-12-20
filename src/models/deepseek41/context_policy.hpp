@@ -12,6 +12,14 @@
 
 namespace basalt::models::deepseek41::ctxp {
 
+// Returning borrowed expert slots frees physical pages but cannot enlarge the logical pool.
+inline std::string pool_refusal(uint64_t budget, uint64_t first, int device) {
+    if (budget >= first) return {};
+    return "deepseek41: CUDA" + std::to_string(device) + " KV pool cannot back the first position (" +
+           std::to_string(budget) + " bytes available, " + std::to_string(first) +
+           " needed). Check --vram-reserve-mib and --max-running or free VRAM";
+}
+
 /// --kv's values: fp8 (the default) the packed rows, fp16 plain rows (attn_index.hpp's CacheFormat). An empty or other
 /// name gives false.
 inline bool cache_format(const std::string& name, CacheFormat& f) {
@@ -29,7 +37,7 @@ constexpr int kDecodeTokens = 8;                // tokens one decode call scores
 constexpr int64_t kLegacyContext = 8192;        // the maximum of a pack that names no context length
 constexpr int64_t kMinContext = 1024;
 
-/// Single source of truth for the kv-source layers (shared by owns_cache, split_cuts, and ops_kernels.cpp's kv_source).
+/// Single source of truth for the kv-source layers (shared by owns_cache, split_cuts, and ops_kernels_internal.hpp's kv_source).
 inline constexpr int kSplitCuts[] = {2, 8, 14, 20};
 
 /// The kv-source layers: the ones that own compressed caches (ratio != 0 and one of the source layer indices).
@@ -78,6 +86,13 @@ inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_dr
     if (!fits(0)) return 1;                                    // card 0 cannot take it: the head card keeps it whatever it costs
     if (!fits(1)) return 0;                                    // card 1 would starve under the drafter
     return min_slots(0) > min_slots(1) ? 0 : 1;
+}
+
+/// Sums each layer's mean routed-expert blob size onto its split card for `choose_drafter_card`.
+inline void mean_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, int cut, uint64_t out[2]) {
+    out[0] = 0;
+    out[1] = 0;
+    for (int l = 0; l < (int) layer_avg_blob.size(); ++l) out[l >= cut] += layer_avg_blob[(size_t) l];
 }
 
 /// Device bytes of the compressed latents and index keys of every kv-source layer at `positions`.

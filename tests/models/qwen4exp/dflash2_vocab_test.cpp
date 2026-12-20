@@ -91,6 +91,14 @@ static void lists() {
         const std::string what = std::string(b.what) + ": listed, refused at bind";
         check(o.bind == Dflash2Head::Listed && o.refused, what.c_str());
     }
+    check(dflash2_listed_rows(3000) == 4096 && dflash2_listed_rows(40282) == 41344 && dflash2_listed_rows(40282) % 128 == 0,
+          "listed row count rounds base + context rows up to 128-row producers");
+    {
+        std::vector<int32_t> base;
+        std::string err;
+        const bool ok = dflash2_read_list(FileRange(fixture("dmtp_tag", few)), nv, top, base, err, "dmtp");
+        check(!ok && err.rfind("dmtp: ", 0) == 0, "custom tag prefixes list errors");
+    }
 }
 
 // The device's map of the context rows, written by played-back copies out of the staging.

@@ -49,8 +49,13 @@ struct BatchView {
 /// What every session of one model shares for its batch windows: the graphs by composition. A model keeps one beside its
 /// shared forward scratch; sessions that return the same one batch together.
 struct BatchShared {
+    /// The graphs kept: kGraphsPerSlot a slot, up to kGraphs (what a start charges for them is graph_cap(slots) x a graph's bytes).
     static constexpr size_t kGraphs = 128;
+    static constexpr size_t kGraphsPerSlot = 16;
     static constexpr size_t kSeen = 256;
+    static constexpr size_t graph_cap(int slots) { return std::min<size_t>(kGraphs, kGraphsPerSlot * (size_t) (slots > 1 ? slots : 1)); }
+    /// The start's slot count: every model sets it where it makes its sessions (before the first window).
+    void set_slots(int slots) { graphs.set_cap(graph_cap(slots)); }
     GraphLru<core::CapturedGraph> graphs{kGraphs};
     /// `seen` values: a composition's windows so far ran direct once; or its graph found no device memory.
     static constexpr uint8_t kSeenOnce = 1, kGraphless = 2;
@@ -78,7 +83,7 @@ public:
         }
         BatchWindow w;
         std::string err;
-        if (!w.build(reqs, n, batch_rows(), batch_context(), err)) return {Status::Error, who + ": " + err};
+        if (!w.build(reqs, n, batch_capacity(), batch_context(), err)) return {Status::Error, who + ": " + err};
         const cudaStream_t st = batch_stream();
         // every session readies first (what each queues on its own stream runs side by side), then the shared scratch and
         // the caches are the leader's stream's: whatever another session queued has run
@@ -169,11 +174,13 @@ public:
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
         // each session its rows back, then its draws, all queued; one sync, then the picks
         std::vector<const int32_t*> picks((size_t) n, nullptr);
+        const bool together = batch_draw_together(v);
         for (int i = 0; i < n; ++i) {
             ss[(size_t) i]->batch_take(v, i);
-            if (head[(size_t) i] > 0 && (picks[(size_t) i] = ss[(size_t) i]->batch_draw(v, i, err)) == nullptr)
+            if (!together && head[(size_t) i] > 0 && (picks[(size_t) i] = ss[(size_t) i]->batch_draw(v, i, err)) == nullptr)
                 return {Status::Error, who + ": " + err};
         }
+        if (together && !batch_draw_all(v, picks.data(), err)) return {Status::Error, who + ": " + err};
         cudaError_t synced = cudaSuccess;
         {
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the window's one sync
@@ -211,7 +218,7 @@ public:
             return {Status::NotImplemented, who + ": session not ready for split pipeline"};
         BatchWindow w;
         std::string err;
-        if (!w.build(reqs, n, batch_rows(), batch_context(), err)) return {Status::Error, who + ": " + err};
+        if (!w.build(reqs, n, batch_capacity(), batch_context(), err)) return {Status::Error, who + ": " + err};
         const cudaStream_t st0 = batch_stream_stage0();
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve_stage0(reqs[i], err)) return {Status::Refused, who + ": " + err};
@@ -327,6 +334,12 @@ protected:
     /// On session i, queued on v.stream: its draws of its head rows with its own sampler; the host array of the picks it
     /// returns is read after the batch's sync (null with `err`: the draw failed).
     virtual const int32_t* batch_draw(const BatchView& v, int i, std::string& err) = 0;
+    /// On the leader, a host check before the window's takes: true when batch_draw_all draws every session's pick of this
+    /// window in one call. The default is false: each session draws on its own right after its take.
+    virtual bool batch_draw_together(const BatchView&) { return false; }
+    /// On the leader, after every session's batch_take, queued on v.stream: every session's draw in one call. Sets picks[i]
+    /// to the host array of session i's picks (read after the batch's sync); false with `err` set: the draw failed.
+    virtual bool batch_draw_all(const BatchView&, const int32_t**, std::string&) { return false; }
     /// On the leader, once on every exit after a successful batch_stage: `synced` holds the status of the batch's stream
     /// sync after every take and draw, and is empty on an earlier exit. False: the window was stopped and nothing of it
     /// is taken.

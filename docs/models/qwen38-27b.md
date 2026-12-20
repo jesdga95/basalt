@@ -30,14 +30,19 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
 
 - **Context:** `--max-context`, default 8,192, up to the model's 262,144; past it with `--rope-scaling yarn --rope-scale F`
   (up to 262,144 x F; [configuration](../configuration/index.md#context-and-kv-cache)), which also changes short prompts'
-  output, so leave it off below 262,144 ([precision](../precision/qwen38-27b.md#context-past-262144)). The KV cache is allocated at start for every slot:
+  output, so leave it off below 262,144 ([precision](../precision/qwen38-27b.md#context-past-262144)).
   `--kv fp16` (default) takes 64 KiB per position over the 16 attention layers, `--kv int8` 33 KiB (int8 codes with an fp16
   scale per 64 values), `--kv nvfp4` 18 KiB (E2M1 codes with an E4M3 scale per 16 values, keys turned by a Hadamard
   transform) and the experimental `--kv k8v5` 29 KiB (Q8_0 K and Q5_1 V, both turned by the Hadamard transform;
   [precision](../precision/qwen38-27b.md)). On a 32 GB card one slot holds about 190K positions in fp16 and the
   full 262,144 in int8. `--kv nvfp4` adds one int8 copy of a layer's positions that prompt chunks read (2 KiB per position
   of `--max-context`); it and `--kv k8v5` run on one card (a second card in either `gpu-mode` is refused with the reason) and
-  not with `--kv-resident`. The start refuses a context that does not fit and names the free memory.
+  not with `--kv-resident`.
+- On one card or with a peer, the default **elastic KV pool** maps pages as conversations grow. A split allocates each
+  slot's KV at startup. The engine sizes the pool after allocating the prompt workspace, keeping `--vram-reserve-mib`
+  and a separate 1,024 MiB (1,536 MiB with vision enabled) outside the pool for later allocations. If the pool budget
+  cannot hold one conversation at the requested context, startup reports the required and available amounts.
+  The “free with everything loaded” line reads the device again and may include capacity the pool will back later.
 - **K/V streaming:** `--kv-resident N` (default 0, off) keeps each attention layer's first N positions on the card and the
   rest in page-locked RAM, so a context or slots whose cache does not fit the card still starts. Attention reads every
   position for every token, so each decoded token reads all positions past N over the bus: decode slows with every position
@@ -61,9 +66,9 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   (default drafting, a book's summary, an RTX 5090 at 400 W, interleaved runs): 108 to 122 tok/s at
   131K and 70 to 86 at 250K with `--kv int8`, 107 to 116 at 131K with `--kv fp16`; `--spec 0` at 250K, 44 to 51. The tokens are
   identical.
-- **Slots:** served on one card or with a peer, up to 64 requests run at once with no setting: a slot's cells and recurrent state come
-  from the KV pool while it holds a conversation, beside one conversation of the whole context ([running](../running.md#concurrent-requests);
-  `--max-running` caps them). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
+- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64; served on one card or with a peer, a slot's
+  cells and recurrent state come from the KV pool while it holds a conversation, beside one conversation of the whole context,
+  and the window scratch is sized for N slots ([running](../running.md#concurrent-requests)). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
 - **Cards:** one card by default; a second Blackwell card is `gpu-mode peer` (it reads long prompts) or `split` (it holds the
   later layers). `split` also runs on three to eight cards ([cards](#cards)).
 

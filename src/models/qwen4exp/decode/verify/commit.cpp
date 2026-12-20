@@ -7,6 +7,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -58,7 +59,25 @@ bool Verifier::finisher_on() const {
 }
 
 bool Verifier::lazy_on() const {
-    return finisher_on() && !prof_on_ && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr;
+    return finisher_on() && !prof_on_ && tail_on() && gs_nk0_ == 0 && lz_s_ != nullptr;
+}
+
+bool Verifier::settle_commit(std::string& err) {
+    if (!wait_commit(err)) return false;   // the commit's graph and its lazy layers, in the form they were launched in
+    if (!finisher_on()) return true;       // (no window claims from the epoch's counters)
+    const OnDevice on_device(device_);
+    try {
+        // the finisher a window of the same graphs would have started with: nothing is left to claim, it marks the epoch
+        basalt::kernels::gdn_commit_finish(commit_gdn_args(), commit_ctl_, cs_, fin_blocks_);
+    } catch (const std::exception& e) {
+        err = std::string("verify: settling the commit: ") + e.what();
+        return false;
+    }
+    const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (se != cudaSuccess) { err = std::string("verify: settling the commit: ") + cudaGetErrorString(se); return false; }
+    // the epoch's begin kernel left the lazy claims at zero when its commit took every layer itself
+    if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_)) { err = "verify: settling the commit: the lazy claims"; return false; }
+    return true;
 }
 
 // the stage's GDN layers after its first, the lazy ones
@@ -98,7 +117,10 @@ void Verifier::order_after_commit(bool solo) {
 // The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
 // blocks that claim them one at a time (the next window's finisher claims what is left).
 bool Verifier::capture_commit(std::string& err) {
-    if (commit_exec_ != nullptr && !stale_commit_) return true;
+    const OnDevice on_device(device_);
+    cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0];
+    bool& stale_c = stale_commit_[lazy_on() ? 1 : 0];
+    if (exec_c != nullptr && !stale_c) return true;
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -152,7 +174,7 @@ bool Verifier::capture_commit(std::string& err) {
         if (graph) cudaGraphDestroy(graph);
         return false;
     }
-    if (ce != cudaSuccess || !place_graph(commit_exec_, stale_commit_, graph, 0)) {
+    if (ce != cudaSuccess || !place_graph(exec_c, stale_c, graph, 0)) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
         return false;
@@ -211,8 +233,8 @@ bool Verifier::commit_flush(std::string& err) {
 bool Verifier::commit_early(std::string& err) {
     static const bool on = basalt::core::exp_flag("commit_early", 0) != 0;
     // the previous epoch's graph has read h_commit_ once its begin kernel ran (h_pend_)
-    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || !g_commit_async || gs_split_ ||
-        commit_deferred_ != 0 || commit_exec_ == nullptr || !commit_begun())
+    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || tp_peer_ != nullptr || !g_commit_async || gs_split_ ||
+        commit_deferred_ != 0 || commit_exec_[lazy_on() ? 1 : 0] == nullptr || !commit_begun())
         return true;
     if (!commit(1, err, 1)) return false;
     early_ = true;
@@ -221,6 +243,7 @@ bool Verifier::commit_early(std::string& err) {
 
 bool Verifier::commit(int n_keep, std::string& err, int parts) {
     if (!commit_flush(err)) return false;
+    const int orig_parts = parts;
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const bool go_recorded = go_recorded_ && (parts & 1);
@@ -253,7 +276,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         if (!go_recorded) cudaEventRecord(ev_commit_go_, cs_);
         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_, cm_);
+        const cudaError_t le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0], cm_);
         decode_events().record(DecodeEvents::kCommitPost, cm_);
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
         if (gs_split_ && gs_live_) {   // the peer's heads, on its stream behind its window
@@ -301,7 +324,13 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if ((orig_parts & 1) && ss_->kv_disk != nullptr && next_ == nullptr) {
+        const int64_t complete_blocks = (fl_.pos0 + n_keep) / shapes_of(*g_).page_size;
+        if (!ss_->kv_disk->flush_all_layers(complete_blocks, err, 64)) return false;
+    }
     ms_commit += ms_since(t0);
+    // tensor mode: rank 1's verifier commits the same rows (its own KV and states) in the same call
+    if (tp_peer_ != nullptr && !tp_peer_->commit(n_keep, err, orig_parts)) return false;
     return next_ == nullptr || next_->commit(n_keep, err, parts);
 }
 
@@ -321,6 +350,7 @@ bool Verifier::wait_commit(std::string& err) {
         if (pe != cudaSuccess) { err = std::string("verify: peer commit: ") + cudaGetErrorString(pe); return false; }
     }
     if (gs_live_ && !gs_move(false, err)) return false;
+    if (tp_peer_ != nullptr && !tp_peer_->wait_commit(err)) return false;
     return next_ == nullptr || next_->wait_commit(err);
 }
 

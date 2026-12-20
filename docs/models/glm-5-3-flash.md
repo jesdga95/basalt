@@ -117,9 +117,9 @@ SUPER and a 5080, both ways), so every row a peer computes comes home over the h
 its own experts and, priced against its link, a share of the RAM ones, through the prompt share the other expert
 models use (`prefill::PeerShare`); its rows join the main card's before the weighted sum.
 
-An sm_89 (Ada) card is accepted as the peer of a `-DPEER_ADA=ON` build ([an older peer
-card](../configuration/gpus.md#an-older-peer-card)); the tier's kernels this path uses are among those it compiles for
-sm_89. The drafter's tier stays on the main card whatever the cards: a draft is one row, and its block would compete
+An sm_89 (Ada) card is accepted as the peer of a `-DPEER_ADA=ON` build, and an sm_86 or sm_80 (Ampere) card in a
+`-DPEER_AMPERE=ON` build ([an older peer card](../configuration/gpus.md#an-older-peer-card)); the tier's kernels this
+path uses are among those it compiles for the older peer. The drafter's tier stays on the main card whatever the cards: a draft is one row, and its block would compete
 with 45 model layers for the peer's slots.
 
 Peer speed, measured against the RTX 5080 alone with a GeForce RTX 4070 Ti SUPER as its peer - IQ1_S pack,

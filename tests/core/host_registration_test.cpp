@@ -1,9 +1,10 @@
-// Registration ownership, independent mapped aliases and host endpoints on every visible card.
+// Registration ownership, independent mapped aliases, host endpoints on every visible card and the hold of a CPU-read range.
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -109,6 +110,19 @@ int main() {
     RamPin none = pin_ram(host, 0, chunk, {}, false);
     require(none.registered_bytes == 0 && none.slices == 0, "zero-byte registration was attempted");
     unpin_ram(host, none);
+
+    // A filled range only the CPU reads is held whole with its bytes as they were, and let go: it registers again.
+    std::memset(host, 0x3c, 3 * chunk);
+    std::string held_note;
+    require(hold_ram(host, 3 * chunk, held_note), "a filled range was not held");
+    require(host[0] == 0x3c && host[chunk + 7] == 0x3c && host[3 * chunk - 1] == 0x3c, "the hold changed bytes");
+    std::printf("held: %s\n", held_note.c_str());
+    require((held_ram_device(host) != nullptr) == !basalt::platform::kBoundHostRegistration,
+            "a range the driver holds has a device address, and no other does");
+    release_ram(host, 3 * chunk);
+    ck(cudaGetLastError());
+    ck(cudaHostRegister(host, 3 * chunk, cudaHostRegisterPortable));
+    ck(cudaHostUnregister(host));             // the range hold_ram took was released
     basalt::platform::free_aligned(host);
 
     // Both tier layouts use the same owner, including ordinary registration and move/cleanup of a loaded span.
@@ -155,14 +169,21 @@ int main() {
             require(spanning.allocate(boundary + chunk) && spanning.allocation_pinned(), "multi-piece host mapping");
             std::memset(spanning.data() + boundary - chunk, 0x2b, 2 * chunk);
             roundtrip(spanning.data() + boundary - chunk, 2 * chunk, cards);
-            int32_t* gpu = nullptr;
-            ck(cudaMalloc(&gpu, 128));
+            // A kernel on every card that can map host VMM memory reads the range, not only the card that made it: a
+            // layer split's later stages read the experts' RAM copy on their own cards.
             const auto* src = spanning.data() + boundary - 64;
-            basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
-            int32_t back[32]{};
-            ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));
-            require(std::memcmp(back, src, sizeof back) == 0, "GPU read across physical backing boundary");
-            ck(cudaFree(gpu));
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                ck(cudaSetDevice(d));
+                int32_t* gpu = nullptr;
+                ck(cudaMalloc(&gpu, 128));
+                basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
+                int32_t back[32]{};
+                ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));
+                require(std::memcmp(back, src, sizeof back) == 0, "GPU read across physical backing boundary");
+                ck(cudaFree(gpu));
+            }
+            ck(cudaSetDevice(0));
         }
         for (int i = 0; host_vmm && i < 3; ++i) {
             uint64_t mapped = 0;
@@ -171,6 +192,39 @@ int main() {
             std::memset(p, 0xa7, chunk + 1);
             std::printf("host VMM roundtrip %d\n", i);
             roundtrip(p, chunk + 1, cards);
+            vmm::free_host(p, mapped);
+        }
+        if (host_vmm) {
+            decltype(&cuMemGetAccess) mem_access = nullptr;
+            require(vmm::driver_entry("cuMemGetAccess", mem_access), "query host mapping permissions");
+            ck(cudaSetDevice(0));
+            RamAllocation local_span;
+            require(local_span.allocate(chunk + 1, true, true, /*all_devices=*/false) && local_span.allocation_pinned(),
+                    "single-device host VMM allocation");
+            std::memset(local_span.data(), 0x5c, chunk + 1);
+            roundtrip(local_span.data(), chunk + 1, 1);
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                CUmemLocation location{CU_MEM_LOCATION_TYPE_DEVICE, d};
+                unsigned long long flags = 0;
+                require(mem_access(&flags, &location, (CUdeviceptr) local_span.data()) == CUDA_SUCCESS,
+                        "read card-local RamAllocation host access");
+                require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
+                        "card-local RamAllocation host access");
+            }
+            uint64_t mapped = 0;
+            uint8_t* p = vmm::alloc_host(chunk + 1, mapped, /*all_devices=*/false);
+            require(p && mapped >= chunk + 1 && mapped % vmm::host_granularity() == 0, "single-device host mapping");
+            std::memset(p, 0x3a, chunk + 1);
+            roundtrip(p, chunk + 1, 1);
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                CUmemLocation location{CU_MEM_LOCATION_TYPE_DEVICE, d};
+                unsigned long long flags = 0;
+                require(mem_access(&flags, &location, (CUdeviceptr) p) == CUDA_SUCCESS, "read card-local host access");
+                require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
+                        "card-local host access");
+            }
             vmm::free_host(p, mapped);
         }
         uint64_t mapped = 99;

@@ -42,31 +42,6 @@ bool MtpDrafter::step_end(int j) {
     return true;
 }
 
-int MtpDrafter::diag_top(int j, int k, int32_t* ids, float* probs) const {
-    if (diag_ == nullptr || j < 0 || j >= max_t_) return 0;
-    const bool sub = dvocab_ != nullptr;
-    const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
-    const float* l = diag_ + (size_t) j * (size_t) diag_stride_;
-    std::vector<std::pair<float, int64_t>> best;
-    float mx = l[0];
-    for (int64_t i = 1; i < nv; ++i) mx = std::max(mx, l[i]);
-    double sum = 0.0;
-    for (int64_t i = 0; i < nv; ++i) {
-        sum += std::exp((double) (l[i] - mx));
-        if ((int) best.size() < k || l[i] > best.back().first) {
-            best.emplace_back(l[i], i);
-            std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
-            if ((int) best.size() > k) best.pop_back();
-        }
-    }
-    for (size_t i = 0; i < best.size(); ++i) {
-        const int64_t r = best[i].second;
-        ids[i] = sub && (size_t) r < diag_map_.size() ? diag_map_[(size_t) r] : (int32_t) r;
-        probs[i] = (float) (std::exp((double) (best[i].first - mx)) / sum);
-    }
-    return (int) best.size();
-}
-
 void MtpDrafter::end_branches() {
     if (fork_open_ || kv_open_) join(cs_);
     kv_open_ = false;

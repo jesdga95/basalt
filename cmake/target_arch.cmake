@@ -32,6 +32,15 @@ endforeach()
 # the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
 set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
+# CMake's finder looks in lib/x64 on Windows (3.31), and CUDA's windows-arm64 packages lay their import libraries in
+# lib/arm64 beside it, so name the directory when the toolkit has one. A caller that named it is left alone.
+if(BASALT_ARM64 AND WIN32 AND NOT CUDAToolkit_LIBRARY_DIR AND CMAKE_CUDA_COMPILER)
+  get_filename_component(_basalt_cuda_bin "${CMAKE_CUDA_COMPILER}" DIRECTORY)
+  get_filename_component(_basalt_cuda_root "${_basalt_cuda_bin}" DIRECTORY)
+  if(IS_DIRECTORY "${_basalt_cuda_root}/lib/arm64")
+    set(CUDAToolkit_LIBRARY_DIR "${_basalt_cuda_root}/lib/arm64" CACHE PATH "CUDA's Windows Arm64 libraries")
+  endif()
+endif()
 if(BASALT_ARM64)
   include(${CMAKE_CURRENT_LIST_DIR}/arm64.cmake)
   basalt_arm64_global_flags()

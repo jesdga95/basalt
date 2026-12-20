@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -22,6 +23,7 @@
 #include <unordered_set>
 #else
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
+#include <sys/file.h>  // ::flock
 #include <sys/stat.h>  // ::stat
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
 #endif
@@ -300,6 +302,39 @@ std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem:
 std::string fs_name(const std::filesystem::path& p) { return to_utf8(p.filename().wstring().c_str()); }
 }  // namespace
 
+namespace {
+bool lock_file_with(const std::string& path, FileLock& out, DWORD flags) {
+    const HANDLE h = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    OVERLAPPED ov{};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | flags, 0, MAXDWORD, MAXDWORD, &ov)) {
+        CloseHandle(h);
+        return false;
+    }
+    out.handle = (intptr_t) h;
+    return true;
+}
+}  // namespace
+
+bool lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, 0);
+}
+
+bool try_lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, LOCKFILE_FAIL_IMMEDIATELY);
+}
+
+void unlock_file(FileLock& lock) {
+    if (lock.handle == -1) return;
+    const HANDLE h = (HANDLE) lock.handle;
+    OVERLAPPED ov{};
+    UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+    CloseHandle(h);
+    lock.handle = -1;
+}
+
 bool make_dirs(const std::string& path) {
     // the new directories take the parent's inherited access list
     std::error_code ec;
@@ -323,10 +358,17 @@ void close_fd(int fd) {
 }
 
 bool absolute_path(const std::string& path, std::string& out) {
-    char real[4096];
-    if (::realpath(path.c_str(), real) == nullptr) return false;
-    out = real;
-    return true;
+    // Spelled out against the working directory, with no link followed: the server resolves the config file's own
+    // relative paths against this path's directory, so following the file's symlink would move that directory into a
+    // cache's blob store (a Hugging Face snapshot's config.json is a link into `blobs/`).
+    if (path.empty()) return false;
+    std::error_code ec;
+    // `.` and `..` fold as written, as _wfullpath does on Windows
+    const std::filesystem::path full = std::filesystem::absolute(std::filesystem::path(path), ec).lexically_normal();
+    if (ec) return false;
+    out = full.string();
+    if (out.size() > 1 && out.back() == '/') out.pop_back();   // "dir/." normalizes to "dir/"
+    return !out.empty();
 }
 
 int set_working_dir(const std::string& path) {
@@ -346,7 +388,11 @@ std::string module_path() {
 }
 
 std::string temp_dir() {
-    return "/tmp";
+    // $TMPDIR when it names an absolute path, as GetTempPathW follows TMP and TEMP on Windows; else /tmp
+    const char* env = std::getenv("TMPDIR");
+    std::string dir = env != nullptr && env[0] == '/' ? env : "/tmp";
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    return dir;
 }
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
@@ -420,6 +466,38 @@ namespace {
 std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(utf8); }
 std::string fs_name(const std::filesystem::path& p) { return p.filename().string(); }
 }  // namespace
+
+namespace {
+bool lock_file_with(const std::string& path, FileLock& out, int flags) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    // flock locks the open file description: a second open in the same process waits like another process does
+    int r;
+    do r = ::flock(fd, LOCK_EX | flags);
+    while (r != 0 && errno == EINTR);
+    if (r != 0) {
+        ::close(fd);
+        return false;
+    }
+    out.handle = fd;
+    return true;
+}
+}  // namespace
+
+bool lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, 0);
+}
+
+bool try_lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, LOCK_NB);
+}
+
+void unlock_file(FileLock& lock) {
+    if (lock.handle == -1) return;
+    const int fd = (int) lock.handle;
+    ::close(fd);
+    lock.handle = -1;
+}
 
 bool make_dirs(const std::string& path) {
     // each missing directory is made owner-only; existing ones keep their mode

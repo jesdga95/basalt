@@ -1,4 +1,5 @@
 """--model FILE.basalt: the config derived from the file, the tokenizer read in memory, the peer card, vision."""
+import errno
 import io
 import json
 import sys
@@ -76,6 +77,26 @@ class Derivation(Tmp):
         key = ModelFile(path).sections["meta"][2].hex()[:16]
         cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
         self.assertEqual(Path(cfg["log"]), self.dir / "cache" / key / "engine.log")
+
+    def test_inaccessible_cache_error_names_the_log_and_how_to_fix_it(self):
+        path = self.build()
+        cache = modelfile.cache_dir(ModelFile(path))
+        spec = modelfile.ModelSpec(path)
+        for exc in (PermissionError(errno.EACCES, "Permission denied"), PermissionError(errno.EPERM, "Operation not permitted"),
+                    OSError(errno.EROFS, "Read-only file system")):
+            with self.subTest(errno=exc.errno), mock.patch.object(Path, "mkdir", side_effect=exc):
+                with self.assertRaises(type(exc)) as error:
+                    modelfile.model_config(spec, str(self.engine_bin))
+                self.assertEqual(error.exception.errno, exc.errno)
+                self.assertEqual(error.exception.filename, str(cache))
+                self.assertIs(error.exception.__cause__, exc)
+                for text in (exc.strerror, "engine.log", "write access", "/data"):
+                    self.assertIn(text, str(error.exception))
+
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(Path, "mkdir", side_effect=full), self.assertRaises(OSError) as error:
+            modelfile.model_config(spec, str(self.engine_bin))
+        self.assertIs(error.exception, full)
 
     def test_conversation_dir_follows_the_budget(self):
         path = self.build()
@@ -197,10 +218,24 @@ class Vision(Tmp):
 
     def test_in_engine_vision_names_the_engine_for_its_scratch_dir(self):
         path = self.build(vision=True)                      # a dialect whose encoder always lives in the engine
-        with mock.patch("serve.engine.modelfile.dialect_for", return_value=mock.Mock(in_engine_vision=True)):
+        with mock.patch("serve.engine.modelfile.dialect_for", return_value=mock.Mock(in_engine_vision=True, vision_layers_key="")):
             cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
         self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # the encoder is the engine process
         self.assertEqual(cfg["vision"]["mode"], "dynamic")
+
+    def test_mistral5_embedded_vision(self):
+        kv = {"general.architecture": "mistral5", "mistral5.vision.block_count": 30}
+        path = self.build(meta={"gguf_kv": kv})
+        cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
+        self.assertEqual(cfg["args"], ["--model", path, "--vision"])
+        with self.assertRaisesRegex(ValueError, "dynamic"):
+            modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(self.engine_bin))
+
+    def test_mistral5_text_pack_rejects_vision(self):
+        path = self.build(meta={"gguf_kv": {"general.architecture": "mistral5"}})
+        with self.assertRaisesRegex(ValueError, "no image encoder"):
+            modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
 
     def test_error_when_the_sidecar_is_missing(self):
         path = self.build(vision=True)
@@ -231,10 +266,14 @@ class Cli(Tmp):
         def sleep(seconds):
             if threading.current_thread() is not threading.main_thread():
                 return real_sleep(seconds)               # the helper threads' own waits
-            if made[0].done:
+            reg = made[0]
+            first = reg.slots[0].svc
+            if reg.done and reg.fatal is None and (first is None or first.boot_error is None):
                 raise KeyboardInterrupt
             real_sleep(0.01)
-        with mock.patch.object(sys, "argv", ["server", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
+        # port 0: the start's port probe never meets a server already running on the box
+        with mock.patch.object(sys, "argv", ["server", "--port", "0", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
+                mock.patch.object(server, "signal"), \
                 mock.patch.object(server, "Registry", Spy), mock.patch.object(server.time, "sleep", sleep):
             try:
                 return types.SimpleNamespace(code=server.main())

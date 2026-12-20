@@ -117,6 +117,40 @@ size_t sparse_mqa_workspace_floats(int n_tokens, int n_sel);
 
 void sparse_mqa(const MqaArgs& a, float* workspace, void* stream);
 
+/// Per-segment cache pointers for ragged multi-segment sparse MQA.
+/// `dpos` holds [pos, win_start, win_n, comp_limit] at stride `pos_stride` ints each.
+struct MqaBatchSeg {
+    const void* win = nullptr;                         ///< ring [win_cap][512]
+    const void* comp = nullptr;                        ///< compressed rows (may be null when n_sel == 0)
+    const int32_t* dpos = nullptr;                     ///< [4 * pos_stride]: pos, win_start, win_n, comp_limit
+};
+
+/// Ragged batch sparse MQA across 1..kAttnMaxRows rows belonging to 1..kAttnMaxRows segments; bitwise identical to
+/// calling sparse_mqa() once per segment.
+struct MqaBatchArgs {
+    int n_rows = 0;                                    ///< total rows across segments (1..kAttnMaxRows)
+    int n_segs = 0;                                    ///< segments (1..kAttnMaxRows)
+    int pos_stride = kAttnMaxTokens;                   ///< int32 stride inside each segment's dpos
+    int win_cap = kAttnWindow;
+    LatentType win_type = LatentType::F32;
+    LatentType comp_type = LatentType::F32;
+    int n_sel = 0;                                     ///< at most 512
+    float scale = 0.044194174f;
+    const float* q = nullptr;                          ///< [n_rows][64][512]
+    const int32_t* sel = nullptr;                      ///< [n_rows][n_sel]; null or n_sel == 0: window only
+    const float* sinks = nullptr;                      ///< [64]
+    const int32_t* qpos = nullptr;                     ///< [n_rows] absolute positions (inverse RoPE)
+    RopeTable rope;
+    float* out = nullptr;                              ///< [n_rows][64][512]
+    MqaBatchSeg seg[kAttnMaxRows];
+    uint8_t row_seg[kAttnMaxRows] = {};
+    uint8_t row_local[kAttnMaxRows] = {};
+};
+static_assert(sizeof(MqaBatchArgs) <= 4096, "MqaBatchArgs must fit comfortably in CUDA kernel parameter space");
+
+/// Runs ragged sparse MQA over `a.n_rows` rows in tiles of at most `ws_cap` rows (workspace sized for `ws_cap`).
+void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void* stream);
+
 // ---- grouped output ---------------------------------------------------------------------------------------------
 
 struct AttnOutWeights {

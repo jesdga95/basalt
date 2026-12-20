@@ -151,7 +151,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             usage = {"prompt_tokens": len(ids), "completion_tokens": x["completion_tokens"],
                      "total_tokens": len(ids) + x["completion_tokens"],
                      # prompt tokens served from the conversation cache
-                     "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, len(ids))}}
+                     "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, len(ids))},
+                     # the completion tokens spent thinking, as /v1/responses reports them
+                     "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens", 0)}}
             last = chunk({}, finish)
             last["usage"] = None if include_usage else usage
             if x.get("timings"):
@@ -171,38 +173,71 @@ def _is_json(text: str) -> bool:
 
 
 def openai_collect(chunks) -> dict:
-    content, reasoning, by_index, last = [], [], {}, None
+    content: list[str] = []
+    reasoning: list[str] = []
+    append_content = content.append
+    append_reasoning = reasoning.append
+    by_index: dict = {}
+    last = None
     lps = None                                     # the tokens' logprobs, when the request asked
-    lps_reasoning, lps_tools = [], {}
+    lps_reasoning: list[dict] = []
+    lps_tools: dict[int, list[dict]] = {}
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
-        if "logprobs" in c["choices"][0]:
-            part = c["choices"][0]["logprobs"]
+        ch = c["choices"][0]
+        if "logprobs" in ch:
+            part = ch["logprobs"]
             if lps is None:
                 lps = []
             lps.extend(part["content"])
-            lps_reasoning.extend(part.get("reasoning_content") or [])
-            for t in part.get("tool_calls") or []:
-                lps_tools.setdefault(t["index"], []).extend(t["content"])
-        d = c["choices"][0]["delta"]
-        content.append(d.get("content") or "")
-        reasoning.append(d.get("reasoning_content") or "")
-        for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
-            cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
-                                                                        "function": {"name": "", "arguments": ""}})
-            cur["id"] = tc.get("id") or cur["id"]
-            fn = tc.get("function") or {}
-            cur["function"]["name"] += fn.get("name") or ""
-            cur["function"]["arguments"] += fn.get("arguments") or ""
+            rc = part.get("reasoning_content")
+            if rc:
+                lps_reasoning.extend(rc)
+            tc_lps = part.get("tool_calls")
+            if tc_lps:
+                for t in tc_lps:
+                    lps_tools.setdefault(t["index"], []).extend(t["content"])
+        d = ch["delta"]
+        text = d.get("content")
+        if text:
+            append_content(text)
+        rtext = d.get("reasoning_content")
+        if rtext:
+            append_reasoning(rtext)
+        tcs = d.get("tool_calls")
+        if tcs:                                    # streamed calls arrive in pieces: merge them by index
+            for tc in tcs:
+                idx = tc.get("index", len(by_index))
+                entry = by_index.get(idx)
+                if entry is None:
+                    entry = [None, [], []]
+                    by_index[idx] = entry
+                tc_id = tc.get("id")
+                if tc_id:
+                    entry[0] = tc_id
+                fn = tc.get("function")
+                if fn:
+                    name = fn.get("name")
+                    if name:
+                        entry[1].append(name)
+                    args = fn.get("arguments")
+                    if args:
+                        entry[2].append(args)
         last = c
-    calls = [by_index[i] for i in sorted(by_index)]
+    calls = []
+    if by_index:
+        for i in sorted(by_index):
+            cid, names, args = by_index[i]
+            calls.append({"id": cid, "type": "function",
+                          "function": {"name": "".join(names), "arguments": "".join(args)}})
     finish = last["choices"][0].get("finish_reason") if last is not None else "stop"
-    if finish != "tool_calls":
+    if finish != "tool_calls" and calls:
         calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside
     msg = {"role": "assistant", "content": "".join(content) or None}
-    if "".join(reasoning):
-        msg["reasoning_content"] = "".join(reasoning)
+    reasoning_text = "".join(reasoning)
+    if reasoning_text:
+        msg["reasoning_content"] = reasoning_text
     if calls:
         msg["tool_calls"] = calls
     if last is None:

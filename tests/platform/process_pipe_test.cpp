@@ -15,6 +15,7 @@
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -75,6 +76,33 @@ int main(int argc, char** argv) {
         basalt::platform::install_crash_handler();
         basalt::core::progress_at("decode", 17, 64);
         std::abort();
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--hard-exit") == 0) {
+        std::atexit([] {
+            std::fputs("atexit-ran\n", stderr);
+            std::fflush(stderr);
+        });
+        static std::mutex held;
+        std::mutex ready_mu;
+        bool ready = false;
+        std::thread sleeper([&] {
+            std::lock_guard<std::mutex> lk(held);
+            {
+                std::lock_guard<std::mutex> rk(ready_mu);
+                ready = true;
+            }
+            for (;;) std::this_thread::sleep_for(std::chrono::seconds(60));
+        });
+        sleeper.detach();
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> rk(ready_mu);
+                if (ready) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        std::fputs("before-hard-exit\n", stderr);
+        basalt::core::end_engine(basalt::core::kStallExit);
     }
     using namespace basalt::platform;
     const std::string self = module_path();
@@ -194,5 +222,22 @@ int main(int argc, char** argv) {
               "crash handler logs SIGABRT and stage to stderr");
     }
     std::remove(abort_log.c_str());
+
+    const std::string hard_log = temp_dir() + "/basalt_process_hard_exit_test.err";
+    PipedChild hard;
+    std::string hard_err;
+    check(spawn_piped({self, "--hard-exit"}, hard_log, hard, hard_err), "hard-exit child starts: " + hard_err);
+    if (hard.in_fd >= 0) {
+        const int rc = child_wait(hard.child, 10000);
+        check(rc == basalt::core::kStallExit, "end_engine hard-exits promptly with kStallExit (70)");
+        close_fd(hard.in_fd);
+        close_fd(hard.out_fd);
+        child_close(hard.child);
+        std::ifstream hf(hard_log);
+        std::string all((std::istreambuf_iterator<char>(hf)), std::istreambuf_iterator<char>());
+        check(all.find("before-hard-exit") != std::string::npos, "end_engine flushes stderr before terminating");
+        check(all.find("atexit-ran") == std::string::npos, "end_engine bypasses atexit and DLL teardown");
+    }
+    std::remove(hard_log.c_str());
     return failures ? 1 : 0;
 }

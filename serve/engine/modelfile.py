@@ -2,6 +2,7 @@
 its sections into memory, and the vision programs open the projector inside the file themselves."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import struct
@@ -69,11 +70,14 @@ def tokenizer_files(mf: ModelFile) -> dict[str, bytes]:
     return {n: mf.read("tokenizer/" + n) for n in TOKENIZER_SECTIONS if "tokenizer/" + n in mf.sections}
 
 
-def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True) -> dict:
+def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True, vision_exe: str | None = None) -> dict:
     """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it);
     ValueError names what is missing."""
     engine = Path(engine_bin).resolve()
-    side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: basalt-vision.exe on Windows
+    if vision_exe:
+        side = Path(vision_exe).resolve()
+    else:
+        side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: basalt-vision.exe on Windows
     if "vision/mmproj" not in mf.sections:
         raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
     if sidecar and not side.is_file():
@@ -84,12 +88,13 @@ def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True) -> dict:
 @dataclass(frozen=True)
 class ModelSpec:
     """One model the server runs. `engine_words` are its engine flags as given. `vision`: a GPU number as a string, "cpu"
-    or "dynamic". `gpu`: as --gpu."""
+    or "dynamic". `gpu`: as --gpu. `vision_exe`: optional custom path to the vision executable (for --vision cpu)."""
     path: str
     alias: str | None = None
     gpu: object = None
     vision: bool | str = False
     engine_words: tuple[str, ...] = ()
+    vision_exe: str | None = None
 
 
 def model_config(spec: ModelSpec, engine_bin: str) -> dict:
@@ -104,21 +109,31 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     words = with_conversation_dir(list(spec.engine_words), cdir)
     args = ["--model", path]   # settings come from the engine defaults and the server
     args += words
-    cdir.mkdir(parents=True, exist_ok=True)
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        if not isinstance(e, PermissionError) and e.errno != errno.EROFS:
+            raise
+        raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
+                      "Give the server user write access to the cache parent. In a container, check that /data is writable",
+                      str(cdir)) from e
     cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
-    if vision and dialect_for(cfg["arch"]).in_engine_vision:
+    if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-        if "vision/mmproj" not in mf.sections:
+        if dialect.vision_layers_key:
+            if not (meta.get("gguf_kv") or {}).get(dialect.vision_layers_key):
+                raise ValueError("this model file has no image encoder; drop --vision")
+        elif "vision/mmproj" not in mf.sections:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}
         return cfg
-    v = vision_config(mf, engine_bin, sidecar=vision != "dynamic") if vision else None
+    v = vision_config(mf, engine_bin, sidecar=vision != "dynamic", vision_exe=spec.vision_exe) if vision else None
     if v:
         v["mode"] = vision
         v["gpu"] = vision != "cpu"

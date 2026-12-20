@@ -1,0 +1,35 @@
+{
+  "submitter": "robatum",
+  "date": "2026-12-07",
+  "commit": "7f065b409b",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "4.0 x4"
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "Intel Core Ultra 7 255H, 16 cores",
+  "ram_gbps": 82.3,
+  "os": "Linux",
+  "quant": "UD-IQ3_XXS",
+  "kv": "int8",
+  "prefill_16k_tps": 2097.9,
+  "prefill_64k_tps": 2229.1,
+  "decode_tps": 155.4,
+  "decode_conv_tps": 92.8,
+  "decode_struct_tps": 197.4,
+  "decode_prose_tps": 92.3,
+  "accept_conv_pct": 75.0,
+  "accept_struct_pct": 96.7,
+  "accept_prose_pct": 63.7,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.6,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "eGPU over OCuLink (PCIe 4.0 x4) on a mini PC; Unsloth UD-IQ3_XXS pack converted with tools/convert. Prefill is bound by the x4 link."
+}

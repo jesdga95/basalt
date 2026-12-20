@@ -9,8 +9,8 @@
 //                           the router's own, normalised over the picks as the model normalises them.  LAMBDA in (0, 16];
 //                           the flag alone = the model's measured default (its scores' scale differs).
 //
-// Both are off by default and change the output: each one given is named in the start's lossy warning.  A model takes them
-// in its own parse_flag and resolves them in its finish_flags; a model without routed experts leaves them unknown.
+// Both are off by default and change the output: each one given is named in the start's lossy warning.  The flag table
+// (data/flags.toml) names the models that take them; each resolves them in its finish_flags.
 #pragma once
 
 #include <optional>
@@ -23,6 +23,7 @@ struct CommonOptions;
 namespace basalt::model {
 
 class FlagArgs;
+enum class Flag : int;   // flag_table.hpp
 
 struct RouteFlags {
     int tail_skip = 0;     ///< R; 0 = off, kTailSkipBare = given without a value (finish_route_flags makes it k-1)
@@ -31,9 +32,9 @@ struct RouteFlags {
     static constexpr float kPriorBare = -1.0f;
 };
 
-/// Takes --route-tail-skip or --route-prior with its optional value; false for any other flag.  A value out of range is
-/// an error line and `code` 2.
-bool parse_route_flag(const std::string& a, FlagArgs& args, RouteFlags& r, int& code);
+/// Reads --route-tail-skip or --route-prior (`flag`) with its optional value.  A value out of range is an error line
+/// and `code` 2.
+void read_route_flag(Flag flag, FlagArgs& args, RouteFlags& r, int& code);
 /// Once the model's routed experts per token (`top_k`) are known: the bare R becomes top_k - 1, an R of top_k or more is
 /// refused (exit code 2 after the error line, area `area`), the bare LAMBDA becomes `prior_bare`, and each flag on is
 /// added to o.lossy.

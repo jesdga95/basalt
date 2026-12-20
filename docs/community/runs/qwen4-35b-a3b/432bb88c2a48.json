@@ -1,0 +1,36 @@
+{
+  "submitter": "MrTukTuk",
+  "date": "2026-12-18",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 800,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 70.4,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 31170.1,
+  "prefill_64k_tps": 37893.6,
+  "decode_tps": 1118.7,
+  "decode_conv_tps": 664.5,
+  "decode_struct_tps": 1500.1,
+  "decode_prose_tps": 526.6,
+  "accept_conv_pct": 60.1,
+  "accept_struct_pct": 92.7,
+  "accept_prose_pct": 50.7,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Swift-Qwen4-35B-A3B-NVFP4 hybrid pack; row model field says plain Qwen4-35B-A3B, quant NVFP4."
+}

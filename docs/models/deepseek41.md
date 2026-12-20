@@ -5,7 +5,22 @@ quality: [precision](../precision/deepseek41.md).
 
 ## Pack
 
-Packs on [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt), built from Unsloth's GGUFs:
+The 1214 pack on [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt) is `DeepSeek-V4.1-Flash-1214-UD-IQ1_M`
+(about 260 GB), with the DSpark drafter and vision. [Unsloth's 1214 GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) convert from the first shard with
+the others beside it. For UD-IQ1_M, keep all five shards, including the metadata-only first shard and the Engram table
+in the last. The GGUF has the DSpark settings but no drafter weights. To include drafting and vision:
+
+```sh
+python3 tools/convert/convert.py --gguf UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf \
+    --dspark DeepSeek-V4.1-Flash-1214 --mmproj mmproj-BF16.gguf --out DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt
+```
+
+Use Unsloth's projector and the [matching DeepSeek release](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+for the drafter. The directory needs only `config.json`, `model.safetensors.index.json`, `tokenizer.json`,
+`tokenizer_config.json` and the shards containing `mtp.*` (44 to 46 of 48). Omit `--dspark` for plain decode or
+`--mmproj` for text only. A standalone drafter GGUF also works with [`--dspark`](../model-file/deepseek.md#deepseek-pack).
+
+1017 packs on [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt), built from Unsloth's GGUFs:
 `DeepSeek-V4.1-Flash-1017-UD-IQ1_M` (about 260 GB) and `-UD-IQ2_XXS` (about 285 GB, closer to BF16, slower when experts spill to disk). Its layout and the DSpark section: [model file](../model-file/deepseek.md#deepseek-pack).
 
 Unsloth's `-UD-Q2_K_XL` (about 343 GB, MXFP4 and IQ3_S down experts, a Q5_K Engram table) has no published pack; it converts
@@ -16,11 +31,47 @@ python3 tools/convert/convert.py --gguf DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL-0000
     --out DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL.basalt
 ```
 
-An NVFP4 pack, `DeepSeek-V4.1-Flash-1017-NVFP4` (about 428 GB), is built from NVIDIA's NVFP4 checkpoint: NVFP4 routed
-experts, the FP8 projections as Q8_0, the MXFP4 Engram table (a UD set's Engram may be IQ4_NL, Q5_K, Q6_K, MXFP4 or
-MXFP8; [how](../model-file/deepseek.md#deepseek-nvfp4-pack)). It is meant for
+An NVFP4 pack, `DeepSeek-V4.1-Flash-1017-NVFP4` (about 428 GB, made from NVIDIA's NVFP4 checkpoint), loads too: NVFP4
+routed experts, the FP8 projections as Q8_0, the MXFP4 Engram table (a UD set's Engram may be IQ4_NL, Q5_K, Q6_K, MXFP4 or
+MXFP8). It is meant for
 machines whose RAM holds most of its experts (about 320 GB or more); with less, most experts are read from the SSD and decode
 is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W + 180 W).
+
+A native pack is built from DeepSeek's release itself (`deepseek-ai/DeepSeek-V4.1-Flash-1214` or `-1017`, about 476 GiB):
+MXFP4 routed experts bit for bit, the FP8 projections as MXFP8 with their own codes and scales, the FP8 Engram table, the
+BF16 embedding and head, and the release's drafter and vision tower ([how](../model-file/deepseek.md#deepseek-native-pack)):
+
+```sh
+python3 tools/convert/convert.py --checkpoint DeepSeek-V4.1-Flash-1214 --stream-shards --out DeepSeek-V4.1-Flash-1214.basalt
+```
+
+### Community STQ packs
+
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs use Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) to reduce loaded RAM + VRAM footprint while keeping KLD low (see measured WikiText-2 KLD and sizes in [precision](../precision/deepseek41.md#1214-stq-packs)).
+
+**1214 checkpoint packs** — directly quantized from `deepseek-ai/DeepSeek-V4.1-Flash-1214`, keeping the native `MXFP8/BF16` trunk, `BF16` vision projector, `Q8_0` DSpark drafter and a `Q6_K` Engram table (`150.2 GiB`, streamed directly from NVMe with `--ple-io direct`, `0 GiB` RAM). Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt) ([precision](../precision/deepseek41.md#1214-stq-packs)):
+
+| Pack | Routed experts avg bpw | Disk *(incl. `150.2 GiB` Engram)* | Loaded (RAM + VRAM) | Target system RAM |
+|---|---:|---:|---:|---|
+| `DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt` | 3.25 | 374.4 GiB | ~217 GiB | 256 GB+ / multi-GPU |
+| `DeepSeek-V4.1-Flash-1214-STQ-2.750bpw.basalt` | 2.75 | 342.8 GiB | ~185 GiB | 192 to 256 GB |
+| `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` | 2.25 | 311.1 GiB | ~154 GiB | 192 GB |
+| `DeepSeek-V4.1-Flash-1214-STQ-1.750bpw.basalt` | 1.75 | 279.5 GiB | 122.1 GiB | 128 to 192 GB (Linux) |
+
+**1017 checkpoint packs** — Q8_0 trunk, Q6_K output head, Q5_K Engram table (read from disk), Q8_0 DSpark drafter and vision projector. Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) ([precision](../precision/deepseek41.md#against-the-bf16-reference)):
+
+| Pack | Routed experts avg bpw | Disk | Loaded (RAM + VRAM) | System RAM |
+|---|---:|---:|---:|---|
+| `DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt` | 1.75 | 254.1 GiB | 121.0 GiB | 128 to 192 GB |
+| `DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt` | 2.14 | 278.7 GiB | 145.6 GiB | 192 GB |
+
+Run on one GPU, two GPUs in `split` mode (matched pairs), or two or more GPUs in `peer` mode (asymmetric pairs or 3+ cards):
+
+```sh
+bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --ple-io direct
+bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode split --ple-io direct
+bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
+```
 
 ## Memory
 
@@ -37,7 +88,9 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
   rows, and a chunk's Engram reads. A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
   is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest, so the RAM tier,
   the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
-  pinned pages (`RAM floor X GiB of N GiB free`). N places short puts N experts of every layer in the file, with a warning naming
+  pinned pages (`RAM floor X GiB of N GiB free`). In a split each card's tier reads the free RAM less what the tiers
+  before it planned, so the two share one machine's RAM: the second sizes itself against what is left, and what still
+  falls short goes to the file. N places short puts N experts of every layer in the file, with a warning naming
   the RAM to free.
 - **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram`
   reserves its RAM before the expert tier is sized, then stages the table sequentially into 2 MiB-aligned anonymous memory
@@ -59,6 +112,7 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
   `--vision dynamic` has no card memory at rest: a request's pictures borrow the encoder's weights and work buffers from the tier's copies
   beside the homes (all the copies when those do not hold them), and the tier takes them back and refills them when the pictures are read.
   The homes keep 1.5 GiB free beside them when the pack carries a projector, with vision on or off, so the plan is the same either way.
+  Packs with a `Q6_K` output head allocate an optional 2-bit verify-head proxy (`q6k_vhead`, about 197 MiB at `5120 x 129280`) only **after** the expert tier attaches and only on a card where every layer's experts are already GPU-resident with spare headroom above the reserve floor, remaining KV growth reserve, and kernel-module reserve (shared in place by DSpark on the head card, or packed on card 0 in `split` mode when card 0 also meets the headroom gate). Tight or partially GPU-resident cards pay 0 bytes and lose 0 expert slots, staying on full exact `native_mmvq`.
 - **Cache precision:** `--kv fp8` (default) stores the caches as the model's reference rounds them, 920 bytes per position;
   `--kv fp16` keeps the unrounded values, 3,200 bytes per position (a 1M context about 3.2 GiB). [precision](../precision/deepseek41.md#where-each-stage-rounds)
 - **Refused flags:** `--rope-*`, `--yarn-*` (YaRN is part of the model).
@@ -72,7 +126,7 @@ modes it runs.
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
   refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
-  `-DPEER_ADA=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
+  `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
   three to five cards.
 - **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..39`
   with the output head and sampling; each card runs its own expert tier over one shared CPU expert pool, and the DSpark drafter is
@@ -82,6 +136,7 @@ modes it runs.
   `peer` stays faster because the slower card paces its layers.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate
   0.2805 against 0.2794); the same text with the tier frozen.
+- **STQ (`v8`) packs:** supported on single GPU, two-GPU `split`, and multi-GPU `peer` (including `-DPEER_ADA=ON` for sm_89 and `-DPEER_AMPERE=ON` for sm_86 / sm_80 peer cards). When host RAM holds the remaining experts with zero file spill, peer slots pack to each expert's exact 256-byte-aligned blob size; prompts >= 64 tokens split peer-homed and rate-balanced RAM experts across the cards in parallel (`StqPeerPrefill`), falling back to single-card staging if peer VRAM is tight.
 
 ## Long prompts
 
@@ -105,6 +160,16 @@ modes it runs.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.
 
+## Tool calls
+
+With tools offered, the server discards a DSML call block whose first parameter has no enclosing invocation.
+Text after the block remains visible. An unrecognized opening marker can still arrive as text. Never execute
+tool syntax extracted from prose. Use the API's structured calls and validate the tool name and arguments.
+
+Use `tool_choice: "required"` only on turns that must call a tool. With automatic choice, prose remains valid.
+Setting `strict: true` enables the tools grammar when it is off. It adds no second grammar when already on.
+`--force-call-on-reopen` applies to block-based thinking dialects and has no effect here.
+
 ## Drafting
 
 On when the pack has the DSpark drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance. Under
@@ -116,7 +181,7 @@ chances (calibrated by how often drafts of that chance were accepted) and the ro
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
 `--spec N` caps the window (default 6: the last accepted token plus the whole block; at most 8). `--spec 0` turns it off. Each
 drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-40x384-dspark.prof`. The start line:
+`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
@@ -127,7 +192,7 @@ basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, wind
 Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`:
 
 - The drafter takes 2.41 GiB of the main card with 32 experts per stage, 7.47 GiB with all 128 (which leaves 28 to 29 experts per
-  layer in the file). A block takes 1.4 ms.
+  layer in the file). A block takes 1.4 ms. On `Q6_K`-head packs, the drafter reuses the main model's ~197 MiB `q6k_vhead` proxy in place when on the head card (0 extra VRAM), or packs its own ~197 MiB proxy copy after expert-tier attachment when placed off the head card in `split` mode and that card has full expert residency plus spare headroom (0 bytes and 0 displaced slots on tight cards).
 - Greedy, 800 tokens, cold, tok/s (tokens per window):
 
 | | Code | Conversation | Prose |
@@ -143,15 +208,15 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 ## Parallel slots
 
 Slots share one decode stream through the shared batch driver ([batching](../architecture/batching.md)), as on every model: a round
-runs the busy slots' windows as one batch of up to 64 rows, each slot's window at most 8. The attention's projections (window latent,
+runs the busy slots' windows as one batch of 8 rows a slot up to 64 (sized for `--max-running` at start), each slot's window at most 8. The attention's projections (window latent,
 query path, grouped output) run once over every row, each slot's ring, compressor, indexer and sparse attention on its own
 conversation; the routed experts of the batch are one lookup, each distinct expert computed once over the rows that routed to it.
 The lossy routing flags route a batch's rows as they route a solo window. Each slot drafts as a single stream does, from the
-drafter's window rows of its own conversation, and the engine keeps drafts only in the rounds where they measured more tokens a
-millisecond (`measured_rounds`): a wide window's cost is its missed experts' bytes, so drafts rarely pay once many slots run. The
-slots share one drafter.
+drafter's window rows of its own conversation, and a calibrated window cost model (`measured_rounds` + `routed_experts`) prices
+each draft row by its acceptance chance against the round's measured cost, pruning low-value drafts down to one row per slot while
+keeping high-confidence drafts in one unsplit batch window. The slots share one drafter.
 
-Up to 64 slots run at once with no setting, on one card or two alike (`--max-running` caps them). A slot costs nothing idle: its
+One request runs at a time unless `--max-running N` asks for up to 64 slots, on one card or two alike. A slot costs nothing idle: its
 rings, compressor state, logits and drafter rows are one region of the card's KV pool, mapped with its first position, and its
 compressed caches come from the same pool as the conversation grows; the expert tier is sized beside one conversation of the whole
 context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between

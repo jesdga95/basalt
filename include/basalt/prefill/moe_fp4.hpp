@@ -88,6 +88,7 @@ struct Product {
     int64_t blocks = 0;
     const int32_t* dst_ids = nullptr;
     float gate_softcap = 0.0f, up_softcap = 0.0f;
+    float swiglu_limit = 0.0f;   ///< optional clamped SwiGLU limit (> 0: gate <= limit, up in [-limit, limit], IEEE expf)
     bool two = false;   ///< the activations as two FP4 terms (quantize's `two`: planes of 2 * w_cols values a row)
     /// A layer's gate/up product (base set, swiglu): the tail-scaled GELU gate (tanh form) gelu(g s_gate) (u s_up) s_down
     /// in place of the SwiGLU (no softcaps).
@@ -157,6 +158,18 @@ struct Batch {
 bool tma_fits(int n_embd, int ff);
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);
+/// TP=2: one layer's batches with the down product's FP4 rows scaled by the full row's amax (both ranks' ff halves),
+/// as one card scales them: every batch's gate/up and this rank's amax (in pick order) into buf[rank * rows + j],
+/// exchange (a sum across the ranks of 2 rows floats, buf zeroed first), then every batch's quantize and down.
+/// `buf` holds 3 rows + 4 floats; rows = the batches' total_rows.
+struct TpAmax {
+    float* buf = nullptr;
+    int rank = 0;
+    void (*exchange)(void* user, float* buf, int64_t n, void* stream) = nullptr;
+    void* user = nullptr;
+    const int32_t* slot = nullptr;   ///< [rows]: pick t * k + j -> its grouped row (each rank groups its own way)
+};
+void run_batches_tp(const Batch* bs, int nb, const TpAmax& h, void* stream);
 
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void warm();

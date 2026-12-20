@@ -1,0 +1,37 @@
+{
+  "submitter": "shu05",
+  "date": "2026-12-09",
+  "commit": "b22da87665",
+  "engine_version": "0.7.1",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 19.7
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "12th Gen Intel Core i9-12900K, 16 cores",
+  "ram_gbps": 42.8,
+  "os": "Linux",
+  "quant": "IQ3_S",
+  "kv": "int8",
+  "prefill_16k_tps": 7063.1,
+  "prefill_64k_tps": 9963.7,
+  "decode_tps": 387.5,
+  "decode_conv_tps": 226.5,
+  "decode_struct_tps": 480.7,
+  "decode_prose_tps": 225.9,
+  "accept_conv_pct": 66.2,
+  "accept_struct_pct": 97.7,
+  "accept_prose_pct": 61.9,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 7.0,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "self-converted IQ3_S pack (Qwen3.8-Flash-Next-GSQ-RCO-abliterated GGUF + official MTP drafter); DDR4 platform, 92 GiB RAM, no SSD spill"
+}

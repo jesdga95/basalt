@@ -12,11 +12,10 @@ import time
 import uuid
 import queue
 from pathlib import Path
-from typing import NamedTuple
 
 from serve.engine import lifeline
 from serve.engine.image_source import VIDEO, ImageSources, load_image
-from serve.engine.process import frame_pipes
+from serve.engine.media_file import Media, MediaFile, MediaManifest, ReadMedia, VideoRows, _unlink_quietly, trim_raw_keys, video_rows
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -37,12 +36,16 @@ PILLOW_FORMATS = ("JPEG", "PNG", "BMP", "GIF", "WEBP", "TIFF", "AVIF", "HEIF", "
 _decodes = threading.Semaphore(4)               # reads run outside the request turn: this bounds Pillow's memory
 
 
-def _unlink_quietly(path: Path) -> None:
-    """Drop a scratch file; on Windows the encoder can still hold it open, and a request must not fail for that."""
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        pass
+def _enc_path(path) -> str:
+    """Quote a path the sidecar's ENC or ENCV line would otherwise split: the sidecar reads \\ and \" escapes."""
+    text = os.fspath(path)
+    if not isinstance(text, str):
+        raise TypeError("encoder paths must be text")
+    if "\r" in text or "\n" in text or "\0" in text:
+        raise ValueError("encoder paths cannot contain CR, LF or NUL")
+    if not any(ch.isspace() or ch == '"' for ch in text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
@@ -70,9 +73,10 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
 
 
 def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
-    """Whether the model in the file `path` has no such flag; `group` is the flag and its values."""
+    """Whether the model refuses the flag. Trailing help exits after parsing the group, before GPU planning."""
+    # Keep dry-run mode even if an incomplete group consumes the help argument as its value.
     try:
-        run = subprocess.run([engine_bin, "--model", path, *group, "--gpu-plan"], capture_output=True, text=True,
+        run = subprocess.run([engine_bin, "--model", path, "--gpu-plan", *group, "--help"], capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -164,32 +168,22 @@ def _vision_dir(exe=None) -> Path:
     return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
 
 
-class VideoRows(NamedTuple):
-    """An encoded video: `groups` records of `rows` rows each, and each group's time in seconds."""
-    groups: int
-    rows: int
-    times: list
-
-
-def video_rows(line: str) -> VideoRows:
-    """A video reply's `OK <groups> <nx> <ny> <ms> <time,...>` as VideoRows."""
-    w = line.split()
-    return VideoRows(int(w[1]), int(w[2]) * int(w[3]), [float(t) for t in w[5].split(",")])
-
-
 class Vision:
     """The resident `basalt-vision` encoder: `ENC <image> <out>` and `ENCV <video> <out>` lines in, embeddings out,
     cached by content hash."""
 
+    mode = "cpu"
+
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, owns_log: bool = False):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
         args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
+        self.mode = "gpu" if cfg.get("gpu") else "cpu"
         self._owns_log = owns_log
         if isinstance(log, (str, os.PathLike)):
             log = open(log, "a", encoding="utf-8")
             self._owns_log = True
         self._log = log
-        self.dir = _vision_dir(cfg["vision_bin"])
+        self._init_workdir(cfg["vision_bin"])
         self.spawn = (args, log, env)                   # to start again
         self.stopped = False
         self.ready_s = 0.0                              # last start's time to READY
@@ -197,9 +191,13 @@ class Vision:
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}  # LRU cache: file, image tokens, bytes, publish digest
         self.cache_bytes = 0
+        self.media_cache = bool(cfg.get("media_cache", False))
+        self._verified_blobs: dict[str, bytes] = {}
+        self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
         self.raw_keys: dict[str, str] = {}              # raw image sha256 -> normalized cache key
+        self.seen = ReadMedia()
         if start:
             try:
                 self._start()
@@ -208,6 +206,26 @@ class Vision:
                 raise
         else:
             self.stopped = True
+
+    def _init_workdir(self, exe) -> None:
+        self._workdir_lock = threading.Lock()
+        self._workdir_exe = exe
+        self._workdir_closed = False
+        self.dir = _vision_dir(exe)
+
+    def _ensure_workdir(self) -> Path:
+        with self._workdir_lock:
+            if self._workdir_closed:
+                raise ValueError("the vision encoder has shut down")
+            if not self.dir.is_dir():
+                self.dir = _vision_dir(self._workdir_exe)   # keep the encoder's Windows integrity label
+            return self.dir
+
+    def _close_workdir(self) -> None:
+        with self._workdir_lock:
+            self._workdir_closed = True
+        getattr(self, "_verified_blobs", {}).clear()
+        shutil.rmtree(self.dir, ignore_errors=True)
 
     def _cleanup_proc(self, proc=None) -> None:
         """Kill, reap, and close the pipes of a sidecar child process."""
@@ -237,6 +255,8 @@ class Vision:
             self.proc = None
 
     def _start(self):
+        from serve.engine.process import frame_pipes  # keep the server dependencies out of config parsing
+
         args, log, env = self.spawn
         t0 = time.time()
         proc = lifeline.popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log or subprocess.DEVNULL,
@@ -319,7 +339,7 @@ class Vision:
                     rkey = hashlib.sha256(raw).hexdigest()[:32]
                     with lock:
                         nkey = raw_keys.get(rkey)
-                        hit = nkey is not None and nkey in cache
+                        hit = nkey is not None and (nkey in cache or self._named(nkey) is not None)
                 if hit:
                     data = raw
                 else:
@@ -328,8 +348,7 @@ class Vision:
                         nkey = hashlib.sha256(data).hexdigest()[:32]
                         with lock:
                             raw_keys[rkey] = nkey
-                            if len(raw_keys) > 256:
-                                raw_keys.pop(next(iter(raw_keys)))
+                            trim_raw_keys(raw_keys)
                 total += len(data)
                 if total > IMAGE_REQUEST_BYTES:
                     raise ValueError(f"the request's images are larger than {IMAGE_REQUEST_BYTES >> 20} MiB")
@@ -368,7 +387,7 @@ class Vision:
             import io
             from PIL import Image, UnidentifiedImageError
         except ImportError:
-            raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
+            raise ValueError("this image format needs Pillow (`uv sync` in the Basalt folder); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
             Image.init()                                 # plugin sets differ between builds
@@ -401,67 +420,91 @@ class Vision:
 
     def encode(self, images: list[bytes]) -> tuple[Path, list[int]]:
         """Encode a request's images (from read) into one embeddings file; return it and each image's token count."""
-        pins = []
-        try:
-            encoded = self._encode_pinned(images, pins)
-            combined = self.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
-            try:
-                with open(combined, "wb") as f:
-                    for blob, _ in encoded:             # the bytes verified at the hit, not a second read of the file
-                        f.write(blob)
-            except BaseException:                       # no partial file is left behind
-                _unlink_quietly(combined)
-                raise
-            return combined, [n for _, n in encoded]
-        finally:
-            with self.lock:
-                for k in pins:
-                    self.pinned[k] -= 1
-                    if not self.pinned[k]:
-                        del self.pinned[k]
-                self._evict()
+        return self.encode_media([("image", data, None) for data in images])
 
     def encode_media(self, jobs: list) -> tuple[Path, list]:
         """Encode a request's images and videos, (kind, bytes, video options) in prompt order, into one embeddings
         file; return it and per item an image's token count or a video's VideoRows."""
         pins = []
         try:
-            images = self._encode_pinned([data for kind, data, _ in jobs if kind == "image"], pins)
-            parts, k = [], 0
-            for kind, data, opts in jobs:
-                if kind == "image":
-                    parts.append(images[k])             # (verified bytes, token count)
-                    k += 1
-                else:
-                    parts.append(self._encode_video(data, opts or {}, pins))   # (verified bytes, VideoRows)
-            combined = self.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
-            try:
-                with open(combined, "wb") as f:
-                    for blob, _ in parts:
-                        f.write(blob)
-            except BaseException:
-                _unlink_quietly(combined)
-                raise
-            return combined, [r for _, r in parts]
+            media = self._gather(jobs, pins)
+            return self._combine(jobs, media), [m.rows for m in media]
         finally:
-            with self.lock:
-                for k in pins:
-                    self.pinned[k] -= 1
-                    if not self.pinned[k]:
-                        del self.pinned[k]
-                self._evict()
+            self._unpin(pins)
 
-    def _encode_video(self, data: bytes, opts: dict, pins: list[str]) -> tuple[bytes, VideoRows]:
+    def _gather(self, jobs: list, pins: list[str], need: set | None = None) -> list[Media]:
+        """The request's pictures and videos; without bytes those the engine has read before, unless `need` has their
+        place."""
+        places = [i for i, (kind, _, _) in enumerate(jobs) if kind == "image"]
+        images = dict(zip(places, self._encode_pinned([jobs[i][1] for i in places], pins,
+                                                      {k for k, i in enumerate(places) if need and i in need})))
+        return [images[i] if kind == "image" else self._encode_video(data, opts or {}, pins, bool(need) and i in need)
+                for i, (kind, data, opts) in enumerate(jobs)]
+
+    def _unpin(self, pins: list[str]) -> None:
+        with self.lock:
+            for k in pins:
+                self.pinned[k] -= 1
+                if not self.pinned[k]:
+                    del self.pinned[k]
+            self._evict()
+
+    def _named(self, key: str, needed: bool = False) -> Media | None:
+        """A picture or video whose name can stand for it in the request; None when its bytes have to go with it."""
+        seen = getattr(self, "seen", None)
+        return None if needed or seen is None or getattr(self, "media_cache", False) else seen.get(key)
+
+    def _carried(self, key: str, blob: bytes) -> Media:
+        """A cached picture or video with its bytes. Encoded again it keeps the name the engine has read it under."""
+        _, tokens, _, digest = self.cache[key]
+        known = self.seen.get(key)
+        return Media(key, known.name if known else digest, self.videos.get(key, tokens), blob)
+
+    def _combine(self, jobs: list, media: list[Media]):
+        if not getattr(self, "media_cache", False):
+            return MediaFile(self, jobs, media)
+        blobs = [m.blob for m in media]
+        handles = []
+        if getattr(self, "in_engine", False):
+            with self.lock:
+                by_blob = {id(blob): self._media_handles.get(k) for k, blob in self._verified_blobs.items()}
+                handles = [by_blob.get(id(blob)) for blob in blobs]
+        combined = self._ensure_workdir() / f"req-{uuid.uuid4().hex[:12]}.sve"
+        try:
+            with open(combined, "wb") as f:
+                if handles and all(handles):
+                    f.write(("SVM1\n" + "\n".join(handles) + "\n").encode("ascii"))
+                else:
+                    for blob in blobs:
+                        f.write(blob)
+        except BaseException:
+            _unlink_quietly(combined)
+            raise
+        if handles and all(handles):
+            def invalidate():
+                # Other in-flight requests may still own manifests; each can retry independently.
+                with self.lock:
+                    stale = set(handles)
+                    for key, handle in list(self._media_handles.items()):
+                        if handle in stale:
+                            del self._media_handles[key]
+            return MediaManifest(combined, blobs, invalidate)
+        return combined
+
+    def _encode_video(self, data: bytes, opts: dict, pins: list[str], needed: bool = False) -> Media:
         """One video through ENCV, cached by its bytes and the sampling asked for."""
         words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
         key = hashlib.sha256(data + b"\0" + words.encode()).hexdigest()[:32]
         with self.lock:
+            if (named := self._named(key, needed)) is not None:
+                return named
             self._pin(key, pins)
             blob = self._read_verified(key)
             if blob is not None and key in self.videos:
-                return blob, self.videos[key]
+                return self._carried(key, blob)
             tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
-            vid, part, out = self.dir / f"{key}-{tag}.vid", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
+            directory = self._ensure_workdir()
+            vid, part, out = directory / f"{key}-{tag}.vid", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
             vid.write_bytes(data)
             try:
                 line = self._encv(vid, part, words)
@@ -475,7 +518,7 @@ class Vision:
             rows = video_rows(line)
             self.videos[key] = rows
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
-            return blob, rows
+            return self._carried(key, blob)
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """One ENCV round trip with the sidecar: its `OK <groups> ...` or `ERR ...` line."""
@@ -483,7 +526,7 @@ class Vision:
             self.stopped = True
             return ""
         try:
-            self.proc.stdin.write(f"ENCV {video} {out} {words}\n".rstrip() + "\n")
+            self.proc.stdin.write(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip() + "\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True
@@ -506,19 +549,21 @@ class Vision:
         if key in self.cache:
             self.cache[key] = self.cache.pop(key)
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
-        return [self._encode_one(data, pins) for data in images]
+    def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
+        return [self._encode_one(data, pins, i in need) for i, data in enumerate(images)]
 
-    def _encode_one(self, data: bytes, pins: list[str]) -> tuple[bytes, int]:
+    def _encode_one(self, data: bytes, pins: list[str], needed: bool = False) -> Media:
         rkey = hashlib.sha256(data).hexdigest()[:32]
         raw_keys = getattr(self, "raw_keys", {})
         with self.lock:
             nkey = raw_keys.get(rkey)
+            if (named := self._named(nkey or rkey, needed)) is not None:
+                return named
             if nkey is not None:
                 blob = self._read_verified(nkey)
                 if blob is not None:
                     self._pin(nkey, pins)
-                    return blob, self.cache[nkey][1]
+                    return self._carried(nkey, blob)
         if nkey is not None:
             data = self.normalize(data)
             key = hashlib.sha256(data).hexdigest()[:32]
@@ -528,11 +573,12 @@ class Vision:
             self._pin(key, pins)
             blob = self._read_verified(key)
             if blob is not None:
-                return blob, self.cache[key][1]
+                return self._carried(key, blob)
             # the image and the encoder's answer are written under names of this attempt: the encoder holds the image
             # while it reads it, so a second attempt at the same image must not write under that open handle
             tag = uuid.uuid4().hex[:8]
-            img, part, out = self.dir / f"{key}-{tag}.img", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
+            directory = self._ensure_workdir()
+            img, part, out = directory / f"{key}-{tag}.img", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
             img.write_bytes(data)
             try:
                 line = self._enc(img, part)
@@ -543,7 +589,7 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             os.replace(part, out)                                      # published whole: a reader never sees half of it
-            return self._remember(key, out, int(line.split()[1]))
+            return self._carried(key, self._remember(key, out, int(line.split()[1]))[0])
 
     def _enc(self, img: Path, out: Path) -> str:
         """One ENC round trip with the sidecar: its `OK <n> ...` or `ERR ...` line."""
@@ -551,7 +597,7 @@ class Vision:
             self.stopped = True
             return ""
         try:
-            self.proc.stdin.write(f"ENC {img} {out}\n")
+            self.proc.stdin.write(f"ENC {_enc_path(img)} {_enc_path(out)}\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True
@@ -574,11 +620,15 @@ class Vision:
         blob = out.read_bytes()
         self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
         self.cache_bytes += len(blob)
+        if getattr(self, "media_cache", False):
+            self._verified_blobs[key] = blob
         self._evict()
         return blob, n
 
     def _read_verified(self, key: str) -> bytes | None:
-        """A cache hit as the verified bytes the request will send, or None to fall through to a re-encode. The file is
+        """A cache hit as the verified bytes the request will send, or None to fall through to a re-encode.
+        The diagnostic memory cache retains the immutable publish bytes under the same eviction budget. Disk changes
+        cannot alter those bytes. Otherwise the file is
         read ONCE and its digest checked against the one taken at publish, and it is THIS read's bytes the caller writes
         into its combined file, so a same-user Low process that swaps the cached .sve after this point cannot change what
         the model receives for this request. Residuals provenance cannot close while the scratch dir is Low-writable (the
@@ -588,6 +638,10 @@ class Vision:
         entry = self.cache.get(key)
         if entry is None:
             return None
+        if getattr(self, "media_cache", False):
+            blob = self._verified_blobs.get(key)
+            if blob is not None:
+                return blob
         try:
             blob = entry[0].read_bytes()
         except OSError:
@@ -601,6 +655,8 @@ class Vision:
     def _forget(self, key: str) -> None:
         """Drop a cache entry and its file when provenance fails. The caller's pin is left in place, so the image is
         re-encoded rather than left missing under a request that is already using it."""
+        getattr(self, "_media_handles", {}).pop(key, None)
+        getattr(self, "_verified_blobs", {}).pop(key, None)
         entry = self.cache.pop(key, None)
         if entry is not None:
             _unlink_quietly(entry[0])
@@ -611,24 +667,27 @@ class Vision:
         for k in [k for k in self.cache if k not in self.pinned]:
             if self.cache_bytes <= VISION_CACHE_BYTES:
                 break
+            getattr(self, "_media_handles", {}).pop(k, None)
+            getattr(self, "_verified_blobs", {}).pop(k, None)
             path, _, size, _ = self.cache.pop(k)
             _unlink_quietly(path)
             self.cache_bytes -= size
             self.videos.pop(k, None)
 
     def _quit(self):
-        proc = self.proc
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-                proc.wait(timeout=10)
-        except Exception:
-            pass
-        self._cleanup_proc(proc)
+        with self.lock:                                   # the encodes write under it: QUIT must not split one
+            proc = self.proc
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    proc.wait(timeout=10)
+            except Exception:
+                pass
+            self._cleanup_proc(proc)
 
     def close(self):
         """Shutdown: the encoder quits, and its work folder goes with the embeddings cached in it."""
@@ -639,7 +698,7 @@ class Vision:
             except OSError:
                 pass
             self._log = None
-        shutil.rmtree(self.dir, ignore_errors=True)
+        self._close_workdir()
 
 
 class EngineVision(Vision):
@@ -648,19 +707,27 @@ class EngineVision(Vision):
     in_engine = True
 
     def __init__(self, cfg: dict):
-        self.dir = _vision_dir(cfg.get("engine_bin"))   # the engine process writes the .part: gate on its image label
+        self.mode = "dynamic"
+        self._init_workdir(cfg.get("engine_bin"))       # the engine process writes the .part: gate on its image label
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False
         self.ready_s = 0.0
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}
         self.cache_bytes = 0
+        self.media_cache = bool(cfg.get("media_cache", False))
+        self._verified_blobs: dict[str, bytes] = {}
+        self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
         self.raw_keys: dict[str, str] = {}
+        self.seen = ReadMedia()
 
     def attach(self, engine) -> None:
-        self.engine = engine
+        with self.lock:
+            self._media_handles.clear()
+            self.seen.clear()
+            self.engine = engine
 
     def video_state(self):
         """Whether the engine's encoder reads video, from its start lines; None before the engine has run."""
@@ -681,26 +748,41 @@ class EngineVision(Vision):
 
     def close(self):
         """Shutdown: the work folder goes with the embeddings cached in it."""
-        shutil.rmtree(self.dir, ignore_errors=True)
+        self._close_workdir()
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
-        """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
-        keys, datas = [], {}
+    def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
+        """Every image whose rows the request has to carry and that is not cached goes to the engine in one ENC, so it
+        borrows its slots once."""
+        keys, datas = [], {}                              # each key is pinned where it is known; datas[k] hashes to k
+        named = {}                                        # index -> an image sent by its name
+        results = {}                                      # key -> an image with the verified bytes the model gets
         raw_keys = getattr(self, "raw_keys", {})
         rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
         need_norm = []
         with self.lock:
             for i, (data, rkey) in enumerate(zip(images, rkeys)):
                 nkey = raw_keys.get(rkey)
-                if nkey is not None and nkey in self.cache:
-                    keys.append(nkey)
-                    datas[nkey] = data
-                elif nkey is not None:
-                    keys.append(None)
-                    need_norm.append((i, data, rkey))
-                else:
+                if (known := self._named(nkey or rkey, i in need)) is not None:
+                    keys.append(known.key)
+                    named[i] = known
+                    continue
+                if nkey is None:
                     keys.append(rkey)
                     datas[rkey] = data
+                    self._pin(rkey, pins)
+                    continue
+                # read() left these bytes as they came, so only the cached answer can stand for them: it is read
+                # here, as on the sidecar path. Without it the image is normalized again, never encoded as it came.
+                if nkey not in results:
+                    blob = self._read_verified(nkey)
+                    if blob is not None:
+                        results[nkey] = self._carried(nkey, blob)
+                if nkey in results:
+                    keys.append(nkey)
+                    self._pin(nkey, pins)
+                else:
+                    keys.append(None)
+                    need_norm.append((i, data, rkey))
         normalized = [(i, rkey, self.normalize(data)) for i, data, rkey in need_norm]
         with self.lock:
             for i, rkey, data in normalized:
@@ -708,34 +790,44 @@ class EngineVision(Vision):
                 raw_keys[rkey] = key
                 keys[i] = key
                 datas[key] = data
-            for k in keys:
-                self._pin(k, pins)
-            results = {}                                  # key -> (verified bytes, tokens): the same read the model gets
+                self._pin(key, pins)
+
+            def answer():
+                return [named.get(i) or results[k] for i, k in enumerate(keys)]
+
             todo = []
-            for k in dict.fromkeys(keys):
+            for k in dict.fromkeys(k for i, k in enumerate(keys) if i not in named):
+                if k in results:
+                    continue
                 blob = self._read_verified(k)
                 if blob is None:
                     todo.append(k)
                 else:
-                    results[k] = (blob, self.cache[k][1])
+                    results[k] = self._carried(k, blob)
+            if not todo:
+                return answer()
             # per attempt, as on the sidecar path: the engine holds an image while it reads it
             tag = uuid.uuid4().hex[:8]
-            jobs = [(self.dir / f"{k}-{tag}.img", self.dir / f"{k}-{tag}.part") for k in todo]
+            directory = self._ensure_workdir()
+            jobs = [(directory / f"{k}-{tag}.img", directory / f"{k}-{tag}.part") for k in todo]
             try:
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
-                if jobs:
-                    lines = self.engine.encode_images(jobs)
-                    for k, (_, part), line in zip(todo, jobs, lines):
-                        n = int(line.split()[1])              # an ERR line raises here, as it did before
-                        out = self.dir / f"{k}.sve"
-                        os.replace(part, out)                 # published whole: a reader never sees half of it
-                        results[k] = self._remember(k, out, n)
+                register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
+                lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
+                for k, (_, part), line in zip(todo, jobs, lines):
+                    n = int(line.split()[1])              # an ERR line raises here, as it did before
+                    out = directory / f"{k}.sve"
+                    os.replace(part, out)                 # published whole: a reader never sees half of it
+                    results[k] = self._carried(k, self._remember(k, out, n)[0])
+                    handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
+                    if register and handle:
+                        self._media_handles[k] = handle
             finally:
                 for img, part in jobs:
                     _unlink_quietly(img)
                     _unlink_quietly(part)
-            return [results[k] for k in keys]
+            return answer()
 
 
 def gpu_text(value) -> str:
@@ -813,6 +905,8 @@ def child_env(cfg: dict) -> dict:
     if gpu_list(cfg):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+    if cfg.get("ram_table_share"):
+        env["BASALT_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
     return env
 
 

@@ -101,11 +101,16 @@ struct AttnSegKv {
     KvInt8 q8 = {};
     KvFar far_kv = {};
 };
+/// Number of 16-row tiles per CTA (`1` or `2`) for `gqa_decode_attn_segs_dev` given the batch's total tile counts at
+/// `NTL=1` (`tiles1`) and `NTL=2` (`tiles2`), KV capacity (`max_cells`), and cache format (`i8`, `f4`). Callers pack
+/// `AttnBatchMeta::tile0` in `16 * ntl`-row tiles and pass the same `ntl` to `gqa_decode_attn_segs_dev`.
+int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4);
 /// gqa_decode_attn_segs reading segment bounds, positions and cache addresses from device memory (`meta`, `kv[k * kv_stride]`),
-/// so captured graphs depend only on `(rows, total_tiles)` rather than session composition. Bitwise gqa_decode_attn_segs.
+/// so captured graphs depend only on `(rows, total_tiles, ntl)` rather than session composition. Bitwise gqa_decode_attn_segs.
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
-                              float* out, void* stream, const float* gate_q = nullptr, uint16_t* gated16 = nullptr);
+                              float* out, void* stream, const float* gate_q = nullptr, uint16_t* gated16 = nullptr,
+                              int ntl = 1);
 /// gqa_decode_attn for a block drafter's rows: head width 128 or 256, row t at position pos0 + t sees positions
 /// [max(min_pos, pos0 + t - window + 1), hi) (not causal), position p in cache cell p % cap. `block`: every row sees the
 /// first row's window, [max(min_pos, pos0 - window + 1), hi) (a drafter whose block shares its anchor's window). `q8`: the
@@ -124,7 +129,9 @@ struct GqaWindowSeg {
     bool block = false;
     KvInt8 q8 = {};   ///< the int8 cache instead: every segment of a call int8 or none
     int64_t min_pos = 0;
-    const int32_t* pos_dev = nullptr;   ///< optional device pos0 (hi = pos0 + T, base = 0) for captured graphs
+    const int32_t* pos_dev = nullptr;   ///< optional device pos0 (hi = pos0 + T, chunk base derived on-device from
+                                        ///< max(min_pos, *pos_dev - window + 1)) for captured graphs; callers keep
+                                        ///< min_pos <= pos0 at capture and min_pos <= *pos_dev at replay
     bool causal = false;                ///< row t sees positions below pos0 + t + 1 only (a causal drafter's block)
 };
 /// gqa_window_attn for up to kWindowSegsMax segments of any rows in one launch (segment k's rows after segment k - 1's in
@@ -139,6 +146,8 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
 /// The device whose SM count plans the int8 prompt attention's launch (its key splits, so its rounding); -1 (the default):
 /// the current one.  A card that reads some of the main card's layers plans as the main card, so its rows are the main card's.
 void gqa_prompt_plan_device(int device);
+/// Opt in dynamic shared-memory limits for decode attention kernels on the current device ahead of graph capture.
+void gqa_warmup();
 /// The first `cells` cells of an NVFP4 cache `f4` (every KV head, K and V) into the int8 buffers `out`: the decoded
 /// values rounded by the int8 cache's rule.  A prompt chunk reads them through the int8 kernel.
 void kv4_to_int8(const KvInt8& f4, const KvInt8& out, int64_t cells, int n_kv, void* stream);

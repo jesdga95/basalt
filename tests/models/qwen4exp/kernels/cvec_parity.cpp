@@ -257,6 +257,28 @@ int main() {
         ck(cudaSetDevice(0), "back to the first device");
     }
 
+    // ---- 6. the per-request switch: stock and steered requests in turn each get their own bits, whatever the request
+    // before them asked for
+    std::printf("per request\n");
+    {
+        k::cvec_set_enabled(true);
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "steered");
+        const auto steered = down(dR, R.size());
+        for (const bool on : {true, false, true, false}) {
+            k::cvec_set_enabled(on);
+            up(dR, R);
+            k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+            ck(cudaDeviceSynchronize(), "per request");
+            check(k::cvec_enabled() == on &&
+                      std::memcmp(down(dR, R.size()).data(), on ? steered.data() : R.data(), R.size() * 4) == 0,
+                  on ? "cvec=1: steered, bitwise what the last steered request got"
+                     : "cvec=0: the stock model, bitwise unchanged");
+        }
+        k::cvec_set_enabled(true);
+    }
+
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

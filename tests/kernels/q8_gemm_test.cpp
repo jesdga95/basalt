@@ -280,15 +280,18 @@ void test_invariance_and_segmented(std::mt19937& rng) {
 
 // The int8-row products (the shared expert's gate/up and down at the Qwen4 shapes) at wide windows: every column's rows are
 // bitwise the one-column launch's (native_i8row_mmvq's one-column path is the gemv kernel), for windows up to the
-// column cap.
+// column cap; native_i8row_mmvq_tiles (the tile blocks at every width) at 1 to 8 columns the same, also on a shape with
+// a partial last tile and an input width off the gemv's 512 step, and it writes no column past the window; a second
+// matrix beside the first in one launch (native_i8row_mmvq_tiles_multi, native_i8row_mmvq_multi) the same.
 void test_i8row_window_invariance(std::mt19937& rng) {
     namespace bk = basalt::kernels;
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "stream");
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     std::uniform_int_distribution<int> code(-127, 127);
-    struct Sh { const char* name; int M, K; };
-    const Sh shs[] = {{"shared gate [512x2048]", 512, 2048}, {"shared down [2048x512]", 2048, 512}};
+    struct Sh { const char* name; int M, K; bool wide; };
+    const Sh shs[] = {{"shared gate [512x2048]", 512, 2048, true}, {"shared down [2048x512]", 2048, 512, true},
+                      {"partial tile [768x520]", 520, 768, false}};
     constexpr int TMAX = 320;
     for (const auto& s : shs) {
         std::vector<uint8_t> w((size_t) s.M * s.K + (size_t) s.M * 4);
@@ -314,6 +317,7 @@ void test_i8row_window_invariance(std::mt19937& rng) {
         ck(cudaMemcpyAsync(ref.data(), y1, ref.size() * 4, cudaMemcpyDeviceToHost, st), "i8 ref");
         ck(cudaStreamSynchronize(st), "i8 sync");
         for (int T : {4, 16, 17, 31, 32, 33, 64, 65, 96, 127, 128, 129, 192, 242, 255, 256, 257, 320}) {
+            if (!s.wide) break;
             ck(cudaMemsetAsync(y1, 0xff, (size_t) TMAX * s.M * 4, st), "i8 clear");
             bk::native_i8row_mmvq(dw, dxq, y1, s.K, s.M, T, st);
             ck(cudaMemcpyAsync(got.data(), y1, (size_t) T * s.M * 4, cudaMemcpyDeviceToHost, st), "i8 got");
@@ -323,7 +327,72 @@ void test_i8row_window_invariance(std::mt19937& rng) {
                 std::exit(1);
             }
         }
-        std::printf("PASS native_i8row_mmvq %s T up to %d: bitwise one column each\n", s.name, TMAX);
+        for (int T = 1; T <= 8; ++T) {
+            ck(cudaMemsetAsync(y1, 0xff, (size_t) TMAX * s.M * 4, st), "i8 clear");
+            bk::native_i8row_mmvq_tiles(dw, dxq, y1, s.K, s.M, T, st);
+            ck(cudaMemcpyAsync(got.data(), y1, (size_t) (T + 1) * s.M * 4, cudaMemcpyDeviceToHost, st), "i8 got");
+            ck(cudaStreamSynchronize(st), "i8 sync");
+            if (std::memcmp(ref.data(), got.data(), (size_t) T * s.M * 4) != 0) {
+                std::printf("FAIL native_i8row_mmvq_tiles %s T=%d: not bitwise the one-column launches\n", s.name, T);
+                std::exit(1);
+            }
+            const auto* past = reinterpret_cast<const uint8_t*>(got.data() + (size_t) T * s.M);
+            for (size_t i = 0; i < (size_t) s.M * 4; ++i)
+                if (past[i] != 0xff) {
+                    std::printf("FAIL native_i8row_mmvq_tiles %s T=%d: wrote column %d\n", s.name, T, T);
+                    std::exit(1);
+                }
+        }
+        std::printf("PASS native_i8row_mmvq %s T up to %d, native_i8row_mmvq_tiles T 1..8: bitwise one column each\n", s.name,
+                    s.wide ? TMAX : 1);
+        // a second matrix of the same input (its rows off the tile step) beside the first in one launch: each matrix's
+        // columns bitwise its own one-column launches, and no column past the window
+        const int M2 = s.M + 8;
+        std::vector<uint8_t> w2((size_t) M2 * s.K + (size_t) M2 * 4);
+        for (size_t i = 0; i < (size_t) M2 * s.K; ++i) w2[i] = (uint8_t) (int8_t) code(rng);
+        for (int r = 0; r < M2; ++r) {
+            const float v = 0.001f + 0.01f * std::abs(dist(rng));
+            std::memcpy(w2.data() + (size_t) M2 * s.K + (size_t) r * 4, &v, 4);
+        }
+        void* dw2 = nullptr;
+        float* y2 = nullptr;
+        ck(cudaMalloc(&dw2, w2.size()), "i8 w2");
+        ck(cudaMemcpy(dw2, w2.data(), w2.size(), cudaMemcpyHostToDevice), "i8 w2 up");
+        ck(cudaMalloc(&y2, (size_t) TMAX * M2 * 4), "i8 y2");
+        for (int c = 0; c < TMAX; ++c)
+            bk::native_i8row_mmvq(dw2, (const char*) dxq + (size_t) c * colb, y2 + (size_t) c * M2, s.K, M2, 1, st);
+        std::vector<float> ref2((size_t) TMAX * M2), got2((size_t) TMAX * M2);
+        ck(cudaMemcpyAsync(ref2.data(), y2, ref2.size() * 4, cudaMemcpyDeviceToHost, st), "i8 ref2");
+        auto pair_check = [&](int T, bool tiles) {
+            const char* fn = tiles ? "native_i8row_mmvq_tiles_multi" : "native_i8row_mmvq_multi";
+            ck(cudaMemsetAsync(y1, 0xff, (size_t) TMAX * s.M * 4, st), "i8 clear");
+            ck(cudaMemsetAsync(y2, 0xff, (size_t) TMAX * M2 * 4, st), "i8 clear2");
+            const bk::I8RowMat m[2] = {{dw, y1, s.M}, {dw2, y2, M2}};
+            if (tiles) bk::native_i8row_mmvq_tiles_multi(m, 2, dxq, s.K, T, st);
+            else bk::native_i8row_mmvq_multi(m, 2, dxq, s.K, T, st);
+            const int cols = std::min(T + 1, TMAX);
+            ck(cudaMemcpyAsync(got.data(), y1, (size_t) cols * s.M * 4, cudaMemcpyDeviceToHost, st), "i8 got");
+            ck(cudaMemcpyAsync(got2.data(), y2, (size_t) cols * M2 * 4, cudaMemcpyDeviceToHost, st), "i8 got2");
+            ck(cudaStreamSynchronize(st), "i8 sync");
+            if (std::memcmp(ref.data(), got.data(), (size_t) T * s.M * 4) != 0 ||
+                std::memcmp(ref2.data(), got2.data(), (size_t) T * M2 * 4) != 0) {
+                std::printf("FAIL %s %s + %d rows T=%d: not bitwise the one-column launches\n", fn, s.name, M2, T);
+                std::exit(1);
+            }
+            if (T == TMAX) return;
+            const auto* p1 = reinterpret_cast<const uint8_t*>(got.data() + (size_t) T * s.M);
+            const auto* p2 = reinterpret_cast<const uint8_t*>(got2.data() + (size_t) T * M2);
+            for (size_t i = 0; i < (size_t) M2 * 4; ++i)
+                if ((i < (size_t) s.M * 4 && p1[i] != 0xff) || p2[i] != 0xff) {
+                    std::printf("FAIL %s %s + %d rows T=%d: wrote column %d\n", fn, s.name, M2, T, T);
+                    std::exit(1);
+                }
+        };
+        for (int T = 1; T <= 8; ++T) pair_check(T, true);
+        for (int T : {1, 2, 3, 4, 8, 16, 17, 64, 129, 320}) pair_check(T, false);
+        std::printf("PASS native_i8row_mmvq_tiles_multi T 1..8, native_i8row_mmvq_multi T 1..320 %s + %d rows: bitwise one "
+                    "column each\n", s.name, M2);
+        cudaFree(dw2); cudaFree(y2);
         cudaFree(dw); cudaFree(dxq); cudaFree(dx); cudaFree(y1);
     }
     cudaStreamDestroy(st);
@@ -468,6 +537,13 @@ void run_bench(std::mt19937& rng) {
         {"w.out        [2304x3072] T=4096", 4096, 2304, 3072},
         {"w.proj fused [8664x2304] T=2048", 2048, 8664, 2304},
         {"w.out        [2304x3072] T=2048", 2048, 2304, 3072},
+        {"q4 GDN qkv / attn q [8192x2048] T=4096", 4096, 8192, 2048},
+        {"q4 GDN z            [4096x2048] T=4096", 4096, 4096, 2048},
+        {"q4 GDN out / attn o [2048x4096] T=4096", 4096, 2048, 4096},
+        {"q4 attn k, v        [512x2048]  T=4096", 4096, 512, 2048},
+        {"q4 shared down      [2048x512]  T=4096", 4096, 2048, 512},
+        {"q4 hc down          [256x8192]  T=4096", 4096, 256, 8192},
+        {"q4 hc up            [8192x256]  T=4096", 4096, 8192, 256},
     };
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     cudaEvent_t e0, e1;
@@ -532,6 +608,13 @@ void run_bench(std::mt19937& rng) {
         float ms_q8 = 0.0f;
         ck(cudaEventElapsedTime(&ms_q8, e0, e1), "el");
         ms_q8 /= iters;
+        {   // the product's bits, to compare two builds of the kernel
+            std::vector<float> y((size_t) (s.ntok * s.rows));
+            ck(cudaMemcpy(y.data(), d_y, y.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpy y");
+            uint64_t h = 1469598103934665603ull;
+            for (float v : y) { uint32_t u; std::memcpy(&u, &v, 4); h = (h ^ u) * 1099511628211ull; }
+            std::printf("  y hash %016llx\n", (unsigned long long) h);
+        }
 
         for (int i = 0; i < warm; ++i) mmq_ctx.run(prod, nullptr);
         ck(cudaEventRecord(e0), "r0");
@@ -624,6 +707,133 @@ void run_bench_planes(std::mt19937& rng) {
 
 }  // namespace
 
+// from_q8_0 (rows [row0, row0 + n) of ggml blocks) must give the bytes of q8_planes + transpose_scales over those rows,
+// tail padding zero; quantize_h over FP16 / BF16 rows the bytes of quantize over the widened floats.
+void test_native_entry(std::mt19937& rng) {
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const int64_t rows = 300, cols = 640, row0 = 44, n = 202;
+    std::vector<float> wf((size_t) (rows * cols));
+    for (float& v : wf) v = dist(rng);
+    std::vector<block_q8_0> wb;
+    make_q8_0(wf, rows, cols, wb);
+    std::vector<block_q8_0> sub(wb.begin() + row0 * (cols / 32), wb.begin() + (row0 + n) * (cols / 32));
+    GpuWeight gw;
+    gw.init(sub, n, cols);
+    void* d_raw = nullptr;
+    int8_t* d_codes = nullptr;
+    uint16_t* d_sc = nullptr;
+    const size_t scb = q8::scale_plane_bytes(n, cols);
+    ck(cudaMalloc(&d_raw, wb.size() * sizeof(block_q8_0)), "malloc raw");
+    ck(cudaMemcpy(d_raw, wb.data(), wb.size() * sizeof(block_q8_0), cudaMemcpyHostToDevice), "cpy raw");
+    ck(cudaMalloc(&d_codes, (size_t) (n * cols)), "malloc codes");
+    ck(cudaMalloc(&d_sc, scb), "malloc sc");
+    ck(cudaMemset(d_sc, 0x5a, scb), "memset sc");
+    q8::from_q8_0(d_raw, row0, n, cols, d_codes, d_sc, nullptr);
+    ck(cudaDeviceSynchronize(), "sync from_q8_0");
+    std::vector<uint8_t> a((size_t) (n * cols)), b((size_t) (n * cols)), sa(scb), sb(scb);
+    ck(cudaMemcpy(a.data(), d_codes, a.size(), cudaMemcpyDeviceToHost), "d2h");
+    ck(cudaMemcpy(b.data(), gw.codes(), b.size(), cudaMemcpyDeviceToHost), "d2h");
+    ck(cudaMemcpy(sa.data(), d_sc, scb, cudaMemcpyDeviceToHost), "d2h");
+    ck(cudaMemcpy(sb.data(), gw.scales_t, scb, cudaMemcpyDeviceToHost), "d2h");
+    if (a != b || sa != sb) {
+        std::printf("FAIL: from_q8_0 differs from q8_planes + transpose_scales\n");
+        std::exit(1);
+    }
+    cudaFree(d_raw); cudaFree(d_codes); cudaFree(d_sc);
+    gw.destroy();
+
+    const int64_t tok = 37, k = 448;
+    for (int bf = 0; bf < 2; ++bf) {
+        std::vector<uint16_t> h((size_t) (tok * k));
+        std::vector<float> w((size_t) (tok * k));
+        for (size_t i = 0; i < h.size(); ++i) {
+            const float v = dist(rng) * 8.0f;
+            if (bf) {
+                uint32_t u; std::memcpy(&u, &v, 4); h[i] = (uint16_t) (u >> 16);
+                const uint32_t back = (uint32_t) h[i] << 16; std::memcpy(&w[i], &back, 4);
+            } else {
+                const __half hv = __float2half(v); std::memcpy(&h[i], &hv, 2); w[i] = __half2float(hv);
+            }
+        }
+        if (bf == 0) h[5] = 0, w[5] = 0.0f;
+        uint16_t* d_h = nullptr; float* d_w = nullptr; void* d_a1 = nullptr; void* d_a2 = nullptr;
+        const size_t ab = q8::act_bytes(tok, k);
+        ck(cudaMalloc(&d_h, h.size() * 2), "m"); ck(cudaMalloc(&d_w, w.size() * 4), "m");
+        ck(cudaMalloc(&d_a1, ab), "m"); ck(cudaMalloc(&d_a2, ab), "m");
+        ck(cudaMemset(d_a1, 0, ab), "z"); ck(cudaMemset(d_a2, 0, ab), "z");
+        ck(cudaMemcpy(d_h, h.data(), h.size() * 2, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "c");
+        q8::quantize_h(d_h, bf != 0, tok, k, k, d_a1, nullptr);
+        q8::quantize(d_w, tok, k, k, d_a2, nullptr);
+        std::vector<uint8_t> x1(ab), x2(ab);
+        ck(cudaMemcpy(x1.data(), d_a1, ab, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(x2.data(), d_a2, ab, cudaMemcpyDeviceToHost), "d2h");
+        // the scalar kernel: rows k + 1 apart (not 8-byte aligned)
+        std::vector<uint16_t> hp((size_t) (tok * (k + 1)));
+        for (int64_t t = 0; t < tok; ++t) std::memcpy(&hp[(size_t) (t * (k + 1))], &h[(size_t) (t * k)], (size_t) k * 2);
+        uint16_t* d_hp = nullptr; void* d_a3 = nullptr;
+        ck(cudaMalloc(&d_hp, hp.size() * 2), "m"); ck(cudaMalloc(&d_a3, ab), "m"); ck(cudaMemset(d_a3, 0, ab), "z");
+        ck(cudaMemcpy(d_hp, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice), "c");
+        q8::quantize_h(d_hp, bf != 0, tok, k, k + 1, d_a3, nullptr);
+        std::vector<uint8_t> x3(ab);
+        ck(cudaMemcpy(x3.data(), d_a3, ab, cudaMemcpyDeviceToHost), "d2h");
+        cudaFree(d_hp); cudaFree(d_a3);
+        if (x1 != x2 || x3 != x2) {
+            std::printf("FAIL: quantize_h (%s) differs from quantize of the widened rows\n", bf ? "bf16" : "fp16");
+            std::exit(1);
+        }
+        cudaFree(d_h); cudaFree(d_w); cudaFree(d_a1); cudaFree(d_a2);
+    }
+    std::printf("PASS native entry: from_q8_0 rows [%lld, %lld) and quantize_h fp16/bf16 bitwise\n", (long long) row0,
+                (long long) (row0 + n));
+}
+
+// StoreBF16 must write the bits of Store's FP32 rounded to nearest-even BF16, at a BF16 row stride, both kernels
+void test_store_bf16(std::mt19937& rng) {
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (int64_t ntok : {37, 4096}) {   // the 64x64 and the 128x128 kernel
+        const int64_t rows = 4096, cols = 2048, ld = rows + 6;
+        std::vector<float> x((size_t) (ntok * cols)), wf((size_t) (rows * cols));
+        for (float& v : x) v = dist(rng);
+        for (float& v : wf) v = dist(rng);
+        std::vector<block_q8_0> wb;
+        make_q8_0(wf, rows, cols, wb);
+        GpuWeight gw;
+        gw.init(wb, rows, cols);
+        float *d_x = nullptr, *d_y = nullptr; void* d_act = nullptr; uint16_t* d_b = nullptr;
+        ck(cudaMalloc(&d_x, x.size() * 4), "m"); ck(cudaMalloc(&d_y, (size_t) (ntok * rows) * 4), "m");
+        ck(cudaMalloc(&d_act, q8::act_bytes(ntok, cols)), "m"); ck(cudaMalloc(&d_b, (size_t) (ntok * ld) * 2), "m");
+        ck(cudaMemset(d_b, 0x7f, (size_t) (ntok * ld) * 2), "z");
+        ck(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "c");
+        q8::quantize(d_x, ntok, cols, cols, d_act, nullptr);
+        q8::gemm(gw.codes(), gw.scales_t, rows, cols, d_act, ntok, d_y, rows, q8::Epilogue::Store, nullptr);
+        q8::gemm(gw.codes(), gw.scales_t, rows, cols, d_act, ntok, reinterpret_cast<float*>(d_b), ld,
+                 q8::Epilogue::StoreBF16, nullptr);
+        ck(cudaDeviceSynchronize(), "sync");
+        std::vector<float> y((size_t) (ntok * rows));
+        std::vector<uint16_t> b((size_t) (ntok * ld));
+        ck(cudaMemcpy(y.data(), d_y, y.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(b.data(), d_b, b.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+        int bad = 0;
+        for (int64_t t = 0; t < ntok; ++t) {
+            for (int64_t r = 0; r < rows; ++r) {
+                uint32_t u; std::memcpy(&u, &y[(size_t) (t * rows + r)], 4);
+                const uint16_t want = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+                bad += b[(size_t) (t * ld + r)] != want;
+            }
+            for (int64_t r = rows; r < ld; ++r) bad += b[(size_t) (t * ld + r)] != 0x7f7f;
+        }
+        if (bad) {
+            std::printf("FAIL: StoreBF16 T=%lld: %d values differ from Store rounded to BF16\n", (long long) ntok, bad);
+            std::exit(1);
+        }
+        cudaFree(d_x); cudaFree(d_y); cudaFree(d_act); cudaFree(d_b);
+        gw.destroy();
+        std::printf("PASS StoreBF16 [%lld x %lld x %lld]: Store's FP32 rounded to BF16, bitwise\n", (long long) ntok,
+                    (long long) rows, (long long) cols);
+    }
+}
+
 int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major < 12) {
@@ -642,6 +852,8 @@ int main(int argc, char** argv) {
     test_invariance_and_segmented(rng);
     test_q8_planes_mmvq_parity(rng);
     test_i8row_window_invariance(rng);
+    test_native_entry(rng);
+    test_store_bf16(rng);
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) run_bench(rng);
         if (std::strcmp(argv[i], "--bench-planes") == 0) run_bench_planes(rng);

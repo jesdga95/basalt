@@ -1,0 +1,36 @@
+{
+  "submitter": "syaffers",
+  "date": "2026-12-10",
+  "commit": "a4013f2663",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5050",
+      "vram_gib": 8,
+      "power_w": 130,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.4
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 5 7600, 6 cores",
+  "ram_gbps": 63.5,
+  "os": "Linux",
+  "quant": "STQ_P1_N54",
+  "kv": "int8",
+  "prefill_16k_tps": 3286.6,
+  "prefill_64k_tps": 3168.3,
+  "decode_tps": 145.6,
+  "decode_conv_tps": 112.7,
+  "decode_struct_tps": 167.5,
+  "decode_prose_tps": 97.2,
+  "accept_conv_pct": 73.0,
+  "accept_struct_pct": 93.3,
+  "accept_prose_pct": 60.4,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

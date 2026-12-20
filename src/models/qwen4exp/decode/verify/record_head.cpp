@@ -3,7 +3,10 @@
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -12,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include <algorithm>
 #include <exception>
@@ -64,13 +68,50 @@ bool Verifier::WindowRecorder::head() {
                 BlockBuffers bb = ss.block;
                 bb.R = Rt(t);
                 bb.mixed = v_.head_mixed_ + t * N;
-                if (v_.head_ != nullptr && v_.head_->loaded()) {
+                if ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) {
                     if (!lm_head_mix(wt, g, bb, cs, err)) return false;
                 } else if (!lm_head(wt, g, bb, v_.head_logits_ + (size_t) t * v_.n_vocab_, cs, err)) {
                     return false;
                 }
             }
         }
+        // the block drafter's tap of the last layer: the mix entering the final norm (the head's read)
+        bool taps_last = false;
+        for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
+            if (v_.df_layers_[k] + 1 == g.n_layers) {
+                taps_last = true;
+                copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
+            }
+        if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
+            cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
+        // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
+        const bool tp_topk_on = T <= TpSync::kHeadMaxT && v_.head_keep_d_ != nullptr;
+        if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 1 && v_.tp_head_w_ != nullptr) {
+            try {
+                w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                if (tp_topk_on && v_.tp_sync_->peer_head_topk != nullptr &&
+                    T <= i8p_vhead_columns() && v_.vhead_scratch_ != nullptr) {
+                    i8p_vhead_slice(v_.tp_head_w_, (int) N, v_.tp_r1_, v_.tp_r1_, v_.xq_, T,
+                                    v_.tp_head_logits_, v_.tp_r1_, v_.head_keep_d_, v_.vhead_scratch_, cs);
+                } else {
+                    i8p_head_slice(v_.tp_head_w_, (int) N, v_.tp_r1_, v_.tp_r1_, v_.xq_, T,
+                                   v_.tp_head_logits_, v_.tp_r1_, cs);
+                }
+                if (tp_topk_on && v_.tp_sync_->peer_head_topk != nullptr) {
+                    tp_head_push(v_.tp_head_logits_, v_.tp_peer_logits_, v_.head_keep_d_,
+                                 T, v_.tp_r0_, v_.tp_r1_, v_.tp_peer_ld_, *v_.tp_sync_, cs);
+                } else {
+                    tp_push_logits_f32(v_.tp_head_logits_, v_.tp_peer_logits_, T, v_.tp_r1_,
+                                       v_.tp_peer_ld_, *v_.tp_sync_, cs);
+                }
+            } catch (const std::exception& e) {
+                err = std::string("verify head (tp2 rank 1): ") + e.what();
+                return false;
+            }
+            stamp(g.n_layers, 1);
+            return true;
+        }
+        bool tp_sampled_here = false;
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
                 if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
@@ -86,23 +127,46 @@ bool Verifier::WindowRecorder::head() {
                     else
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
-                if (v_.head_->i8() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
+                if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 0 && v_.head_->i8p() != nullptr) {
+                    w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                    if (tp_topk_on && v_.tp_sync_->my_head_topk != nullptr &&
+                        T <= i8p_vhead_columns() && v_.vhead_scratch_ != nullptr) {
+                        i8p_vhead_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
+                                        v_.head_logits_, (int) v_.n_vocab_, v_.head_keep_d_, v_.vhead_scratch_, cs);
+                    } else {
+                        i8p_head_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
+                                       v_.head_logits_, (int) v_.n_vocab_, cs);
+                    }
+                    if (tp_topk_on && v_.tp_sync_->my_head_topk != nullptr) {
+                        tp_head_finish(v_.head_logits_, v_.m_out_, v_.tp_r1_rows_, v_.head_keep_d_,
+                                       T, v_.tp_r0_, (int) v_.n_vocab_, *v_.tp_sync_, cs);
+                        tp_sampled_here = true;
+                    } else {
+                        tp_wait_logits(*v_.tp_sync_, cs);
+                        if (v_.tp_r1_rows_ != nullptr)   // host link: bring rank 1's rows into the logits rows
+                            cudaMemcpy2DAsync(v_.head_logits_ + v_.tp_r0_, (size_t) v_.n_vocab_ * sizeof(float),
+                                              v_.tp_r1_rows_, (size_t) v_.tp_r1_ * sizeof(float),
+                                              (size_t) v_.tp_r1_ * sizeof(float), (size_t) T, cudaMemcpyDefault, cs);
+                    }
+                } else if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
-                    w8a8_head(v_.head_->i8(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
+                    // the list's rows exact, the rest bounded by their top 6 bits; the list length is the device's
+                    // head_keep_d_ (the request's, 0: every row exact), so one recorded window serves every request
+                    if (v_.head_keep_d_ != nullptr && T <= i8p_vhead_columns())
+                        i8p_vhead(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_,
+                                  v_.head_keep_d_, v_.vhead_scratch_, cs);
+                    else
+                        i8p_head(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
                 } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
                     // the peer's share (hs_launch) screens its rows against CUDA0's thresholds and lists its scored
-                    // entries; CUDA0 posts the input beside its own screen, then writes the list into its columns
+                    // entries; CUDA0 posts the input first (the screen's wave fills the card, so a post launched beside it
+                    // waits for the screen's end and the peer's share starts that late), then writes the list into its columns
                     const int r0 = v_.hs_rows_, r1 = (int) v_.n_vocab_ - r0;
-                    bool ok = cudaEventRecord(v_.hs_fork_, cs) == cudaSuccess &&
-                              cudaStreamWaitEvent(v_.hs_cs_, v_.hs_fork_, 0) == cudaSuccess;
-                    if (ok) q80p_vhead_post(v_.xq_, (int) N, T, v_.head_keep_d_, v_.hs_input_, v_.hs_link_, v_.hs_cs_);
-                    ok = ok && cudaEventRecord(v_.hs_post_, v_.hs_cs_) == cudaSuccess;
+                    q80p_vhead_post(v_.xq_, (int) N, T, v_.head_keep_d_, v_.hs_input_, v_.hs_link_, cs);
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs, r0, (unsigned*) v_.hs_link_);
-                    ok = ok && cudaStreamWaitEvent(cs, v_.hs_post_, 0) == cudaSuccess;
                     q80p_vhead_merge(v_.head_logits_, (int) v_.n_vocab_, r0, T, r1, v_.head_keep_d_, v_.hs_list_,
                                      v_.hs_link_, cs);
-                    if (!ok) { err = "verify: the split head's fork failed"; return false; }
                 } else if (v_.hs_rows_ > 0 && !v_.hs_two_) {   // the exact head split: the peer's rows while CUDA0 does its own
                     const int r0 = v_.hs_rows_, r1 = (int) v_.n_vocab_ - r0;
                     const size_t xb = native_q8_1_bytes((int) N, T);
@@ -147,10 +211,12 @@ bool Verifier::WindowRecorder::head() {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        SamplerParams sp;
-        sp.greedy = true;
-        sp.temperature = 0.0f;
-        sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+        if (!tp_sampled_here) {
+            SamplerParams sp;
+            sp.greedy = true;
+            sp.temperature = 0.0f;
+            sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+        }
     }
     stamp(g.n_layers, 1);
     return true;

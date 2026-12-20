@@ -1,0 +1,36 @@
+{
+  "submitter": "miloaissatu",
+  "date": "2026-12-09",
+  "commit": "36ce9ad1ca",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 396,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.4
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 9 5900X, 12 cores",
+  "ram_gbps": 49.9,
+  "os": "Linux",
+  "quant": "Swift-1.5-EXL3-3.28",
+  "kv": "int8",
+  "prefill_16k_tps": 3766.9,
+  "prefill_64k_tps": 4293.7,
+  "decode_tps": 149.7,
+  "decode_conv_tps": 107.0,
+  "decode_struct_tps": 168.8,
+  "decode_prose_tps": 113.9,
+  "accept_conv_pct": 71.7,
+  "accept_struct_pct": 98.7,
+  "accept_prose_pct": 68.8,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

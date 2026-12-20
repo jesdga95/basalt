@@ -22,7 +22,8 @@ Built from Google's BF16 checkpoint and, for drafting, its assistant drafter by
 - Attention and MLP projections: FP8 E4M3 with one FP32 scale per matrix; the MLP's inner width padded with zeros to a
   multiple of 128. With `--mlp-nvfp4` the MLP's three projections are NVFP4 planes (rounded once as the experts are): the
   31B in FP8 (29 GiB of projections) does not fit a 32 GB card beside its caches.
-- Output head (the tied embedding): FP8 E4M3 rows with an FP32 scale per row. Token embedding BF16, kept in RAM.
+- Output head (the tied embedding, or `lm_head.weight` when untied): FP8 E4M3 rows with an FP32 scale per row. Token embedding
+  BF16, kept in RAM.
 - Router F32 with its input scale folded in; norms and layer scalars F32.
 - The assistant drafter's projections and head FP8 the same way.
 - Vision tower and its projection into the text model's width: BF16 and F32 as stored (`vision/mmproj`, 1.1 GiB). The 12B
@@ -83,9 +84,9 @@ the least routed first by the shipped profile (`data/profiles/gemma4-30x128.prof
 The sliding layers' rings are a fixed size; the full layers' cells grow with `--max-context`, up to the models' 262,144.
 Served on one card, every pack backs its slots' caches from the KV pool ([continuous batching](../architecture/continuous.md)):
 the pool keeps room for one conversation of the whole context, the 26B A4B's expert tier takes what that leaves, and its
-batch windows hold 64 rows while every expert is on the card (16 when some are in RAM, whose prompt chunks read between the
-windows). Up to 64 slots run at once with no setting (`--max-running` caps them). With
-`--no-kv-pool` the `--max-running N` slots (up to 16 for the 26B A4B) each take their own caches. What fits beside the weights
+batch windows hold 16 rows a slot up to 64 while every expert is on the card (16 when some are in RAM, whose prompt chunks read
+between the windows). One request runs at a time unless `--max-running N` asks for up to 64. With
+`--kv-pool full` (or N tokens) the pool's pages are held from start (running.md). What fits beside the weights
 (one slot, the drafter loaded, vision on for the 26B A4B and the 31B, as the engine plans it at start):
 
 | Model | Card | Weights on the card | fp16 caches | `--kv fp8` |

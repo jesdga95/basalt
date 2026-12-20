@@ -12,6 +12,7 @@ struct CommunityGpu {
     double vram_gib = 0, power_w = 0;
     std::string pcie;          ///< maximum generation and current width, e.g. "5.0 x16"; omitted when empty
     double h2d_gbps = 0;       ///< pinned host-to-device copy speed; omitted when 0
+    int sm_mhz = 0, mem_mhz = 0;   ///< highest SM and memory clock samples after measured requests (MHz); omitted when 0
 };
 
 /// One decode fixture of the preset. Each figure is omitted from the row when 0.
@@ -22,7 +23,7 @@ struct CommunityTest {
 };
 
 struct CommunityRow {
-    std::string submitter, date, commit, preset, model, os, quant, kv, notes;   // notes is omitted when empty
+    std::string submitter, date, commit, engine_version, preset, model, os, quant, kv, notes;   // notes is omitted when empty
     // model: the adapter's model_name; kv: the KV cache format the engine reported ("int8", "fp16")
     std::vector<CommunityGpu> gpus;
     std::string cpu;           ///< "AMD Ryzen 9 9950X, 16 cores"; omitted when empty

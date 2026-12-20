@@ -4,12 +4,16 @@
 // balance leaves the larger slots (cards(), card_of()).
 #pragma once
 
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/ram_table.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
 #include "models/deepseek41/pack.hpp"
@@ -53,6 +57,19 @@ class DsparkDrafter;
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
 
+/// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
+/// this much beside them whatever the session count.
+constexpr uint64_t kDrafterScratch = 1ull << 30;
+/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
+/// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
+/// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
+/// it and padded as dspark_load.cpp allocates it.
+bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err);
+/// The device bytes of a session's drafter feature rows (DsparkDrafter::feature_floats over its window), 0 for a pack with
+/// no drafter.
+uint64_t dspark_feature_bytes(const Pack& pack);
+
 class DsModel final : public model::LoadedModel, private model::SplitHooks {
 public:
     ~DsModel() override;
@@ -83,6 +100,9 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
+    /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
+    void* vhead_proxy() const { return vhead_proxy_; }
+    void* vhead_ws() const { return vhead_ws_; }
     /// One token-embedding row, dequantised into `out` (n_embd floats).
     bool embedding_row(int32_t token, float* out, std::string& err) const;
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor
@@ -125,6 +145,8 @@ public:
     std::weak_ptr<DsparkDrafter>& shared_drafter() const { return shared_drafter_; }
     /// The sessions that will hold a context each.
     int sessions() const { return tiers_.sessions > 0 ? tiers_.sessions : 1; }
+    /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kMaxRows.
+    int batch_rows() const { return deepseek41::window_rows(sessions()); }
     /// What the flags ask of the expert tiers.
     const model::LoadRequest& tiers() const { return tiers_; }
     void set_tiers(const model::LoadRequest& req) { tiers_ = req; }
@@ -149,6 +171,8 @@ public:
     uint64_t context_bytes() const;
     /// Device bytes of card `card`'s compressed caches of a full context (its kv-source layers only).
     uint64_t context_bytes(int card) const;
+    /// Device bytes the caches of a full context take beyond what the load reported for a new sequence.
+    uint64_t context_room() const { return context_room_; }
     /// Positions a new sequence keeps backed of `backed` (prefill_plan.hpp's keep_positions with this model's caches).
     int64_t keep_positions(int64_t backed) const;
     /// ... of card `card`'s caches.
@@ -156,6 +180,23 @@ public:
     /// Opens the image projector: the diagnostic standalone file when set, else the pack's vision section.
     /// False with `err` set when neither exists.
     bool open_mmproj(vision::Mmproj& mp, std::string& err) const;
+    /// The dry run of a start (memory_plan.hpp).
+    static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+    /// The device bytes a card's sessions take before its expert tier opens: the tier's expert staging.
+    uint64_t session_bytes() const;
+    /// The device bytes of the rows a session keeps in its fixed region of card `card`'s KV pool beside its layers' state:
+    /// the logits on the head card and, drafting, the drafter's feature rows (`logits_only`: the logits alone).
+    uint64_t session_rows_bytes(int card, bool logits_only = false) const;
+    /// The device memory a session past the first allocates on card `card` beside its pool pages (its ops' rotary
+    /// frequency tables; the scratch and window rows are the first session's), which the start takes out of the card's
+    /// pool budget for each such slot and --gpu-plan counts the same way.
+    uint64_t slot_buffer_bytes(int card) const;
+    /// The KV floor (--kv-pool full|N) on card `card` (core::KvFloorShape) from the pack and the flags alone, the one the
+    /// start holds and --gpu-plan lays out: a conversation maps a session's fixed region of the card's pool and its
+    /// kv-source layers' compressed rows; the expert tier, opened after it, keeps its least placement beside the staging.
+    core::KvFloorShape kv_floor_shape(int card) const;
+    /// What card `card`'s expert tier leaves free beside its slots (ExpertTier::Reserve).
+    core::ExpertTier::Reserve tier_reserve(int card) const;
     /// What card `card`'s expert tier is told of this model's experts and flags (its host buffers are `prompt_host()`).
     core::ExpertTierSpec tier_spec(int card = 0) const;
     /// The global layer index card `card`'s tier layer 0 covers (0 with one card, where every layer is the tier's).
@@ -181,6 +222,8 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
+    void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
+    void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received
@@ -207,9 +250,11 @@ private:
     mutable std::array<core::SharedKvPool, 2> kv_pool_;
     mutable VisionBlas vision_blas_;
     int64_t ctx_ = 0;
+    uint64_t context_room_ = 0;
     static int64_t ctxp_default();
     int embd_fd_ = -1;
     int experts_fd_ = -1;
+    core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
 };
 

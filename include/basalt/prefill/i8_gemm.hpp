@@ -33,9 +33,9 @@ struct Segment {
     int64_t ld_dst;
     /// The row scales when they are not right after the codes (a pack's section), or null.
     const float* scales = nullptr;
-    /// Output row r reads weight row row_ids[r] (and its scale) instead of row r, a negative id row 0; at most
-    /// kGemvMaxT tokens. Null: row r.
-    const int32_t* row_ids = nullptr;
+    /// The weight is the int8 head held as bit planes (kernels/i8p.cuh, n_in 2048): the tile product decodes them (the
+    /// same codes and bits); the few-token form does not take them.
+    bool planes = false;
 };
 constexpr int kMaxSegments = 5;
 /// dst[t][r] (=, or += with Add) = s_a[t] s_w[r] sum_k W[r][k] A[t][k], for t < tokens, for up to kMaxSegments weights
@@ -43,11 +43,20 @@ constexpr int kMaxSegments = 5;
 /// `ws` (ws_bytes, may be null): device scratch for a split-K product (the splits' int32 sums of every segment, then one
 /// pass a segment that adds and scales them), used where the output tiles alone leave SMs idle; the bits are the same
 /// either way. A call's scratch is its own while the call's stream runs it.
+/// For a slice of an existing plane, pass its first code row as `act` and first row scale as `act_scales`.
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
-                    void* ws = nullptr, size_t ws_bytes = 0);
+                    void* ws = nullptr, size_t ws_bytes = 0, const float* act_scales = nullptr);
 /// gemm_segmented for at most kGemvMaxT tokens, a warp per weight row (gemm_segmented takes it there itself).
 constexpr int kGemvMaxT = 8;
-void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream);
+/// The path gemm_segmented takes for a product (`ws_bytes` 0: no workspace): bt 0 the GEMV, else a bt x br tile with
+/// its K splits, stream-K CTAs and persistent CTAs, and how many segments' tiles store 16-byte runs.
+struct Route {
+    int bt = 0, br = 0, splits = 1, sk_ctas = 0, wide = 0;
+    bool persistent = false;
+};
+Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue epi, size_t ws_bytes);
+void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
+                    const float* act_scales = nullptr);
 void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_t tokens, float* dst, int64_t ld_dst,
           Epilogue epi, void* stream);
 

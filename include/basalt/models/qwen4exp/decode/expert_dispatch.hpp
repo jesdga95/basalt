@@ -138,6 +138,8 @@ struct ExpertDispatch {
     /// after it is built on a hole - and resuming into a plausible-looking token is the exact outcome this
     /// whole mechanism exists to prevent.  `failed` is what the short-circuit reads.
     bool failed = false;
+    /// The windows carry a prompt's rows (read_windows), not a decode window's: the pool's tuning does not count them.
+    bool prompt = false;
     const char* fail = nullptr;
     int64_t fail_layer = -1;
     int64_t fail_expert = -1;

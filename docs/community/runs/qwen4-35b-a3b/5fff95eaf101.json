@@ -1,0 +1,35 @@
+{
+  "submitter": "Joe-lab-collab",
+  "date": "2026-12-07",
+  "commit": "7f065b409b",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 39.3
+    }
+  ],
+  "ram_gib": 256,
+  "cpu": "13th Gen Intel Core i9-13900K, 24 cores",
+  "ram_gbps": 79.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 22116.7,
+  "prefill_64k_tps": 28156.0,
+  "decode_tps": 861.1,
+  "decode_conv_tps": 515.0,
+  "decode_struct_tps": 1177.7,
+  "decode_prose_tps": 400.7,
+  "accept_conv_pct": 68.0,
+  "accept_struct_pct": 94.5,
+  "accept_prose_pct": 60.1,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

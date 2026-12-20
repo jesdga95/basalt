@@ -437,6 +437,7 @@ int main(int argc, char** argv) {
     bad += check_native(256, 384, 0.f);
     bad += check_native(640, 256, 7.f);
     bad += check_native(2304, 1152, 0.f);
+    bad += check_native(2048, 512, 0.f);   // Qwen4-35B-A3B's MXFP8 pack
     std::printf(bad ? "FAIL\n" : "OK\n");
     return bad ? 1 : 0;
 }

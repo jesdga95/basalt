@@ -171,6 +171,25 @@ class DeepSeek41Test(unittest.TestCase):
             convert.convert(self.args(gguf=[str(p)]))
         self.assertIn("IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8", str(cm.exception))
 
+    def test_bad_dense_tensor_type_is_refused_by_convert(self):
+        for name, ty, want in (
+            ("blk.0.hc_attn_fn.weight", "Q8_0", "F32"),
+            ("blk.0.attn_compressor_kv.weight", "Q8_0", "BF16"),
+        ):
+            for dry in (False, True):
+                with self.subTest(name=name, dry_run=dry):
+                    g = GGUFWriter()
+                    g.add("general.architecture", "deepseek41")
+                    g.add_raw("per_layer_token_embd.weight", [256, ROWS], "IQ4_NL", bytes(ROWS * 144))
+                    g.add_raw(name, [32, 2], ty, bytes(68))
+                    p = g.write(self.t / f"bad-{name.replace('.', '_')}-{int(dry)}-00001-of-00001.gguf")
+                    out = self.t / f"bad-{name.replace('.', '_')}-{int(dry)}.basalt"
+                    with self.assertRaises(SystemExit) as cm:
+                        convert.convert(self.args(gguf=[str(p)], out=str(out), dry_run=dry))
+                    self.assertIn(name, str(cm.exception))
+                    self.assertIn(want, str(cm.exception))
+                    self.assertFalse(out.exists())
+
     def test_gguf_section_holds_the_quantized_tensors_but_not_the_table(self):
         convert.convert(self.args())
         m = ModelFile(str(self.t / "out.basalt"))
@@ -397,3 +416,43 @@ class DefaultNameTest(unittest.TestCase):
     def test_base_only_counts_at_a_boundary(self):
         kv = {"general.name": "DeepSeek-V4.1-Flash"}
         self.assertEqual(self.arch.default_name("DeepSeek-V4.1-Flashy-Q8_0.gguf", kv), "DeepSeek-V4.1-Flash")
+
+
+class DenseTypeValidationTest(unittest.TestCase):
+    """Native-width F32 and BF16 tensors must keep their required ggml types at convert time (#1898)."""
+
+    def setUp(self):
+        self.arch = convert.A.for_architecture("deepseek41")
+
+    def _t(self, type_id, type_name):
+        return type("T", (), {"type_id": type_id, "type_name": type_name})()
+
+    def test_valid_native_and_quantized_tensors_pass(self):
+        tensors = {
+            "output_norm.weight": self._t(0, "F32"),
+            "blk.0.hc_attn_fn.weight": self._t(0, "F32"),
+            "blk.0.hc_ffn_scale.weight": self._t(0, "F32"),
+            "blk.0.attn_compressor_kv.weight": self._t(30, "BF16"),
+            "blk.0.indexer.attn_k.weight": self._t(30, "BF16"),
+            "blk.0.ffn_gate_inp.weight": self._t(30, "BF16"),
+            "blk.1.ffn_gate_inp.weight": self._t(0, "F32"),
+            "blk.0.attn_kv.weight": self._t(8, "Q8_0"),
+        }
+        self.arch.check_tensors(tensors)
+
+    def test_mismatched_native_tensors_raise(self):
+        from model_sections import ConvertError
+        for name, tid, tname, want in (
+            ("blk.0.hc_attn_fn.weight", 8, "Q8_0", "F32 (type 0)"),
+            ("blk.1.hc_ffn_base.weight", 30, "BF16", "F32 (type 0)"),
+            ("output_norm.weight", 8, "Q8_0", "F32 (type 0)"),
+            ("blk.0.exp_probs_b_vl.bias", 8, "Q8_0", "F32 (type 0)"),
+            ("blk.0.ffn_gate_inp.weight", 8, "Q8_0", "F32 (type 0) or BF16 (type 30)"),
+            ("blk.0.attn_compressor_kv.weight", 8, "Q8_0", "BF16 (type 30)"),
+            ("blk.0.indexer.attn_k.weight", 0, "F32", "BF16 (type 30)"),
+            ("blk.0.indexer.proj.weight", 8, "Q8_0", "BF16 (type 30)"),
+        ):
+            with self.assertRaises(ConvertError) as cm:
+                self.arch.check_tensors({name: self._t(tid, tname)})
+            self.assertIn(name, str(cm.exception))
+            self.assertIn(want, str(cm.exception))

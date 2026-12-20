@@ -15,7 +15,7 @@
 namespace basalt::kernels {
 
 /// Device words the persistent launch uses (zero before the first launch; each launch leaves them zero).
-constexpr int kPkSyncWords = 256;
+constexpr int kPkSyncWords = 384;
 
 struct PkMoeArgs {
     const int32_t* ids = nullptr;                ///< device: n_tok * k routed experts

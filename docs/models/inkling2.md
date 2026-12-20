@@ -23,6 +23,11 @@ block-scaled MXFP8 tensor cores, at level quality ([precision](../precision/inkl
 Build it from the release directory: `tools/convert/convert.py --checkpoint DIR` reads both safetensors files, the quant config,
 the tokenizer and the template, and writes the MX8 form.
 
+The released pack supplies a sampling temperature of `1.0`. Without an override, `top_p=1.0` and `top_k=0` leave both tail
+filters off. If a sampled reply loses coherence after adding a repetition penalty, repeat the same request and seed with
+`repetition_penalty=1.0`. To keep the penalty, try either `top_p=0.95` or `top_k=40`.
+See [sampling defaults](../configuration/sampling.md#the-model-files-defaults).
+
 ## Architecture
 
 The `inkling2` architecture (code in `src/models/inkling2`): 24 physical layers, 2,304 wide, no rotary positions anywhere in
@@ -41,6 +46,12 @@ the text model.
 
 ## Memory
 
+All experts spilled from the main card need page-locked physical RAM at load.
+There is no file-backed fallback for that allocation. The GPU plan checks the
+spill against available RAM when known. CUDA may still refuse a smaller allocation
+because the driver limits pinned pages. Increasing a page file adds commit capacity
+but does not increase physical RAM. Freeing VRAM can reduce the spill.
+
 - **One card.** The main card holds the weights: 1.10 GiB dense, 14.71 GiB experts, the drafter 0.48 GiB. The token
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).
 - **Context:** `--max-context` from 1,024 to 1,048,576, default 8,192.
@@ -54,6 +65,10 @@ the text model.
   drafter's tap and the sampler's list, plus a VMM margin of 16 MiB and 2% of the bytes the pool backs, capped at
   128 MiB. Lowering `--vram-reserve-mib` trades the spare for context one for one, and a context refused for want of
   room names the largest one that fits.
+- **Startup reconciliation:** with automatic expert placement on one card, a KV-budget shortfall after mapping the
+  experts triggers up to three replans. Each releases the rejected expert placement, reads free memory again and
+  moves more fixed experts to RAM, retaining the requested context and elastic copies. Exhausted retries, a CUDA
+  error or a cleanup failure refuse startup. Explicit expert caps and multi-card placement do not retry.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
   routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows
@@ -67,12 +82,12 @@ the text model.
   `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
   free: 1 GiB at the start, and after a cache grow a counted headroom for what loads later that placement does not
   count. That headroom is a target built from estimates, not a bound: one slot's 16 window graphs at an estimated
-  10 MiB each, a batch's 128 graphs at an estimated 3 MiB each with two slots or more, and 32 MiB for kernels at their
+  10 MiB each, a batch's graphs at an estimated 3 MiB each (16 a slot up to 128, with two slots or more), and 32 MiB for kernels at their
   first launch, over the free VRAM below which the driver pages GPU memory (128 MiB on native Linux, 256 MiB on Windows
-  and WSL2): 320 MiB on native Linux and 448 MiB on Windows and WSL2 with one slot, 704 and 832 MiB with more. Each slot
+  and WSL2): 320 MiB on native Linux and 448 MiB on Windows and WSL2 with one slot; with two or more, 48 MiB more for each slot, 704 and 832 MiB from 8 slots. Each slot
   that takes a conversation beside another one counts its own window graphs (160 MiB) while it holds it, and drops them
   when its conversation leaves the card, so the start's placement does not depend on how many slots it made.
-  `--vram-reserve-mib N` sets both (at least that floor); with the flag they also leave 256 MiB for what loads after
+  `--vram-reserve-mib N` sets both (a smaller value is raised to that floor); with the flag they also leave 256 MiB for what loads after
   them (kernels at their first launch, the windows' graphs), a promotion policy of the flag alone. The flag is a
   load-time promise, not just a runtime floor: the load sizes the sessions and the spill so the card holds the asked
   reserve after loading — the fit check refuses a `--max-context` that cannot leave it room, and a load that still
@@ -215,7 +230,8 @@ threshold stays 3.
 
 ## Parallel slots
 
-A served pack runs up to 64 slots on one card or two (`--max-running N` caps them), each with its own caches, rings and drafter context;
+A served pack runs one request at a time unless `--max-running N` asks for up to 64 slots, on one card or two, each with its own
+caches, rings and drafter context, its batch windows sized for N (16 rows a slot up to 320);
 outside `gpu-mode split`, the slots whose own buffers and the batch's shared ones do not fit beside one conversation of the whole `--max-context`
 (with every expert that must leave in RAM) are not made, and the start log says how many were;
 the forward's scratch, the prompt path and the drafter's tap are one for all of them. A slot's rings come from the KV pool

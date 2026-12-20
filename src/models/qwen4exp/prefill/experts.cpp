@@ -14,6 +14,8 @@ bool Prefill::Run::Chunk::Experts::execute() {
         if (!fused()) return false;
     } else if (fp4_fused_l) {
         if (!fp4_fused()) return false;
+    } else if (mx8_flat_l) {
+        if (!mx8_flat()) return false;
     } else {
         Group group(*this);
         if (!group.execute()) {
@@ -32,8 +34,8 @@ bool Prefill::Run::Chunk::Experts::execute() {
 bool Prefill::Run::Chunk::Experts::Group::execute() {
     if (!group()) return false;
     if (!cpu_start()) return false;
-    prepare_products();
-    if (!peer_experts()) return false;
+    if (!prepare_products()) return false;
+    if (!peer_experts()) return false;   // enqueue the peer's share before the primary's own experts
     if (!start_staging()) return false;
     return walk();
 }
@@ -42,6 +44,11 @@ bool Prefill::Run::Chunk::Experts::Group::execute() {
 // expert) is released once the blob is read
 bool Prefill::Run::Chunk::Experts::Group::compute(size_t j, const uint8_t* blob_dev, int slot) {
     core::progress_beat();   // a layer is its experts: one landing is progress, so a drive-bound layer is not a stall
+    if (blob_dev == nullptr && slot < 0) {   // a resolved expert with no place: the streamed walk refuses with these words
+        err = "prefill: an expert is neither resident, streamed nor on the peer";
+        return false;
+    }
+    if (mx8_l) return compute_mx8(j, blob_dev, slot);
     if (fp4_l) return compute_fp4(j, blob_dev, slot);
     if (use_mmq) return compute_mmq(j, blob_dev, slot);
     return compute_fp16(j, blob_dev, slot);

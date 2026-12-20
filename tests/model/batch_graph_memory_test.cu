@@ -2,6 +2,7 @@
 // ran direct, the batch goes on without a graph for that composition, and a composition captured once the card has room
 // again gets its graph.
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -53,6 +54,13 @@ int main() {
     using namespace basalt::model;
     if (cudaFree(nullptr) != cudaSuccess) {
         std::printf("skip: no CUDA device\n");
+        return 77;
+    }
+    // A driver that pages device memory (Windows' WDDM) lets the allocations below run past the card into system
+    // memory: the graph then still builds on the full card, or, once they take the driver's whole budget,
+    // nothing launches at all, even after they are freed. The no-memory path cannot be reached there
+    if (basalt::platform::gpu_memory_pages()) {
+        std::printf("skip: this driver pages device memory, so the card never runs out of it\n");
         return 77;
     }
     cudaStream_t st;

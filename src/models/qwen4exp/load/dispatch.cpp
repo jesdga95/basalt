@@ -13,7 +13,7 @@ int dispatch(Context& context) {
     auto& split_devs = *context.split_devs;
     auto& split_same = *context.split_same;
     auto& multi_gpu = *context.multi_gpu;
-    auto& pipe_want = *context.pipe_want;
+    auto& pipe_batch_want = *context.pipe_batch_want;
     auto& no_spec = *context.no_spec;
     auto& err = *context.err;
     auto& main_link_gbps = *context.main_link_gbps;
@@ -34,9 +34,11 @@ int dispatch(Context& context) {
     auto& vis_enc = *context.vis_enc;
     auto& stages = *context.stages;
     auto& last_st = *context.last_st;
+    auto& tp = *context.tp;
     auto& stage_of = context.stage_of;
     auto& profile_all = *context.profile_all;
     auto& kv_floor = *context.kv_floor;
+    auto& kv_pools = context.kv_pools;
     auto& bslot_ss = *context.bslot_ss;
     auto& slot_cap = *context.slot_cap;
     auto& slot0_is_solo = *context.slot0_is_solo;
@@ -44,6 +46,8 @@ int dispatch(Context& context) {
     auto& mtp_on = *context.mtp_on;
     auto& dflash2 = *context.dflash2;
     auto& df_on = *context.df_on;
+    auto& dmtp = *context.dmtp;
+    auto& dm_on = *context.dm_on;
     auto& mtp_kv = *context.mtp_kv;
     auto& n_vocab = *context.n_vocab;
     auto& grammar_vocab = *context.grammar_vocab;
@@ -86,11 +90,12 @@ int dispatch(Context& context) {
         // the arena holds every expert in RAM (opening it fails when it cannot), so nothing it serves is file-backed
         const bool arena_ok = srcp == &arena_src && arena_src.mapped();
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_bytes(l);
             for (int64_t e = 0; e < g.n_expert; ++e) {
+                const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_size(l, e);
                 const size_t i = (size_t) (l * g.n_expert + e);
                 bool on_gpu = (i < host_res.size() && host_res[i] >= 0);
                 for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
+                if (tp.active) on_gpu = on_gpu || tp.cache.slot_of(l, e) >= 0;
                 bool on_peer = peer.valid() && peer.has(l, e);
                 for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
                 if (on_gpu) b_vram += blob;
@@ -119,7 +124,7 @@ int dispatch(Context& context) {
         std::string levers = ", or a smaller quant";
         if (!o.resident_cpu_experts) levers += ", --resident-experts";
         if (o.peer_device < 1) levers += ", gpu 0,1 with gpu-mode peer";
-        if (o.batch > 1) levers += ", fewer --parallel slots";
+        if (o.batch > 1) levers += ", a lower --max-running";
         basalt::program::warn_spill(tier_spill, levers);
     };
     if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part
@@ -138,6 +143,9 @@ int dispatch(Context& context) {
             };
             for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.split->split_report(c);
             context.split->part = nullptr;   // (its captures end with this block)
+        } else if (o.gpus.mode == basalt::program::GpuMode::Tensor) {
+            parts[0] = "TP=2 rank 0, " + experts(xcache.slots(), xcache.gib());
+            if (parts.size() > 1) parts[1] = "TP=2 rank 1, " + experts(tp.cache.slots(), tp.cache.gib());
         } else {
             for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.peers->peer_report(c);
         }
@@ -146,6 +154,8 @@ int dispatch(Context& context) {
     }
     if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
+        // read before the declaration below: inside its initializer `context` names the serve context itself
+        const uint64_t window_arena_planned = context.window_arena_planned;
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
             .ppl_base = ppl_base,
@@ -155,7 +165,7 @@ int dispatch(Context& context) {
             .split_devs = split_devs,
             .split_same = split_same,
             .multi_gpu = multi_gpu,
-            .pipe_want = pipe_want,
+            .pipe_batch_want = pipe_batch_want,
             .no_spec = no_spec,
             .err = err,
             .main_link_gbps = main_link_gbps,
@@ -176,9 +186,11 @@ int dispatch(Context& context) {
             .vis_enc = vis_enc,
             .stages = stages,
             .last_st = last_st,
+            .tp = tp,
             .stage_of = stage_of,
             .profile_all = profile_all,
             .kv_floor = kv_floor,
+            .kv_pools = kv_pools,
             .bslot_ss = bslot_ss,
             .slot_cap = slot_cap,
             .slot0_is_solo = slot0_is_solo,
@@ -186,6 +198,9 @@ int dispatch(Context& context) {
             .mtp_on = mtp_on,
             .dflash2 = dflash2,
             .df_on = df_on,
+            .window_arena_planned = window_arena_planned,
+            .dmtp = dmtp,
+            .dm_on = dm_on,
             .mtp_kv = mtp_kv,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,

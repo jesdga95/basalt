@@ -47,9 +47,9 @@ int open_fd_utf8(const std::string& path);
 /// Closes a descriptor, from `open_fd_utf8` or any other open.
 void close_fd(int fd);
 
-/// The absolute form of `path`, in UTF-8. False when the OS will not answer. The two answers differ as the two
-/// calls they wrap do: Linux resolves against the directory tree and so refuses a path that does not exist,
-/// Windows spells the path out without looking at the tree, and both refuse one too long for their buffer.
+/// The absolute form of `path`, in UTF-8, spelled out against the working directory with no symbolic link followed:
+/// a relative path keeps its own directory when a link in it leads elsewhere. False for an empty path, a working
+/// directory the OS will not name, or a path too long for the OS's buffer.
 bool absolute_path(const std::string& path, std::string& out);
 
 /// Makes `path` the process's working directory. 0 on success, -1 on failure with errno set.
@@ -67,8 +67,8 @@ std::string module_path();
 /// the OS does not name the executable.
 std::string install_root();
 
-/// The directory for scratch files, with no trailing separator: the system's temp directory on Windows, /tmp on
-/// Linux. Never empty; where the OS cannot name one it says ".".
+/// The directory for scratch files, with no trailing separator: the system's temp directory on Windows, $TMPDIR (when
+/// it is an absolute path) or else /tmp on Linux. Never empty; where the OS cannot name one it says ".".
 std::string temp_dir();
 
 /// Reads up to `n` bytes at the absolute offset `off` into `dst`, without moving any file position. Returns the
@@ -155,6 +155,20 @@ bool remove_file(const std::string& path);
 
 /// Sets a file's last write time to now. False when the file cannot be touched.
 bool touch_file(const std::string& path);
+
+/// An exclusive lock several processes take on one path: held from `lock_file` until `unlock_file` (or the end of the
+/// process), by one holder at a time, threads of the same process included. The file is created when missing and
+/// holds no data. A holder that takes it again on the same path waits for itself: callers keep it at one level.
+struct FileLock {
+    intptr_t handle = -1;
+};
+/// Takes the lock on `path`, waiting while another holds it. False when the file cannot be opened or locked.
+bool lock_file(const std::string& path, FileLock& out);
+/// Takes the lock on `path` if nobody holds it. False when another holder has it (or the file cannot be opened):
+/// how a process tells whether the one that took a lock file is still there.
+bool try_lock_file(const std::string& path, FileLock& out);
+/// Lets go of a lock `lock_file` took; a lock not held is left alone.
+void unlock_file(FileLock& lock);
 
 /// The present on the clock `list_files` gives write times on, in seconds.
 int64_t file_time_now();

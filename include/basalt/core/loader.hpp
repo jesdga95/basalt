@@ -4,8 +4,8 @@
 // each say "these bytes of the file land there", with an optional elementwise conversion on the way.  The Loader moves
 // the bytes: unbuffered reads on a pool of threads, straight into host memory where the destination allows it and
 // through pinned staging with asynchronous copies on per-device streams where it is device memory, so the drive, the
-// bus and the conversion overlap.  Every byte placed adds to the one progress counter and to its destination's share
-// (load_progress.hpp).
+// bus and the conversion overlap.  Every byte placed adds to the one progress counter and to its part of the total:
+// its destination's share, or the part the item names (load_progress.hpp).
 //
 // An item may instead copy bytes the same plan places (a second home of an expert, a stage's image of weights already on
 // a card): the loader runs those after every file read of the plan is complete, so one run is one pass over the file.
@@ -60,6 +60,8 @@ struct LoadItem {
     int device = 0;
     Conv conv = Conv::Copy;
     uint64_t count = kOut;           ///< bytes the bar counts for the item (0: counted elsewhere)
+    const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives
+                                     ///< the plan), instead of its destination's: `n-gram table`
 };
 
 /// An ordered list of items over a set of files.
@@ -75,7 +77,8 @@ public:
     int file(const std::string& path);
     /// The index of the open descriptor `fd`, added when new.
     int file_fd(int fd);
-    /// Appends an item; a host item adjacent to the last in the file and in memory, with the same conversion, extends it.
+    /// Appends an item; a host item adjacent to the last in the file and in memory, with the same conversion and
+    /// part, extends it.
     void add(LoadItem item);
     /// Appends every item of `other`, its files taken into this plan's.
     void append(const LoadPlan& other);
@@ -94,10 +97,15 @@ public:
     bool empty() const { return items_.empty() && steps_.empty(); }
     /// The bytes the bar counts for the whole plan.
     uint64_t counted() const;
-    /// The bytes the bar counts per destination, in the order a start places them: each card the plan writes
-    /// (`cuda<N>`, `main_card` first, then the others by ordinal), then `ram` when it writes host memory.  A destination
-    /// the plan writes is listed even when it counts nothing; the bytes sum to counted().
+    /// The bytes the bar counts per part of the total, in the order a start places them: each card the plan writes
+    /// (`cuda<N>`, `main_card` first, then the others by ordinal), then host memory (`ram`) and the parts items name
+    /// (LoadItem::part), in the order the plan queues them.  A part the plan writes is listed even when it counts
+    /// nothing; the bytes sum to counted().
     std::vector<std::pair<std::string, uint64_t>> counted_by_target(int main_card) const;
+
+    /// The RAM the expert tiers of this start have planned into pinned memory: each tier adds its estimate when it
+    /// plans, the split's tiers one after another, so the sum is what the load will commit against one machine's RAM.
+    uint64_t planned_ram_bytes = 0;
 
 private:
     std::vector<File> files_;
@@ -115,6 +123,8 @@ public:
     /// it sizes anything from the free memory, so what the streams take on a card is not the caches'.  -1: the calling
     /// thread's current device.
     bool prepare(const std::vector<int>& devices, std::string& err);
+    /// Pre-allocates the default pinned file-read staging buffers before model planning consumes pinned-memory headroom.
+    bool preallocate_staging(std::string& err);
     Loader(const Loader&) = delete;
     Loader& operator=(const Loader&) = delete;
 
@@ -126,11 +136,29 @@ public:
     /// Whether every byte read so far came around the file cache (a file that would not open that way, or a read that
     /// fell back, says no).
     bool unbuffered() const;
+    /// Whether the loader's live staging buffers are page-locked (false when unallocated or after falling back).
+    bool staging_pinned() const;
+    /// Fault injection for tests: fail pinned staging allocations (`cudaHostAlloc`) to exercise pageable fallback.
+    void set_fail_pinned_staging(bool fail);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+/// Minimum range and free-RAM margin required before a load uses and retains the OS page cache.
+inline constexpr uint64_t kPageCacheMinBytes = 1ull << 30;
+inline constexpr uint64_t kPageCacheMarginBytes = 32ull << 30;
+
+/// Pure headroom predicate: true when `file_bytes` is at least kPageCacheMinBytes and both `available_bytes` and
+/// `cgroup_limit_bytes` cover `file_bytes + extra_host_bytes + kPageCacheMarginBytes` without overflow.
+bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
+                     uint64_t available_bytes, uint64_t cgroup_limit_bytes);
+
+/// Live host-memory check using `platform::host_available_memory()`. Optionally writes `hm.available` to
+/// `available_bytes_out`.
+bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes = 0,
+                            uint64_t* available_bytes_out = nullptr);
 
 /// The one pass of a start: announces the bytes `plan` counts as the start's total and each destination's share of it,
 /// then places them with `loader`, whose staging is freed after it (a start that serves keeps its loader, not its pinned

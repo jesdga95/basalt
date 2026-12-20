@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/kv_k8v5.cuh"
@@ -73,6 +74,14 @@ void qsa_dec_q_post(const QsaDecQPost& a, int n, const QsaShapes& s, const RopeS
         case kMoeShape: q4_moe::qsa_dec_q_post(a, n, s, scaling, stream); break;
         case kA3bShape: q4_flash::qsa_dec_q_post(a, n, s, scaling, stream); break;
         default: q4_flash::qsa_dec_q_post(a, n, s, scaling, stream);
+    }
+}
+void qsa_dec_idx_post(const QsaDecKvPost& k, const QsaDecQPost& q, int n, const QsaShapes& s, const RopeScaling& scaling,
+                      void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: q4_moe::qsa_dec_idx_post(k, q, n, s, scaling, stream); break;
+        case kA3bShape: q4_flash::qsa_dec_idx_post(k, q, n, s, scaling, stream); break;
+        default: q4_flash::qsa_dec_idx_post(k, q, n, s, scaling, stream);
     }
 }
 

@@ -28,6 +28,14 @@ struct SamplerParams {
     float top_p = 0.95f;         // 1.0 disables the filter
     float min_p = 0.0f;          // 0 disables; keeps tokens with p >= min_p * p_max (a prefix of the top_k list)
     float temperature = 1.0f;    // <= 0 means greedy
+    // Per-phase sampling (serve's `thinking_temperature`): while the reply is inside its thinking block the
+    // sampler draws at think_temperature, and think_close_id - the `</think>` token - ends it, after which
+    // `temperature` applies.  A negative value disables the phase (the plain single-temperature path).
+    float think_temperature = -1.0f;
+    int32_t think_close_id = -1;   // a single-token closing tag (a special token), when the vocabulary has one
+    int32_t think_close_seq[4] = {-1, -1, -1, -1};   // or the closing tag spelled as ordinary tokens
+    int32_t think_close_seq_n = 0;                   // (e.g. "</", "think", ">"); 0 disables the sequence
+
     int min_keep = 1;            // top_p keeps at least this many
     // The horde/koboldcpp truncation filters, list-scoped (the top_k survivors, in selection order).  All off
     // at 0 (or typical at >= 1, tfs at >= 1).  xtc runs after the temperature stage, as in koboldcpp: with
@@ -56,15 +64,22 @@ struct SamplerParams {
     uint64_t seed = 0;           // drives Philox, which is counter-based on (seed, token index)
     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
     const int32_t* row_offsets = nullptr;   // optional device array [n_tokens] of draw offsets (tree depth) instead of row index
+    // The wide path only (a list longer than 64): optional device arrays [n_tokens] giving each row its own Philox seed and
+    // absolute draw index, so rows of different requests sample in one call. A row t then draws Philox(row_seeds[t],
+    // row_counters[t]) exactly as the one-row call with that seed and counter does; null (the default) leaves `seed`, `counter`
+    // and `row_offsets` as before. Give both or neither; every other field is shared by the rows.
+    const uint64_t* row_seeds = nullptr;
+    const uint64_t* row_counters = nullptr;
     bool greedy = false;
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
+    const uint32_t* allow_mask = nullptr;   // optional device bitmask [(n_vocab + 31) / 32]: bit (v & 31) of word (v >> 5) == 0 bans (-inf)
     int* top_ids = nullptr;      // optional device array [n_tokens][n_top]: the sampled path's kept list, best first,
     int n_top = 0;               // -1 after it (0..32 ids per row; the greedy path leaves it unwritten)
     // Drawn drafts (speculative sampling), device arrays: rows t < n_drawn carry the draft drafts[t] (the token after
     // row t), drawn from the proposal q_p[t][j] over the ids q_ids[t][j], j < q_n.  Such a row keeps its draft with
     // probability min(1, p(d) / q(d)) and otherwise draws from max(p - q, 0) renormalized: its token has the row's
-    // distribution p exactly and is the draft whenever the draft is kept.  The sampled path's narrow lists only (64 or
-    // fewer); the greedy path ignores them.
+    // distribution p exactly and is the draft whenever the draft is kept.  Supported on both narrow and wide lists;
+    // the greedy path ignores them.
     // The request lets its drafter draw drafts for the rows above.  The reply then has the model's distribution, but which
     // tokens come out depends on the windows the draft policy picked, so a request that fixes its seed (a reproducible
     // reply) leaves this off and its drafts are kept only where the row's own draw is the draft.
@@ -75,6 +90,23 @@ struct SamplerParams {
     int q_n = 0;
     int n_drawn = 0;
 };
+
+// Rows of different requests can go in one wide-path call (`row_seeds`, `row_counters`) when each is a plain sampled row and
+// they all draw the same way but for their seed and draw index.  `sampler_rows_batchable`: no greedy, no penalty window, no
+// thinking phase, no bias, mask, kept-list output, drawn drafts or per-row array of its own (those are per request).
+// `sampler_rows_share`: the two rows' sampler settings are equal.  Both are host checks on the params the call would get.
+inline bool sampler_rows_batchable(const SamplerParams& p) {
+    return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f && p.logit_bias == nullptr &&
+           p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 && p.drafts == nullptr && p.q_ids == nullptr &&
+           p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts && p.xtc_prob <= 0.0f && p.row_offsets == nullptr &&
+           p.row_seeds == nullptr && p.row_counters == nullptr;
+}
+inline bool sampler_rows_share(const SamplerParams& a, const SamplerParams& b) {
+    return a.top_k == b.top_k && a.top_p == b.top_p && a.min_p == b.min_p && a.temperature == b.temperature &&
+           a.min_keep == b.min_keep && a.tfs_z == b.tfs_z && a.typical_p == b.typical_p && a.top_a == b.top_a &&
+           a.xtc_prob == b.xtc_prob && a.xtc_thresh == b.xtc_thresh && a.dyna_low == b.dyna_low && a.dyna_high == b.dyna_high &&
+           a.dyna_exp == b.dyna_exp && a.smooth_factor == b.smooth_factor && a.smooth_curve == b.smooth_curve;
+}
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
 //

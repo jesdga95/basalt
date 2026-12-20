@@ -1,8 +1,10 @@
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_engine.hpp"
+#include "../load/split_budget.hpp"
+#include "engine.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -11,11 +13,11 @@ namespace {
 constexpr int kFullRing = 1 << 20;
 }  // namespace
 
-int64_t QfnEngine::part_slots(const PfPart& p, int64_t c) {
+int64_t Engine::part_slots(const PfPart& p, int64_t c) {
     return serve_loans::cache_slots_for(*p.cache, basalt::prefill::Prefill::bytes_needed(g, *p.ses, c));
 }
 
-uint64_t QfnEngine::part_bytes(const PfPart& p, int32_t first) {
+uint64_t Engine::part_bytes(const PfPart& p, int32_t first) {
     basalt::core::ExpertCache& xc = *p.cache;
     return xc.slot_offsets() ? (uint64_t) (xc.bytes() - (int64_t) xc.slot_offsets()[first])
                              : (uint64_t) (xc.slots() - first) *
@@ -24,8 +26,8 @@ uint64_t QfnEngine::part_bytes(const PfPart& p, int32_t first) {
 
 // A layer split's prompt paths, one per stage, each handing its chunk's rows to the next.  A stage's cache is sized
 // before its prompt path's own buffers are priced, so a chunk that does not fit is tried one size smaller, down to
-// 512 tokens, instead of stopping the start.
-int QfnEngine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
+// 256 tokens, instead of stopping the start.
+int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
@@ -43,8 +45,18 @@ int QfnEngine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fail
             return err.find("do not fit") != std::string::npos ? 2 : 1;
         }
     }
+    if (tp.active) {
+        const basalt::core::OnDevice on_tp(tp.dev);
+        tp.sp.set_tp(&tp.pf_sync[1]);
+        if (!tp.sp.init(tp.wt, g, tp.ss, srcp, &tp.cache, tp.host_res.data(), o.prefill_chunk, (void*) tp.stream,
+                        err, nullptr, 0)) {
+            err = "TP=2 rank 1 prompt path: " + err;
+            return err.find("do not fit") != std::string::npos ? 2 : 1;
+        }
+        sp.set_tp(&tp.pf_sync[0]);
+    }
     if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
-    if (!multi_gpu && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read
+    if (!multi_gpu && !tp.active && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read
     if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
         return err.find("do not fit") != std::string::npos ? 2 : 1;
     return 0;
@@ -53,7 +65,7 @@ int QfnEngine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fail
 // ---- the prompt-time split's stages on the tier cards.  A stage's place, from the end of its tier's slots: the
 // weights, the session (for the whole context here; for its prompt's cells and layers at each read), then the
 // prompt buffers.  The layout is made over live slots and writes nothing until a read lends them.
-bool QfnEngine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at) {
+bool Engine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at) {
     const basalt::core::ExpertCache& pc = st.tier->cache();
     uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
     auto down = [](uint8_t* p) { return (uint8_t*) ((uintptr_t) p & ~(uintptr_t) 255); };
@@ -65,7 +77,7 @@ bool QfnEngine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int6
     return b_at >= base + pc.bytes() / 10;
 }
 
-int QfnEngine::init_prompt() {
+int Engine::init_prompt() {
     if ((!no_spec && (o.spec < 2 || (o.mtp.empty() && o.dflash2.empty()))) || o.prefill_chunk <= 0 ||
         (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
         basalt::log::error("basalt serve", "needs --spec T (0 for none; T >= 2 also needs the model's draft layer) "
@@ -77,6 +89,10 @@ int QfnEngine::init_prompt() {
     borrow = nullptr;
     borrow_bytes = 0;
     lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
+
+    // a layer split reads long prompts faster in smaller chunks: each chunk borrows fewer expert-cache slots.
+    // cap = 16896 tokens (66 x 256): a 16K prompt plus the chat template stays in one chunk
+    constexpr int64_t kSplitChunkCap = 16896;
 
     // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
     // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
@@ -103,13 +119,15 @@ int QfnEngine::init_prompt() {
         };
         auto scan = [&](const PfPart* only) -> int64_t {
             if (!o.prefill_auto) {   // an explicit --prefill is the operator's number, and a loan of it only has to fit
-                for (int64_t c = o.prefill_chunk; c >= 256; c /= 2)
+                const int64_t floor_c = generate::explicit_loan_floor(o.prefill_chunk);
+                for (int64_t c = o.prefill_chunk; c >= floor_c; c /= 2)
                     if (fits(c, false, only)) return c;
                 return 0;
             }
             // the largest chunk on the 256-token grid that `only` - or, with null, every stage - can lend, under
             // the operator's ceiling (auto_ceiling keeps a bare `auto` at 8192)
-            return engine_local::biggest_chunk(auto_ceiling, [&](int64_t t) -> bool { return fits(t, true, only); });
+            const int64_t ceiling = pf_parts.size() > 1 ? std::min<int64_t>(auto_ceiling, kSplitChunkCap) : auto_ceiling;
+            return engine_local::biggest_chunk(ceiling, [&](int64_t t) -> bool { return fits(t, true, only); });
         };
         const int64_t chunk = scan(nullptr);
         // A small card in a layer split caps every stage's chunk.  Named when it bites, so the regression is one
@@ -161,7 +179,7 @@ int QfnEngine::init_prompt() {
                     size_t fb = 0, tb = 0;
                     if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
                     const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk);
-                    if ((uint64_t) fb >= need + (3ull << 29)) {
+                    if ((uint64_t) fb >= need + generate::split_own_prompt_keep(o.vram_reserve_mib)) {
                         basalt::log::info("basalt serve", "  CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                              "%.2f GiB free): no loan", p.dev < 0 ? 0 : p.dev,
                                      (double) need / 1073741824.0, (double) fb / 1073741824.0);
@@ -188,9 +206,26 @@ int QfnEngine::init_prompt() {
                              (long long) p.cache->slots(), (long long) o.prefill_chunk,
                              (long long) part_slots(p, o.prefill_chunk));
         }
+    } else if (tp.active && o.prefill_auto) {
+        o.prefill_chunk = std::min<int64_t>(auto_ceiling, 8192);
     } else if (o.prefill_auto && d_res == nullptr) {
         o.prefill_chunk = 1024;   // no expert cache at all: small buffers of its own
     }
+    const int dec_max_elems = tp.active ? std::max(basalt::models::qwen4exp::window_rows(o), 64) * (int) g.n_embd : 0;
+    auto tp_pf_f32_elems = [&](int64_t c) -> int {
+        const int64_t pf_rows = std::min<int64_t>(16384, c);
+        return (int) ((std::max<int64_t>(16384, 3 * pf_rows * g.n_expert_used + 4) + 3) & ~3ll);
+    };
+    auto tp_sync_vram_bytes = [&](int64_t c) -> int64_t {
+        if (!tp.active || tp.sync_ready) return 0;
+        const int64_t pf_rows = std::min<int64_t>(16384, c);
+        const int64_t half_elems = (pf_rows * (int64_t) g.n_embd) / 2;
+        if (tp.link == basalt::kernels::TpLink::Host)
+            return half_elems * (int64_t) sizeof(float) + (1ll << 20);
+        const int64_t f32_elems = (int64_t) dec_max_elems + (int64_t) tp_pf_f32_elems(c);
+        return (int64_t) basalt::kernels::TpSync::kSlots * f32_elems * (int64_t) sizeof(float) +
+               half_elems * (int64_t) (sizeof(float) + sizeof(uint16_t)) + (2ll << 20);
+    };
     any_loan = borrow != nullptr;
     for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;
     if (any_loan) {
@@ -210,8 +245,10 @@ int QfnEngine::init_prompt() {
         // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave headroom
         // on that device (a chunk that fits to the last MiB leaves the GEMM library nothing: its GEMMs would then
         // fail to launch).  `bytes_needed` is the same count `init` makes.
-        const int64_t kHeadroom = 512ll << 20;
+        // (tensor mode's GEMMs run on half-width products, so their library scratch is smaller)
+        const int64_t kHeadroom = tp.active ? (384ll << 20) : (512ll << 20);
         auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
+            const int64_t sync_bytes = tp_sync_vram_bytes(c);
             for (size_t i = 0; i <= stages.size(); ++i) {
                 const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
                 if (loan) continue;
@@ -219,9 +256,20 @@ int QfnEngine::init_prompt() {
                 const basalt::core::OnDevice on(dev);
                 size_t fb = 0, tb = 0;
                 basalt::core::gpu_mem_info(&fb, &tb);
-                const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c);
+                const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, tp.active) +
+                                     (i == 0 ? sync_bytes : 0);
                 if (need + kHeadroom > (int64_t) fb) {
                     dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
+                    return false;
+                }
+            }
+            if (tp.active) {
+                const basalt::core::OnDevice on_tp(tp.dev);
+                size_t fb = 0, tb = 0;
+                basalt::core::gpu_mem_info(&fb, &tb);
+                const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, tp.ss, c, true) + sync_bytes;
+                if (need + kHeadroom > (int64_t) fb) {
+                    dev_out = tp.dev; need_out = need; free_out = (int64_t) fb;
                     return false;
                 }
             }
@@ -244,6 +292,20 @@ int QfnEngine::init_prompt() {
             }
         }
     }
+    if (tp.active && !tp.sync_ready) {
+        // Allocate after chunk step-down so pf_sync's receive/staging areas match the chosen chunk size.
+        const int64_t pf_rows = std::min<int64_t>(16384, o.prefill_chunk);
+        const int64_t pf_sliced_elems = pf_rows * (int64_t) g.n_embd;
+        const int pf_f32_elems = tp_pf_f32_elems(o.prefill_chunk);
+        if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, tp.link, err) ||
+            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, pf_f32_elems, pf_sliced_elems, tp.link, err)) {
+            basalt::log::error("basalt serve", "TP=2 sync init failed: %s", err.c_str());
+            return 1;
+        }
+        tp.sync_ready = true;
+        basalt::log::info("basalt serve", "TP=2 sync over %s ready (decode %d f32 elems a slot, prompt %lld)",
+                          basalt::kernels::tp_link_name(tp.link), dec_max_elems, (long long) pf_sliced_elems);
+    }
     for (;;) {
         const int r = init_prompt_paths();
         if (r == 0) break;
@@ -257,6 +319,11 @@ int QfnEngine::init_prompt() {
             for (auto& stp : stages) {
                 const basalt::core::OnDevice on(stp->dev);
                 stp->sp.reset();
+                (void) cudaGetLastError();
+            }
+            if (tp.active) {
+                const basalt::core::OnDevice on_tp(tp.dev);
+                tp.sp.reset();
                 (void) cudaGetLastError();
             }
             sp.reset();
@@ -277,9 +344,8 @@ int QfnEngine::init_prompt() {
         }
         basalt::log::error("basalt serve", "%s", err.c_str());
         if (err.find("fit") != std::string::npos)   // say what frees VRAM
-            basalt::log::error("basalt serve", "the GPU has too little free VRAM for the prompt path: move images "
-                                 "to the CPU (--vision cpu) or off, close other programs using the GPU, use a shorter "
-                                 "context, or read prompts in smaller chunks (--prefill 512)");
+            basalt::log::error("basalt serve", "%s",
+                               generate::prompt_oom_advice(o.prefill_chunk, !stages.empty(), o.batch, o.vision_in_engine).c_str());
         return 1;
     }
     if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);
@@ -294,6 +360,13 @@ int QfnEngine::init_prompt() {
     // its buffers' and the hand-off buffers' size; a larger chunk reads on CUDA0
     split_chunk_max = read_cap();
     split_ready = split_stages >= 2 && !pstages.empty();
+    // --no-prompt-split: a rig whose stage card costs more than the layers it takes reads every long prompt
+    // entirely on the main card.  The peer still holds and computes its experts, rows of each chunk included;
+    // only the prompt layers stay on CUDA0.
+    if (split_ready && o.no_prompt_split) {
+        basalt::log::info("basalt serve", "prompt split: off (--no-prompt-split); long prompts read on CUDA0");
+        split_ready = false;
+    }
     // the longest chunk every stage's lent slots hold beside its weights and session: the prompt buffers of a chunk grow
     // with the expert format, so a card may take only a shorter chunk than the main card reads
     if (split_ready && split_chunk_max >= 4096) {

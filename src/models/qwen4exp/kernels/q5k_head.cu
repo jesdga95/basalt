@@ -42,7 +42,7 @@ __device__ __forceinline__ float warp_sum(float x) {
     return x;
 }
 
-// native_mmvq.cu's Q5KTraits load and q5_q8_dot_impl: the weight half of one virtual thread's dot, then one column's
+// native_mmvq_multi.cuh's Q5KTraits load and native_mmvq_single.cuh's q5_q8_dot_impl: the weight half of one virtual thread's dot, then one column's
 struct W5 {
     int v[2][2];        // the 5-bit values of sub-blocks i = 0, 1 (two ints each)
     int sc[2], m[2];    // their 6-bit scales and mins

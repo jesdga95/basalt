@@ -183,6 +183,14 @@ class SyntheticTiktokenTest(unittest.TestCase):
             with self.assertRaises(C.S.ConvertError):
                 TT.read_ranks(Path(tmp) / "tiktoken.model")
 
+    def test_a_line_that_is_not_base64_and_a_rank_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in (b"!!notbase64 3\n", b"YQ== three\n", b"YQ==\n"):
+                (Path(tmp) / "tiktoken.model").write_bytes(bad)
+                with self.assertRaises(C.S.ConvertError) as cm:
+                    TT.read_ranks(Path(tmp) / "tiktoken.model")
+                self.assertIn("not a `base64-token rank` line", str(cm.exception))
+
 
 GOLDEN = HERE / "testdata" / "qwen4_tokenizer_golden.json"
 

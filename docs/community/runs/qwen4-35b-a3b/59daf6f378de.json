@@ -1,0 +1,37 @@
+{
+  "submitter": "omkardamame",
+  "date": "2026-12-12",
+  "commit": "4c428c48f7",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.9
+    }
+  ],
+  "ram_gib": 30,
+  "cpu": "AMD Ryzen 5 7600, 6 cores",
+  "ram_gbps": 61.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 10230.7,
+  "prefill_64k_tps": 10954.9,
+  "decode_tps": 485.4,
+  "decode_conv_tps": 306.6,
+  "decode_struct_tps": 653.2,
+  "decode_prose_tps": 246.9,
+  "accept_conv_pct": 67.8,
+  "accept_struct_pct": 94.3,
+  "accept_prose_pct": 62.3,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Ubuntu 26.04.1 LTS, CUDA 13.5.1, driver 620.70.10, RadixArk NVFP4 + DFlash2 pack, stock clocks"
+}

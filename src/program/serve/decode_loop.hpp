@@ -14,8 +14,11 @@ namespace basalt::program::serve {
 
 template <class B>
 Flow Request::decode_loop(B& b) {
+    using Host = basalt::core::DecodeHostTiming;
     constexpr bool kSpec = B::kSpeculates;
+    mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = b.decode_begin(); flow != Flow::proceed) return flow;
+    const bool ppl_forced = ppl != nullptr && req_ppl_force != 0;   // a fixed-text replay: draft as decode does, judge against the base
     p = fold_p0;
     x = (int32_t) ids[(size_t) fold_p0];
     b.seed_tiers();
@@ -24,7 +27,7 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    const int64_t row_cap = ppl != nullptr ? std::max<int64_t>(b.max_window(), b.max_verify_window()) : (int64_t) b.max_window();
+    const int64_t row_cap = ppl != nullptr ? b.max_verify_window() : b.max_lookup_window();
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);
@@ -33,6 +36,7 @@ Flow Request::decode_loop(B& b) {
     finish = "length";
     b.decode_state_begin();
     d0 = Clock::now();
+    if (first_token_timing && !first_token_timing->emitted) first_token_timing->mark(FirstTokenTiming::Setup, d0);
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";
 
@@ -46,6 +50,7 @@ Flow Request::decode_loop(B& b) {
     basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
     while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
+        Host::mark(-1);
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
         if constexpr (kSpec) T = b.draft_window();
@@ -53,11 +58,12 @@ Flow Request::decode_loop(B& b) {
         const int e0 = first_window ? T - 1 : 0;   // rows before it are prompt tokens: forced, not emitted
         if (ppl != nullptr) {
             if (p >= ppl->end()) break;
-            T = (int) std::min<int64_t>(req_ppl_t, ppl->end() - p);
+            T = (int) std::min<int64_t>(ppl_forced ? T : req_ppl_t, ppl->end() - p);
         }
         bool from_sfx = false;
         int sfx_match = 0;
         if constexpr (kSpec) b.lookup_window(T, from_sfx, sfx_match);
+        if (ppl_forced) T = (int) std::min<int64_t>(T, ppl->end() - p);   // a lookup window ends at the base's last token too
         const bool timed_round = !first_window;
         const bool first_win = first_window;   // the gap warning's exclusion: the first window of this request (it is cleared below)
         const Clock::time_point round0 = Clock::now();
@@ -88,7 +94,7 @@ Flow Request::decode_loop(B& b) {
         }
         if (e0 > 0)
             for (int i = 1; i < T; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
-        if (ppl != nullptr)
+        if (ppl != nullptr && !ppl_forced)
             for (int i = 0; i < T; ++i) window[(size_t) i] = ppl->token(p + i);
         int TB = 0;
         const Clock::time_point kv0 = Clock::now();
@@ -104,6 +110,7 @@ Flow Request::decode_loop(B& b) {
                                           hist_n, b.history_stage());
             b.upload_history(T);
         }
+        Host::mark(Host::kWindowSetup);
         b.mark_before_run();
         runtime_.stats_lookups_begin();
         typename B::TierStep tier(b);
@@ -126,6 +133,8 @@ Flow Request::decode_loop(B& b) {
             std::printf("ERR %s\n", b.window_error());
             return b.window_refused() ? Flow::next : Flow::error;   // refused: the session holds what it held, the engine serves on
         }
+        if (ppl_forced)   // the chunk's tokens stand in for the target's picks
+            for (int t = 0; t < T; ++t) outv[(size_t) t] = ppl->token(p + t + 1);
         int a = 0;
         if (e0 > 0) {
             for (int i = 0; i < e0; ++i) outv[(size_t) i] = window[(size_t) i + 1];
@@ -135,7 +144,35 @@ Flow Request::decode_loop(B& b) {
             a = b.accept_drafts(T);
         }
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
+        if (script_guard.on && ppl == nullptr && runtime_.script_vocab) {
+            const int max_emit = e0 + (int) std::max<int64_t>(0, max_new - produced_n);
+            if (!script_guard.check_window(
+                    runtime_.script_vocab.get(), outv.data(), e0, emit_a, a, max_emit, eos_ids, req_bias,
+                    [&](int miss, const std::vector<float>& bias, int32_t& t) {
+                        return b.resample_row(miss, p, nullptr, 0, bias.data(), t, runtime_.err);
+                    })) {
+                std::printf("ERR %s\n", runtime_.err.empty() ? "the script filter draw failed" : runtime_.err.c_str());
+                return Flow::error;
+            }
+        }
         if (gguard != nullptr && gguard->on() && ppl == nullptr) {
+            std::shared_ptr<const std::vector<float>> g_sb;
+            std::vector<float> g_user_bias;
+            const std::vector<float>* g_bias_ptr = &req_bias;
+            const bool script_bias_on = script_guard.on && runtime_.script_vocab;
+            if (script_bias_on) {
+                if (req_bias.empty()) {
+                    g_sb = runtime_.script_vocab->bias(script_guard.banned_mask, script_guard.hard_ban);
+                    g_bias_ptr = g_sb.get();
+                } else {
+                    runtime_.script_vocab->combined_bias(req_bias, script_guard.banned_mask, script_guard.hard_ban,
+                                                         g_user_bias);
+                    g_bias_ptr = &g_user_bias;
+                }
+            }
+            const float* redraw_bias = (script_bias_on && g_bias_ptr->size() == (size_t) runtime_.n_vocab)
+                                           ? g_bias_ptr->data()
+                                           : nullptr;
             bool cont_ok = false;
             if constexpr (kSpec) cont_ok = e0 == 0 && b.can_continue_after_redraw(req_sp.greedy || req_temperature <= 0.0f);
             int scan_from = e0;
@@ -150,8 +187,10 @@ Flow Request::decode_loop(B& b) {
                 if (miss < 0) break;
                 int32_t gtok = 0;
                 const basalt::program::grammar::Redraw verdict = gguard->redraw(
-                    req_bias,
-                    [&](const std::vector<float>& bias, int32_t& t) { return b.resample_row(miss, p, bias, t, runtime_.err); },
+                    *g_bias_ptr,
+                    [&](const uint32_t* allow_mask, size_t n_words, int32_t& t) {
+                        return b.resample_row(miss, p, allow_mask, n_words, redraw_bias, t, runtime_.err);
+                    },
                     [&](std::vector<float>& lg) {
                         lg.resize((size_t) runtime_.n_vocab);
                         return b.copy_logits(miss, lg.data());
@@ -191,13 +230,15 @@ Flow Request::decode_loop(B& b) {
             for (int i = e0; i <= emit_a; ++i)
                 lp_fields[(size_t) i] = logprob_fields(lp_rows.data() + (size_t) (i - e0) * S, outv[(size_t) i], req_logprobs);
         }
-        if (ppl != nullptr) {   // every row scored and committed
+        if (ppl != nullptr && !ppl_forced) {   // every row scored (unless ppl_score=0) and committed
             emit_a = a = T - 1;
             for (int t = 0; t < T; ++t) {
-                std::vector<float> lg((size_t) runtime_.n_vocab);
-                if (!b.copy_logits(t, lg.data()) || !ppl->score(p + t, std::move(lg), runtime_.err)) {
-                    std::printf("ERR ppl: %s\n", runtime_.err.empty() ? "the head logits copy failed" : runtime_.err.c_str());
-                    return Flow::error;
+                if (req_ppl_score != 0) {
+                    std::vector<float> lg((size_t) runtime_.n_vocab);
+                    if (!b.copy_logits(t, lg.data()) || !ppl->score(p + t, std::move(lg), runtime_.err)) {
+                        std::printf("ERR ppl: %s\n", runtime_.err.empty() ? "the head logits copy failed" : runtime_.err.c_str());
+                        return Flow::error;
+                    }
                 }
                 outv[(size_t) t] = ppl->token(p + t + 1);   // as if every draft were accepted: x, the MTP
             }
@@ -210,6 +251,7 @@ Flow Request::decode_loop(B& b) {
             }
         }
         const Clock::time_point tw1 = Clock::now();
+        Host::mark(-1);
         // the picks this window sends and the rows it keeps: a window that ends the reply keeps no row past its
         // last pick, and that pick is the next token, as at any window's end
         const ReplyRows rr = reply_rows(outv.data(), e0, emit_a, produced_n, max_new, eos_ids, ppl != nullptr);
@@ -222,6 +264,7 @@ Flow Request::decode_loop(B& b) {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
         }
+        Host::mark(Host::kCommit);
         for (int i = 0; i < keep; ++i) consumed.push_back(window[(size_t) i]);
         draft_offered += T - 1 - e0;
         draft_accepted += std::max(0, emit_a - e0);
@@ -235,6 +278,7 @@ Flow Request::decode_loop(B& b) {
             after_ran = true;
             commit_ok = hold ? true : b.commit(keep, cerr, 1);
             if (!hold) tier.after_commit();
+            Host::mark(-1);
             const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
             for (int i = e0; i <= emit_a && produced_n < max_new && !eos; ++i) {
                 if (req_logprobs >= 0 && ppl == nullptr) std::printf("P%s\n", lp_fields[(size_t) i].c_str());
@@ -247,13 +291,15 @@ Flow Request::decode_loop(B& b) {
             }
             std::fflush(stdout);
             emitted = Clock::now();
+            if (first_token_timing && produced_n > 0) first_token_timing->first_token(emitted);
+            Host::mark(Host::kEmit);
         };
         b.count_round();
         const int64_t sent0 = produced_n;
         const Clock::time_point tw2 = Clock::now();
         bool drafted = true;
         if constexpr (kSpec) {
-            drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, will_draft, after_launch);
+        drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, gguard != nullptr && gguard->on(), will_draft, after_launch);
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
@@ -296,9 +342,11 @@ Flow Request::decode_loop(B& b) {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
         }
+        Host::mark(-1);
         if constexpr (kSpec) {
             if (timed_round && !eos && !grammar_dead) b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0);
         }
+        Host::mark(Host::kObserve);
         b.mark_loop_end();
         if (eos) { finish = "stop"; break; }
         if (grammar_dead) { finish = "error"; break; }
@@ -308,12 +356,6 @@ Flow Request::decode_loop(B& b) {
         p += keep;
         b.stamp_loop_end();
     }
-    if (gguard != nullptr)
-        basalt::log::info("basalt grammar",
-                          "%lld windows checked, %lld masked resamples, %lld drafts pruned, %lld forced, %.3f ms in grammar code (%.2f us/window)",
-                          (long long) gguard->windows(), (long long) grammar_resamples,
-                          (long long) gguard->drafts_pruned(), (long long) gguard->drafts_proposed(), gguard->ms(),
-                          gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
     b.decode_end();
     if (ppl != nullptr && !ppl->finish(runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());

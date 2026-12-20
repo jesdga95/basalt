@@ -115,11 +115,13 @@ const PleDev* ple_dev_get(const PleTable& table, const PleConsts& consts, std::s
     if (g_failed) { why = "the table's registration failed earlier"; return nullptr; }
     const auto t0 = std::chrono::steady_clock::now();
     const size_t page = 4096;
-    const uintptr_t b0 = (uintptr_t) v.data & ~(uintptr_t) (page - 1);
+    // a table held in RAM by its registration with the driver is read through that one; any other is registered here
+    const bool held = v.device != nullptr;
+    const uintptr_t b0 = held ? (uintptr_t) v.data : (uintptr_t) v.data & ~(uintptr_t) (page - 1);
     const uintptr_t b1 = ((uintptr_t) v.data + (size_t) v.n_rows * v.row_bytes + page - 1) & ~(uintptr_t) (page - 1);
-    cudaError_t e = cudaHostRegister((void*) b0, b1 - b0, cudaHostRegisterMapped | cudaHostRegisterPortable);
-    void* dp = nullptr;
-    if (e == cudaSuccess) e = cudaHostGetDevicePointer(&dp, (void*) b0, 0);
+    void* dp = (void*) v.device;
+    cudaError_t e = held ? cudaSuccess : cudaHostRegister((void*) b0, b1 - b0, cudaHostRegisterMapped | cudaHostRegisterPortable);
+    if (e == cudaSuccess && !held) e = cudaHostGetDevicePointer(&dp, (void*) b0, 0);
     float *bias = nullptr, *mul1 = nullptr;
     if (e == cudaSuccess && v.fmt == 1) {
         e = cudaMalloc((void**) &bias, sizeof(float) * PLE_N_HEADS * v.hd);
@@ -143,9 +145,13 @@ const PleDev* ple_dev_get(const PleTable& table, const PleConsts& consts, std::s
     g_dev.mul1 = mul1;
     g_dev.consts = consts;
     g_base = v.data;
-    basalt::log::info("basalt ple", "device gather: %.1f GiB table registered in %.2f s",
-                      (double) (b1 - b0) / (1u << 30),
-                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    if (held)
+        basalt::log::info("basalt ple", "device gather: reads the %.1f GiB table through the registration that holds it in RAM",
+                          (double) (b1 - b0) / (1u << 30));
+    else
+        basalt::log::info("basalt ple", "device gather: %.1f GiB table registered in %.2f s",
+                          (double) (b1 - b0) / (1u << 30),
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return &g_dev;
 }
 

@@ -19,6 +19,7 @@ from serve.engine.vision import VideoRows, video_rows
 from serve.frontend import ChatTemplate, anthropic_to_messages, media_of, openai_to_messages
 from serve.models.deepseek41 import DeepSeek41
 from serve.service import Service
+from serve.tool_calls import forced_call
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +28,8 @@ CTX = 4096
 
 class FakeVision:
     """An encoder that says it reads video and answers each item with fixed rows; it records what it was given."""
+
+    mode = "cpu"
 
     def __init__(self, d, state="on FFmpeg 8 (test)", video=VideoRows(2, 3, [0.25, 1.375]), image_rows=4):
         self.dir, self.state, self.video, self.image_rows, self.jobs = Path(d), state, video, image_rows, []
@@ -102,7 +105,11 @@ class Prompt(unittest.TestCase):
         # the whole <|vision_start|><|video_pad|><|vision_end|> becomes, per group, "<t seconds>" and its own pad run
         with tempfile.TemporaryDirectory() as d:
             tok, svc = service(FakeVision(d))
-            ids, _, _ = svc.prepare(user({"type": "text", "text": "watch "}, VIDEO), None, {})
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                ids, _, _ = svc.prepare(user({"type": "text", "text": "watch "}, VIDEO), None, {})
+            self.assertRegex(output.getvalue(), r"images=0 videos=1 image_tokens=0 vision_mode=cpu media_ms=\d+\.\d")
+            self.assertNotIn("clip.mp4", output.getvalue())
             text = tok.decode(ids)
             pads = "<|video_pad|>" * 3
             self.assertIn(f"watch <0.2 seconds><|vision_start|>{pads}<|vision_end|><1.4 seconds><|vision_start|>{pads}"
@@ -116,8 +123,13 @@ class Prompt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             vision = FakeVision(d)
             tok, svc = service(vision)
-            ids, _, _ = svc.prepare(user({"type": "image", "source": "a.png"}, {"type": "text", "text": "then"},
-                                         dict(VIDEO, fps=1, max_frames=8)), None, {})
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                ids, _, _ = svc.prepare(user({"type": "image", "source": "a.png"}, {"type": "text", "text": "then"},
+                                             dict(VIDEO, fps=1, max_frames=8)), None, {})
+            self.assertRegex(output.getvalue(), r"images=1 videos=1 image_tokens=4 vision_mode=cpu media_ms=\d+\.\d")
+            self.assertNotIn("a.png", output.getvalue())
+            self.assertNotIn("clip.mp4", output.getvalue())
             self.assertEqual([(k, o) for k, _, o in vision.jobs],
                              [("image", None), ("video", {"max_tokens": 8192, "fps": 1, "max_frames": 8})])
             ipad = tok.encode("<|image_pad|>", parse_special=True)[0]
@@ -169,11 +181,59 @@ class Refusals(unittest.TestCase):
             reads = []
             vision.read_video = lambda source, allowed=None: (reads.append(source), b"x" * 6)[1]
             _, svc = service(vision)
-            with mock.patch("serve.service.VIDEO_REQUEST_BYTES", 10):
+            with mock.patch("serve.service_prompt.VIDEO_REQUEST_BYTES", 10):
                 self.refused(svc, user({"type": "video", "source": "a.mp4"},
                                        {"type": "video", "source": "b.mp4"},
                                        {"type": "video", "source": "c.mp4"}), "videos are larger than")
             self.assertEqual(reads, ["a.mp4", "b.mp4"])  # stopped as soon as the cap was crossed; c.mp4 was never read
+
+
+class CountVision:
+    """FakeVision's shape without the file: the count reads a video's rows, never its embeddings."""
+
+    mode = "cpu"
+
+    def __init__(self, state="on FFmpeg 8 (test)", video=VideoRows(2, 3, [0.25, 1.375])):
+        self.state, self.video = state, video
+
+    def video_state(self):
+        return self.state
+
+    def read(self, sources, allowed=None):
+        return [s.encode() for s in sources]
+
+    def read_video(self, source, allowed=None):
+        return source.encode()
+
+    def encode_media(self, jobs):
+        return None, [self.video if kind == "video" else 4 for kind, _, _ in jobs]
+
+
+class Count(unittest.TestCase):
+    """The count endpoint reads the same prompt the generation would: the video's groups in place of its marker, and
+    with thinking off the forced opening (with thinking on the server writes the opening after the thinking, so
+    neither side counts it)."""
+
+    def test_count_matches_the_prompt_ids_of_a_video(self):
+        tok, svc = service(CountVision())
+        tool = {"name": "get_weather", "description": "the weather",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}
+        msgs = user({"type": "text", "text": "watch "}, VIDEO)
+        counts = {}
+        for name, choice, kwargs in (("auto", {"type": "auto"}, {"enable_thinking": False}),
+                                     ("forced", {"type": "tool", "name": "get_weather"}, {"enable_thinking": False}),
+                                     ("forced, thinking on", {"type": "tool", "name": "get_weather"},
+                                      {"enable_thinking": True})):
+            tools, force = forced_call(choice, [tool], svc.dialect.forced_opening)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), self.subTest(case=name):
+                ids, _, _ = svc.prepare(msgs, tools, kwargs, None, force)
+                count = svc.count_media_tokens(msgs, tools, kwargs, force, None, media_of(msgs))
+                self.assertEqual(count, len(ids))                    # delta 0: the count is the prompt the engine reads
+            counts[name] = count
+        opening = svc.dialect.nothink_lead + forced_call({"type": "tool", "name": "get_weather"}, [tool],
+                                                         svc.dialect.forced_opening)[1]
+        self.assertEqual(counts["forced"] - counts["auto"], len(tok.encode(opening, parse_special=True)))
 
 
 FAKE = r'''
