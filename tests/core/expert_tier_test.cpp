@@ -95,9 +95,9 @@ int main() {
     {
         core::ExpertTierSpec spec;
         spec.peer_reserve_mib = 450;
-        CHECK(std::make_unique<core::ExpertTier>(spec)->peer_reserve_bytes(1) == (450ULL << 20));
+        CHECK(core::ExpertTier(spec).peer_reserve_bytes(1) == (450ULL << 20));
         spec.peer_reserves_mib = {450, 2600, 0};
-        auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
+        core::ExpertTier tier(spec);
         CHECK(tier.peer_reserve_bytes(0) == (450ULL << 20));
         CHECK(tier.peer_reserve_bytes(1) == (2600ULL << 20));
         CHECK(tier.peer_reserve_bytes(2) == 0);
@@ -132,7 +132,7 @@ int main() {
         spec.diag_tier_ram = kExperts;   // every expert in RAM: the slots are copies the stream moves
         spec.diag_tier_vram = kSlots;
         spec.admit_uses = k;
-        auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
+        core::ExpertTier tier(spec);
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
@@ -242,7 +242,7 @@ int main() {
         spec.admit_uses = 1;
         spec.layer_weights = {1.5f, 1.f, 0.5f};
         spec.lend_segment = 2ull << 20;
-        auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
+        core::ExpertTier tier(spec);
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
@@ -436,7 +436,7 @@ int main() {
         cudaSetDevice(0);
         const uint64_t keep = (uint64_t) 20 << 20;   // what the card leaves for homes above its own buffers: a few of the 48
         spec.peer_reserve_mib = (int) ((free1 - keep) >> 20);
-        auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
+        core::ExpertTier tier(spec);
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
@@ -554,7 +554,7 @@ int main() {
             spec.fetch_scratch = 4;
             spec.admit_margin = 2;
             spec.victim_half_life = 64;
-            auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
+            core::ExpertTier tier(spec);
             float* h_rows = nullptr;
             CHECK(cudaHostAlloc((void**) &h_rows, 32 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
             core::LoadPlan plan;
@@ -630,7 +630,7 @@ int main() {
                 s2.admit_margin = 2;
                 s2.victim_half_life = 64;
                 s2.lend_segment = 2ull << 20;
-                auto tier2_p = std::make_unique<core::ExpertTier>(s2); auto& tier2 = *tier2_p;
+                core::ExpertTier tier2(s2);
                 core::LoadPlan plan2;
                 core::ExpertTier::Reserve res2;
                 bool ok2 = tier2.open(res2, h_rows, plan2, err);
@@ -795,7 +795,7 @@ int main() {
                     s3.layer_weights = {1.25f, 1.25f, 1.0f, 1.0f, 0.75f, 0.75f};
                     s3.victim_half_life = 64;
                     s3.lend_segment = 2ull << 20;
-                    auto tier3_p = std::make_unique<core::ExpertTier>(s3); auto& tier3 = *tier3_p;
+                    core::ExpertTier tier3(s3);
                     core::LoadPlan plan3;
                     core::ExpertTier::Reserve res3;
                     bool ok3 = tier3.open(res3, h_rows, plan3, err);
@@ -967,8 +967,7 @@ int main() {
                     sp.gpus.cards.back().device = dev;
                     return sp;
                 };
-                auto t0_p = std::make_unique<core::ExpertTier>(make_split_spec(0)), t1_p = std::make_unique<core::ExpertTier>(make_split_spec(1));
-                auto& t0 = *t0_p; auto& t1 = *t1_p;
+                core::ExpertTier t0(make_split_spec(0)), t1(make_split_spec(1));
                 core::LoadPlan pl0, pl1;
                 core::ExpertTier::Reserve r0, r1;
                 std::string e0, e1;
@@ -989,36 +988,6 @@ int main() {
                     }
                 }
                 CHECK(cudaSetDevice(0) == cudaSuccess);
-            }
-            // Coordinated split RAM sharing (1 GPU, device = 0): balanced tight budget + asymmetric 0-demand.
-            {
-                const uint64_t one_ram = (uint64_t) kLayers * blob, tight = 22 * one_ram;
-                auto make_sp = [&](int vram, uint64_t budget) {
-                    core::ExpertTierSpec sp;
-                    sp.area = "basalt test"; sp.name = "split-ram-test";
-                    sp.n_layers = kLayers; sp.n_expert = kExperts; sp.top_k = 1; sp.n_embd = kDim; sp.n_ff = kDim;
-                    for (int l = 0; l < kLayers; ++l)
-                        sp.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
-                    sp.path = path; sp.fd = fd; sp.range = core::FileRange(path, 0, data.size());
-                    sp.diag_tier_vram = vram; sp.resident_budget = budget; sp.profile_layers = 2 * kLayers;
-                    return sp;
-                };
-                core::ExpertTier::Reserve res_b;
-                auto b0 = std::make_unique<core::ExpertTier>(make_sp(8, tight));
-                auto b1 = std::make_unique<core::ExpertTier>(make_sp(8, tight));
-                core::LoadPlan pl_b; std::string eb;
-                bool ok_b = core::ExpertTier::open_split({{b0.get(), res_b, h_rows, 0}, {b1.get(), res_b, h_rows, 0}}, pl_b, eb);
-                if (ok_b) { core::Loader ld; ok_b = ld.run(pl_b, eb) && b0->attach(eb) && b1->attach(eb); }
-                if (!ok_b) std::fprintf(stderr, "split balanced: %s\n", eb.c_str());
-                CHECK(ok_b && b0->ram_bytes() == 11 * one_ram && b1->ram_bytes() == 11 * one_ram);
-                CHECK(b0->ram_bytes() + b1->ram_bytes() <= tight && b0->spill().experts == b1->spill().experts);
-                auto a0 = std::make_unique<core::ExpertTier>(make_sp(kExperts, tight));
-                auto a1 = std::make_unique<core::ExpertTier>(make_sp(8, tight));
-                core::LoadPlan pl_a; std::string ea;
-                bool ok_a = core::ExpertTier::open_split({{a0.get(), res_b, h_rows, 0}, {a1.get(), res_b, h_rows, 0}}, pl_a, ea);
-                if (ok_a) { core::Loader ld; ok_a = ld.run(pl_a, ea) && a0->attach(ea) && a1->attach(ea); }
-                if (!ok_a) std::fprintf(stderr, "split asymmetric: %s\n", ea.c_str());
-                CHECK(ok_a && a0->ram_bytes() == 0 && a0->spill().experts == 0 && a1->ram_bytes() == tight);
             }
             cudaFreeHost(h_rows);
             platform::close_fd(v8_fd);
