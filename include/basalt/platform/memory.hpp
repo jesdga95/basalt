@@ -148,11 +148,13 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
 /// Releases what `alloc_region` returned through `mapping_base` and `mapping_bytes`. A null is fine.
 void free_region(void* mapping_base, uint64_t mapping_bytes);
 
+enum class PinMapping { Portable, SingleVmm, Shared };
+
 /// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
 /// refusal is the limit.
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
-                uint32_t node_mask = 0, bool shared_mapping = false);
+                uint32_t node_mask = 0, PinMapping mapping = PinMapping::Portable);
 
 // Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
 // dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
@@ -165,7 +167,12 @@ inline constexpr bool kBoundHostRegistration = false;
 inline constexpr bool kPreferHostVmm = false;
 #endif
 uint64_t system_page_size();
-inline uint64_t pin_reserve(uint64_t budget) { return budget / 20 > (1ull << 30) ? budget / 20 : (1ull << 30); }
+inline uint64_t pin_reserve(uint64_t budget, PinMapping mapping = PinMapping::Portable) {
+    // A single host VMM mapping consumes one adapter's allowance. Keep a separate cushion for delayed usage updates.
+    const bool single = mapping == PinMapping::SingleVmm;
+    const uint64_t proportional = budget / (single ? 50 : 20);
+    return (proportional > (1ull << 30) ? proportional : (1ull << 30)) + (single ? (512ull << 20) : 0);
+}
 
 /// The machine's physical RAM in bytes (0 when unknown).
 uint64_t total_physical_memory();

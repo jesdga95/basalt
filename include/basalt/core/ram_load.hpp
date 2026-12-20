@@ -86,8 +86,8 @@ const uint8_t* held_ram_device(const void* base);
 
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
-/// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), capped at WDDM's
-/// 50% physical-RAM shared-memory commit ceiling.  `all_devices` queries the shared multi-adapter allowance.
+/// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), after the mapping reserve.
+/// `all_devices` queries the shared multi-adapter allowance.
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false);
 /// Extra peer headroom for shared host VMM when each peer byte replaces one byte of a RAM tier of `bytes`.
 /// The peer takes whole multiples of `unit`. Zero when the reserve suffices or the budget is unknown.

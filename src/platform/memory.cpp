@@ -328,7 +328,7 @@ void free_region(void* p, uint64_t bytes) {
     VirtualFree(p, 0, MEM_RELEASE);
 }
 
-bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, bool shared_mapping) {
+bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, PinMapping mapping) {
     limit = 0;
     why.clear();
     if (!luid || !node_mask) return false;
@@ -350,12 +350,12 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
                 // budget bounds nothing and the driver's refusal is the limit.
                 if (info.Budget == 0) continue;
                 uint64_t budget = info.Budget;
-                if (shared_mapping) {
+                if (mapping == PinMapping::Shared) {
                     // Multiple mapping consumers stay within the OS's reservable working-set allowance.
                     const uint64_t available = std::min<uint64_t>(info.AvailableForReservation, budget);
                     budget = available + std::min<uint64_t>(info.CurrentReservation, budget - available);
                 }
-                const uint64_t reserve = pin_reserve(budget);
+                const uint64_t reserve = pin_reserve(budget, mapping);
                 const uint64_t free = budget > info.CurrentUsage ? budget - info.CurrentUsage : 0;
                 const uint64_t allowance = free > reserve ? free - reserve : 0;
                 if (!found || allowance < limit) {
@@ -614,7 +614,7 @@ void free_region(void* p, uint64_t bytes) {
     munmap(p, bytes);
 }
 
-bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, bool) { return false; }   // no OS-side budget below the driver's own limit
+bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, PinMapping) { return false; }
 #endif
 
 void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,
