@@ -55,6 +55,7 @@ select option, select optgroup { background-color: var(--surface); color: var(--
 .mgr-rm { flex: none; width: 26px; height: 26px; border: 1px solid var(--line); border-radius: 6px; color: var(--fg-3);
   font: 400 15px/1 var(--font-sans); }
 .mgr-rm:hover { color: var(--err); border-color: rgba(217, 58, 91, .4); }
+.mgr-ovr { margin: -2px 0 6px; font: 400 var(--fs-label)/1.4 var(--font-mono); color: var(--warn); }
 .mgr-field input[type="text"] { width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--bg); color: var(--fg); font: 400 var(--fs-body)/1.2 var(--font-mono); }
 .mgr-field select { width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;

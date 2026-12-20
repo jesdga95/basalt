@@ -351,6 +351,7 @@ window.BASALT_LOCALES.tr = {
   "manage.unregisterSure": "Sure? The model leaves the config; the pack stays.",
   "manage.chooseModel": "Model",
   "manage.remove": "Remove",
+  "manage.overriddenBy": "overridden by {aliases}",
   "manage.localSection": "On this machine",
   "manage.add": "Add",
   "manage.delete": "Delete",

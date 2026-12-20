@@ -212,6 +212,10 @@ function drawSettings() {
   if (cfgErr && !cfg) { set(el, `<p class="mgr-none">${esc(cfgErr)}</p>`); return; }
   if (!cfg || !cfg.config) { set(el, `<p class="mgr-none">${esc(BTI18N.t("manage.noConfig"))}</p>`); return; }
   const c = cfg.config;
+  // which models set an engine key themselves: the engine section says so under the row
+  const overridesOf = k => (c.models || [])
+    .filter(m => m[k] !== undefined)
+    .map(m => m.alias || String(m.model || "").split("/").pop().replace(/\.basalt$/, ""));
   const section = (title, body, cls) => `<h3 class="mgr-repo">${esc(title)}</h3><div class="mgr-sec${cls ? " " + cls : ""}">${body}</div>`;
   const models = c.models || [];
   if (settingsSel >= models.length) settingsSel = 0;
@@ -230,7 +234,11 @@ function drawSettings() {
       + addControl("models", String(settingsSel), m)
       + (extra.length ? `<p class="mgr-note">${esc(BTI18N.t("manage.otherKeys", { keys: extra.join(", ") }))}</p>` : ""));
   }
-  h += section(BTI18N.t("manage.engineSection"), objectRows("engine", c.engine) + addControl("engine", "", c.engine), "alt");
+  const engineOverrides = k => overridesOf(k).length
+    ? `<p class="mgr-ovr">${esc(BTI18N.t("manage.overriddenBy", { aliases: overridesOf(k).join(", ") }))}</p>` : "";
+  const engineRows = Object.keys(c.engine || {}).sort()
+    .map(k => field("engine", "", k, c.engine[k]) + engineOverrides(k)).join("");
+  h += section(BTI18N.t("manage.engineSection"), engineRows + addControl("engine", "", c.engine), "alt");
   h += section(BTI18N.t("manage.serverSection"), objectRows("server", c.server, "", ["models-dir", "mock-engine", "script", "tokenizer"]) + addControl("server", "", c.server), "alt");
   h += `<div class="mgr-acts"><button type="button" class="btn" data-do="save"${dirty && !restarting ? "" : " disabled"}>${esc(BTI18N.t("manage.save"))}</button></div>`;
   if (savedNote && !savedNote.changed.length) h += `<p class="mgr-note">${esc(BTI18N.t("manage.savedNothing"))}</p>`;
