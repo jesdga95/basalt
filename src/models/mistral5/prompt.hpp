@@ -88,7 +88,7 @@ public:
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    /// Start staging the first routed layer at the beginning of a pass.
+    /// Prepare the staging buffers for a pass.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
@@ -168,7 +168,7 @@ private:
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
-    bool hold_ = false;
+    bool hold_ = false, first_pending_ = false;
     // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;

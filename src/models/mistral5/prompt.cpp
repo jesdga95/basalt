@@ -480,12 +480,10 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 }
 
 void PromptPath::start(cudaStream_t st) {
-    if (!staging_) return;
-    cudaEventRecord(done_[0], st);   // the chunk before's last reads of the staging come first
+    first_pending_ = staging_ && m_.geo().n_moe > 0;
+    if (!first_pending_) return;
+    cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);
-    // First-use kernel loads can wait for the copy stream. Leave the second buffer idle until
-    // the dense blocks ahead of the first routed layer have been submitted.
-    if (m_.geo().n_moe > 0) issue(0);
 }
 
 // The one-matrix plan of a chunk's `rows` rows (bounds {0, rows} and its GEMM blocks), written when the rows change.
@@ -558,6 +556,12 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
                        const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int64_t E = g.n_embd, n = (int64_t) rows * E;
+    // A kernel's first load can wait for the copy stream. Submit the dense blocks first, then
+    // stage the first layer alongside their execution and the router's products.
+    if (first_pending_) {
+        issue(0);
+        first_pending_ = false;
+    }
     bk::f32_to_bf16_bulk(x, xb_, n, st);
     gemm_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false, st);
     gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false, st);
