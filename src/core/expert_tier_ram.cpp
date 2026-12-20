@@ -15,6 +15,10 @@
 #include <utility>
 #include <vector>
 
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "../kernels/cpu/sectors/async.hpp"
+#include <functional>
+
 namespace basalt::core {
 
 bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
@@ -182,6 +186,73 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             }
         }
     }
+    return true;
+}
+
+// The only writer of the new representation. Called at attach, after the load
+// owns private RAM and VRAM allocations and before the doorbell or sessions exist.
+// Every resident and duplicate in a target layer uses the same bytes, so a
+// promotion, eviction, prompt handoff or wake still moves an ordinary blob.
+bool ExpertTier::resident_mxfp4(int target_layers, std::string& err) {
+    using namespace kernels::cpu::sectors;
+    if (target_layers < 1 || target_layers >= n_layers_ || s_.n_embd != 768 || s_.n_ff != 4096 ||
+        homes_.file || !homes_.main || !cover_ || homes_.peer || !peers_.empty() || split_stage() || s_.shared_pool ||
+        s_.diag_tier_ram >= 0 || s_.diag_tier_vram >= 0 || !fmt_at_.empty() ||
+        !pool_ || pool_->active_workers() < 2 || !kernels::cpu::cpu_avx512_ok())
+        return true;
+    int device = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+        err = "checking the resident MXFP4 device";
+        return false;
+    }
+    if (prop.major != 12 || prop.minor != 0 || prop.sharedMemPerBlockOptin < kParity) return true;
+    settle();
+    if (tier_failed_) {
+        err = "settling expert placement";
+        return false;
+    }
+    Placement plan;
+    for (int l = 0; l < target_layers; ++l) {
+        const auto& f = fmt_[(size_t) l];
+        if (f.down_sectors || f.bytes != 2 * kPlane || f.gu_type != 39 || f.d_type != 39 || f.up_type != 39 ||
+            f.relu2_cap != 16.f || f.up_off || f.up_row != 408 || f.down_off != kPlane || f.d_row != 2176 ||
+            f.h_bytes != 4352 || f.act_bytes != 816 || f.tail || s_.layers[(size_t) l].has_per_expert()) return true;
+        for (int e = 0; e < n_expert_; ++e) {
+            const int32_t slot = res_[(size_t) l * n_expert_ + e];
+            if (slot < 0 && !pinned(l, e)) return true;
+            if (slot >= 0) plan.device.push_back(const_cast<uint8_t*>(slot_ptr(slot)) + kPlane);
+            if (pinned(l, e)) plan.host.push_back(ram_ptr(l, e) + kPlane);
+        }
+    }
+    auto distinct = [](std::vector<uint8_t*>& planes) {
+        std::sort(planes.begin(), planes.end(), std::less<uint8_t*>{});
+        uintptr_t end = 0;
+        for (auto* p : planes) {
+            const uintptr_t address = reinterpret_cast<uintptr_t>(p);
+            if (address < end || address % 64 != 0) return false;
+            end = address + 2 * kPlane;
+        }
+        return true;
+    };
+    if (!distinct(plan.host) || !distinct(plan.device)) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!plan.apply(*pool_, false)) {
+        err = "arranging resident MXFP4 experts";
+        return false;
+    }
+    if (plan.rejected.load(std::memory_order_relaxed)) {
+        if (!plan.apply(*pool_, true)) {
+            err = "restoring resident MXFP4 experts";
+            return false;
+        }
+        basalt::log::info(s_.area.c_str(), "restored ordinary MXFP4 layout for extended exponent range");
+        return true;
+    }
+    for (int l = 0; l < target_layers; ++l) fmt_[(size_t) l].down_sectors = true;
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    basalt::log::info(s_.area.c_str(), "MXFP4 sectors in %d target layers, %zu RAM, %zu GPU, %.3f s, draft unchanged, paired input lines",
+                      target_layers, plan.host.size(), plan.device.size(), dt);
     return true;
 }
 

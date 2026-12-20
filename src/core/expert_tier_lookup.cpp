@@ -576,6 +576,7 @@ void ExpertTier::issue_peer(int layer, int pieces) {
 }
 
 void ExpertTier::issue(int layer, int pieces) {
+    if (tier_failed_) return;   // even a later drain must not submit a write whose fence failed
     if (gap_marked_) {
         cudaStreamWaitEvent(copy_stream_, gap_ev_, 0);
         cudaStreamWaitEvent(out_stream_, gap_ev_, 0);
@@ -596,31 +597,39 @@ void ExpertTier::issue(int layer, int pieces) {
     // between two pieces lets it go first, after one piece at most. The home's bytes go out on a stream of their own, so
     // the pieces in do not wait for them, nor they for the copies in.
     const auto out = [&](Queued& q) {   // the home q replaces, out to RAM, and the event behind it
-        if (!q.home_to || q.home_off >= q.home_bytes) return;
-        cudaMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off, q.home_bytes - q.home_off, cudaMemcpyDeviceToHost, out_stream_);
-        cudaMemsetAsync(q.dst + q.home_off, 0, 4, out_stream_);   // out already; the pieces in overwrite it
+        if (tier_failed_ || !q.home_to || q.home_off >= q.home_bytes) return;
+        if (cudaMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off, q.home_bytes - q.home_off,
+                            cudaMemcpyDeviceToHost, out_stream_) != cudaSuccess ||
+            cudaMemsetAsync(q.dst + q.home_off, 0, 4, out_stream_) != cudaSuccess ||
+            cudaEventRecord(out_events_[(size_t) q.p.event], out_stream_) != cudaSuccess) {
+            tier_failed_ = true;
+            return;
+        }
         q.home_off = q.home_bytes;
-        cudaEventRecord(out_events_[(size_t) q.p.event], out_stream_);
     };
     // One copy per run of a promotion's pieces, so the bytes reach the slot in the same order and the same total, in one
     // transfer: a whole 12.58 MB expert goes over the bus faster than thirteen 1 MB pieces, and each piece was a call
     // and a 4-byte memset of its own. `budget` is the pieces this call may issue (the window's gap or all of them).
     const auto drain = [&](Queued& q, int budget) {
-        if (q.off >= q.bytes || budget <= 0) return 0;
+        if (tier_failed_ || q.off >= q.bytes || budget <= 0) return 0;
         if (q.home_to && q.off == 0) {
             out(q);
-            cudaStreamWaitEvent(copy_stream_, out_events_[(size_t) q.p.event], 0);
+            if (tier_failed_ || cudaStreamWaitEvent(copy_stream_, out_events_[(size_t) q.p.event], 0) != cudaSuccess) {
+                tier_failed_ = true;
+                return 0;
+            }
         }
         const uint64_t left = q.bytes - q.off;
         const int n = (int) std::min<uint64_t>((left + P - 1) / P, (uint64_t) budget);
         const uint64_t len = std::min<uint64_t>((uint64_t) n * P, left);
-        if (q.off == 0) cudaMemsetAsync(q.dst, 0, 4, copy_stream_);   // the copy overwrites it
-        cudaMemcpyAsync(q.dst + q.off, q.src + q.off, len, cudaMemcpyHostToDevice, copy_stream_);
-        q.off += len;
-        if (q.off >= q.bytes) {
-            cudaEventRecord(events_[(size_t) q.p.event], copy_stream_);
-            pending_.push_back(q.p);
+        if ((q.off == 0 && cudaMemsetAsync(q.dst, 0, 4, copy_stream_) != cudaSuccess) ||
+            cudaMemcpyAsync(q.dst + q.off, q.src + q.off, len, cudaMemcpyHostToDevice, copy_stream_) != cudaSuccess ||
+            (q.off + len >= q.bytes && cudaEventRecord(events_[(size_t) q.p.event], copy_stream_) != cudaSuccess)) {
+            tier_failed_ = true;
+            return 0;
         }
+        q.off += len;
+        if (q.off >= q.bytes) pending_.push_back(q.p);
         return n;
     };
     // the layer's own copies whole: its lookup is next
@@ -640,7 +649,44 @@ void ExpertTier::issue(int layer, int pieces) {
     (void) cudaStreamQuery(copy_stream_);
 }
 
+bool ExpertTier::stage_evictions(size_t tail, int& first, std::string& err) {
+    first = n_layers_;
+    if (tier_failed_) {
+        err = "cannot stage evictions after a failed transfer";
+        return false;
+    }
+    if (queue_.empty() || gap_marked_ || !peers_.empty() || reads_.is_open()) return true;
+    // Whole, newly claimed moves only. The spare was removed from allocation by claim().
+    int prev = -1;
+    for (const Queued& q : queue_) {
+        if (q.off || q.home_off || q.p.layer < prev) return true;
+        prev = q.p.layer;
+    }
+    for (Queued& q : queue_) {
+        if (!q.home_to) continue;
+        // No writes to dst here, including the separator memset used by ordinary issue().
+        // Its later overwrite waits on both the recorded read and the window's merge.
+        cudaError_t rc = cudaMemcpyAsync(q.home_to, q.dst, q.home_bytes, cudaMemcpyDeviceToHost, out_stream_);
+        if (rc == cudaSuccess) rc = cudaEventRecord(out_events_[(size_t) q.p.event], out_stream_);
+        if (rc != cudaSuccess) {
+            tier_failed_ = true;
+            err = std::string("staging an expert eviction: ") + cudaGetErrorString(rc);
+            return false;
+        }
+        q.home_off = q.home_bytes;
+    }
+    // A partial layer cannot move independently of its other slots.
+    const size_t start = queue_.size() > tail ? queue_.size() - tail : 0;
+    for (size_t i = start; i < queue_.size(); ++i) {
+        if (i && queue_[i - 1].p.layer == queue_[i].p.layer) continue;
+        first = queue_[i].p.layer;
+        break;
+    }
+    return true;
+}
+
 void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
+    if (tier_failed_) return;
     bool main = false, far = false;
     for (const Queued& q : queue_) main = main || q.p.layer == layer;
     for (const PeerMove& m : peer_moves_) far = far || (m.layer == layer && m.in_off < m.in_bytes);
@@ -654,8 +700,11 @@ void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
             return;
         }
     } else {
-        cudaStreamWaitEvent(copy_stream_, ev, 0);
-        cudaStreamWaitEvent(out_stream_, ev, 0);
+        if (cudaStreamWaitEvent(copy_stream_, ev, 0) != cudaSuccess ||
+            cudaStreamWaitEvent(out_stream_, ev, 0) != cudaSuccess) {
+            tier_failed_ = true;
+            return;
+        }
     }
     gap_marked_ = false;
     if (far) issue_peer(layer, 0);
