@@ -132,7 +132,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
 // (blockIdx.x: rows R x ..): each weight row is read once per tile and each activation row once per block, and every
 // (row, token) keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same
 // warp and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
-template <int BLOCK_SIZE, int NT, int R>
+template <int BLOCK_SIZE, int NT, int R, int Pairs = 0, bool Full = false>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* __restrict__ y, int64_t ldy, int n_in, int n_tok, int n_out) {
     pdl_wait();
@@ -140,20 +140,22 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
     const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
     x += (size_t) k0 * ldx;
     y += (size_t) k0 * ldy;
-    n_tok = min(n_tok - k0, NT);
+    n_tok = Full ? NT : min(n_tok - k0, NT);
     float acc[R][NT];
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
-    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+    // A full set of pairs per thread allows the next loads to run ahead of the two FMAs.
+    const int end = Pairs ? t + Pairs * BLOCK_SIZE : n_in / 2;
+    for (int pair = t; pair < end; pair += BLOCK_SIZE) {
         float2 in[NT];
 #pragma unroll
         for (int k = 0; k < NT; ++k)
             in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            if (r0 + r >= n_out) break;
+            if (!Pairs && r0 + r >= n_out) break;
             const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in)[pair];
             const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
@@ -439,7 +441,14 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, \
                     (int) n_out); \
     break
-    switch (mmvf_block_size(n_in)) {
+    // The latent projections have complete pairs of output rows. Keep the single-token
+    // reduction geometry and specialize the longer dot only on a full token tile.
+    if (n_tok == 4 && n_in == 3072 && n_out == 768 && mmvf_block_size(n_in) == 256)
+        launch_pdl(bf16_f32_mmvf_multi_kernel<256, 4, 2, 6, true>, grid, dim3(256), 0, st, x, ldx, w, y, ldy,
+                   3072, n_tok, (int) n_out);
+    else if (n_tok <= 4 && n_in == 768 && n_out == 3072 && mmvf_block_size(n_in) == 192)
+        launch_pdl(bf16_f32_mmvf_multi_kernel<192, 4, 2, 2>, grid, dim3(192), 0, st, x, ldx, w, y, ldy, 768, n_tok, (int) n_out);
+    else switch (mmvf_block_size(n_in)) {
         MMVF_M(32); MMVF_M(64); MMVF_M(96); MMVF_M(128);
         MMVF_M(160); MMVF_M(192); MMVF_M(224); MMVF_M(256);
     }
