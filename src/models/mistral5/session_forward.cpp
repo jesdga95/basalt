@@ -263,6 +263,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
+    if (prompt_rows(rows)) prompt_->experts_finish(mw.layer, w.ids, w.rw, rows, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
