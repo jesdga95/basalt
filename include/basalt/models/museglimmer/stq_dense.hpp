@@ -50,7 +50,7 @@ enum class StqPromptMode {
     Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
 };
 
-/// Active prompt mode (initialized from BASALT_STQ_PROMPT_MODE={hybrid,fp16,mxfp8}, default Hybrid).
+/// Active prompt mode (initialized from BASALT_STQ_PROMPT_MODE={mxfp8,hybrid,fp16}, default Mxfp8All).
 StqPromptMode stq_prompt_mode();
 /// Overrides the active prompt mode (useful for A/B tests and parity checks).
 void stq_set_prompt_mode(StqPromptMode mode);

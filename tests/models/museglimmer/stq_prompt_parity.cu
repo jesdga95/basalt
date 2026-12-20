@@ -303,6 +303,7 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
     need_cuda(cudaEventCreate(&e0), "e0");
     need_cuda(cudaEventCreate(&e1), "e1");
 
+    const mg::StqPromptMode prev_mode = mg::stq_prompt_mode();
     for (const Case& c : cases) {
         HostStqMat m;
         m.fill_random(c.rows, c.K, 48, 9900);
@@ -328,7 +329,7 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
             std::printf("\n");
         }
     }
-    mg::stq_set_prompt_mode(mg::StqPromptMode::Hybrid);
+    mg::stq_set_prompt_mode(prev_mode);
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     cudaFree(d_x);

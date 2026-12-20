@@ -1,8 +1,8 @@
 // src/models/museglimmer/kernels/stq_prompt.cu - dense STQ-Trellis (PAIR1) prompt path for Muse Glimmer (M = 1..kChunk):
-//   - Prompt mode dispatch (BASALT_STQ_PROMPT_MODE={hybrid,fp16,mxfp8}, default Hybrid):
+//   - Prompt mode dispatch (BASALT_STQ_PROMPT_MODE={mxfp8,hybrid,fp16}, default Mxfp8All):
+//       Mxfp8All: Blackwell MXFP8 (mxf8f6f4) for both Attention and MLP (default: ~2.2x prefill, ~+0.0002-0.0004 KLD)
 //       Hybrid:   Attention in FP16 (2x sm_120 f16 block accum + f32 outer accum), MLP in Blackwell MXFP8 (mxf8f6f4)
 //       Fp16:     Exact FP16->FP32 path for both Attention and MLP (reference baseline)
-//       Mxfp8All: Blackwell MXFP8 (mxf8f6f4) for both Attention and MLP
 //   - Fused FP32 RMS norm + gate/up Hadamard-128 + FP16 block scaling (Stage-3 fusion for Fp16 mode)
 //   - Row-invariant across M, chunk splits, and multi-GPU splits with zero persistent weight dequantization buffer.
 #include "basalt/models/museglimmer/stq_dense.hpp"
@@ -41,7 +41,7 @@ StqPromptMode parse_env_mode() {
         if (std::strcmp(env, "mxfp8") == 0) return StqPromptMode::Mxfp8All;
         if (std::strcmp(env, "hybrid") == 0) return StqPromptMode::Hybrid;
     }
-    return StqPromptMode::Hybrid;
+    return StqPromptMode::Mxfp8All;
 }
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
