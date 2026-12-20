@@ -252,7 +252,7 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
-                       int l1, int adapter) {
+                       int l1, int adapter, bool taps) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);
@@ -272,7 +272,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
         embed_tokens(m, io_, rows, x_, st);
     }
     const int32_t* pos = io_ + kChunk;
-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter);
+    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -349,7 +349,7 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
-                         cudaStream_t st, bool paced, int adapter) {
+                         cudaStream_t st, bool paced, int adapter, bool taps) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const bool mx8 = m.pack().mx8;
@@ -556,7 +556,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (has(l, {At::Stream})) adapt(l, {{At::Stream, x_}}, E, x_);
         // a residual step moves x_ after ffn_end normed it for an STQ layer: its input is made again
         if (l + 1 < g.n_layers && (!next_stq || has(l, {At::Stream}))) attn_input(l + 1);
-        for (int j = 0; j < kTaps; ++j)
+        for (int j = 0; taps && j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }

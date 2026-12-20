@@ -11,7 +11,9 @@ namespace basalt::models::museglimmer {
 // so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
 // (the server's turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
-// no scratch, stream or graph with the windows.
+// no scratch, stream or graph with the windows. A prompt-path piece that ends a drafter ring's cells or more before
+// the read's stop (the call's last token, and the rows the request says follow it) passes the drafter by: no block
+// reaches its rows (draft_reaches), so its taps and its commit are left out and the rings start again after it.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
@@ -27,6 +29,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
     bool staged = false;
+    const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop
     int windows = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
@@ -37,11 +40,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
+            const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
+            const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
+                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, staged, next, next_drafted);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted);
                 staged = next > 0;
-                if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                else if (ds_) note_skip(*ds_, at, n);
             } catch (const std::exception& e) {
                 if (pipeline) {
                     cudaStreamSynchronize(ps);
@@ -177,7 +183,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
         try {
-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
