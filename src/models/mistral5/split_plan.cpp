@@ -15,8 +15,6 @@ namespace bk = basalt::kernels;
 namespace {
 
 constexpr uint64_t kMiB = 1ull << 20;
-// The card's kernel modules and first launches beside the plan's other bytes.
-constexpr uint64_t kModuleRoom = 256ull << 20;
 // A session's pick buffer (32 int32) as lay_own's 256-byte bump lays it.
 constexpr uint64_t kSessionPickBytes = 256;
 // The tier's per-layer expert copy weights (the model's 28 routed blocks and the MTP block last), as open_tier assigns
@@ -98,22 +96,6 @@ uint64_t vision_region_bytes(const Geometry& g) {
     return r;
 }
 
-// What card 0 holds besides its blocks and the common per-card part: the embedding, head, norm, readout, the MTP block,
-// the drafter, and the vision encoder's room when it runs.
-uint64_t main_card_bytes(const Pack& pack, const Geometry& g, KvFmt kv, int64_t ctx, bool mtp, bool vision) {
-    uint64_t n = 0;
-    for (const char* name : {"token_embd", "output", "output_norm", "readout"}) n += tensor_bytes(pack, name);
-    if (mtp) {
-        n += prefix_bytes(pack, "mtp.");
-        n += mtp_cell_bytes(g, kv, ctx);
-        n += tensor_bytes(pack, "output");   // the draft head's rows at most the whole head
-        n += (uint64_t) std::max(g.n_vocab, 0) * 4;   // its token map
-        if (g.n_embd > 0 && g.n_vocab > 0)
-            n += (uint64_t) bk::mx_screen_bytes(g.n_embd, g.n_vocab);   // its 2-bit copy
-    }
-    if (vision) n += vision_region_bytes(g);
-    return n;
-}
 
 // The shared scratch of one card's windows: the split's card Work, the batch window's Work and row tables when rows
 // batch (the row tables hold `caches` local cache rows, including card 0's MTP slot when the model has MTP).
@@ -122,6 +104,24 @@ uint64_t work_scratch_bytes(const Geometry& g, int64_t ctx, int batch_rows, int 
     uint64_t sum = card_window_bytes(g, card, window_rows, ctx);
     if (batch_rows > 0) sum += batch_card_bytes(g, batch_rows, ctx, caches);
     return sum;
+}
+
+
+}  // namespace
+
+// Card 0's fixed bytes beyond the common per-card part, split by what allocates them.
+MainCardBytes main_card_bytes(const Pack& pack, const Geometry& g, KvFmt kv, int64_t ctx, bool mtp, bool vision) {
+    MainCardBytes b;
+    b.embedding = tensor_bytes(pack, "token_embd");
+    for (const char* name : {"output", "output_norm", "readout"}) b.head += tensor_bytes(pack, name);
+    if (mtp) {
+        b.mtp_weights = prefix_bytes(pack, "mtp.");
+        b.mtp_cell = mtp_cell_bytes(g, kv, ctx);
+        b.drafter = tensor_bytes(pack, "output") + (uint64_t) std::max(g.n_vocab, 0) * 4;   // the draft head's rows and map
+        if (g.n_embd > 0 && g.n_vocab > 0) b.drafter += (uint64_t) bk::mx_screen_bytes(g.n_embd, g.n_vocab);
+    }
+    if (vision) b.vision = vision_region_bytes(g);
+    return b;
 }
 
 // Card 0's fixed state outside its DeltaProduct arrays: its logits, tap and last hidden state, its pick and, with the
@@ -139,8 +139,6 @@ uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0) {
     }
     return b;
 }
-
-}  // namespace
 
 BlockRange card_block_range(const std::vector<int>& first, int blocks, int card) {
     if (card < 0 || first.empty()) return {0, 0};
@@ -368,6 +366,7 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
     const bool vision = flags.vision && g.vision;
 
     plan.spec.layer.assign((size_t) std::max(L, 0), 0);
+    plan.layer_experts.assign((size_t) std::max(L, 0), 0);
     for (int i = 0; i < L; ++i)
         plan.spec.layer[(size_t) i] = block_weight_bytes(pack, g.blocks[(size_t) i]) +
                                       block_kv_state_bytes(g, kv, g.blocks[(size_t) i], ctx, slots);
@@ -388,9 +387,9 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
             uint64_t bytes = PromptPath::reserve_bytes(g, ctx) +
                              work_scratch_bytes(g, ctx, batch_rows, c, caches[(size_t) c]) +
                              (uint64_t) sess * session_fixed_bytes(g, mtp, card0) +
-                             kModuleRoom;
+                             kSplitModuleRoom;
             if (card0)
-                bytes += main_card_bytes(pack, g, kv, ctx, card0_has_mtp, vision) +
+                bytes += main_card_bytes(pack, g, kv, ctx, card0_has_mtp, vision).total() +
                          batch_main_bytes(g, batch_rows, ctx, card0_has_mtp) + expert_add;
             fixed[(size_t) c] = bytes;
         }
@@ -400,7 +399,7 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
     if (batch_rows > 0)
         for (int c = 0; c < n; ++c) caches[(size_t) c] = g.sdsa_layers() + ((c == 0 && card0_has_mtp) ? 1 : 0);
     plan.spec.fixed = fixed_for(caches, 0);
-
+    plan.fixed_experts.assign((size_t) std::max(n, 0), 0);
     // With room past the mandatory bytes, a share of the spare goes to the MoE layers by the tier's copy weights.
     model::GpuCards gpus = flags.gpus;
     gpus.mode = program::GpuMode::Split;
@@ -445,20 +444,42 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
                     if (moe < 0 || moe >= moe_layers) continue;
                     const uint64_t full = pack.experts[(size_t) moe].blob_bytes * (uint64_t) g.n_expert;
                     const uint64_t want = (uint64_t) (budget * layer_weight(moe) / wsum);
-                    plan.spec.layer[i] += std::min(want, full);
+                    const uint64_t add = std::min(want, full);
+                    plan.spec.layer[i] += add;
+                    plan.layer_experts[i] = add;
                 }
                 if (mtp_experts && !plan.spec.fixed.empty()) {
                     const uint64_t full = pack.experts[(size_t) g.n_moe].blob_bytes * (uint64_t) g.n_expert;
                     const uint64_t want = (uint64_t) (budget * layer_weight(g.n_moe) / wsum);
                     expert_fixed_add = std::min(want, full);
+                    if (!plan.fixed_experts.empty()) plan.fixed_experts[0] = expert_fixed_add;
                 }
             }
         }
     }
+    const auto finish_cut = [&](const model::SplitSpec& spec) {
+        model::SplitCut cut = model::split_cut(gpus, spec);
+        if (cut.error.empty() || cut.need.size() != (size_t) n || cut.first.size() != (size_t) n) return cut;
+        for (int c = 0; c < n; ++c) {
+            const uint64_t room_c = c < (int) plan.room.size() ? plan.room[(size_t) c] : 0;
+            if (c >= (int) cut.need.size() || cut.need[(size_t) c] <= room_c) continue;
+            const int begin = cut.first[(size_t) c];
+            const int end = c + 1 < n ? cut.first[(size_t) c + 1] : L;
+            const std::string label = c < (int) cards.size() && !cards[(size_t) c].label.empty()
+                                          ? cards[(size_t) c].label
+                                          : "GPU " + std::to_string(c);
+            cut.error = "gpu-mode split: card " + std::to_string(c) + " (" + label + ") takes layers " +
+                        std::to_string(begin) + "-" + std::to_string(end - 1) + " and needs " +
+                        std::to_string(cut.need[(size_t) c] >> 20) + " MiB, " + std::to_string(room_c >> 20) +
+                        " MiB free; lower --gpu-share, --max-context or --max-running";
+            break;
+        }
+        return cut;
+    };
 
     for (int iter = 0; iter < 16; ++iter) {
         plan.spec.fixed = fixed_for(caches, expert_fixed_add);
-        plan.cut = model::split_cut(gpus, plan.spec);
+        plan.cut = finish_cut(plan.spec);
         if (!plan.cut.error.empty()) return plan;
         std::vector<int> next((size_t) n, 0);
         if (batch_rows > 0)
@@ -468,7 +489,7 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
         caches = next;
         if (iter == 15) {
             plan.spec.fixed = fixed_for(caches, expert_fixed_add);
-            plan.cut = model::split_cut(gpus, plan.spec);
+            plan.cut = finish_cut(plan.spec);
             if (!plan.cut.error.empty()) return plan;
         }
     }
@@ -484,6 +505,16 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
         plan.sdsa_n.push_back(sdsa_n_of(g, plan.cut.first, c));
     }
     return plan;
+}
+
+std::string split_part_text(size_t card, uint64_t need, bool drafter, bool vision) {
+    std::string s = "with their experts and caches (" + model::gib(need) + ")";
+    if (card == 0) {
+        s += ", embedding, head";
+        if (drafter) s += ", drafter";
+        if (vision) s += ", vision";
+    }
+    return s;
 }
 
 }  // namespace basalt::models::mistral5

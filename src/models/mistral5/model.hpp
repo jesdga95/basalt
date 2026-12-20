@@ -6,6 +6,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -101,6 +102,8 @@ public:
     int64_t context() const override { return ctx_; }
     model::PeerHooks* peer() const override;
     std::string gpu_report(int card) const override;
+    /// The dry run of a start (memory_plan.hpp).
+    static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
@@ -319,6 +322,8 @@ std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& 
 uint64_t draft_head_bytes(const Geometry& g, size_t ids);
 /// The dry run (--gpu-plan's memory section): the main card's start and, in gpu-mode peer, the experts' blocks on the others.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+/// The dry run over an already opened pack (no file read): `Mistral5Model::plan_memory` reads the pack and calls this.
+void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack, model::MemoryPlan& p);
 /// The device bytes of one card's window Work for `rows` rows.
 uint64_t card_window_bytes(const Geometry& g, int card, int rows, int64_t context);
 /// The device bytes of one split card's batch scratch for `rows` batch rows and `caches` local cache rows (its sparse

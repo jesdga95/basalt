@@ -240,6 +240,19 @@ bool Mistral5Model::split_place(const model::SplitCut& cut, const std::vector<in
         split_need_ = cut.need;
         split_need_.resize((size_t) n, 0);
     }
+    for (int c = 0; c < n; ++c) {
+        const uint64_t room = (size_t) c < split_room_.size() ? split_room_[(size_t) c] : 0;
+        basalt::log::info("basalt mistral5", "layer split card %d: %.1f GiB need, %.1f GiB room", c,
+                          (double) split_need_[(size_t) c] / (double) kGiB, (double) room / (double) kGiB);
+        if ((size_t) c < split_room_.size() && split_need_[(size_t) c] > room) {
+            const std::string label = req_ && (size_t) c < req_->gpus.cards.size() && !req_->gpus.cards[(size_t) c].label.empty()
+                                          ? req_->gpus.cards[(size_t) c].label
+                                          : "card " + std::to_string(c);
+            err = "gpu-mode split: " + label + " needs " + std::to_string(split_need_[(size_t) c] >> 20) + " MiB, " +
+                  std::to_string(room >> 20) + " MiB free; lower --gpu-share, --max-context or --max-running";
+            return false;
+        }
+    }
     moe_lo_.assign((size_t) n, 0);
     tier_n_.assign((size_t) n, 0);
     gdp_lo_.assign((size_t) n, 0);
@@ -268,8 +281,7 @@ bool Mistral5Model::split_place(const model::SplitCut& cut, const std::vector<in
 
 std::string Mistral5Model::split_part(size_t card) const {
     if (card >= split_need_.size()) return {};
-    return "with their experts and caches (" + model::gib(split_need_[card]) + ")" +
-           (card == 0 ? ", embedding, head, drafter, vision" : "");
+    return split_part_text(card, split_need_[card], pack_.geo.mtp_layers > 0, flags_.vision && pack_.geo.vision);
 }
 
 bool Mistral5Model::experts_off() const {
@@ -524,6 +536,12 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+    if (req.gpus.diag_same) {
+        if (req.gpus.mode != program::GpuMode::Split)
+            return fail("--diag-gpu-same needs --gpu-mode split with two cards and --diag-gpu-cut L, the layer the second part starts at");
+        if (req.gpus.cards.size() != 2 || req.gpus.diag_cut <= 0)
+            return fail("--diag-gpu-same needs two cards and --diag-gpu-cut L, the layer the second part starts at");
+    }
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     reserve_mib_ = reserve.mib;
@@ -701,7 +719,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                 return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " +
                                                                     std::to_string(card_need[(size_t) c] >> 20) + " MiB on card " +
                                                                     std::to_string(c) + ", " + std::to_string(free_c >> 20) +
-                                                                    " MiB available; lower --max-context or use --kv int8")};
+                                                                    " MiB available; lower --gpu-share, --max-context or --max-running, or use --kv int8")};
         }
         ctx_ = want;
         if (!open_tier(req, card_need, reads, err)) return fail(err);

@@ -402,8 +402,10 @@ void test_refusals_and_flags() {
         model::LoadRequest req = equal_request(2);
         std::vector<uint64_t> free = {8 * kGiB, 64 * kMiB};
         const SplitPlan pl = split_spec_of(p6, g6, req, KvFmt::Fp8, 1024, 1, 0, false, free, cards, false, 256);
-        check(!pl.ok() && pl.cut.error.find("gpu-mode split:") != std::string::npos,
-              "a card whose part does not fit its room is refused with the numbers");
+        check(!pl.ok() && pl.cut.error.find("gpu-mode split:") != std::string::npos &&
+                  pl.cut.error.find("card 1") != std::string::npos && pl.cut.error.find("--gpu-share") != std::string::npos &&
+                  pl.cut.error.find("--max-context") != std::string::npos && pl.cut.error.find("--max-running") != std::string::npos,
+              "a card whose part does not fit its room is refused with its numbers and the settings to lower");
     }
 }
 
@@ -705,6 +707,64 @@ void test_split_prompt_helpers() {
 }
 
 
+void test_split_part_and_main_card_bytes() {
+    const std::string a = split_part_text(0, 3 * kGiB, true, true);
+    check(a == "with their experts and caches (3.0 GiB), embedding, head, drafter, vision",
+          "card 0's split part names its embedding, head, drafter and vision when present");
+    const std::string b = split_part_text(0, 2 * kGiB, false, false);
+    check(b == "with their experts and caches (2.0 GiB), embedding, head",
+          "card 0's split part omits the drafter and vision when the model has neither");
+    const std::string c = split_part_text(1, kGiB, true, true);
+    check(c == "with their experts and caches (1.0 GiB)",
+          "a later card's split part names only its experts and caches");
+
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);
+    Pack pack = make_pack(g, kBlockBytes);
+    add_tensor(pack, "token_embd", 1 * kMiB);
+    add_tensor(pack, "output", 2 * kMiB);
+    add_tensor(pack, "output_norm", 4096);
+    add_tensor(pack, "readout", 12);
+    add_tensor(pack, "mtp.enorm", 3 * kMiB);
+    add_tensor(pack, "mtp.eh_proj", 4 * kMiB);
+    const int64_t ctx = 2048;
+    const MainCardBytes mb = main_card_bytes(pack, g, KvFmt::Fp8, ctx, true, false);
+    check(mb.embedding == 1 * kMiB && mb.head == 2 * kMiB + 4096 + 12 && mb.mtp_weights == 7 * kMiB &&
+              mb.mtp_cell > 0 && mb.drafter > 2 * kMiB &&
+              mb.total() == mb.embedding + mb.head + mb.mtp_weights + mb.mtp_cell + mb.drafter,
+          "main_card_bytes splits card 0's embedding, head, MTP weights and cell and drafter");
+    const MainCardBytes no_mtp = main_card_bytes(pack, g, KvFmt::Fp8, ctx, false, false);
+    check(no_mtp.mtp_weights == 0 && no_mtp.mtp_cell == 0 && no_mtp.drafter == 0,
+          "main_card_bytes omits the MTP block and drafter without MTP");
+
+    // The spare room's weighted expert bytes are recorded per layer and on card 0's fixed part.
+    Geometry ge = base_geometry();
+    add_block(ge, Kind::Gdp, true);
+    add_block(ge, Kind::Sdsa, true);
+    ge.mtp_layers = 1;
+    ge.mtp_depth = 1;
+    Pack pe = make_pack(ge, kBlockBytes);
+    ExpertLayer ex;
+    ex.blob_bytes = 8 * kMiB;
+    pe.experts.assign(3, ex);
+    const auto cards = make_cards(2, 16 * kGiB);
+    const model::LoadRequest req = equal_request(2);
+    const SplitPlan sp = split_spec_of(pe, ge, req, KvFmt::Fp8, 1024, 1, 0, true, equal_free(2, 16 * kGiB), cards, false, 256);
+    check(sp.ok() && sp.layer_experts.size() == 2 && sp.fixed_experts.size() == 2,
+          "a split with room past the mandatory bytes plans its expert shares");
+    if (sp.ok() && sp.layer_experts.size() == 2) {
+        const uint64_t mandatory0 = block_weight_bytes(pe, ge.blocks[0]) +
+                                    block_kv_state_bytes(ge, KvFmt::Fp8, ge.blocks[0], 1024, 1);
+        const uint64_t mandatory1 = block_weight_bytes(pe, ge.blocks[1]) +
+                                    block_kv_state_bytes(ge, KvFmt::Fp8, ge.blocks[1], 1024, 1);
+        check(sp.spec.layer[0] == mandatory0 + sp.layer_experts[0] &&
+                  sp.spec.layer[1] == mandatory1 + sp.layer_experts[1] &&
+                  sp.layer_experts[0] > 0 && sp.layer_experts[1] > 0 && sp.fixed_experts[0] > 0 &&
+                  sp.fixed_experts[1] == 0,
+              "the weighted expert bytes are recorded per MoE block and on card 0 for the MTP layer");
+    }
+}
+
 void test_split_batch_scratch() {
     Geometry g = base_geometry();
     add_block(g, Kind::Gdp, true);
@@ -791,6 +851,7 @@ int main() {
     test_card_cells_and_fixed_layout();
     test_split_run_layout_and_order();
     test_split_prompt_helpers();
+    test_split_part_and_main_card_bytes();
     test_split_batch_scratch();
     return fail ? 1 : 0;
 }

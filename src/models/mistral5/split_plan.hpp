@@ -16,6 +16,8 @@ namespace basalt::models::mistral5 {
 
 /// The bytes every card keeps free past its part.
 constexpr uint64_t kSplitMargin = 512ull << 20;
+/// The card's kernel modules and first launches beside the plan's other bytes.
+constexpr uint64_t kSplitModuleRoom = 256ull << 20;
 
 /// Card `card`'s blocks: [begin, end). `first` is the cut's first block per card (model::SplitCut::first).
 struct BlockRange {
@@ -104,6 +106,20 @@ uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_la
 /// The bytes of one slot's fixed state region on a card (without its windows' graphs): its DeltaProduct arrays sized for
 /// `gdp_layers` layers, and on card 0 the logits, tap, last hidden state, pick and, with MTP, the drafter's own rows.
 uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers);
+/// The per-session fixed bytes on card `card` outside its blocks: card 0's logits, tap, last hidden state, pick and,
+/// with MTP, the drafter's own rows (0 on later cards; their DeltaProduct state is counted in their blocks).
+uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0);
+/// Card 0's fixed bytes beyond the common per-card part, by what allocates them.
+struct MainCardBytes {
+    uint64_t embedding = 0;   ///< the token embedding's headroom
+    uint64_t head = 0;        ///< the output head, its norm and the readout ports
+    uint64_t mtp_weights = 0; ///< the MTP block's weights
+    uint64_t mtp_cell = 0;    ///< the MTP block's sparse caches at `ctx`
+    uint64_t drafter = 0;     ///< the draft head's rows at most, their token map and 2-bit screen
+    uint64_t vision = 0;      ///< the image encoder's largest picture's buffers
+    uint64_t total() const { return embedding + head + mtp_weights + mtp_cell + drafter + vision; }
+};
+MainCardBytes main_card_bytes(const Pack& pack, const Geometry& g, KvFmt kv, int64_t ctx, bool mtp, bool vision);
 
 /// A split start's plan: the byte spec and cut model::split_cut makes, and the maps each card's blocks use.
 struct SplitPlan {
@@ -116,9 +132,15 @@ struct SplitPlan {
     std::vector<int> tier_n;            ///< per card: its block MoE layers (the MTP layer follows on card 0)
     std::vector<int> gdp_lo, gdp_n;     ///< per card: its first DeltaProduct state and its count
     std::vector<int> sdsa_lo, sdsa_n;   ///< per card: its first sparse-attention cache and its count
+    std::vector<uint64_t> layer_experts; ///< per block: the expert bytes added to its layer
+    std::vector<uint64_t> fixed_experts; ///< per card: the expert bytes added to its fixed part
+
     bool diag_same = false;             ///< every part runs on the main card
     bool ok() const { return cut.error.empty(); }
 };
+
+/// Card `card`'s part of a split for the start line: its experts and caches, and on card 0 the tensors it keeps.
+std::string split_part_text(size_t card, uint64_t need, bool drafter, bool vision);
 
 /// Plans a split over `cards` with `free_per_card` bytes free on each. `spec.layer` counts each block's weights plus its
 /// cells and state; `spec.fixed` counts the prompt floor, window and batch scratch, the slots' fixed state, the module

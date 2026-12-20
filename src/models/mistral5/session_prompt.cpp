@@ -385,6 +385,17 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     const core::OnDevice on(m_.card_device(0));
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
+    if (m_.split()) {
+        for (int c = 0; c < m_.cards(); ++c) {
+            const core::OnDevice onc(m_.card_device(c));
+            const cudaStream_t st = stream_of(c);
+            if (st && cudaStreamSynchronize(st) != cudaSuccess)
+                return {model::Status::Error, "mistral5: the split's card streams failed"};
+            if (const SplitShared* sp = m_.split_shared(); sp && c < (int) sp->cards.size() && sp->card(c).side &&
+                cudaStreamSynchronize(sp->card(c).side) != cudaSuccess)
+                return {model::Status::Error, "mistral5: the split's card streams failed"};
+        }
+    }
     if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
     if (m_.split()) {
         if (const SplitShared* sp = m_.split_shared(); sp && !sp->sync())
