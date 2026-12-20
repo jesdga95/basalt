@@ -28,6 +28,11 @@ bool Engine::solo_enter(int b, int64_t pos) {
     if (solo_bound_ != nullptr) solo_leave(e);
     make_view(rviews[(size_t) b], b);
     basalt::core::SessionState* view = &rviews[(size_t) b];
+    basalt::core::SessionState* tp_view = nullptr;
+    if (tp.active) {
+        make_tp_view(tp_rviews[(size_t) b], b);
+        tp_view = &tp_rviews[(size_t) b];
+    }
     // each slot that runs alone keeps its own set of solo graphs, up to kSoloSets of them (a slot past that takes the least
     // recently used slot's set, pointed at it); a set takes device memory out of the expert cache.  With the elastic KV the
     // cache's tail gives it, as for a batch window's graphs.  A cache that cannot shrink was sized to leave the first set's
@@ -50,14 +55,17 @@ bool Engine::solo_enter(int b, int64_t pos) {
                     std::to_string(kSoloGraphBytes >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
             }
         }
-        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {
+        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh) ||
+            (tp.active && !tp.ver.warm_session(tp_view, e, fresh))) {
             if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
             return false;
         }
     }
-    if (!ver.bind_session(view, e) || (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
+    if (!ver.bind_session(view, e) || (tp.active && !tp.ver.bind_session(tp_view, e)) ||
+        (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
     if (mtp_on) mtp.set_ple_session(view);
     solo_bound_ = view;
+    tp_solo_bound_ = tp_view;
     solo_b_ = b;
     return true;
 }
@@ -103,10 +111,18 @@ void Engine::solo_leave(std::string& e) {
         t.ple_prev[0] = solo_bound_->ple_prev[0];
         t.ple_prev[1] = solo_bound_->ple_prev[1];
         t.ple_token = solo_bound_->ple_token;
+        if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) {
+            basalt::core::SessionState& t1 = tp_slot_state(solo_b_);
+            t1.ple_prev[0] = tp_solo_bound_->ple_prev[0];
+            t1.ple_prev[1] = tp_solo_bound_->ple_prev[1];
+            t1.ple_token = tp_solo_bound_->ple_token;
+        }
     }
     (void) ver.bind_session(&ss, e);
+    if (tp.active) (void) tp.ver.bind_session(&tp.ss, e);
     if (mtp_on) mtp.set_ple_session(&ss);
     solo_bound_ = nullptr;
+    tp_solo_bound_ = nullptr;
     solo_b_ = -1;
 }
 
@@ -120,7 +136,10 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e, r.n_tokens))) return {Status::Error, e};
     if (r.pos > 0 && !privatize_slot(b, r.pos, e)) return {kv_short ? Status::Refused : Status::Error, e};
-    if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
+    if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
+        make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
+        if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) make_tp_view(*tp_solo_bound_, b);
+    }
     if (df_on && r.sampling == nullptr) dflash2.note_prompt(r.tokens, r.n_tokens);   // folded prompt read: rare words for the draft list
     const bool rounded = std::exchange(round_ran_, false);
     if (bslot_ss.empty()) {   // a start without slots has no batch round to run these: a window no round came before runs its own
@@ -174,6 +193,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         // main sequence, which takes the same rows
         const int32_t ro = vis_rope_offset(b);
         ver.set_solo_rope_offset(ro);
+        if (tp.active) tp.ver.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
     drive.d.layers = 0;
@@ -192,6 +212,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
                 solo_early_err_ = df_on ? "dflash2: the early commit failed" : "dmtp: the early commit failed";
         });
     }
+    tp_recover(false);
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {

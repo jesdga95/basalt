@@ -65,7 +65,9 @@ class Startup(unittest.TestCase):
             # port 0: the start's port probe never meets a server already running on the box
             args = ["server", "--config", str(conf), "--engine-bin", str(eng), "--lazy", "--port", "0", *argv]
             tok = {"vocab.json": b"{}", "merges.txt": b"", "token_type.json": b"[]"}
+            # Later converter tests fork pool workers that must not inherit the server's SIGTERM handler.
             with mock.patch.object(sys, "argv", args), mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", sys.stdout), \
+                    mock.patch.object(server, "signal"), \
                     mock.patch("serve.engine.modelfile.model_config", side_effect=lambda spec, binary: {
                         "args": [], "engine_bin": str(eng), "log": None, "tokenizer": tok, "model_name": spec.alias or Path(spec.path).name}), \
                     mock.patch.object(server, "model_plan", side_effect=plan or (lambda *a: {"devices": "0", "cards": [{"smi": 0}]})) as p, \

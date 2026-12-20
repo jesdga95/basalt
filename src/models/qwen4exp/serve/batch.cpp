@@ -212,6 +212,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         s.clear_drawn();
     }
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
+    tp_recover(false);
     solo_leave(e);
     // both chains settle: the other chain's open commit must land before this window reads the slot state
     if (!commit_settle(e)) return false;

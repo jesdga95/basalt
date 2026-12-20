@@ -173,7 +173,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-stb_image (https://github.com/nothings/stb), v2.30, in src/vision/stb_image.h
+stb_image (https://github.com/nothings/stb), v2.34, in src/vision/stb_image.h
+Includes the upstream progressive JPEG fix (nothings/stb@f6021840fdbf09260046eb4b67b53cc7c644869a).
 Dual-licensed by its author (MIT or public domain); used here under the MIT licence.
 ================================================================================
 

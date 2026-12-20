@@ -3,6 +3,8 @@
 // squared-ReLU activation, at 1..5 rows (top-10 pairs each, distinct experts per call as the prefill bench spreads them).
 #pragma once
 
+#include "kernel_test.hpp"
+
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
@@ -27,33 +29,9 @@ constexpr double kBlobBytes = 3342336.0;
 constexpr double kActRowBytes = (double) (kLT / 32) * 36.0;   // one q8_1 row of 768 values
 constexpr int kMaxRows = 5, kMaxPairs = kMaxRows * kK;
 
-struct DeviceGuard {
-    int prev = 0;
-    explicit DeviceGuard(int d) {
-        if (cudaGetDevice(&prev) != cudaSuccess) throw std::runtime_error("cudaGetDevice failed");
-        if (prev != d && cudaSetDevice(d) != cudaSuccess) throw std::runtime_error("cudaSetDevice failed");
-    }
-    ~DeviceGuard() {
-        if (prev >= 0) cudaSetDevice(prev);
-    }
-};
-
-void ck(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
-}
-
-struct Rng {
-    uint64_t s;
-    explicit Rng(uint64_t seed) : s(seed ? seed : 0x9e3779b97f4a7c15ull) {}
-    uint64_t next() {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        return s;
-    }
-    float unit() { return (float) ((next() >> 40) & 0xFFFFFFu) / 16777216.0f; }
-};
+using kernel_test::DeviceGuard;
+using kernel_test::Rng;
+using kernel_test::ck;
 
 inline void run_decode_grouped_bench() {
     DeviceGuard dev(0);
