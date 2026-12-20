@@ -304,11 +304,11 @@ class ServiceLoad:
             raise ValueError("response_format json_schema and json_object (structured output) need grammar enabled "
                              "on this server; start it without --no-grammar, or send strict: true")
 
-    def grammar_for(self, tools, tool_choice, raw_tools, response_format) -> dict | None:
+    def grammar_for(self, tools, tool_choice, raw_tools, response_format, parallel: bool = True) -> dict | None:
         """The engine request's `grammar` value (api.grammar.grammar_spec); None when the engine cannot take it."""
         if not self.grammar_engine:
             return None
-        return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format)
+        return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format, parallel)
 
     def load(self):
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""

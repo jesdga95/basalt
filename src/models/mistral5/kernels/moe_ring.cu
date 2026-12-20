@@ -58,11 +58,21 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
         const int e = ids[i];
         ids_m[i] = has && e >= 0 && has[e] ? -1 : e;   // the peer card's pairs are not the host's
     }
-    for (int r = 0; r < rows; ++r)
-        if (off_rows[r / 32] >> (r % 32) & 1)
-            for (int c = threadIdx.x; c < width; c += kRingThreads) x_m[(size_t) r * width + c] = x[(size_t) r * width + c];
+    for (int r = 0; r < rows; ++r) {
+        if (!(off_rows[r / 32] >> (r % 32) & 1)) continue;
+        const float* src = x + (size_t) r * width;
+        float* dst = x_m + (size_t) r * width;
+        if (width == 3 * kRingThreads) {
+            const int t = threadIdx.x;
+            const float a = src[t], b = src[t + kRingThreads], c = src[t + 2 * kRingThreads];
+            dst[t] = a, dst[t + kRingThreads] = b, dst[t + 2 * kRingThreads] = c;
+        } else {
+            for (int c = threadIdx.x; c < width; c += kRingThreads) dst[c] = src[c];
+        }
+    }
     if (threadIdx.x == 0) bk::doorbell_store_relaxed(&bell->ticket, ticket);
-    __threadfence_system();
+    // The barrier orders every writer before thread zero publishes the ring. Its system-scope
+    // release makes those stores visible to the host thread that acquires ring.
     __syncthreads();
     if (threadIdx.x == 0) bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
 }
@@ -94,7 +104,14 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     if (!taken) return;
     const float* src = peer ? link.rows : host_rows;
     float* o = out + (size_t) p * width;
-    for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(src + (size_t) p * width + c);
+    src += (size_t) p * width;
+    if (width == 3 * kRingThreads) {
+        const int t = threadIdx.x;
+        const float x = __ldcv(src + t), y = __ldcv(src + t + kRingThreads), z = __ldcv(src + t + 2 * kRingThreads);
+        o[t] = x, o[t + kRingThreads] = y, o[t + 2 * kRingThreads] = z;
+    } else {
+        for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(src + c);
+    }
 }
 
 }  // namespace

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -114,12 +115,24 @@ public:
 private:
     // a segment's bytes are written by the caller (a fill value or a copy), never zeroed first by the vector itself
     template <class T>
-    struct NoInit : std::allocator<T> {
+    struct NoInit {
+        using value_type = T;
+        using is_always_equal = std::true_type;
+        using propagate_on_container_move_assignment = std::true_type;
         template <class U> struct rebind { using other = NoInit<U>; };
         NoInit() = default;
         template <class U> NoInit(const NoInit<U>&) noexcept {}
+        T* allocate(size_t n) {
+            if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
+            return static_cast<T*>(basalt::platform::alloc_reclaimable(n * sizeof(T)));
+        }
+        void deallocate(T* p, size_t n) noexcept {
+            basalt::platform::free_reclaimable(p, n * sizeof(T));
+        }
         template <class U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
         template <class U, class... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+        template <class U> bool operator==(const NoInit<U>&) const noexcept { return true; }
+        template <class U> bool operator!=(const NoInit<U>&) const noexcept { return false; }
     };
     using Segment = std::vector<uint8_t, NoInit<uint8_t>>;
     friend class ConversationSegmentPool;
