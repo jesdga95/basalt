@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 94aafb79caa6cc701296ad8054f5a4508b301b9733620ec58992112c388b7695
+// table sha256 6122c5910ea76fad6d9da71003621a601e7c1d213a9bfbb1a77022f7cf417d66
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -46,6 +46,7 @@ BASALT_FLAG(diag_rows, "--diag-rows", Int, false, false, 0x50, 0x0, 0, "", "", "
 BASALT_FLAG(diag_serial_prompt, "--diag-serial-prompt", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_sleep_refuse, "--diag-sleep-refuse", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_teacher, "--diag-teacher", Switch, false, false, 0x112, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_tensor_link, "--diag-tensor-link", Choice, false, false, 0x1, 0x0, 0, "host|p2p", "--diag-tensor-link: host or p2p", "basalt")
 BASALT_FLAG(diag_tier_frozen, "--diag-tier-frozen", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_ram, "--diag-tier-ram", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_vram, "--diag-tier-vram", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")

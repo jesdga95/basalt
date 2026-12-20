@@ -127,7 +127,7 @@ def test_one_entry_per_engine_model():
 
 def test_entries():
     for m in MODELS:
-        assert set(m) - {"recommend"} == KEYS, m["id"]
+        assert set(m) - {"recommend", "successor"} == KEYS, m["id"]
         assert m["type"] in ("moe", "dense"), m["id"]
         assert m["input"][0] == "text" and set(m["input"]) <= {"text", "image", "video", "audio"}, m["id"]
         assert m["maxContext"] > 0 and m["maxGpus"] >= 1 and isinstance(m["expertsInRam"], bool), m["id"]
@@ -199,3 +199,16 @@ def test_recommend():
         assert rec["kv"] and len(set(rec["kv"])) == len(rec["kv"]), m["id"]
         assert set(rec["kv"]) <= set(supported), (m["id"], rec["kv"], supported)
         assert isinstance(rec["context"], int) and 0 < rec["context"] <= m["maxContext"], m["id"]
+
+
+def test_successor():
+    by_id = {m["id"]: m for m in MODELS}
+    for m in MODELS:
+        seen = [m["id"]]
+        while "successor" in by_id[seen[-1]]:
+            nxt = by_id[seen[-1]]["successor"]
+            assert nxt in by_id, (m["id"], nxt)
+            assert nxt not in seen, (m["id"], "cycle", seen + [nxt])
+            assert by_id[nxt]["type"] == by_id[seen[-1]]["type"], (seen[-1], nxt)
+            assert by_id[nxt]["pack"] is not None, (seen[-1], nxt)
+            seen.append(nxt)
