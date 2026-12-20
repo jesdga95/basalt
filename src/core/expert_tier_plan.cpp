@@ -308,7 +308,7 @@ int64_t ExpertTier::live_base() const {
     return n;
 }
 
-void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end) {
+void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers) {
     const bool scratch = save_end != nullptr;
     if (scratch && !lent_bytes_) lent_copies_.assign((size_t) n_layers_ * n_expert_, nullptr);
     const int64_t nb = base_slots();
@@ -341,7 +341,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
             if (old >= 0) {
                 // For equal-sized slots the previous move left a slot free on the same stream. Save the
                 // displaced copy there without making it resident or changing the order of later refills.
-                if (vacant && vacant < save_end) {
+                if (vacant && (vacant < save_end || l < staged_layers)) {
                     copy(vacant, to, blob_bytes_at(l, old));
                     lent_copies_[base + old] = vacant;
                 }
@@ -489,17 +489,17 @@ const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) 
     return p >= base && p + blob_bytes_at(layer, expert) <= base + untouched ? p : nullptr;
 }
 
-bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve) {
+bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
     if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     free_b += lent_bytes_;
     if (free_b >= bytes + free_floor_) return true;
-    return lend_bytes(bytes + free_floor_ - free_b, scratch, preserve);
+    return lend_bytes(bytes + free_floor_ - free_b, scratch, preserve, staged_layers);
 }
 
-bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve) {
+bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int staged_layers) {
     if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid() || miss > INT64_MAX)
         return false;
     if (!miss) return true;
@@ -522,7 +522,7 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve) {
     const int64_t had = slots();
     const bool reuse = scratch && keep_b < mapped && cache_.mapped_bytes() >= cache_.full_bytes();
     const uint8_t* save_end = reuse ? cache_.device_slot(0) + keep_b + std::min<uint64_t>(preserve, mapped - keep_b) : nullptr;
-    keep_hottest(keep, save_end);
+    keep_hottest(keep, save_end, staged_layers);
     if (tier_failed_) return false;
     shrink();
     if (reuse) {

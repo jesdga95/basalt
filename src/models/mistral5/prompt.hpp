@@ -119,7 +119,8 @@ private:
                  cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    void issue(int l);
+    void issue(int l, int rows);
+    size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
@@ -154,6 +155,7 @@ private:
         uint64_t bytes;
         const uint8_t* peer = nullptr;
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
+        bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
@@ -174,7 +176,7 @@ private:
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     bool hold_ = false, first_pending_ = false;
-    // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
+    // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;
     std::vector<size_t> batch_len_;

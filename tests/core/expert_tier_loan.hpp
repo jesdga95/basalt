@@ -21,3 +21,9 @@ inline bool check_nested_loan(basalt::core::ExpertTier& tier, uint64_t segment) 
     err.clear();
     return tier.reclaim_to(boundary, err) && tier.mapped_base() == boundary && tier.slots() == remaining;
 }
+
+inline bool check_loan_release(basalt::core::ExpertTier& tier, int64_t full, std::string& err) {
+    tier.lend_all();
+    if (tier.lent_bytes() != 0 || tier.lent_data() != nullptr || tier.slots() != 0 || tier.partial_lend()) return false;
+    return tier.reclaim(err) && tier.slots() == full && tier.partial_lend();
+}

@@ -259,7 +259,8 @@ public:
     /// For temporary scratch, keep the surrendered tail mapped when possible. Its bytes then count
     /// towards the request. Use it after the final lend and finish using it before reclaim() or lend_all().
     /// `preserve` estimates the bytes at the beginning of a scratch loan worth saving displaced copies in.
-    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0);
+    /// The first `staged_layers` can also use copies farther into the loan before scratch overwrites them.
+    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
     /// A displaced expert that lies entirely in the first `untouched` bytes of the mapped scratch loan.
     /// The caller may read it until those bytes are used for scratch or the loan ends.
     const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;
@@ -268,7 +269,7 @@ public:
     /// During an external loan, even the free VRAM can already be promised. Borrow scratch entirely from the
     /// remaining copies and restore only up to the saved segmented arena boundary when the scratch is released.
     int64_t mapped_base() const { return cache_.mapped_bytes(); }
-    bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0);
+    bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
     bool reclaim_to(int64_t boundary, std::string& err);
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
@@ -599,7 +600,7 @@ private:
     int64_t live_base() const;
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
-    void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end);
+    void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).

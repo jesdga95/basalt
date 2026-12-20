@@ -41,33 +41,45 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // shrinking the budget itself would change which experts decode on the CPU after the prompt.
     const bool share = chunk && reuse;
     const int64_t hidden = R * E;
-    w.xa = f(hidden), w.xr = f(hidden), w.xf = share ? w.xr : f(hidden);
-    w.upd = f(hidden), w.routed = f(hidden);
-    auto temp = [&](int64_t n, float* reuse_row) { return share && n <= hidden ? reuse_row : f(n); };
-    if (!share) w.hn = f(hidden);
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
     const size_t planes = chunk ? ExpertBufs::hidden_bytes(g, R) : 0;
-    w.proj = (float*) a(std::max(proj, planes));
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
+    const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
     // The expert outputs, sparse attention outputs and final rows are live at different times.
-    // Their input at the front of proj is respectively the expert planes, QKV, or the MTP input
-    // and QKV while building history. Only the convolution needs the whole projection at once.
+    // Only the convolution needs the whole projection at once.
     const int64_t conv = (int64_t) R * g.gdp.conv_cols(), pairs = P * g.n_latent;
-    const int64_t front = std::max({(int64_t) ((planes + 255) / 256 * 64), att + (int64_t) 2 * R * g.head_dim, 2 * hidden});
+    const int64_t prefix = std::max(att + (int64_t) 2 * R * g.head_dim, 2 * hidden);
+    const int64_t front = std::max((int64_t) ((planes + 255) / 256 * 64), prefix);
     const int64_t tail = std::max({att, pairs, hidden});
     const bool split = share && front % 64 == 0 && front + tail <= (int64_t) (proj / sizeof(float));
+    // The router and MLP finish reading their inputs before their products write the hidden planes.
+    // Keep xr beyond QKV and the MTP concat, before the final rows. The scan and gate then share xa.
+    const bool pack = split && prefix % 64 == 0 && prefix + hidden <= front && out % 64 == 0 && 2 * out <= hidden;
+    // Once the experts have been combined their rows can hold the update. Keep it past both
+    // the sparse attention output and the final rows, which can be live with the update.
+    const int64_t offset = std::max(att, hidden), history = g.gdp.history_floats(R);
+    const int64_t records = (int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n());
+    const bool overlay = split && offset % 64 == 0 && offset + hidden <= tail && (hidden - records) % 64 == 0 &&
+                         std::max(history, out) + records <= hidden;
+    w.xa = f(hidden), w.xr = pack ? nullptr : f(hidden);
+    if (!share) w.xf = f(hidden);
+    w.upd = overlay ? nullptr : f(hidden), w.routed = f(hidden);
+    auto temp = [&](int64_t n, float* reuse_row) { return share && n <= hidden ? reuse_row : f(n); };
+    if (!share) w.hn = f(hidden);
+    w.proj = (float*) a(std::max(proj, planes));
+    if (pack && w.proj) w.xr = w.proj + prefix;
+    if (share) w.xf = w.xr;
     // The last read of xa is the decay projection. The convolution history dies before the scan writes go.
-    const int64_t history = g.gdp.history_floats(R);
     if (split) w.conv = temp(history, w.xa);
     else w.conv = f(share ? std::max(history, tail) : std::max(conv, chunk ? att : 0));
     float* scratch = split && w.proj ? w.proj + front : w.conv;
     if (share) w.hn = scratch;
-    // The mixer consumes xa and xr before the scan output and gate or the indexer's projected queries.
-    // Its output projection writes upd only after the scan records or the attention scores have been consumed.
-    w.ab = temp((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()), w.upd);
-    const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
-    w.go = temp(out, w.xa), w.gn = temp(out, w.xr);
+    if (overlay && scratch) w.upd = scratch + offset;
+    // The decay product consumes xa into BF16 planes first. Its records then fit past
+    // the history and scan output, and are dead before the gate runs.
+    w.ab = overlay && w.xa ? w.xa + (hidden - records) : temp(records, w.upd);
+    w.go = temp(out, w.xa), w.gn = pack && w.xa ? w.xa + out : temp(out, w.xr);
     w.xln = share ? w.xr : f(hidden);
     w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
@@ -76,11 +88,13 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
-    // The router and latent projection run side by side in the update buffer before the mixer.
+    // The router and latent projection finish before the expert rows arrive. If those rows
+    // cover the update, combine into the spent router input instead.
     const int64_t logits = (int64_t) R * g.n_expert, latent = (int64_t) R * g.n_latent;
     const bool fit = share && logits + latent <= hidden && logits % 64 == 0;
     w.rlog = fit ? w.upd : f(logits), w.rw = f(P);
-    w.lat = fit ? (w.upd ? w.upd + logits : nullptr) : f(latent), w.latn = share ? w.lat : f(latent);
+    w.lat = fit ? (w.upd ? w.upd + logits : nullptr) : f(latent);
+    w.latn = overlay && fit ? w.xr : share ? w.lat : f(latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
     w.ex_ptr = (unsigned long long*) a((size_t) P * 8);

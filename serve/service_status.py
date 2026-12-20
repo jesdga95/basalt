@@ -321,10 +321,9 @@ class ServiceStatus:
         with self.status_lock:
             s = dict(self.status)
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
-        tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
-        gpus, gpus_static = (tel.get("now") or {}).get("gpus") or [], (tel.get("static") or {}).get("gpus") or []
+        now, static = self.telemetry.current() if getattr(self, "telemetry", None) else ({}, {})
+        gpus, gpus_static = now.get("gpus") or [], static.get("gpus") or []
         hw, name = (gpus[0] if gpus else {}), (gpus_static[0].get("name") if gpus_static else None)
-        ram = tel.get("now") or {}
 
         def scaled(v, unit, digits=0):
             return round(v / unit, digits) if isinstance(v, (int, float)) else None
@@ -362,5 +361,5 @@ class ServiceStatus:
                 "gpu": {"name": name, "used_mib": scaled(hw.get("mem_used"), 2 ** 20),
                         "total_mib": scaled(hw.get("mem_total"), 2 ** 20), "util_pct": hw.get("util"),
                         "temp_c": hw.get("temp"), "power_w": hw.get("power")} if name else None,
-                "ram": {"used_gib": scaled(ram.get("ram_used"), 2 ** 30, 1),
-                        "total_gib": scaled(ram.get("ram_total"), 2 ** 30, 1)} if ram.get("ram_total") else None}}
+                "ram": {"used_gib": scaled(now.get("ram_used"), 2 ** 30, 1),
+                        "total_gib": scaled(now.get("ram_total"), 2 ** 30, 1)} if now.get("ram_total") else None}}
