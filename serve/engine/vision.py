@@ -698,24 +698,15 @@ class Vision:
             self.videos.pop(key, None)
 
     def _evict(self) -> None:
-        # Optional disk allowance for videos: a long clip can exceed the ordinary image cache all by
-        # itself. Keep that allowance independent of resident verified bytes and of response lifetimes.
         video_budget = getattr(self, "video_cache_bytes", 0)
-        video_size = sum(entry[2] for key, entry in self.cache.items() if key in self.videos)
-        ordinary_size = self.cache_bytes - video_size if video_budget else self.cache_bytes
-        for key in list(self.cache):
-            if key in self.pinned:
-                continue
-            size = self.cache[key][2]
-            if video_budget and key in self.videos:
-                if video_size <= video_budget:
-                    continue
-                video_size -= size
-            else:
-                if ordinary_size <= VISION_CACHE_BYTES:
-                    continue
-                ordinary_size -= size
-            self._forget(key)
+        video_size = sum(self.cache[key][2] for key in self.videos) if video_budget else 0
+        sizes = [self.cache_bytes - video_size, video_size]
+        limits = (VISION_CACHE_BYTES, video_budget)
+        for key, entry in list(self.cache.items()):
+            tier = int(bool(video_budget) and key in self.videos)
+            if key not in self.pinned and sizes[tier] > limits[tier]:
+                sizes[tier] -= entry[2]
+                self._forget(key)
         # Even disk-retained videos must not retain arbitrarily large immutable byte objects.
         blobs = getattr(self, "_verified_blobs", {})
         resident = sum(map(len, blobs.values()))
