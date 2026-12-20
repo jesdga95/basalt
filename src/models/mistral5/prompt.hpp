@@ -29,6 +29,14 @@ namespace basalt::models::mistral5 {
 class Session;
 struct Work;
 
+/// A prompt can borrow the tail of the expert arena. Only the allocations outside it need freeing.
+struct PromptBuffers {
+    std::vector<void*> owned;
+    uint8_t* next = nullptr;
+    size_t left = 0;
+    void* take(size_t bytes, bool& ok);
+};
+
 /// The device buffers of a run of routed-expert products over up to max_pairs (row, slot) pairs.
 struct ExpertBufs {
     void* sort_scr = nullptr;
@@ -125,7 +133,7 @@ private:
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
-    std::vector<void*> bufs_;
+    PromptBuffers bufs_;
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read

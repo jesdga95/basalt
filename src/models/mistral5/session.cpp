@@ -154,7 +154,7 @@ size_t lp_floats(const Geometry& g) {
 
 }  // namespace
 
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes) {
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers* bufs, uint64_t* bytes) {
     bool ok = true;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -163,7 +163,7 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector
             sum += core::cuda_malloc_bytes(std::max<size_t>(b, 16));
             return mark;
         }
-        return core::device_take(*bufs, b, ok);
+        return bufs->take(b, ok);
     });
     if (bytes) *bytes = sum;
     // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.

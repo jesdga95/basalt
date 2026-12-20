@@ -462,15 +462,16 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
         basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
 }
 
-bool ExpertTier::lend(uint64_t bytes) {
-    if (!partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
+bool ExpertTier::lend(uint64_t bytes, bool scratch) {
+    if ((!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
+    free_b += lent_bytes_;
     if (free_b >= bytes + free_floor_) return true;
     const uint64_t miss = bytes + free_floor_ - free_b;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
-    const int64_t mapped = cache_.mapped_bytes();
+    const int64_t mapped = cache_.mapped_bytes() - (int64_t) lent_bytes_;
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
         const int64_t more = (int64_t) (miss - beside), seg = cache_.segment_bytes();
@@ -488,7 +489,12 @@ bool ExpertTier::lend(uint64_t bytes) {
     const int64_t had = slots();
     keep_hottest(keep);
     shrink();
-    if (keep_b < mapped) {
+    if (scratch && keep_b < mapped && cache_.mapped_bytes() >= cache_.full_bytes()) {
+        // The caller can write the very same pages. keep_hottest has removed the owners in the
+        // tail and synchronized their copies. The shorter live prefixes exclude it from placement.
+        live_ = std::move(keep);
+        lent_bytes_ += (uint64_t) (mapped - keep_b);
+    } else if (keep_b < mapped) {
         std::string e;
         const bool ok = cache_.shrink(keep_b, e);
         count_live();
@@ -497,8 +503,9 @@ bool ExpertTier::lend(uint64_t bytes) {
             return false;
         }
     }
+    const int64_t now = cache_.mapped_bytes() - (int64_t) lent_bytes_;
     basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their most recent experts)",
-                      (double) (beside + (uint64_t) (mapped - cache_.mapped_bytes())) / 1073741824.0, (long long) slots(), (long long) had);
+                      (double) (beside + (uint64_t) (mapped - now)) / 1073741824.0, (long long) slots(), (long long) had);
     return true;
 }
 
@@ -508,6 +515,12 @@ bool ExpertTier::lend(uint64_t bytes) {
 bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
+    if (lent_bytes_) {
+        lent_bytes_ = 0;
+        count_live();
+        if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        return true;
+    }
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
     // this arena directly, so reclaiming down to modules_ + free_floor_ keeps expert slots alive without starving CUDA
     // graph capture or kernel module loading when vram-reserve-mib is 0. On v8 tiered caches, once decode has started
