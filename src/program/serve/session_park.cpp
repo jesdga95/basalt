@@ -154,9 +154,11 @@ bool SessionRuntime::park_idle_slot(int b) {
                 basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
                 return RamPark::Abort;
             }
-            if (!basalt::core::conversation_memory_admit(basalt::core::conversation_available_memory(), 0, floor)) {
+            const auto post = basalt::core::conversation_memory_reading(floor);
+            if (!post || !basalt::core::conversation_memory_admit(post->available, 0, post->floor)) {
+                const uint64_t shown_floor = post ? post->floor : floor;
                 basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: RAM below the %llu MiB floor "
-                                  "after its capture", who.c_str(), (unsigned long long) (floor >> 20));
+                                  "after its capture", who.c_str(), (unsigned long long) (shown_floor >> 20));
                 return RamPark::Abort;
             }
             if (!slot_park_fits(image.bytes(), cks, merge_solo)) return RamPark::Refused;

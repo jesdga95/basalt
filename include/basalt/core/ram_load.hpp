@@ -135,6 +135,12 @@ inline uint64_t ram_tier_room(uint64_t avail, uint64_t reserve, bool pinned) {
     return pinned ? above - (above + 36) / 37 : above;
 }
 
+/// Host/cgroup-aware variant: applies `reserve` against host RAM and `cgroup_ram_reserve(reserve)` against any finite
+/// cgroup ceiling, then deducts process-local `extra` (file cache keep, planned allocations) from both.
+inline uint64_t ram_tier_room(const platform::HostMemory& m, uint64_t reserve, bool pinned, uint64_t extra = 0) {
+    return ram_tier_room(platform::ram_usable(m, reserve, pinned), extra, pinned);
+}
+
 /// The bytes of experts a tier or copy of experts may pack into `room_bytes` when `spare_bytes` of free places, none
 /// larger than `max_spare_blob`, live beside them: `budget_bytes` when the room has that beside it, so a budget with
 /// room to spare keeps every expert it was given, else the room minus the places: the places stay whole beside the

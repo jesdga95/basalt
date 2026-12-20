@@ -188,13 +188,17 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 /// `available` that page-locked memory may take: the CMA pageblocks (the larger of CmaTotal and CmaFree) are left out,
 /// since a long-term pin moves its pages out of them and never into them.  `free`, `cma_free` and `cma_total`: the
 /// host's free pages (MemFree), the free pages in its CMA pageblocks (CmaFree) and their size (CmaTotal), 0 where the
-/// OS gives none of them; they are read even when a cgroup file is malformed.
+/// OS gives none of them; they are read even when a cgroup file is malformed.  `host_available` and `host_pinnable`:
+/// the host readings before any cgroup cap; `cgroup_available`: the tightest cgroup room (~0 when unlimited).
 struct HostMemory {
     uint64_t available = 0;
     uint64_t cgroup_limit = ~uint64_t{0};
     uint64_t pinnable = 0;
     uint64_t free = 0, cma_free = 0, cma_total = 0;
     uint64_t cgroup_free = ~uint64_t{0};
+    uint64_t host_available = 0;
+    uint64_t host_pinnable = 0;
+    uint64_t cgroup_available = ~uint64_t{0};
 };
 
 /// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an
@@ -223,6 +227,70 @@ std::string commit_headroom_note();
 uint64_t ram_reserve();
 void set_ram_reserve(uint64_t bytes);
 inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
+
+/// Below this much available RAM a running request stops whatever the stall reading says: what a request still
+/// allocates (its own buffers, a checkpoint) plus room for the OS to compress or drop other programs' idle pages.
+inline constexpr uint64_t kRamHardFloor = 1ull << 30;
+/// The hard floor paired with a serving guard `floor`: `kRamHardFloor` for reserves of 2 GiB and above, and
+/// `floor / 2` below that so an explicit smaller `--ram-reserve-mib` (such as 1024) still keeps a `Low` grace
+/// window between the guard and the hard floor.
+inline uint64_t ram_hard_floor(uint64_t floor) {
+    const uint64_t half = floor / 2;
+    return half < kRamHardFloor ? half : kRamHardFloor;
+}
+
+/// Reserve held below a finite cgroup limit: `--ram-reserve-mib` protects the host while the container keeps at most
+/// the default headroom (or a smaller explicit reserve) below its own ceiling.
+inline uint64_t cgroup_ram_reserve(uint64_t reserve) {
+    return reserve < kDefaultRamReserveBytes ? reserve : kDefaultRamReserveBytes;
+}
+
+/// Usable RAM above `reserve` on the host and `cgroup_ram_reserve(reserve)` under any finite cgroup ceiling.
+inline uint64_t ram_usable(const HostMemory& m, uint64_t reserve, bool pinned = true) {
+    const uint64_t host = m.host_available > 0 ? (pinned ? m.host_pinnable : m.host_available)
+                                               : (pinned ? m.pinnable : m.available);
+    const uint64_t host_room = host > reserve ? host - reserve : 0;
+    if (m.cgroup_available == ~uint64_t{0}) return host_room;
+    const uint64_t cg_res = cgroup_ram_reserve(reserve);
+    const uint64_t cg_room = m.cgroup_available > cg_res ? m.cgroup_available - cg_res : 0;
+    return host_room < cg_room ? host_room : cg_room;
+}
+
+/// Binding `(available, floor)` pair for the serving RAM guard and conversation admission.
+struct RamGuardReading {
+    uint64_t available = 0;
+    uint64_t floor = 0;
+};
+
+/// Picks the tighter of the host reading against `floor + extra` and any finite cgroup reading against
+/// `cgroup_ram_reserve(floor) + extra`: prefers critical over low, then the larger deficit, then the smaller margin.
+inline RamGuardReading ram_guard_reading(const HostMemory& m, uint64_t floor, uint64_t extra = 0) {
+    auto sat_add = [](uint64_t a, uint64_t b) { return a > ~uint64_t{0} - b ? ~uint64_t{0} : a + b; };
+    const uint64_t host = m.host_available > 0 ? m.host_available : m.available;
+    const uint64_t host_floor = sat_add(floor, extra);
+    if (m.cgroup_available == ~uint64_t{0}) return {host, host_floor};
+    const uint64_t cg = m.cgroup_available;
+    const uint64_t cg_floor = sat_add(cgroup_ram_reserve(floor), extra);
+    const uint64_t host_def = host < host_floor ? host_floor - host : 0;
+    const uint64_t cg_def = cg < cg_floor ? cg_floor - cg : 0;
+    if (host_def > 0 || cg_def > 0) {
+        const bool host_crit = host_def > 0 && host < ram_hard_floor(host_floor);
+        const bool cg_crit = cg_def > 0 && cg < ram_hard_floor(cg_floor);
+        if (cg_crit != host_crit) return cg_crit ? RamGuardReading{cg, cg_floor} : RamGuardReading{host, host_floor};
+        return cg_def >= host_def ? RamGuardReading{cg, cg_floor} : RamGuardReading{host, host_floor};
+    }
+    const uint64_t host_margin = host - host_floor;
+    const uint64_t cg_margin = cg - cg_floor;
+    return cg_margin <= host_margin ? RamGuardReading{cg, cg_floor} : RamGuardReading{host, host_floor};
+}
+
+/// Effective reserve deducted from `m.pinnable` (or `m.available` when `!pinned`).
+inline uint64_t effective_ram_reserve(const HostMemory& m, uint64_t reserve, bool pinned = true) {
+    const uint64_t avail = pinned ? m.pinnable : m.available;
+    const uint64_t usable = ram_usable(m, reserve, pinned);
+    if (usable == 0) return ram_guard_reading(m, reserve).floor;
+    return avail > usable ? avail - usable : 0;
+}
 
 /// The expert bytes one prompt chunk may read from the expert file for the slots it borrows from the GPU cache (the
 /// chunk is sized to stay within it).
@@ -261,16 +329,6 @@ inline bool reclaim_due(uint64_t avail, uint64_t floor, uint64_t lead, uint64_t 
 /// a request waits a while before it starts. `Critical`: where a running request stops.
 enum class RamLevel { Ok, Low, Critical };
 
-/// Below this much available RAM a running request stops whatever the stall reading says: what a request still
-/// allocates (its own buffers, a checkpoint) plus room for the OS to compress or drop other programs' idle pages.
-inline constexpr uint64_t kRamHardFloor = 1ull << 30;
-/// The hard floor paired with a serving guard `floor`: `kRamHardFloor` for reserves of 2 GiB and above, and
-/// `floor / 2` below that so an explicit smaller `--ram-reserve-mib` (such as 1024) still keeps a `Low` grace
-/// window between the guard and the hard floor.
-inline uint64_t ram_hard_floor(uint64_t floor) {
-    const uint64_t half = floor / 2;
-    return half < kRamHardFloor ? half : kRamHardFloor;
-}
 /// The shares of time (percent, averaged over ten seconds) in which some task, or every task, waited on memory, above
 /// which RAM below the guard's floor is critical: tasks then wait on memory most of the time (thrashing). One program
 /// reclaiming into compressed swap stays below them, even when it is the only task running and so stalls `full` too.

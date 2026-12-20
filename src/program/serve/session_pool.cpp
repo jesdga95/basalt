@@ -54,9 +54,14 @@ bool SessionRuntime::reserve_checkpoints() {
     // a request and a deferred save still need after it.
     const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_bytes() / bytes;
     bool known = false;
-    const uint64_t budget = basalt::platform::ram_budget(&known);
     const uint64_t reserve_ram = basalt::platform::ram_reserve();
-    const uint64_t free_ram = known ? budget + reserve_ram : 0;
+    basalt::platform::HostMemory hm;
+    const bool have_hm = basalt::platform::host_available_memory(hm);
+    const uint64_t budget = have_hm ? basalt::platform::ram_usable(hm, reserve_ram, true)
+                                    : basalt::platform::ram_budget(&known);
+    if (have_hm) known = true;
+    const uint64_t eff_reserve = have_hm ? basalt::platform::effective_ram_reserve(hm, reserve_ram, true) : reserve_ram;
+    const uint64_t free_ram = have_hm ? hm.pinnable : (known ? budget + reserve_ram : 0);
     const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
     size_t pool = asked;
     if (known) {
@@ -70,7 +75,7 @@ bool SessionRuntime::reserve_checkpoints() {
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
                            "fewer than two with the load's headroom",
                            (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
-                           (unsigned long long) (reserve_ram >> 20), (long long) o.checkpoint_pool_mib);
+                           (unsigned long long) (eff_reserve >> 20), (long long) o.checkpoint_pool_mib);
         check_pool = 0;
         check_bytes = 0;
     } else if (pool + 1 > held &&

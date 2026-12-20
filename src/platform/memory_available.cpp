@@ -162,8 +162,8 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
         // no container limit tighter than it.
         const uint64_t avail = os_available_memory();
         if (avail == 0) return false;
-        m.available = m.pinnable = avail;
-        m.cgroup_limit = ~0ull;
+        m.available = m.pinnable = m.host_available = m.host_pinnable = avail;
+        m.cgroup_limit = m.cgroup_available = m.cgroup_free = ~0ull;
         if (sample) sample->host_available = avail;
         return true;
     }
@@ -190,7 +190,9 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     // A long-term pin moves its pages out of CMA pageblocks, so neither their free pages nor the cache MemAvailable
     // counts in them is pinnable: the CMA area is left out, or CmaFree where that is the larger (a CmaTotal of 0
     // beside free CMA pages is reported too).
-    m.pinnable = less_cma(bytes, cma_free, cma_total);
+    m.host_available = bytes;
+    m.host_pinnable = less_cma(bytes, cma_free, cma_total);
+    m.pinnable = m.host_pinnable;
     m.free = mem_free;
     m.cma_free = cma_free;
     m.cma_total = cma_total;
@@ -241,6 +243,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
                 if (sample) sample->limited_by(room, bytes, "cgroup-v1", path);
                 bytes = std::min(bytes, room);
                 m.cgroup_limit = std::min(m.cgroup_limit, cap);
+                m.cgroup_available = std::min(m.cgroup_available, room);
                 m.cgroup_free = std::min(m.cgroup_free, raw_room);
             }
             if (path == mroot) break;
@@ -265,6 +268,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
                     if (sample) sample->limited_by(cgroup_available, bytes, "cgroup-v2", path);
                     bytes = std::min(bytes, cgroup_available);
                     m.cgroup_limit = std::min(m.cgroup_limit, cap);
+                    m.cgroup_available = std::min(m.cgroup_available, cgroup_available);
                     m.cgroup_free = std::min(m.cgroup_free, raw_room);
                 } catch (...) { return false; }
             }
@@ -272,7 +276,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
         }
     }
     m.available = bytes;
-    m.pinnable = std::min(m.pinnable, bytes);
+    m.pinnable = std::min(m.host_pinnable, m.cgroup_available);
     return true;
 }
 
@@ -307,10 +311,12 @@ void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
 
 uint64_t ram_budget(bool* known, bool pinned) {
     HostMemory m;
-    const bool read = host_available_memory(m);
-    const uint64_t avail =
-        read ? (pinned ? m.pinnable : m.available) : pinned ? os_pinnable_memory() : os_available_memory();
-    const bool reading = read || os_available_memory() > 0;   // a pinnable 0 is a reading
+    if (host_available_memory(m)) {
+        if (known) *known = true;
+        return ram_usable(m, ram_reserve(), pinned);
+    }
+    const uint64_t avail = pinned ? os_pinnable_memory() : os_available_memory();
+    const bool reading = os_available_memory() > 0;   // a pinnable 0 is a reading
     if (known) *known = reading;
     if (!reading) return UINT64_MAX;
     const uint64_t reserve = ram_reserve();
@@ -346,14 +352,15 @@ struct MemoryWatchdog {
                 if (avail > 0 && avail < floor_bytes) {
                     const auto group = sample.group.string();
                     const uint64_t reserve = ram_reserve();
+                    const uint64_t eff_reserve = group.empty() ? reserve : cgroup_ram_reserve(reserve);
                     basalt::log::info("basalt", "RAM load check: %llu MiB available (%s%s%s), %llu MiB on host, "
                                                 "%llu MiB required, %llu MiB reserve",
                                       (unsigned long long) (avail >> 20), sample.source, group.empty() ? "" : " at ",
                                       group.c_str(), (unsigned long long) (sample.host_available >> 20),
-                                      (unsigned long long) (floor_bytes >> 20), (unsigned long long) (reserve >> 20));
+                                      (unsigned long long) (floor_bytes >> 20), (unsigned long long) (eff_reserve >> 20));
                     basalt::log::error("basalt", "%s",
                                        ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
-                                                             reserve).c_str());
+                                                             eff_reserve).c_str());
                     std::fflush(basalt::log::stream());
                     hard_exit(1);
                 }
@@ -489,15 +496,23 @@ RamLevel g_judged = RamLevel::Ok;   // the level the last judgement left (under 
 BelowFloorClock g_below;            // how long the reading has been below the floor (under g_judge_mu)
 
 // Judges the reading against the floor under g_judge_mu: sets the level, counts drops and logs changes.
-void guard_judge(uint64_t avail) {
-    const uint64_t floor = g_guard_floor.load();
+void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0) {
+    const uint64_t configured = g_guard_floor.load();
+    const RamGuardReading sample = have_hm ? ram_guard_reading(hm, configured)
+                                           : RamGuardReading{fallback_avail, configured};
+    const uint64_t avail = sample.available;
+    const uint64_t floor = sample.floor;
+    const bool known = have_hm || avail > 0;
     const uint64_t hard = ram_hard_floor(floor);
+    const bool below = known && floor > 0 && avail < floor;
     // the stall reading only matters below the floor
-    const MemoryStalls stalls = ram_below_floor(avail, floor) ? memory_stalls() : MemoryStalls{};
+    const MemoryStalls stalls = below ? memory_stalls() : MemoryStalls{};
     const uint64_t below_ms = g_below.update(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
-        ram_below_floor(avail, floor));
-    const RamLevel level = ram_level(avail, floor, hard, stalls, below_ms);
+        below);
+    const RamLevel level = (known && floor > 0 && avail == 0)
+                               ? RamLevel::Critical
+                               : ram_level(avail, floor, hard, stalls, below_ms);
     const RamLevel was = g_judged;
     {
         std::lock_guard<std::mutex> lock(g_guard_mu);
@@ -577,9 +592,15 @@ void start_ram_guard(uint64_t floor_bytes) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
-            uint64_t avail = available_memory();
+            HostMemory hm;
+            bool have_hm = read_host_available_memory(hm, "", "", "");
+            uint64_t fallback_avail = have_hm ? 0 : os_available_memory();
 #if defined(_WIN32)
-            const uint64_t floor = g_guard_floor.load();
+            const uint64_t configured = g_guard_floor.load();
+            const RamGuardReading cur = have_hm ? ram_guard_reading(hm, configured)
+                                                : RamGuardReading{fallback_avail, configured};
+            uint64_t avail = cur.available;
+            const uint64_t floor = cur.floor;
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
             const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - last_reclaim).count();
@@ -596,15 +617,16 @@ void start_ram_guard(uint64_t floor_bytes) {
                         logged_reclaim = true;
                     }
                     reclaim_view_now();
-                    avail = available_memory();
-                    avail_after = avail;
+                    have_hm = read_host_available_memory(hm, "", "", "");
+                    fallback_avail = have_hm ? 0 : os_available_memory();
+                    avail_after = have_hm ? ram_guard_reading(hm, configured).available : fallback_avail;
                     last_reclaim = std::chrono::steady_clock::now();
                 }
             }
 #endif
             {
                 std::lock_guard<std::mutex> judge(g_judge_mu);
-                if (g_guard_epoch.accepts(epoch)) guard_judge(avail);
+                if (g_guard_epoch.accepts(epoch)) guard_judge(hm, have_hm, fallback_avail);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -631,7 +653,11 @@ void ram_guard_pause(bool paused) {
     if (!paused) {
         g_below = BelowFloorClock{};   // a sleep is not time spent below the floor
         // Publish the fresh judgement before a new polling period begins.
-        if (g_guard_on.load()) guard_judge(available_memory());
+        if (g_guard_on.load()) {
+            HostMemory hm;
+            const bool have_hm = read_host_available_memory(hm, "", "", "");
+            guard_judge(hm, have_hm, have_hm ? 0 : os_available_memory());
+        }
     }
     g_guard_epoch.set_paused(paused);
 }

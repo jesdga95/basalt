@@ -109,6 +109,108 @@ int ram_reserve_cases() {
     }
     return fail;
 }
+// Host reserve vs cgroup ceiling: --ram-reserve-mib applies to host RAM while a finite cgroup keeps at most the
+// default headroom below its own ceiling.
+int cgroup_reserve_cases() {
+    using namespace basalt::platform;
+    int fail = 0;
+    auto check = [&](const char* what, bool ok) {
+        std::printf("cgroup reserve %-57s -> %s\n", what, ok ? "ok" : "   <-- WRONG");
+        fail |= !ok;
+    };
+    const auto mk = [](double host_a, double host_p, double cg_a) {
+        HostMemory m;
+        m.host_available = gib(host_a);
+        m.host_pinnable = gib(host_p);
+        m.cgroup_available = cg_a < 0 ? ~uint64_t{0} : gib(cg_a);
+        m.cgroup_limit = m.cgroup_available;
+        m.available = m.cgroup_available < m.host_available ? m.cgroup_available : m.host_available;
+        m.pinnable = m.cgroup_available < m.host_pinnable ? m.cgroup_available : m.host_pinnable;
+        return m;
+    };
+    // 128G host / 115G avail / 72G cgroup (0.5G used -> 71.5G avail) / 32G reserve
+    {
+        const HostMemory m = mk(115.0, 115.0, 71.5);
+        check("115G host / 71.5G cg / 32G res: ram_usable == 69.5G", ram_usable(m, gib(32.0), true) == gib(69.5));
+        check("115G host / 71.5G cg / 32G res: effective == 2G", effective_ram_reserve(m, gib(32.0), true) == gib(2.0));
+        const HostMemory m_ok = mk(115.0, 115.0, 3.5);
+        const RamGuardReading g_ok = ram_guard_reading(m_ok, gib(32.0));
+        check("guard at 3.5G cg: {3.5G, 2G} and Ok",
+              g_ok.available == gib(3.5) && g_ok.floor == gib(2.0) &&
+                  ram_level(g_ok.available, g_ok.floor, ram_hard_floor(g_ok.floor), {}, 0) == RamLevel::Ok);
+        const RamGuardReading g_low = ram_guard_reading(mk(115.0, 115.0, 1.5), gib(32.0));
+        check("guard at 1.5G cg: {1.5G, 2G} and Low",
+              g_low.available == gib(1.5) && g_low.floor == gib(2.0) &&
+                  ram_level(g_low.available, g_low.floor, ram_hard_floor(g_low.floor), {}, 0) == RamLevel::Low);
+        const RamGuardReading g_crit = ram_guard_reading(mk(115.0, 115.0, 0.5), gib(32.0));
+        check("guard at 0.5G cg: {0.5G, 2G} and Critical",
+              g_crit.available == gib(0.5) && g_crit.floor == gib(2.0) &&
+                  ram_level(g_crit.available, g_crit.floor, ram_hard_floor(g_crit.floor), {}, 0) == RamLevel::Critical);
+    }
+    // reserve 0 / 1G / 2G
+    {
+        const HostMemory m = mk(115.0, 115.0, 71.5);
+        check("cgroup_ram_reserve(0/1G/2G/32G)",
+              cgroup_ram_reserve(0) == 0 && cgroup_ram_reserve(gib(1.0)) == gib(1.0) &&
+                  cgroup_ram_reserve(gib(2.0)) == gib(2.0) && cgroup_ram_reserve(gib(32.0)) == gib(2.0));
+        check("reserve 0: full 71.5G usable", ram_usable(m, 0, true) == gib(71.5));
+        check("reserve 1G: 70.5G usable", ram_usable(m, gib(1.0), true) == gib(70.5));
+        check("reserve 2G: 69.5G usable", ram_usable(m, gib(2.0), true) == gib(69.5));
+    }
+    // no cgroup
+    {
+        const HostMemory m = mk(100.0, 100.0, -1.0);
+        const RamGuardReading g = ram_guard_reading(m, gib(32.0));
+        check("no cgroup: host minus reserve, guard {100G, 32G}",
+              ram_usable(m, gib(32.0), true) == gib(68.0) && effective_ram_reserve(m, gib(32.0), true) == gib(32.0) &&
+                  g.available == gib(100.0) && g.floor == gib(32.0));
+    }
+    // host tighter than cgroup
+    {
+        const HostMemory m = mk(50.0, 50.0, 71.5);
+        const RamGuardReading g = ram_guard_reading(m, gib(32.0));
+        check("host tighter: usable 18G, effective 32G, guard {50G, 32G}",
+              ram_usable(m, gib(32.0), true) == gib(18.0) && effective_ram_reserve(m, gib(32.0), true) == gib(32.0) &&
+                  g.available == gib(50.0) && g.floor == gib(32.0));
+    }
+    // crossover: cgroup smaller raw, host tighter after reserve
+    {
+        const HostMemory m = mk(80.0, 80.0, 71.5);
+        check("crossover: usable 48G, effective 23.5G",
+              ram_usable(m, gib(32.0), true) == gib(48.0) && effective_ram_reserve(m, gib(32.0), true) == gib(23.5));
+    }
+    // CMA excluded from host_pinnable only
+    {
+        const HostMemory m = mk(100.0, 80.0, 71.5);
+        check("CMA + cgroup: pinned 48G, unpinned 68G",
+              ram_usable(m, gib(32.0), true) == gib(48.0) && ram_usable(m, gib(32.0), false) == gib(68.0));
+    }
+    // extra > 0 (e.g. disk_floor = guard + 1 GiB)
+    {
+        const RamGuardReading g1 = ram_guard_reading(mk(115.0, 115.0, 3.5), gib(32.0), gib(1.0));
+        const RamGuardReading g2 = ram_guard_reading(mk(115.0, 115.0, 2.5), gib(32.0), gib(1.0));
+        check("extra 1G: cg_floor 3G, Ok at 3.5G and Low at 2.5G",
+              g1.available == gib(3.5) && g1.floor == gib(3.0) && g2.available == gib(2.5) && g2.floor == gib(3.0));
+    }
+    // critical beats low even when low has a larger raw deficit
+    {
+        const RamGuardReading cg_crit = ram_guard_reading(mk(20.0, 20.0, 0.5), gib(32.0));
+        const RamGuardReading host_crit = ram_guard_reading(mk(0.5, 0.5, 1.5), gib(32.0));
+        check("critical beats low: cgroup critical wins over 12G host deficit",
+              cg_crit.available == gib(0.5) && cg_crit.floor == gib(2.0));
+        check("critical beats low: host critical wins over cgroup low",
+              host_crit.available == gib(0.5) && host_crit.floor == gib(32.0));
+    }
+    // overflow safety in sat_add
+    {
+        const HostMemory m = mk(115.0, 115.0, 71.5);
+        const RamGuardReading ov = ram_guard_reading(m, UINT64_MAX - 10, 20);
+        check("sat_add overflow does not wrap host_floor", ov.floor >= gib(2.0));
+        const RamGuardReading ov_nocg = ram_guard_reading(mk(100.0, 100.0, -1.0), UINT64_MAX - 10, 20);
+        check("sat_add overflow clamps to UINT64_MAX without cgroup", ov_nocg.floor == UINT64_MAX);
+    }
+    return fail;
+}
 // The read-ahead seam on a real mapped file view. Whether the OS actually prefetched is not observable portably and
 // is not what the seam promises, so what is checked is that every range shape returns without faulting and that the
 // mapping's bytes stay exactly as written.
@@ -715,7 +817,7 @@ int memlock_limit_cases() {
 using namespace memory_test;
 
 int main() {
-    int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
+    int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | cgroup_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
 #if !defined(_WIN32)

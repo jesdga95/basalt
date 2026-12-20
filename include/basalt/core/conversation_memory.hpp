@@ -1,5 +1,7 @@
 #pragma once
 
+#include "basalt/platform/memory.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <istream>
@@ -12,6 +14,7 @@ namespace basalt::core {
 // Available RAM in bytes, capped by any visible Linux cgroup memory limit (matching platform::available_memory()).
 // Unknown telemetry is deliberately distinct from a measured zero.
 std::optional<uint64_t> conversation_available_memory();
+std::optional<platform::RamGuardReading> conversation_memory_reading(uint64_t floor);
 std::optional<uint64_t> conversation_mem_available(std::istream& meminfo);
 
 inline bool conversation_memory_admit(std::optional<uint64_t> available,
