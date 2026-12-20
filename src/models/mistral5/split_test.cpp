@@ -2,6 +2,7 @@
 // and state indices, the cut's refusals and flags, and the room and need accounting, over synthetic geometries.
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/split_plan.hpp"
+#include "models/mistral5/split_run.hpp"
 
 #include <cstdio>
 #include <limits>
@@ -656,6 +657,28 @@ void test_card_cells_and_fixed_layout() {
           "card 0's head buffers are present even with no DeltaProduct layers");
 }
 
+void test_split_run_layout_and_order() {
+    const uint64_t stream = split_handoff_streams_bytes(16, 256);
+    check(stream == 16ull * kStreams * 256ull * 4ull, "one hand-off buffer holds rows x kStreams x n_embd fp32");
+    check(split_handoff_streams_bytes(0, 256) == 0 && split_handoff_streams_bytes(16, 0) == 0,
+          "an empty hand-off buffer is zero bytes");
+    check(split_handoff_flag_bytes(2) == 128 && split_handoff_flag_bytes(6) == 384 &&
+              split_handoff_flag_bytes(0) == 0 && split_flag_offset_bytes(0) == 0 &&
+              split_flag_offset_bytes(1) == 64 && split_flag_offset_bytes(5) == 320,
+          "hand-off flags are 64 bytes apart, one per card");
+    check(split_handoff_bytes(3, 16, 256, false) == split_handoff_flag_bytes(3) + 3 * stream,
+          "a non-same split allocates flags plus n - 1 cut buffers and one return buffer");
+    check(split_handoff_bytes(2, 16, 256, false) == 128 + 2 * stream &&
+              split_handoff_bytes(3, 16, 256, true) == 0 && split_handoff_bytes(1, 16, 256, false) == 0,
+          "--diag-gpu-same and a single card need no hand-off buffers");
+    check(split_launch_order(4, false) == std::vector<int>{3, 2, 1, 0},
+          "a split launches later cards first and card 0 last");
+    check(split_launch_order(4, true) == std::vector<int>{0, 1, 2, 3},
+          "--diag-gpu-same launches the card ranges in order");
+    check(split_launch_order(1, false) == std::vector<int>{0} && split_launch_order(1, true) == std::vector<int>{0} &&
+              split_launch_order(0, false).empty(),
+          "the launch order handles one and no cards");
+}
 
 }  // namespace
 
@@ -668,5 +691,6 @@ int main() {
     test_zero_moe_and_state_cards();
     test_tier_slice_and_slot_bytes();
     test_card_cells_and_fixed_layout();
+    test_split_run_layout_and_order();
     return fail ? 1 : 0;
 }

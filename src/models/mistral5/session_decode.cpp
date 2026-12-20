@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -12,6 +13,15 @@
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
+
+namespace {
+std::vector<core::ExpertTier*> tiers_of(const Mistral5Model& m) {
+    std::vector<core::ExpertTier*> out;
+    out.reserve((size_t) m.cards());
+    for (int c = 0; c < m.cards(); ++c) out.push_back(m.tier(c));
+    return out;
+}
+}  // namespace
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
@@ -86,44 +96,71 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 }
 
 std::string Session::info_words() const {
-    core::ExpertTier* t = m_.tier();
-    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
+    const std::vector<core::ExpertTier*> ts = tiers_of(m_);
+    return core::tier_info_words(ts, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
 }
 
 Session::ExpertCounts Session::expert_counts() const {
-    const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    const std::vector<core::ExpertTier*> ts = tiers_of(m_);
+    bool off = false;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (m_.experts(c) && m_.experts(c)->off_card()) off = true;
+    if (off) return core::tier_counts(ts);
     return {lookups_, lookups_, 0, 0};
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
-    core::ExpertTier* const t = m_.tier();
-    return core::tier_cards({&t, 1});
+    const std::vector<core::ExpertTier*> ts = tiers_of(m_);
+    return core::tier_cards(ts);
 }
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    core::ExpertTier* const t = m_.tier();
-    return core::tier_map({&t, 1}, total, homes, routed);
+    const std::vector<core::ExpertTier*> ts = tiers_of(m_);
+    return core::tier_map(ts, total, homes, routed);
 }
 
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the
 // ones it held.
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     std::string e;
-    core::ExpertTier* t = m_.tier();
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
-    if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "mistral5: " + e};
-    if (low) {
-        t->lend_all();
-    } else {
-        if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
-        t->grow();
+    if (!m_.split()) {
+        core::ExpertTier* t = m_.tier();
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+        if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+        if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + e};
+        if (low) {
+            t->lend_all();
+        } else {
+            if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
+            t->grow();
+        }
+        if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + e};
+        expert_slots = t->gpu_slots();
+        return {};
     }
-    if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "mistral5: " + e};
-    expert_slots = t->gpu_slots();
+    if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    expert_slots = 0;
+    for (int c = 0; c < m_.cards(); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        const cudaStream_t st = stream_of(c);
+        core::ExpertTier* t = m_.tier(c);
+        TierExperts* ex = m_.experts(c);
+        if (!t || !ex) continue;
+        if (cudaStreamSynchronize(st) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+        if (!ex->prompt_begin(st, e) || cudaStreamSynchronize(st) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + e};
+        if (low) {
+            t->lend_all();
+        } else {
+            if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
+            t->grow();
+        }
+        if (!ex->prompt_begin(st, e) || cudaStreamSynchronize(st) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + e};
+        expert_slots += t->gpu_slots();
+    }
     return {};
 }
 

@@ -88,6 +88,7 @@ struct Sizing;
 class TierExperts;
 class PromptPath;
 struct BatchScratch;
+struct SplitShared;
 
 class Mistral5Model final : public model::LoadedModel, private model::SplitHooks {
 public:
@@ -126,6 +127,7 @@ public:
     int cards() const { return split_mode_ ? (int) devices_.size() : 1; }
     bool split() const { return split_mode_; }
     bool split_mode() const { return split_mode_; }
+    bool split_same() const { return split_mode_ && split_same_; }
     /// The card that runs `block` (0 with one card).
     int card_of_block(size_t block) const;
     /// Card `card`'s blocks [begin, end).
@@ -189,6 +191,8 @@ public:
     cudaEvent_t join_ev() const { return join_ev_; }
     PromptPath& prompt() const { return *prompt_; }
     BatchScratch& batch() const { return *batch_; }
+    /// The split's per-card state and hand-off (null with one card or a peer run).
+    SplitShared* split_shared() const { return split_shared_.get(); }
     bool shared_init(std::string& err);
     /// Card `card`'s KV pool: one conversation of its cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool(0); }
@@ -267,6 +271,7 @@ private:
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<BatchScratch> batch_;
     mutable std::vector<std::unique_ptr<core::SharedKvPool>> kv_pools_;
+    std::unique_ptr<SplitShared> split_shared_;
     // ---- gpu-mode split: the cut, the cards' devices and the per-card index maps
     std::vector<int> cut_first_, devices_, moe_lo_, tier_n_, gdp_lo_, gdp_n_, sdsa_lo_, sdsa_n_;
     std::vector<uint64_t> split_need_;

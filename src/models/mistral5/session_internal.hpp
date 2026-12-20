@@ -249,7 +249,7 @@ private:
     // session.cpp
     // per-card state and its indexes (one card: identity, card 0)
     int cards() const { return m_.cards(); }
-    cudaStream_t stream_of(int card) const { return card == 0 ? stream_ : nullptr; }
+    cudaStream_t stream_of(int card) const;
     CardSession& card_state(int card) { return cards_[(size_t) card]; }
     const CardSession& card_state(int card) const { return cards_[(size_t) card]; }
     int card_of_block(size_t block) const { return m_.card_of_block(block); }
@@ -270,23 +270,27 @@ private:
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
+    bool split_forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
     bool check(std::string& err);
     /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    void body_range(Work& w, int rows, int head, int64_t keys, bool window, int first_block, int end_block, int card,
+                    bool finish_head);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
-    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, int card);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
-    void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
-    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
-    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
-    void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
+    void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out, int card = 0);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, int card = 0);
+    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr,
+                    int card = 0);
+    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, int card = 0);
+    void decode_own(Work& w, const MoeWeights& mw, int rows, int card, const int32_t* ids);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);

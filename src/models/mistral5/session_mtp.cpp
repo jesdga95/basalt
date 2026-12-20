@@ -211,17 +211,21 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
     try {
         const bk::PdlScope pdl(true, true);
-        auto it = ds_.graphs.find(key);
-        if (it != ds_.graphs.end()) {
-            if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(key).second) {
+        if (m_.split()) {
             draft_chain(n, keys);
         } else {
-            core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n, keys);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            ds_.graphs.emplace(key, std::move(gr));
+            auto it = ds_.graphs.find(key);
+            if (it != ds_.graphs.end()) {
+                if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+            } else if (ds_.direct.insert(key).second) {
+                draft_chain(n, keys);
+            } else {
+                core::CapturedGraph gr;
+                if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                draft_chain(n, keys);
+                if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                ds_.graphs.emplace(key, std::move(gr));
+            }
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};

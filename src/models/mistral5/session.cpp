@@ -13,6 +13,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/split_plan.hpp"
+#include "models/mistral5/split_run.hpp"
 
 #include <algorithm>
 
@@ -375,10 +376,19 @@ bool Mistral5Model::shared_init(std::string& err) {
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
     batch_ = std::make_unique<BatchScratch>();
-    return batch_init(*batch_, geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err);
+    if (!batch_init(*batch_, geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err)) return false;
+    if (split()) {
+        split_shared_ = std::make_unique<SplitShared>();
+        if (!split_shared_->init(*this, stream_, err)) {
+            split_shared_.reset();
+            return false;
+        }
+    }
+    return true;
 }
 
 Session::~Session() {
+    if (SplitShared* sp = m_.split() ? m_.split_shared() : nullptr) sp->sync();
     if (stream_) cudaStreamSynchronize(stream_);
     if (backed_ > 0)
         for (int c = 0; c < (int) cards_.size(); ++c) {
@@ -394,6 +404,16 @@ Session::~Session() {
 }
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
+
+cudaStream_t Session::stream_of(int card) const {
+    if (card == 0) return stream_;
+    if (m_.split()) {
+        if (m_.split_same()) return stream_;
+        if (const SplitShared* sp = m_.split_shared())
+            if (card >= 0 && card < (int) sp->cards.size()) return sp->card(card).stream;
+    }
+    return nullptr;
+}
 
 int Session::gdp_card_of_state(int global) const {
     if (m_.cards() <= 1) return 0;
@@ -550,7 +570,8 @@ bool Session::settle(int64_t pos, std::string& err) {
         return false;
     }
     const int n = (int) kept;
-    m_.experts()->settle_rows(win_row0_, n);
+    for (int c = 0; c < m_.cards(); ++c)
+        if (TierExperts* e = m_.experts(c)) e->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;

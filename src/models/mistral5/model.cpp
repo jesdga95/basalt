@@ -7,6 +7,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 #include "models/mistral5/split_plan.hpp"
+#include "models/mistral5/split_run.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -104,6 +105,7 @@ Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
     if (stream_) cudaStreamSynchronize(stream_);
+    split_shared_.reset();
     batch_.reset();
     prompt_.reset();
     for (cudaEvent_t e : {fork_ev_, join_ev_})
