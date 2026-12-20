@@ -331,7 +331,10 @@ __global__ void __launch_bounds__(kDownSub8Threads<TD>) native_down_sub8_kernel(
     if constexpr (DEP) {
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
-        for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += kDownSub8Threads<TD> * 128)
+        // For short NVFP4 rows with at most two entries per group on average, prefetch every
+        // other line. Denser groups reuse each row more. The dependency wait still covers all loads.
+        const int stride = TD == 40 && KC == 32 && grp_start[ng] <= 2 * ng ? 256 : 128;
+        for (int o = threadIdx.x * stride; o < nr * (int) L.d_row; o += kDownSub8Threads<TD> * stride)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
         pdl_wait();
         pdl_launch_dependents();
