@@ -2,11 +2,12 @@
 // lanes (AVX-512 VNNI).
 //
 // Each pair of block_mxfp4 (64 values = 2 Q8_0 blocks) is decoded once into one 512-bit vector for all NT tokens;
-// every token applies the sign mask with `vpand`/`vpsubb` (`_mm512_mask_sub_epi8`) and accumulates both 32-value
+// every token applies the sign mask with a masked subtraction (`_mm512_mask_sub_epi8`) and accumulates both 32-value
 // blocks with one `vpdpbusd` and one `vfmadd231ps`.  Low 256 bits hold ggml's `accum1`, high 256 bits hold `accum2`,
 // and the final reduction folds them with the same `hsum_float_8(accum1 + accum2)` as `ggml_vec_dot_mxfp4_q8_0`,
 // so every output float is bitwise identical to ggml's single-token dot.
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "sectors/down.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/compiler.hpp"
 
@@ -60,19 +61,20 @@ inline float hsum8(__m256 x) {
     return _mm_cvtss_f32(res);
 }
 
-// One decoded pair of block_mxfp4 (64 values): signed weights (for sign mask), |w| bytes in [0..12], and 16-lane E8M0 half-scales.
-inline void decode_pair(const block_mxfp4* x, const __m512i values, const __m256i m4b,
-                        __m512i& sw, __m512i& aw, __m512& ws) {
+// One decoded pair of block_mxfp4 (64 values): sign mask, |w| bytes in [0..12], and E8M0 half-scales.
+inline void decode_pair(const block_mxfp4* x, const __m512i magnitudes,
+                        __mmask64& negative, __m512i& aw, __m512& ws) {
     const __m128i q0 = _mm_loadu_si128((const __m128i*) x[0].qs);
     const __m128i q1 = _mm_loadu_si128((const __m128i*) x[1].qs);
     const __m256i q = _mm256_inserti128_si256(_mm256_castsi128_si256(q0), q1, 1);
-    const __m256i lo = _mm256_and_si256(q, m4b);
-    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
-    // [lo0 | lo1 | hi0 | hi1] -> [lo0 | hi0 | lo1 | hi1]
-    const __m512i lh = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-    const __m512i codes = _mm512_shuffle_i64x2(lh, lh, _MM_SHUFFLE(3, 1, 2, 0));
-    sw = _mm512_shuffle_epi8(values, codes);
-    aw = _mm512_abs_epi8(sw);
+    // Duplicate each block, extracting its high nibbles in every other 128-bit lane.
+    const __m512i q512 = _mm512_castsi256_si512(q);
+    const __m512i repeated = _mm512_shuffle_i64x2(q512, q512, _MM_SHUFFLE(1, 1, 0, 0));
+    const __m512i nibbles = _mm512_mask_srli_epi16(repeated, 0xff00ff00u, repeated, 4);
+    const __m512i codes = _mm512_and_si512(nibbles, _mm512_set1_epi8(15));
+    // The sign of either zero code is immaterial because its magnitude is zero.
+    negative = _mm512_test_epi8_mask(nibbles, _mm512_set1_epi8(8));
+    aw = _mm512_shuffle_epi8(magnitudes, codes);
     const __m256 s0 = _mm256_set1_ps(kE8m0Lut.v[x[0].e]);
     const __m256 s1 = _mm256_set1_ps(kE8m0Lut.v[x[1].e]);
     ws = _mm512_insertf32x8(_mm512_castps256_ps512(s0), s1, 1);
@@ -96,23 +98,24 @@ inline void prep_tokens(const block_q8_0* const* y, int npairs, TokPair512* tb) 
 // R rows against NT tokens: res[k][t]. Two rows x up to 8 tokens keep all 16 accumulators in ZMM registers.
 template <int R, int NT>
 inline void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair512* tb, float (*res)[kMaxT]) {
-    const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
+    const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_mxfp4);
+    const __m512i magnitudes = _mm512_broadcast_i32x4(_mm_abs_epi8(values));
     const __m512i zero = _mm512_setzero_si512();
     __m512 acc[R][NT];
     for (int k = 0; k < R; ++k)
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm512_setzero_ps();
 
     for (int ip = 0; ip < npairs; ++ip) {
-        __m512i sw[R], aw[R];
+        __mmask64 negative[R];
+        __m512i aw[R];
         __m512 ws[R];
-        for (int k = 0; k < R; ++k) decode_pair(w[k] + 2 * ip, values, m4b, sw[k], aw[k], ws[k]);
+        for (int k = 0; k < R; ++k) decode_pair(w[k] + 2 * ip, magnitudes, negative[k], aw[k], ws[k]);
         const TokPair512* tk = tb + (size_t) ip * NT;
         for (int t = 0; t < NT; ++t) {
             const __m512i a = tk[t].a;
             const __m512 d = tk[t].d;
             for (int k = 0; k < R; ++k) {
-                const __m512i sa = _mm512_mask_sub_epi8(a, _mm512_movepi8_mask(sw[k]), zero, a);
+                const __m512i sa = _mm512_mask_sub_epi8(a, negative[k], zero, a);
                 const __m512i p = _mm512_dpbusd_epi32(zero, aw[k], sa);
                 acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, ws[k]), _mm512_cvtepi32_ps(p), acc[k][t]);
             }

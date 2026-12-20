@@ -123,4 +123,29 @@ inline std::vector<std::vector<int>> plan_l3_worker_groups(int n_workers, int ho
     return plan;
 }
 
+/// Give the driver its reserved physical core. Its cache takes the final round-robin share so it
+/// can drain work beside the smaller set of workers. Leave restrictive or mixed masks untouched.
+inline std::vector<std::vector<int>> plan_l3_driver_groups(int workers, int host,
+                                                          std::vector<std::vector<int>> groups,
+                                                          const std::vector<int>& cores) {
+    const int count = (int) groups.size();
+    if (count < 2 || workers < count || host < 0 || workers > (int) cores.size()) return {};
+    auto home = std::find_if(groups.begin(), groups.end(), [host](const auto& g) {
+        return std::find(g.begin(), g.end(), host) != g.end();
+    });
+    if (home == groups.end()) return {};
+    std::iter_swap(home, groups.end() - 1);
+    for (int i = 0; i < count; ++i) {
+        auto& group = groups[(size_t) i];
+        std::erase_if(group, [&](int cpu) {
+            return cpu == host || std::find(cores.begin(), cores.end(), cpu) == cores.end();
+        });
+        const int share = (workers + count - 1 - i) / count;
+        if ((int) group.size() < (std::max)(2, share)) return {};
+        for (int cpu : group)
+            if (cpu < 0 || cpu / 64 != group.front() / 64) return {};
+    }
+    return groups;
+}
+
 }  // namespace basalt::kernels::cpu

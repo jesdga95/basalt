@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "../../../src/kernels/cpu/sectors/planes.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -248,6 +250,78 @@ int check_extremes(Mode mode) {
     return bad;
 }
 
+int check_sectors() {
+    if constexpr (basalt::platform::kX86) {
+        if (!cpu::cpu_avx512_ok()) return 0;
+        using namespace cpu::sectors;
+        constexpr int n = 4096, rows = 768;
+        struct alignas(64) Plane { uint8_t data[kPlane]; };
+        auto packed = std::make_unique<Plane>();
+        std::vector<uint8_t> weights(kPlane);
+        std::mt19937 rng(123);
+        for (size_t i = 0; i < kPlane; ++i) weights[i] = i % 17 ? (uint8_t) rng() : (uint8_t) (118 + rng() % 8);
+        std::memcpy(packed->data, weights.data(), kPlane);
+        if (!arrange(packed->data)) return 1;
+        std::vector<float> w(n), x(n), out(rows);
+        std::vector<uint8_t> input(ggml_row_size(GGML_TYPE_Q8_0, n));
+        Plan plan;
+        double max_abs = 0, max_rel = 0;
+        const auto* dot = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
+        for (int sparsity : {0, 50, 95, 100}) {
+            for (float& v : x) v = (int) (rng() % 100) < sparsity ? 0.f : (rng() % 1024) / 1024.f;
+            ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(x.data(), input.data(), n);
+            ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(input.data(), x.data(), n);
+            prepare(input.data(), plan);
+            if (!plan.valid) return 1;
+            // An uneven split crosses an output tile. Neither part may write the other's rows.
+            std::fill(out.begin(), out.end(), -12345.f);
+            apply(packed->data, plan, out.data(), 0, 73);
+            if (out[73] != -12345.f) return 1;
+            apply(packed->data, plan, out.data(), 73, rows);
+            for (int r = 0; r < rows; ++r) {
+                const auto* row = weights.data() + r * kStride;
+                float expected = 0;
+                dot->vec_dot(n, &expected, 0, row, 0, input.data(), 0, 1);
+                if (std::memcmp(&out[r], &expected, sizeof(float))) return 1;
+                ggml_get_type_traits(GGML_TYPE_MXFP4)->to_float(row, w.data(), n);
+                double ref = 0;
+                for (int i = 0; i < n; ++i) ref += (double) w[i] * x[i];
+                const double err = std::abs(out[r] - ref);
+                max_abs = std::max(max_abs, err);
+                max_rel = std::max(max_rel, err / std::max(1e-8, std::abs(ref)));
+                if (err > 1e-4 + 2e-4 * std::abs(ref)) return 1;
+            }
+        }
+        // A negative activation uses the canonical dot. Unsupported exponents undo the whole rearrangement.
+        input[1] = 0x3c;
+        input[2] = 0xff;
+        prepare(input.data(), plan);
+        if (plan.valid) return 1;
+        cpu::NativeFmt f{};
+        f.down_sectors = true;
+        f.n_embd = rows;
+        f.n_ff = n;
+        f.d_row = kStride;
+        f.d_type = GGML_TYPE_MXFP4;
+        const void* hq = input.data();
+        float* dst = out.data();
+        cpu::native_down_rows(f, packed->data, &hq, 1, &dst, 0, rows);
+        for (int r = 0; r < rows; ++r) {
+            float expected = 0;
+            dot->vec_dot(n, &expected, 0, weights.data() + r * kStride, 0, hq, 0, 1);
+            if (std::memcmp(&out[r], &expected, sizeof(float))) return 1;
+        }
+        revert(packed->data);
+        if (std::memcmp(weights.data(), packed->data, kPlane)) return 1;
+        packed->data[0] = weights[0] = 171;
+        if (arrange(packed->data)) return 1;
+        revert(packed->data);
+        if (std::memcmp(weights.data(), packed->data, kPlane)) return 1;
+        std::printf("  sectors   down n=%d rows=%d: max_abs=%.3e max_rel=%.3e ok\n", n, rows, max_abs, max_rel);
+    }
+    return 0;
+}
+
 int check_dispatch() {
     // Check native_gu_rows and native_down_rows dispatch at both ERNIE-5.5 (2048x2048, SiTU-GLU softcap) and
     // DeepSeek-V4.1-Flash (5120x2304, plain SwiGLU) geometries against ggml's single-token dot, bit for bit.
@@ -451,6 +525,7 @@ int main(int argc, char** argv) {
         cpu::mxfp4_512_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
         cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
     }
+    bad += check_sectors();
     bad += check_dispatch();
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();

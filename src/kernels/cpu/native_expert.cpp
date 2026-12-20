@@ -2,6 +2,7 @@
 // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
 // IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "sectors/planes.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
@@ -378,6 +379,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;
+        u.down_sectors = false;
         u.d_type = f.up_type;
         u.d_act = f.gu_act;
         u.d_row = f.up_row;
@@ -510,8 +512,28 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     gu_rows_ggml(f, blob, act, nt, ff, r0, r1, sg, su);
 }
 
+// Keep exceptional input semantics by handing reconstructed canonical rows to
+// the ordinary kernel, using one tile of thread-local scratch on the stack.
+BASALT_NOINLINE static void sector_fallback(const NativeFmt& f, const uint8_t* plane, const void* hq, float* dst, int lo, int hi) {
+    NativeFmt u = f;
+    u.down_sectors = false;
+    u.n_embd = 32;
+    u.down_off = 0;
+    alignas(64) uint8_t tmp[32 * sectors::kStride];
+    for (int r = lo; r < hi; r += 32) {
+        int rows = std::min(hi - r, 32);
+        for (int i = 0; i < rows; ++i) sectors::restore_row(plane, r + i, tmp + i * sectors::kStride);
+        float* out = dst + r;
+        native_down_rows(u, tmp, &hq, 1, &out, 0, rows);
+    }
+}
+
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (f.down_sectors) {
+        for (int t = 0; t < nt; ++t) sector_fallback(f, blob + f.down_off, hq[t], out[t], r0, r1);
+        return;
+    }
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
         if (stq_pair_supported(f.d_type)) stq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
