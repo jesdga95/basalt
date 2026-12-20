@@ -136,9 +136,12 @@ int main(int argc, char** argv) {
     };
     std::vector<float> whole, cut;
     read(0, 39);
+    const std::vector<uint8_t> at_whole = save_state(38);
     window(text.data() + 39, 1, 39, n3, &whole);
     read(0, 38);
     const std::vector<uint8_t> at_cut = save_state(38);
+    check(at_whole == at_cut,
+          "a checkpoint saved one row behind a one-call read has the bytes of the one at the cut");
     read(38, 1);
     check(save_state(38) == at_cut,
           "a checkpoint saved one row behind the read end has the bytes of the one at the cut");
