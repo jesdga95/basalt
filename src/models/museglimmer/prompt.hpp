@@ -31,6 +31,7 @@ public:
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs).
     static uint64_t bytes(const Geometry& g, bool drafter);
+    static uint64_t draft_bytes(const Geometry& g);   ///< the drafter's buffers among them (the model's draft_region(2))
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -68,7 +69,7 @@ public:
 
 private:
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter);
+    void layout(Carve& c, const Geometry& g, bool drafter, Carve* d = nullptr);   ///< `d`: the drafter's buffers there
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);

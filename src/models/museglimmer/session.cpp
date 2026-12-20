@@ -15,8 +15,8 @@ namespace {
 // The forward's scratch of `R` rows, one allocation each through `a` (bytes -> pointer, null once one failed): what
 // Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits; `head`: the head's rows (a split's
 // later card runs no head).
-template <class A>
-void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false) {
+template <class A, class D>
+void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head, bool drafter, D&& da) {
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -28,7 +28,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
-    if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
+    if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, da);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
@@ -68,8 +68,8 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions, bool draf
     };
     {
         Shared s;
-        lay_shared(s, g, window_rows(sessions), sessions > 1, count, true, use_draft);
-        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft);   // the side scratch
+        lay_shared(s, g, window_rows(sessions), sessions > 1, count, true, use_draft, count);
+        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, count);   // the side scratch
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft));
     int32_t* pick = nullptr;
@@ -87,7 +87,7 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter) {
         return mark;
     };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false, false);
+    lay_shared(s, g, window_rows(sessions), false, count, false, false, count);
     return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0));
 }
 
@@ -103,7 +103,15 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter());
+    uint8_t* dr = m.draft_region(main ? 0 : 1);   // the drafter's part in its range, at the offsets the load counted
+    size_t dat = 0;
+    auto da = [&](size_t bytes) -> void* {
+        if (!dr) return a(bytes);
+        void* p = dr + dat;
+        dat += (std::max<size_t>(bytes, 256) + 255) & ~(size_t) 255;
+        return p;
+    };
+    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), da);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {

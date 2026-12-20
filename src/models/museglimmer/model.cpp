@@ -498,7 +498,9 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter) {
     std::string err;
     const core::Json* kv = pack.file.meta().get("gguf_kv");
     if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
-    const uint64_t region = vision::region_bytes(vg), lent = PromptPath::bytes(pack.geo, drafter);
+    // the prompt path's buffers it borrows, less the drafter's (in the drafter's range when the driver maps one)
+    const uint64_t region = vision::region_bytes(vg),
+                   lent = PromptPath::bytes(pack.geo, drafter) - (drafter && core::vmm::supported() ? PromptPath::draft_bytes(pack.geo) : 0);
     return region > lent ? region - lent : 0;
 }
 

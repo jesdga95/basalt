@@ -35,7 +35,8 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter) {
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, Carve* dc) {
+    Carve& d = dc ? *dc : c;
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
@@ -45,10 +46,10 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter) {
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+        wb_ = d.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);   // (outside the drafter's range)
         zero_ = c.take<float>(1);
-        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        dacc_ = d.take<float>(C * E), dact_ = d.take<uint16_t>(C * E), cpos_ = d.take<int32_t>(C * 3);
     }
 }
 
@@ -57,6 +58,13 @@ uint64_t PromptPath::bytes(const Geometry& g, bool drafter) {
     Carve c;
     p.layout(c, g, drafter);
     return c.at;
+}
+
+uint64_t PromptPath::draft_bytes(const Geometry& g) {
+    PromptPath p;
+    Carve c, d;
+    p.layout(c, g, true, &d);
+    return d.at;
 }
 
 PromptPath::~PromptPath() {
@@ -128,16 +136,17 @@ void PromptPath::park() {
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
     const bool use_draft = m_->has_drafter();
-    Carve c;
-    layout(c, m_->geo(), use_draft);
+    Carve c, d;
+    uint8_t* dr = use_draft ? m_->draft_region(2) : nullptr;   // the drafter's buffers in its range, when it has one
+    layout(c, m_->geo(), use_draft, dr ? &d : nullptr);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
         err = "out of memory for the prompt path's buffers";
         return false;
     }
-    c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft);
+    c = Carve{static_cast<uint8_t*>(base_)}, d = Carve{dr};
+    layout(c, m_->geo(), use_draft, dr ? &d : nullptr);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }

@@ -2,6 +2,7 @@
 // the release stores them, the convolutions' kernel projections and the selector BF16 as stored, the norms' and base
 // kernels' BF16 values as fp32 (exact).
 #include "models/museglimmer/drafter.hpp"
+#include "models/museglimmer/prompt.hpp"
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
@@ -74,10 +75,17 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     if (const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0) {   // one mapped range (model.hpp)
         for (const auto& [name, t] : pack_.tensors)   // the pieces device_buf takes: fp32 copies of the BF16 vectors
             if (name.starts_with("dflash.")) draft_bytes_ += ((t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes) + 255) & ~(uint64_t) 255;
-        draft_map_ = (draft_bytes_ + gran - 1) / gran * gran;
+        // then the drafter's scratch (draft_region): its part of the main and side scratch and of the prompt path's
+        uint64_t at = draft_bytes_;
+        const auto count = [&](size_t b) -> void* { at += (std::max<size_t>(b, 256) + 255) & ~(size_t) 255; return nullptr; };
+        DraftScratch s;
+        draft_reg_[0] = at, lay_draft(s, g, museglimmer::window_rows(sessions()), count);
+        if (sessions() > 1) draft_reg_[1] = at, lay_draft(s, g, kRows, count);
+        draft_reg_[2] = at, at += PromptPath::draft_bytes(g);
+        draft_map_ = (at + gran - 1) / gran * gran;
         if ((draft_va_ = core::vmm::reserve(draft_map_)) && !(draft_handle_ = core::vmm::map(draft_va_, draft_map_)))
             core::vmm::release_range(draft_va_, draft_map_), draft_va_ = nullptr;
-        if (!draft_va_) draft_bytes_ = draft_map_ = 0;   // device_buf's own allocations, as without the driver's support
+        if (!draft_va_) draft_bytes_ = draft_map_ = 0, draft_reg_[0] = draft_reg_[1] = draft_reg_[2] = 0;   // device_buf's own allocations, as without the driver's support
     }
     const uint64_t before = weight_bytes_;
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;

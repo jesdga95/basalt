@@ -85,6 +85,9 @@ public:
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
     uint64_t host_embedding_bytes() const { return host_embd_bytes_; }   ///< the token embedding in page-locked RAM (0: on the card)
+    /// The drafter's scratch in its mapped range: 0 the main scratch's, 1 the side scratch's, 2 the prompt path's; null:
+    /// allocated on its own (no range, or no such scratch)
+    uint8_t* draft_region(int i) const { return draft_va_ && draft_reg_[i] ? draft_va_ + draft_reg_[i] : nullptr; }
     int window_rows() const { return museglimmer::window_rows(sessions()); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
@@ -138,6 +141,7 @@ private:
     uint8_t* draft_va_ = nullptr;
     uint64_t draft_bytes_ = 0, draft_at_ = 0, draft_map_ = 0;   ///< its pieces' bytes, the next piece, the mapped bytes
     unsigned long long draft_handle_ = 0;
+    uint64_t draft_reg_[3] = {};   ///< the scratch regions' offsets in the range (draft_region)
     uint64_t host_embd_bytes_ = 0;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
