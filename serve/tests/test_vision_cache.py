@@ -631,9 +631,10 @@ class ReadBefore(BothPaths):
                 request, counts = v.encode(v.read(["img"], allowed=True))
                 self.assertEqual((carried(request), counts, calls), ([None], [7], [b"img"]))
                 seen = handed(v)
-                v.raw_keys.clear()                  # other pictures have pushed it out of the bounded map since
+                v.raw_keys = {str(i): str(i) for i in range(256)}  # other pictures have pushed it out
                 self.assertTrue(request.supply("media rows needed 0"))
                 self.assertEqual((carried(request), seen), ([SVE], [b"norm:img"]))
+                self.assertLessEqual(len(v.raw_keys), 256)
 
     def test_a_video_is_named_whole(self):
         for v in self.each_path():

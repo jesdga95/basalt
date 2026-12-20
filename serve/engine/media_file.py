@@ -16,6 +16,12 @@ MEDIA_NEEDED = "media rows needed "             # the engine's refusal of a requ
 MEDIA_READ_MAX = 4096                           # pictures and videos the engine has read, remembered by key
 
 
+def trim_raw_keys(raw_keys: dict[str, str]) -> None:
+    """Keep the latest raw image keys. Caller holds the vision lock."""
+    while len(raw_keys) > 256:
+        raw_keys.pop(next(iter(raw_keys)))
+
+
 def _unlink_quietly(path: Path) -> None:
     """Drop a scratch file; on Windows the encoder can still hold it open, and a request must not fail for that."""
     try:
@@ -127,6 +133,9 @@ class MediaFile(os.PathLike):
             self._write(self.vision._gather(self.jobs, pins, need))
         finally:
             self.vision._unpin(pins)
+            # Keep all of this request's keys through the gather, even for a large retry.
+            with self.vision.lock:
+                trim_raw_keys(raw_keys)
         return True
 
 
