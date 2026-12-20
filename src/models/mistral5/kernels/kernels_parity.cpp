@@ -13,6 +13,7 @@
 #include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
 #include "kernel_test.hpp"
+#include "latent_parity.hpp"
 #include "scan_parity.hpp"
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
@@ -168,24 +169,6 @@ void test_residual() {
         cudaFree(b_q);
     }
 
-    // latent_combine over k = 10 slots of 768
-    const int K = 10, L = 768;
-    auto e = rnd((size_t) R * K * L, -1, 1, 8), wr = rnd((size_t) R * K, 0, 1, 9), nm = rnd(L, 0.5f, 1.5f, 10);
-    float *d_e = dev(e), *d_wr = dev(wr), *d_nm = dev(nm), *d_lc = zeros<float>((size_t) R * L);
-    latent_combine(d_e, d_wr, R, K, L, d_nm, eps, d_lc, nullptr);
-    std::vector<double> lc((size_t) R * L);
-    for (int r = 0; r < R; ++r) {
-        double ss = 0;
-        for (int i = 0; i < L; ++i) {
-            double v = 0;
-            for (int j = 0; j < K; ++j) v += (double) wr[(size_t) r * K + j] * e[((size_t) r * K + j) * L + i];
-            lc[(size_t) r * L + i] = v;
-            ss += v * v;
-        }
-        for (int i = 0; i < L; ++i) lc[(size_t) r * L + i] *= nm[i] / std::sqrt(ss / L + eps);
-    }
-    expect(rel_err(host(d_lc, lc.size()), lc, 1e-2) < 1e-4, "latent_combine");
-
     // mtp_concat
     auto he = rnd((size_t) R * W, -1, 1, 11), hh = rnd((size_t) R * W, -3, 3, 12);
     float *d_he = dev(he), *d_hh = dev(hh), *d_cat = zeros<float>((size_t) R * 2 * W);
@@ -204,7 +187,7 @@ void test_residual() {
     }
     expect(rel_err(host(d_cat, cat.size()), cat, 1e-2) < 1e-4, "mtp_concat");
     for (void* p : {(void*) d_st, (void*) d_lg, (void*) d_w, (void*) d_up, (void*) d_wl, (void*) d_rl, (void*) d_out,
-                    (void*) d_x, (void*) d_y, (void*) d_e, (void*) d_wr, (void*) d_nm, (void*) d_lc, (void*) d_he,
+                    (void*) d_x, (void*) d_y, (void*) d_he,
                     (void*) d_hh, (void*) d_cat, (void*) d_up2, (void*) d_lg2, (void*) d_w2, (void*) d_out2, (void*) d_q,
                     (void*) d_qref, (void*) d_o1, (void*) d_y2, (void*) d_rq, (void*) d_rqr})
         cudaFree(p);
@@ -954,6 +937,7 @@ int main(int argc, char** argv) {
     }
     try {
         test_residual();
+        expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();
         expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
