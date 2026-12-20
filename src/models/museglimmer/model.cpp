@@ -327,6 +327,31 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     return attach_bytes(p, context, kv, sessions, drafter) + 256 * kMiB;
 }
 
+uint64_t align4k(uint64_t n) { return (n + 4095ull) & ~4095ull; }
+
+// One device slab holds a layer's five NVFP4 projection matrices at 4 KiB offsets, avoiding per-matrix 2 MiB allocation rounding.
+struct LayerSlab {
+    uint64_t off_qgkv = 0, off_o = 0, off_gate = 0, off_up = 0, off_down = 0, slab_bytes = 0;
+};
+
+LayerSlab make_layer_slab(const Geometry& g) {
+    namespace nvfp4p = basalt::kernels::nvfp4p;
+    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    const uint64_t b_qgkv = (uint64_t) nvfp4p::bytes(2 * qd + 2 * kd, E);
+    const uint64_t b_o    = (uint64_t) nvfp4p::bytes(E, qd);
+    const uint64_t b_gate = (uint64_t) nvfp4p::bytes(g.n_ff, E);
+    const uint64_t b_up   = (uint64_t) nvfp4p::bytes(g.n_ff, E);
+    const uint64_t b_down = (uint64_t) nvfp4p::bytes(E, g.n_ff);
+    LayerSlab s;
+    s.off_qgkv   = 0;
+    s.off_o      = align4k(s.off_qgkv + b_qgkv);
+    s.off_gate   = align4k(s.off_o + b_o);
+    s.off_up     = align4k(s.off_gate + b_gate);
+    s.off_down   = align4k(s.off_up + b_up);
+    s.slab_bytes = align4k(s.off_down + b_down);
+    return s;
+}
+
 uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& req, int64_t want) {
     const Geometry& g = pack.geo;
     const LayerSlab slab = make_layer_slab(g);

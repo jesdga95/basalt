@@ -135,6 +135,7 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     void* embd_host_ = nullptr;              ///< mapped pinned host memory for token_embd when single-card free memory is tight
     void* head_host_ = nullptr;              ///< mapped pinned host memory for output/lm_head when single-card free memory is tight
+    uint64_t host_weight_bytes_ = 0;         ///< pinned host weight bytes (token_embd + output.weight)
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
