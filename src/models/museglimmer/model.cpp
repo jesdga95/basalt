@@ -155,11 +155,18 @@ MuseGlimmerModel::MuseGlimmerModel() = default;
 MuseGlimmerModel::~MuseGlimmerModel() {
     for (cudaStream_t s : clear_streams_)
         if (s) cudaStreamDestroy(s);
-    for (const auto& [d, p] : dev_) {
+    release_dev_from(0);
+    if (fd_ >= 0) platform::close_fd(fd_);
+}
+
+void MuseGlimmerModel::release_dev_from(size_t mark) {
+    for (size_t i = dev_.size(); i > mark; --i) {
+        const auto& [d, p] = dev_[i - 1];
         const core::OnDevice on(d);
         cudaFree(p);
     }
-    if (fd_ >= 0) platform::close_fd(fd_);
+    if (mark < dev_.size()) dev_.resize(mark);
+    load_dev_ = device_;
 }
 
 void* MuseGlimmerModel::device_buf(uint64_t bytes) {
@@ -302,10 +309,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
     cut_.devices = {device_};
+    model::GpuCards split_cards = req.gpus;
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
-        if (!split_open(req.gpus, err)) return {model::Status::Error, err};
+        if (!split_open(split_cards, err)) return {model::Status::Error, err};
     }
     desc_.arch = "museglimmer";
     desc_.n_layers = g.n_layers;
@@ -339,42 +347,6 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 core::device_copy(dh, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
                 return fail("out of device memory for the rotary tables");
             rope_swa_.push_back({dl, dh});
-        }
-    }
-    layers_.assign((size_t) g.n_layers, LayerWeights{});
-    layer_bytes_.clear();
-    for (int l = 0; l < g.n_layers; ++l) {
-        LayerWeights& w = layers_[(size_t) l];
-        const std::string b = "blk." + std::to_string(l) + ".";
-        w.sh = g.shape(l);
-        load_dev_ = device_of(card_of(l));
-        w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
-        const uint64_t before = weight_bytes_;
-        if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, w.stq_qgkv, err) ||
-            !proj_mat(b + "attn_output", E, qd, reads, file, w.o, w.stq_o, err) ||
-            !proj_mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, w.stq_gate, err) ||
-            !proj_mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, w.stq_up, err) ||
-            !proj_mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, w.stq_down, err))
-            return fail(err);
-        const bool g_stq = w.stq_gate.blob != nullptr, u_stq = w.stq_up.blob != nullptr, d_stq = w.stq_down.blob != nullptr;
-        if (g_stq != u_stq || g_stq != d_stq)
-            return fail(b + "ffn: mixed STQ_PAIR1 and NVFP4 within one layer's MLP is not supported");
-        layer_bytes_.push_back(weight_bytes_ - before);
-        // [split] a layer's attention norm runs in the layer before's ffn_end (layer 0's in the embedding's step): on that
-        // layer's card
-        load_dev_ = device_of(card_of(std::max(l - 1, 0)));
-        w.attn_norm = norm(b + "attn_norm.weight", true, err);
-        load_dev_ = device_of(card_of(l));
-        if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
-            !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
-            return fail(err);
-        const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
-        const bool need_down_scale = !w.stq_down.blob;
-        if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
-            if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err))) return fail(err);
-        }
-        if (need_down_scale || pack_.find(b + "ffn_down.input_scale")) {
-            if (!(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err))) return fail(err);
         }
     }
     if (pack_.has_stq) {
@@ -421,9 +393,82 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+    const size_t dev_mark = dev_.size();
+    const uint64_t weight_mark = weight_bytes_;
+    auto place_layers = [&](core::LoadPlan& layer_reads) -> bool {
+        const int layer_file = layer_reads.file_fd(fd_);
+        layers_.assign((size_t) g.n_layers, LayerWeights{});
+        layer_bytes_.clear();
+        weight_bytes_ = weight_mark;
+        for (int l = 0; l < g.n_layers; ++l) {
+            LayerWeights& w = layers_[(size_t) l];
+            const std::string b = "blk." + std::to_string(l) + ".";
+            w.sh = g.shape(l);
+            load_dev_ = device_of(card_of(l));
+            w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
+            const uint64_t before = weight_bytes_;
+            if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, w.stq_qgkv, err) ||
+                !proj_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, w.stq_o, err) ||
+                !proj_mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.gate, w.stq_gate, err) ||
+                !proj_mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.up, w.stq_up, err) ||
+                !proj_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, w.stq_down, err))
+                return false;
+            const bool g_stq = w.stq_gate.blob != nullptr, u_stq = w.stq_up.blob != nullptr, d_stq = w.stq_down.blob != nullptr;
+            if (g_stq != u_stq || g_stq != d_stq) {
+                err = b + "ffn: mixed STQ_PAIR1 and NVFP4 within one layer's MLP is not supported";
+                return false;
+            }
+            layer_bytes_.push_back(weight_bytes_ - before);
+            // [split] a layer's attention norm runs in the layer before's ffn_end (layer 0's in the embedding's step): on that
+            // layer's card
+            load_dev_ = device_of(card_of(std::max(l - 1, 0)));
+            w.attn_norm = norm(b + "attn_norm.weight", true, err);
+            load_dev_ = device_of(card_of(l));
+            if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
+                !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
+                return false;
+            const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
+            const bool need_down_scale = !w.stq_down.blob;
+            if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
+                if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", layer_reads, layer_file, err))) return false;
+            }
+            if (need_down_scale || pack_.find(b + "ffn_down.input_scale")) {
+                if (!(w.in_down = small_f32(b + "ffn_down.input_scale", layer_reads, layer_file, err))) return false;
+            }
+        }
+        load_dev_ = device_;
+        return true;
+    };
     pools_.clear();
     for (int c = 0; c < cut_.cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
-    if (cut_.split()) return split_fit(want, vision_extra, vision_modules);
+    if (cut_.split()) {
+        const bool can_retry = split_auto_cut(split_cards);
+        const uint64_t reserve = split_main_reserve(flags_);
+        for (int attempt = 0;; ++attempt) {
+            core::LoadPlan layer_reads;
+            if (!place_layers(layer_reads)) return fail(err);
+            SplitFitMiss miss;
+            model::Result fit = split_fit(want, vision_extra, vision_modules, &miss);
+            if (fit.ok()) {
+                reads.append(layer_reads);
+                return fit;
+            }
+            if (!can_retry || miss.shortfall() == 0 || attempt + 1 >= g.n_layers) return fit;
+            const model::SplitCut prev = split_placement();
+            if (!tighten_split_cards(split_cards, prev, reserve, miss.card, miss.shortfall())) return fit;
+            release_dev_from(dev_mark);
+            std::string retry_err;
+            if (!split_open(split_cards, retry_err) || split_placement().first == prev.first) return fit;
+            basalt::log::info("basalt museglimmer", "gpu-mode split: %s short by %llu MiB at %s; retrying with %s",
+                              split_cards.cards[(size_t) miss.card].label.c_str(),
+                              (unsigned long long) ((miss.shortfall() + kMiB - 1) >> 20),
+                              model::cut_layers(prev, (size_t) miss.card, g.n_layers).c_str(),
+                              model::cut_layers(split_placement(), (size_t) miss.card, g.n_layers).c_str());
+        }
+    }
+    core::LoadPlan layer_reads;
+    if (!place_layers(layer_reads)) return fail(err);
+    reads.append(layer_reads);
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     program::log_vram_reserve("basalt museglimmer", reserve);
