@@ -11,6 +11,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
 
 #include <cuda_bf16.h>
@@ -412,6 +413,101 @@ void test_mixed_rate_mlp(const mg::StqDecodeScratch& sc, cudaStream_t st) {
     }
 }
 
+// Isolated regression test for fused attn_merge + stq_in(attn_o) + stq_dense_gemm_prepped, including multi-chunk
+// attn_rows (stq_r0 / stq_T) at T = 33 > kRows (16) and exact 32-bit row identity across T = 1, 16, 33.
+void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+    constexpr int H = 8, KV = 2, HD = mg::kHeadDim, qd = H * HD, E = 512, T_MAX = 33, CAP = 128;
+    HostStqMat mo;
+    mo.fill_random(E, qd, 48, 5001);
+    mo.upload();
+
+    std::mt19937 rng(5100);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> q((size_t) T_MAX * qd), gate((size_t) T_MAX * qd);
+    for (float& v : q) v = nd(rng) * 0.25f;
+    for (float& v : gate) v = nd(rng);
+    std::vector<__half> kc((size_t) CAP * KV * HD), vc((size_t) CAP * KV * HD);
+    for (size_t i = 0; i < kc.size(); ++i) {
+        kc[i] = __float2half_rn(nd(rng));
+        vc[i] = __float2half_rn(nd(rng));
+    }
+    std::vector<int32_t> pos(T_MAX);
+    for (int t = 0; t < T_MAX; ++t) pos[t] = 32 + t;
+
+    float *d_q = nullptr, *d_gate = nullptr, *d_scr = nullptr, *d_y = nullptr;
+    uint16_t *d_kc = nullptr, *d_vc = nullptr, *d_act = nullptr;
+    int32_t* d_pos = nullptr;
+    const size_t scr_bytes = mg::attn_scratch_floats(mg::kRows, H, HD) * sizeof(float);
+    need_cuda(cudaMalloc(&d_q, q.size() * 4), "attn_stq q");
+    need_cuda(cudaMalloc(&d_gate, gate.size() * 4), "attn_stq gate");
+    need_cuda(cudaMalloc(&d_scr, scr_bytes), "attn_stq scr");
+    need_cuda(cudaMalloc(&d_y, (size_t) T_MAX * E * 4), "attn_stq y");
+    need_cuda(cudaMalloc(&d_kc, kc.size() * 2), "attn_stq kc");
+    need_cuda(cudaMalloc(&d_vc, vc.size() * 2), "attn_stq vc");
+    need_cuda(cudaMalloc(&d_act, (size_t) T_MAX * qd * 2), "attn_stq act");
+    need_cuda(cudaMalloc(&d_pos, pos.size() * 4), "attn_stq pos");
+    need_cuda(cudaMemcpy(d_q, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "cp q");
+    need_cuda(cudaMemcpy(d_gate, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice), "cp gate");
+    need_cuda(cudaMemcpy(d_kc, kc.data(), kc.size() * 2, cudaMemcpyHostToDevice), "cp kc");
+    need_cuda(cudaMemcpy(d_vc, vc.data(), vc.size() * 2, cudaMemcpyHostToDevice), "cp vc");
+    need_cuda(cudaMemcpy(d_pos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice), "cp pos");
+
+    auto run_attn = [&](int T, bool fused, int row_offset) {
+        for (int r0 = 0; r0 < T; r0 += mg::kRows) {
+            const int n = std::min(mg::kRows, T - r0);
+            mg::Attn a{};
+            a.q = d_q + (size_t) (row_offset + r0) * qd;
+            a.pos = d_pos + row_offset + r0;
+            a.gate = d_gate + (size_t) (row_offset + r0) * qd;
+            a.ld_gate = qd;
+            a.sh = {H, KV, HD, 0, 0};
+            a.kv_type = mg::KvType::F16;
+            a.kv.c[0] = {d_kc, d_vc, CAP, 0, 0};
+            a.max_keys = CAP;
+            a.scratch = d_scr;
+            a.act = d_act + (size_t) r0 * qd;
+            if (fused) {
+                a.stq_suh = mo.d_suh;
+                a.stq_hi = sc.act_hi;
+                a.stq_inv = sc.act_inv;
+                a.stq_r0 = r0;
+                a.stq_T = T;
+            }
+            mg::attn_decode(a, n, st);
+        }
+        if (fused) mg::stq_dense_gemm_prepped(mo.dev(), d_y, E, T, sc, st);
+        else mg::stq_dense_gemm(mo.dev(), d_act, true, d_y, E, T, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync attn_stq");
+        std::vector<float> out((size_t) T * E);
+        need_cuda(cudaMemcpy(out.data(), d_y, out.size() * 4, cudaMemcpyDeviceToHost), "cp attn_stq y");
+        return out;
+    };
+
+    const std::vector<float> ref33 = run_attn(T_MAX, false, 0);
+    const std::vector<float> fus33 = run_attn(T_MAX, true, 0);
+    const std::vector<float> fus16 = run_attn(16, true, 0);
+    const ErrorStats es = compare_vecs(fus33.data(), ref33.data(), ref33.size());
+    check(es.agg_rel < 4.0e-3,
+          "attn_merge+stq_in fused vs unfused BF16 parity at T=33 (agg_rel=" + std::to_string(es.agg_rel) + ")");
+
+    // Every row 0..32 of chunked T=33 must equal its solo T=1 fused run bit-for-bit, and rows 0..15 must equal T=16.
+    bool bit_ok = std::memcmp(fus16.data(), fus33.data(), (size_t) 16 * E * 4) == 0;
+    for (int t = 0; t < T_MAX && bit_ok; ++t) {
+        const std::vector<float> solo = run_attn(1, true, t);
+        if (std::memcmp(solo.data(), fus33.data() + (size_t) t * E, (size_t) E * 4) != 0) bit_ok = false;
+    }
+    check(bit_ok, "attn_merge+stq_in+gemm_prepped bitwise row identity across T=1, 16, 33 (chunked stq_r0)");
+
+    cudaFree(d_q);
+    cudaFree(d_gate);
+    cudaFree(d_scr);
+    cudaFree(d_y);
+    cudaFree(d_kc);
+    cudaFree(d_vc);
+    cudaFree(d_act);
+    cudaFree(d_pos);
+}
+
 void run_bench(const mg::StqDecodeScratch& sc, cudaStream_t st) {
     std::printf("\n=== Dense STQ PAIR1 Decode Microbenchmark (vs NVFP4 wgemm) ===\n");
     struct Case {
@@ -537,6 +633,7 @@ int main(int argc, char** argv) {
     test_geometries_and_t_identity(sc, st);
     test_swiglu_mlp_and_graph(sc, st);
     test_mixed_rate_mlp(sc, st);
+    test_attn_merge_stq_fusion(sc, st);
     if (bench) run_bench(sc, st);
 
     cudaFree(sc_buf);
