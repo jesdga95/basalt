@@ -91,39 +91,51 @@ struct Drafts {
     int pending = 0;
 };
 
+/// One card's batch-window scratch: its batch Work, its row tables (the card's local sparse-attention caches and, on card
+/// 0, the MTP block's when the model has MTP), its DeltaProduct segment table, and the pinned staging of its rows.
+struct BatchCard {
+    Work w;
+    int device = 0;
+    int row_kv_layers = 0;                 // the cache rows in row_kv (the card's sparse-attention caches, and card 0's MTP slot)
+    const uint8_t** row_kv = nullptr;      // device [row_kv_layers][kBatchCap]: each row's cache
+    const uint8_t** row_kv_h = nullptr;    // pinned [kStage][row_kv_layers]: its staging
+    GdpSeg* gseg = nullptr;                // device [kWindowSegsMax]: the segments' DeltaProduct buffers
+    GdpSeg* gseg_h = nullptr;              // pinned [kStage][kWindowSegsMax]
+    int32_t* io_h = nullptr;               // pinned [kStage][2][w.R]
+    cudaEvent_t stage_ev[kStage] = {};
+    uint64_t stage_n = 0;
+    std::vector<void*> bufs;
+};
+
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
-/// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
-/// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
+/// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: per-card forward scratch and row
+/// tables, the head's logits of every row, and the graphs by composition. Main-only items live on card 0.
 struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
     float* lp = nullptr;          // row_logprobs' scratch for a session window
-    Work w;
+    std::vector<BatchCard> cards; // [card]: each card's batch Work, row tables, segment table and staging
     float* logits = nullptr;      // [rows][V]
-    int32_t* io_h = nullptr;      // pinned [kStage][2][rows]
-    /// The slots' drafts in one chain (draft_batch), a row a slot, on w and the logits: each step's positions, tokens and
-    /// picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the block's rows, the picks' log
-    /// probabilities [kMaxDrafts][slots][kLogprobStride].
+    /// The slots' drafts in one chain (draft_batch), a row a slot, on card 0's batch piece and the logits: each step's
+    /// positions, tokens and picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the
+    /// block's rows, the picks' log probabilities [kMaxDrafts][slots][kLogprobStride].
     struct {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
-    cudaEvent_t stage_ev[kStage] = {};
-    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
-    GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
-    GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
-    uint64_t stage_n = 0;
     std::vector<void*> bufs;
     model::BatchShared shared;
+    BatchCard& card(int c) { return cards[(size_t) c]; }
+    const BatchCard& card(int c) const { return cards[(size_t) c]; }
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err);
+bool batch_init(BatchScratch& b, const Mistral5Model& m, int rows, int verify_rows, int64_t context, int slots, bool mtp,
+                std::string& err);
 
 /// One card's session state: its cells and fixed DeltaProduct arrays in its own KV pool, and its sparse-attention
 /// caches by card-local layer index. Card 0 also holds the MTP block's cache (Session::mtp_cache_).
@@ -242,7 +254,7 @@ private:
         int64_t pos, keys;
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
-    void stage_row_kv(int slot, bool mtp);
+    void stage_row_kv(int slot, bool mtp, int card = 0);
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
@@ -259,6 +271,8 @@ private:
     int sdsa_card_of_state(int global) const;
     const SdsaCache& sdsa_cache(int global) const;
 
+    BatchCard& batch_piece(int card) { return m_.batch().card(card); }
+    const BatchCard& batch_piece(int card) const { return m_.batch().card(card); }
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
@@ -282,7 +296,7 @@ private:
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, int card);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out, bool xq = false, int state = -1);
+              float* out, bool xq = false, int state = -1, int card = 0);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out, int card = 0);

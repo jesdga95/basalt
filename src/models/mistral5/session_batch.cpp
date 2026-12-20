@@ -2,14 +2,16 @@
 // running slots' windows as one forward on the shared batch scratch. The products, the router, the latent projections and
 // the experts run once over every row (each row bitwise what it is in its own window: the window kernels' columns do not
 // depend on each other); each segment's DeltaProduct recurrence and sparse attention run on its own session's state and
-// caches (session_forward.cpp, segs_). Every session runs on the model's one stream.
+// caches (session_forward.cpp, segs_). A split runs each card's blocks on its card's stream.
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
-
+#include "models/mistral5/split_run.hpp"
 #include <algorithm>
 
 namespace bk = basalt::kernels;
@@ -42,11 +44,20 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             return false;
         }
     BatchScratch& b = m_.batch();
-    if (v.w.rows > b.w.R) {
-        err = "a batch window of " + std::to_string(v.w.rows) + " rows (at most " + std::to_string(b.w.R) + ")";
+    const int rows_cap = b.card(0).w.R;
+    if (v.w.rows > rows_cap) {
+        err = "a batch window of " + std::to_string(v.w.rows) + " rows (at most " + std::to_string(rows_cap) + ")";
         return false;
     }
-    if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
+    if (!m_.split()) {
+        if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
+    } else {
+        for (int c = 0; c < m_.cards(); ++c) {
+            const core::OnDevice on(m_.card_device(c));
+            TierExperts* ex = m_.experts(c);
+            if (ex && !ex->begin_window(stream_of(c), err)) return false;
+        }
+    }
     segs_.clear();
     any_head_ = false;
     for (int i = 0; i < v.n; ++i) {
@@ -58,49 +69,137 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         any_head_ = any_head_ || v.head[i] > 0;
     }
     key.push_back(any_head_ ? 1u : 0u);
-    const int slot = (int) (b.stage_n++ % kStage);
-    core::window_sync::host_sync(b.stage_ev[slot]);
-    int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
-    std::fill(io, io + 2 * b.w.R, 0);
-    std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
-    std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);
-    cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
-    stage_row_kv(slot, false);
-    cudaEventRecord(b.stage_ev[slot], stream_);
+    for (int c = 0; c < m_.cards(); ++c) {
+        BatchCard& bc = b.card(c);
+        const core::OnDevice on(m_.card_device(c));
+        const cudaStream_t st = stream_of(c);
+        const int slot = (int) (bc.stage_n++ % kStage);
+        core::window_sync::host_sync(bc.stage_ev[slot]);
+        int32_t* io = bc.io_h + (size_t) slot * 2 * (size_t) bc.w.R;
+        std::fill(io, io + 2 * (size_t) bc.w.R, 0);
+        std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
+        std::copy(v.w.positions.begin(), v.w.positions.end(), io + bc.w.R);
+        cudaMemcpyAsync(bc.w.io, io, (size_t) 2 * (size_t) bc.w.R * 4, cudaMemcpyHostToDevice, st);
+        stage_row_kv(slot, false, c);
+        cudaEventRecord(bc.stage_ev[slot], st);
+    }
     return check(err);
 }
 
-// The row tables of the segments (staging `slot`): every sparse attention layer's cache of each row, and with `mtp` the
-// MTP block's.
-void Session::stage_row_kv(int slot, bool mtp) {
+// The row tables of the segments (staging `slot`): card `card`'s local sparse-attention caches of each row, and with
+// `mtp` card 0's MTP block slot only.
+void Session::stage_row_kv(int slot, bool mtp, int card) {
     BatchScratch& b = m_.batch();
-    const int L = g_.sdsa_layers() + 1;
-    const uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
-    for (const Seg& sg : segs_)
-        for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
-            if (mtp) h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
-            else
-                for (int l = 0; l + 1 < L; ++l) h[(size_t) l * kBatchCap + r] = sg.s->sdsa_cache(l).kv;
+    BatchCard& bc = b.card(card);
+    const int L = bc.row_kv_layers;
+    const int nlocal = std::max(m_.sdsa_n(card), 0);
+    const cudaStream_t st = stream_of(card);
+    if (mtp) {
+        if (L <= 0) return;
+        const int idx = L - 1;
+        const uint8_t** h = bc.row_kv_h + (size_t) slot * (size_t) L * kBatchCap;
+        for (const Seg& sg : segs_)
+            for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) h[(size_t) idx * kBatchCap + r] = sg.s->mtp_cache_.kv;
+        cudaMemcpyAsync(bc.row_kv + (size_t) idx * kBatchCap, h + (size_t) idx * kBatchCap, (size_t) kBatchCap * sizeof(void*),
+                        cudaMemcpyHostToDevice, st);
+        return;
+    }
+    if (nlocal > 0 && bc.row_kv_h) {
+        const uint8_t** h = bc.row_kv_h + (size_t) slot * (size_t) L * kBatchCap;
+        for (const Seg& sg : segs_) {
+            const CardSession& cs = sg.s->card_state(card);
+            for (int r = sg.row0; r < sg.row0 + sg.rows; ++r)
+                for (int l = 0; l < nlocal && l < (int) cs.caches_.size(); ++l)
+                    h[(size_t) l * kBatchCap + r] = cs.caches_[(size_t) l].kv;
         }
-    const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
-    cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
-    if (mtp) return;
-    GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
+        cudaMemcpyAsync(bc.row_kv, h, (size_t) nlocal * kBatchCap * sizeof(void*), cudaMemcpyHostToDevice, st);
+    }
+    GdpSeg* gs = bc.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     for (size_t i = 0; i < segs_.size(); ++i) {
         const Session& t = *segs_[i].s;
-        const CardSession& c0 = t.card_state(0);
-        gs[i] = GdpSeg{c0.gconv_, c0.rec_in_, c0.rec_conv_, c0.rec_ab_, c0.gs_, c0.gs_win_, segs_[i].row0, segs_[i].rows};
+        const CardSession& cs = t.card_state(card);
+        gs[i] = GdpSeg{cs.gconv_, cs.rec_in_, cs.rec_conv_, cs.rec_ab_, cs.gs_, cs.gs_win_, segs_[i].row0, segs_[i].rows};
     }
-    cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
+    if (!segs_.empty())
+        cudaMemcpyAsync(bc.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, st);
 }
 
-// On the leader: every row through the blocks (launches only), each segment's state its own session's.
+// On the leader: every row through the blocks (launches only), each segment's state its own session's. On a split the
+// cards run like a decode window, each range on its card's batch Work and stream; card 0 finishes the head.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
-    Work& w = m_.batch().w;
+    BatchScratch& b = m_.batch();
+    if (!m_.split()) {
+        Work& w = b.card(0).w;
+        try {
+            const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
+            embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+            body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+        return check(err);
+    }
+    SplitShared* sp = m_.split_shared();
+    if (!sp) {
+        err = "mistral5: the split's shared state is missing";
+        return false;
+    }
+    const int rows = v.w.rows;
+    const int n = m_.cards();
+    const int E = g_.n_embd;
+    const bool same = m_.split_same();
     try {
-        const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
-        embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+        if (same) {
+            const SplitShared::Card& cd0 = sp->card(0);
+            Work& w = b.card(0).w;
+            const cudaStream_t st0 = cd0.stream;
+            for (int c = 0; c < n; ++c) {
+                const core::OnDevice on(m_.card_device(c));
+                const bk::PdlScope pdl(true, true);
+                if (c == 0) embed_streams(m_.embedding(), w.io, rows, E, w.streams, st0);
+                body_range(w, rows, 0, 0, true, m_.block_begin(c), m_.block_end(c), c, false);
+            }
+            const core::OnDevice on0(m_.card_device(0));
+            const bk::PdlScope pdl(true, true);
+            body_range(w, rows, any_head_ ? rows : 0, 0, true, m_.block_end(0), m_.block_end(0), 0, true);
+        } else {
+            const uint32_t gen = sp->next_generation();
+            const int64_t streams_n = (int64_t) rows * kStreams * E;
+            for (const int c : split_launch_order(n, false)) {
+                const core::OnDevice on(m_.card_device(c));
+                const SplitShared::Card& spc = sp->card(c);
+                Work& w = b.card(c).w;
+                const cudaStream_t st = spc.stream;
+                if (c > 0) {
+                    const SplitShared::Hand& in = sp->hand_into(c);
+                    bk::wait_flag_ge(in.flag_dev, gen, st);
+                    bk::copy_from_mapped(w.streams, in.streams_dev, streams_n, st);
+                    const bk::PdlScope pdl(true, true);
+                    body_range(w, rows, 0, 0, true, m_.block_begin(c), m_.block_end(c), c, false);
+                } else {
+                    const bk::PdlScope pdl(true, true);
+                    embed_streams(m_.embedding(), w.io, rows, E, w.streams, st);
+                    body_range(w, rows, 0, 0, true, m_.block_begin(c), m_.block_end(c), c, false);
+                }
+                if (c + 1 < n) {
+                    const SplitShared::Hand& out = sp->hand_into(c + 1);
+                    bk::copy_from_mapped(out.streams_dev, w.streams, streams_n, st);
+                    bk::signal_flag(out.flag_dev, gen, st);
+                } else {
+                    bk::copy_from_mapped(sp->ret.streams_dev, w.streams, streams_n, st);
+                    bk::signal_flag(sp->ret.flag_dev, gen, st);
+                }
+            }
+            const core::OnDevice on0(m_.card_device(0));
+            const SplitShared::Card& cd0 = sp->card(0);
+            Work& w = b.card(0).w;
+            const cudaStream_t st = cd0.stream;
+            bk::wait_flag_ge(sp->ret.flag_dev, gen, st);
+            bk::copy_from_mapped(w.streams, sp->ret.streams_dev, streams_n, st);
+            const bk::PdlScope pdl(true, true);
+            body_range(w, rows, any_head_ ? rows : 0, 0, true, m_.block_end(0), m_.block_end(0), 0, true);
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -113,8 +212,13 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     if (i == 0) {   // the leader: the experts' copies behind the window, its choices to the host for the next one
-        m_.experts()->issue_copies();
-        m_.experts()->end_window(v.w.rows, v.stream);
+        for (int c = 0; c < m_.cards(); ++c) {
+            const core::OnDevice on(m_.card_device(c));
+            TierExperts* ex = m_.experts(c);
+            if (!ex) continue;
+            ex->issue_copies();
+            ex->end_window(v.w.rows, stream_of(c));
+        }
     }
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     win_pos_ = r.pos;
@@ -189,7 +293,12 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
 bool Session::batch_end(std::optional<cudaError_t> synced) {
     bool ok = synced.has_value() && *synced == cudaSuccess;
     std::string err;
-    if (ok && m_.experts()->failed(err)) ok = false;
+    if (ok)
+        for (int c = 0; c < m_.cards() && ok; ++c) {
+            const core::OnDevice on(m_.card_device(c));
+            TierExperts* ex = m_.experts(c);
+            if (ex && ex->failed(err)) ok = false;
+        }
     if (ok)
         for (const Seg& sg : segs_) sg.s->stale_ = false;
     segs_.clear();

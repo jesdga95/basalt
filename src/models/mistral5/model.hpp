@@ -319,5 +319,13 @@ std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& 
 uint64_t draft_head_bytes(const Geometry& g, size_t ids);
 /// The dry run (--gpu-plan's memory section): the main card's start and, in gpu-mode peer, the experts' blocks on the others.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+/// The device bytes of one card's window Work for `rows` rows.
+uint64_t card_window_bytes(const Geometry& g, int card, int rows, int64_t context);
+/// The device bytes of one split card's batch scratch for `rows` batch rows and `caches` local cache rows (its sparse
+/// attention caches and, on card 0, the MTP block's slot when the model has MTP).
+uint64_t batch_card_bytes(const Geometry& g, int rows, int64_t context, int caches);
+/// Card 0's main-only shared batch scratch: the solo window Work, the MTP chain scratch when `mtp`, the log probabilities'
+/// scratch, and with batch rows the logits, the batched drafter scratch, draws and picks.
+uint64_t batch_main_bytes(const Geometry& g, int rows, int64_t context, bool mtp);
 
 }  // namespace basalt::models::mistral5

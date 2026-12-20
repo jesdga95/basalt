@@ -704,6 +704,80 @@ void test_split_prompt_helpers() {
           "split_prompt_peer_copy selects a peer copy only between different devices of a non-same split");
 }
 
+
+void test_split_batch_scratch() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, false);
+    add_block(g, Kind::Mlp, false);
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, false);
+    add_block(g, Kind::Mlp, false);
+    Pack pack = make_pack(g, kBlockBytes);
+    const int64_t ctx = 1024;
+    const int rows = 32;
+    const bool mtp = true;
+    check(batch_main_bytes(g, 0, ctx, mtp) == batch_bytes(g, 0, ctx),
+          "batch_main_bytes at zero rows is the single-card shared scratch without batch rows");
+    check(batch_main_bytes(g, rows, ctx, mtp) + batch_card_bytes(g, rows, ctx, g.sdsa_layers() + 1) + (256ull << 20) ==
+              batch_bytes(g, rows, ctx),
+          "batch_main_bytes and batch_card_bytes match batch_bytes for one card");
+    check(batch_card_bytes(g, 0, ctx, 4) == 0 && batch_card_bytes(g, rows, ctx, 0) > 0 &&
+              card_window_bytes(g, 0, rows, ctx) > 0,
+          "a card with no cache rows still keeps its batch segment table and batch rows add Work");
+
+    const int cards_n = 2;
+    const auto cards = make_cards(cards_n, 8 * kGiB);
+    model::LoadRequest req = equal_request(cards_n);
+    req.gpus.diag_cut = 3;
+    const SplitPlan p0 = plan_for(pack, g, req, KvFmt::Fp8, ctx, 2, 0, mtp, 8 * kGiB, cards, false, 256);
+    const SplitPlan pb = plan_for(pack, g, req, KvFmt::Fp8, ctx, 2, rows, mtp, 8 * kGiB, cards, false, 256);
+    check(p0.ok() && pb.ok() && p0.cut.first == pb.cut.first && p0.cut.first.size() == 2 && p0.cut.first[1] == 3,
+          "the fixed cut plans with and without batch rows");
+    if (p0.ok() && pb.ok()) {
+        bool delta_ok = true, caches_ok = true;
+        for (int c = 0; c < cards_n; ++c) {
+            const int caches = pb.sdsa_n[(size_t) c] + ((c == 0 && mtp) ? 1 : 0);
+            const uint64_t expect =
+                (card_window_bytes(g, c, rows, ctx) - card_window_bytes(g, c, kRows, ctx)) +
+                batch_card_bytes(g, rows, ctx, caches) +
+                (c == 0 ? batch_main_bytes(g, rows, ctx, mtp) - batch_main_bytes(g, 0, ctx, mtp) : 0);
+            delta_ok = delta_ok && pb.spec.fixed[(size_t) c] - p0.spec.fixed[(size_t) c] == expect;
+            for (int l = 0; l < pb.sdsa_n[(size_t) c]; ++l) {
+                const int global = pb.sdsa_lo[(size_t) c] + l;
+                caches_ok = caches_ok && state_local_index(pb.sdsa_lo[(size_t) c], pb.sdsa_n[(size_t) c], global) == l;
+            }
+        }
+        check(delta_ok,
+              "batch rows add each card's batch Work, local row table, segment table and card 0's main scratch");
+        check(caches_ok && pb.sdsa_n[0] == 1 && pb.sdsa_n[1] == 1 &&
+                  (int) cell_sizes_for_card(g, KvFmt::Fp8, true, pb.block_begin[0], pb.block_end[0]).size() == 4,
+              "per-card row tables map each card's local sparse-attention caches, card 0's MTP slot last");
+    }
+
+    Geometry gz = base_geometry();
+    add_block(gz, Kind::Gdp, false);
+    add_block(gz, Kind::Mlp, false);
+    add_block(gz, Kind::Gdp, false);
+    add_block(gz, Kind::Mlp, false);
+    Pack pz = make_pack(gz, kBlockBytes);
+    const auto cz = make_cards(2, 8 * kGiB);
+    model::LoadRequest reqz = equal_request(2);
+    reqz.gpus.diag_cut = 2;
+    const SplitPlan pz0 = plan_for(pz, gz, reqz, KvFmt::Fp8, ctx, 1, 0, false, 8 * kGiB, cz, false, 256);
+    const SplitPlan pzb = plan_for(pz, gz, reqz, KvFmt::Fp8, ctx, 1, rows, false, 8 * kGiB, cz, false, 256);
+    check(pz0.ok() && pzb.ok() && pz0.cut.first == pzb.cut.first && pzb.sdsa_n[0] == 0 && pzb.sdsa_n[1] == 0 &&
+              batch_card_bytes(gz, rows, ctx, 0) > 0 && batch_card_bytes(gz, 0, ctx, 0) == 0 &&
+              pzb.spec.fixed[0] - pz0.spec.fixed[0] ==
+                  card_window_bytes(gz, 0, rows, ctx) - card_window_bytes(gz, 0, kRows, ctx) +
+                      batch_card_bytes(gz, rows, ctx, 0) +
+                      batch_main_bytes(gz, rows, ctx, false) - batch_main_bytes(gz, 0, ctx, false) &&
+              pzb.spec.fixed[1] - pz0.spec.fixed[1] ==
+                  card_window_bytes(gz, 1, rows, ctx) - card_window_bytes(gz, 1, kRows, ctx) +
+                      batch_card_bytes(gz, rows, ctx, 0),
+          "cards with no sparse attention keep empty local row tables and the planned batch scratch still matches");
+}
+
 }  // namespace
 
 int main() {
@@ -717,5 +791,6 @@ int main() {
     test_card_cells_and_fixed_layout();
     test_split_run_layout_and_order();
     test_split_prompt_helpers();
+    test_split_batch_scratch();
     return fail ? 1 : 0;
 }

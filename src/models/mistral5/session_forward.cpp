@@ -258,12 +258,13 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     float* cst = cs.gconv_ + (size_t) local * (s.conv - 1) * cc;
     if (window) {
         if (batch) {   // every segment in one launch each, on its own session's history, records and states
-            const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
-                             (int64_t) b.state * (int64_t) sf};
+            const GdpOff off{(int64_t) local * (s.conv - 1) * cc, (int64_t) local * kRows * cc, (int64_t) local * kRows * abw,
+                             (int64_t) local * (int64_t) sf};
             const int nseg = (int) segs_.size();
-            gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, m_.batch().gseg, nseg, off,
+            GdpSeg* segs = batch_piece(card).gseg;
+            gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, segs, nseg, off,
                                stream_);
-            gdp_scan_segs(abw, s, w.go, m_.batch().gseg, nseg, off, stream_);
+            gdp_scan_segs(abw, s, w.go, segs, nseg, off, stream_);
         } else {
             float* in = cs.rec_in_ + (size_t) local * stride * cc;
             float* conv = cs.rec_conv_ + (size_t) local * stride * cc;
@@ -315,7 +316,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   int64_t keys, float* out, bool xq, int state) {
+                   int64_t keys, float* out, bool xq, int state, int card) {
     sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
@@ -353,8 +354,10 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             most = std::max(most, sg.keys);
         }
         const SdsaCache& c0 = seg_cache(segs_[0], state);
+        const BatchCard& bc = batch_piece(card);
+        const int row_slot = state == kMtpState ? bc.row_kv_layers - 1 : sdsa_state_index(card, state);
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
-                         m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+                         bc.row_kv + (size_t) row_slot * kBatchCap);
     }
     mx8(w, s.out, use_q8 ? nullptr : w.att, rows, out);
 }
@@ -559,7 +562,8 @@ void Session::body_range(Work& w, int rows, int head, int64_t keys, bool window,
             if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr, card);
             else {
                 const int local = sdsa_state_index(card, b.state);
-                sdsa(w, b.sdsa, card_state(card).caches_[(size_t) local], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+                sdsa(w, b.sdsa, card_state(card).caches_[(size_t) local], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state,
+                      card);
             }
             pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
             if (b.moe.layer < 0) continue;

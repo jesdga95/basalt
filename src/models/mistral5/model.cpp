@@ -684,8 +684,12 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                          (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
             const uint64_t slot_c = slot_bytes_for_card(g, mtp_, card0, (size_t) c < gdp_n_.size() ? gdp_n_[(size_t) c] : 0);
             kv_pools_[(size_t) c]->pool.set_budget(cells_c + (uint64_t) slots_ * slot_c);
+            const int caches_c = batch_rows_ > 0 ? sdsa_n(c) + ((card0 && mtp_) ? 1 : 0) : 0;
+            const uint64_t scratch_c = card_window_bytes(g, c, window_rows(), want) +
+                                       (batch_rows_ > 0 ? batch_card_bytes(g, batch_rows_, want, caches_c) : 0) +
+                                       (card0 ? batch_main_bytes(g, batch_rows_, want, mtp_) : 0);
             card_need[(size_t) c] = cells_c + core::policy::slot_state_room(slot_c, slots_, req.diag_tier_frozen) +
-                                    batch_bytes(g, batch_rows_, verify_rows_, want) + kModuleRoom;
+                                    scratch_c + kModuleRoom;
             basalt::log::info("basalt mistral5", "card %d, %d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f)", c, slots_,
                               slots_ > 1 ? "s" : "", (double) kv_pools_[(size_t) c]->pool.budget() / 1048576.0,
                               (double) cells_c / 1048576.0, (double) slot_c / 1048576.0);

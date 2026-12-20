@@ -212,7 +212,13 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffe
 bool work_layout_for_card(Work& w, const Geometry& g, int card, int R, int64_t context, std::vector<void*>* bufs,
                           uint64_t* bytes) {
     (void) card;
-    return work_layout(w, g, R, context, bufs, bytes);
+    bool ok = true;
+    lay_work(w, g, R, context, [&](size_t b) -> void* {
+        if (bytes) *bytes += core::cuda_malloc_bytes(std::max<size_t>(b, 16));
+        if (!bufs) return nullptr;
+        return core::device_take(*bufs, b, ok);
+    }, false);
+    return ok;
 }
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     return cell_bytes_for_card(g, kv, mtp, 0, (int) g.blocks.size());
@@ -233,13 +239,11 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
     b.dr.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(rows, g.n_vocab));
 }
 
-// The batch's row tables: each sparse attention layer's (and the MTP block's) cache of every row.
+// One card's row tables: its local sparse-attention caches (and card 0's MTP block slot) and its DeltaProduct segments.
 template <class A>
-void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
-    b.row_kv = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
-    b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
-    b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
-    b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
+void lay_card_tables(BatchCard& c, int caches, A&& a) {
+    c.row_kv = (const uint8_t**) a((size_t) std::max(caches, 0) * kBatchCap * sizeof(void*));
+    c.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
 }
 
 uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context) {
@@ -259,7 +263,10 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
         count((size_t) rows * g.n_vocab * 4);
         BatchScratch b;
         lay_batch_drafts(b, g, rows, count);
-        lay_row_kv(b, g, count);
+        BatchCard c;
+        lay_card_tables(c, g.sdsa_layers() + 1, count);
+        count((size_t) 2 * kBatchCap * sizeof(uint64_t));
+        count((size_t) kBatchCap * sizeof(int32_t));
     }
     return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
 }
@@ -285,36 +292,113 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
             BatchScratch b;
             lay_batch_drafts(b, g, rows, count);
         }
-        BatchScratch b;
-        lay_row_kv(b, g, count);
+        BatchCard c;
+        lay_card_tables(c, g.sdsa_layers() + 1, count);
+        count((size_t) 2 * kBatchCap * sizeof(uint64_t));
+        count((size_t) kBatchCap * sizeof(int32_t));
+    }
+    return sum;
+}
+
+uint64_t card_window_bytes(const Geometry& g, int card, int rows, int64_t context) {
+    uint64_t sum = 0;
+    Work w;
+    work_layout_for_card(w, g, card, rows, context, nullptr, &sum);
+    return sum;
+}
+
+uint64_t batch_card_bytes(const Geometry& g, int rows, int64_t context, int caches) {
+    if (rows <= 0) return 0;
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    Work w;
+    lay_work(w, g, rows, context, count, true);
+    BatchCard c;
+    lay_card_tables(c, caches, count);
+    return sum;
+}
+
+uint64_t batch_main_bytes(const Geometry& g, int rows, int64_t context, bool mtp) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    Work w;
+    lay_work(w, g, kRows, context, count, true);
+    if (mtp) {
+        Drafts d;
+        lay_drafts(d, g, context, count);
+    }
+    count(lp_floats(g, kRows) * 4);
+    if (rows > 0) {
+        count((size_t) rows * g.n_vocab * 4);
+        if (mtp) {
+            BatchScratch b;
+            lay_batch_drafts(b, g, rows, count);
+        }
+        count((size_t) 2 * kBatchCap * sizeof(uint64_t));
+        count((size_t) kBatchCap * sizeof(int32_t));
     }
     return sum;
 }
 
 BatchScratch::~BatchScratch() {
-    for (cudaEvent_t& e : stage_ev)
-        if (e) cudaEventDestroy(e);
-    shared.graphs.clear();
-    for (void* p : bufs) cudaFree(p);
-    if (io_h) cudaFreeHost(io_h);
-    if (dr.io_h) cudaFreeHost(dr.io_h);
-    if (row_kv_h) cudaFreeHost(row_kv_h);
-    if (gseg_h) cudaFreeHost(gseg_h);
-    if (picks_h) cudaFreeHost(picks_h);
+    if (!cards.empty()) {
+        const core::OnDevice on(cards[0].device);
+        shared.graphs.clear();
+        for (void* p : bufs) cudaFree(p);
+        if (dr.io_h) cudaFreeHost(dr.io_h);
+        if (picks_h) cudaFreeHost(picks_h);
+    }
+    for (BatchCard& c : cards) {
+        const core::OnDevice on(c.device);
+        for (cudaEvent_t& e : c.stage_ev)
+            if (e) cudaEventDestroy(e);
+        for (void* p : c.bufs)
+            if (p) cudaFree(p);
+        if (c.io_h) cudaFreeHost(c.io_h);
+        if (c.row_kv_h) cudaFreeHost(c.row_kv_h);
+        if (c.gseg_h) cudaFreeHost(c.gseg_h);
+    }
 }
 
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err) {
+bool batch_init(BatchScratch& b, const Mistral5Model& m, int rows, int verify_rows, int64_t context, int slots, bool mtp,
+                std::string& err) {
+    const Geometry& g = m.geo();
     b.shared.set_slots(slots);
+    const int ncards = m.cards();
+    b.cards.clear();
+    b.cards.resize((size_t) ncards);
+    for (int c = 0; c < ncards; ++c) b.cards[(size_t) c].device = m.card_device(c);
     bool ok = true;
-    const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
-    lay_work(b.solo, g, verify_rows, context, a, true);
-    if (mtp) lay_drafts(b.draft, g, context, a);
-    b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
-    if (ok && rows > 0) {
-        lay_work(b.w, g, rows, context, a, true);
-        b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
-        if (mtp) lay_batch_drafts(b, g, rows, a);
-        lay_row_kv(b, g, a);
+    {
+        const core::OnDevice on(b.cards[0].device);
+        const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
+        lay_work(b.solo, g, verify_rows, context, a, true);
+        if (mtp) lay_drafts(b.draft, g, context, a);
+        b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
+        if (ok && rows > 0) {
+            b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
+            if (mtp) lay_batch_drafts(b, g, rows, a);
+            b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
+            b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
+        }
+    }
+    for (int c = 0; c < ncards && ok; ++c) {
+        BatchCard& bc = b.cards[(size_t) c];
+        const core::OnDevice on(bc.device);
+        const auto a = [&](size_t n) { return core::device_take(bc.bufs, n, ok); };
+        if (rows <= 0) continue;
+        const int caches = m.split() ? m.sdsa_n(c) + ((c == 0 && mtp) ? 1 : 0) : g.sdsa_layers() + 1;
+        bc.row_kv_layers = std::max(caches, 0);
+        lay_work(bc.w, g, rows, context, a, true);
+        lay_card_tables(bc, bc.row_kv_layers, a);
     }
     if (!ok) {
         cudaGetLastError();
@@ -322,36 +406,45 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         return false;
     }
     if (rows <= 0) return true;
-    for (cudaEvent_t& e : b.stage_ev)
-        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-            err = "cannot create an event";
+    for (int c = 0; c < ncards; ++c) {
+        BatchCard& bc = b.cards[(size_t) c];
+        const core::OnDevice on(bc.device);
+        for (cudaEvent_t& e : bc.stage_ev)
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot create an event";
+                return false;
+            }
+        if (cudaHostAlloc((void**) &bc.io_h, (size_t) kStage * 2 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+            bc.io_h = nullptr;
+            err = "cannot pin the batch window's staging";
             return false;
         }
-    if (cudaHostAlloc((void**) &b.io_h, (size_t) kStage * 2 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
-        b.io_h = nullptr;
-        err = "cannot pin the batch window's staging";
-        return false;
+        if (cudaHostAlloc((void**) &bc.gseg_h, (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg), cudaHostAllocDefault) !=
+            cudaSuccess) {
+            bc.gseg_h = nullptr;
+            err = "cannot pin the batch's segment tables";
+            return false;
+        }
+        if (bc.row_kv_layers > 0 &&
+            cudaHostAlloc((void**) &bc.row_kv_h, (size_t) kStage * (size_t) bc.row_kv_layers * kBatchCap * sizeof(void*),
+                          cudaHostAllocDefault) != cudaSuccess) {
+            bc.row_kv_h = nullptr;
+            err = "cannot pin the batch's row tables";
+            return false;
+        }
     }
-    if (cudaHostAlloc((void**) &b.gseg_h, (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg), cudaHostAllocDefault) != cudaSuccess) {
-        b.gseg_h = nullptr;
-        err = "cannot pin the batch's segment tables";
-        return false;
-    }
-    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
-        cudaSuccess) {
-        b.row_kv_h = nullptr;
-        err = "cannot pin the batch's row tables";
-        return false;
-    }
-    if (cudaHostAlloc((void**) &b.picks_h, (size_t) kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
-        b.picks_h = nullptr;
-        err = "cannot pin the batch's picks";
-        return false;
-    }
-    if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
-        b.dr.io_h = nullptr;
-        err = "cannot pin the batched drafter's staging";
-        return false;
+    {
+        const core::OnDevice on(b.cards[0].device);
+        if (cudaHostAlloc((void**) &b.picks_h, (size_t) kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            b.picks_h = nullptr;
+            err = "cannot pin the batch's picks";
+            return false;
+        }
+        if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+            b.dr.io_h = nullptr;
+            err = "cannot pin the batched drafter's staging";
+            return false;
+        }
     }
     return true;
 }
@@ -386,7 +479,7 @@ bool Mistral5Model::shared_init(std::string& err) {
     {
         const core::OnDevice on(card_device(0));
         batch_ = std::make_unique<BatchScratch>();
-        if (!batch_init(*batch_, geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err)) return false;
+        if (!batch_init(*batch_, *this, batch_rows_, verify_rows_, ctx_, slots_, mtp_, err)) return false;
     }
     if (split()) {
         split_shared_ = std::make_unique<SplitShared>();
@@ -399,6 +492,7 @@ bool Mistral5Model::shared_init(std::string& err) {
 }
 
 Session::~Session() {
+    const core::OnDevice on(m_.card_device(0));
     if (SplitShared* sp = m_.split() ? m_.split_shared() : nullptr) sp->sync();
     if (stream_) cudaStreamSynchronize(stream_);
     if (backed_ > 0)
@@ -446,6 +540,7 @@ const SdsaCache& Session::sdsa_cache(int global) const {
 }
 
 bool Session::init(std::string& err) {
+    const core::OnDevice on0(m_.card_device(0));
     stream_ = m_.stream();   // every session's: a slot's work never runs beside another's on the shared buffers
     side_ = m_.side(), fork_ev_ = m_.fork_ev(), join_ev_ = m_.join_ev();
     for (cudaEvent_t& e : stage_ev_)

@@ -2,6 +2,7 @@
 // reads the next token's embedding and the model's final state there) and its chain of drafts after an anchor.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -43,7 +44,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
 void Session::draft_rows(int rows, int n, int64_t keys) {
     const MtpWeights& mt = *m_.mtp();
     BatchScratch& b = m_.batch();
-    Work& w = b.w;
+    Work& w = b.card(0).w;
     const int E = g_.n_embd, S = m_.batch_rows();
     const float eps = g_.rms_eps;
     bk::SamplerParams greedy;
@@ -77,6 +78,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
     if (count <= 1 || !m_.mtp() || m_.batch_rows() < count) return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
+    const core::OnDevice on_dev(m_.card_device(0));
     BatchScratch& b = m_.batch();
     const int S = m_.batch_rows();
     std::vector<Session*> on;
@@ -121,11 +123,12 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         return model::Result{model::Status::Error, "mistral5: the drafter: " + e};
     };
     cudaMemcpyAsync(b.dr.io, b.dr.io_h, (size_t) (kMaxDrafts + 1) * S * 4, cudaMemcpyHostToDevice, stream_);
-    const int slot = (int) (b.stage_n++ % kStage);   // the MTP caches' row table, staged as a window's
-    core::window_sync::host_sync(b.stage_ev[slot]);
-    stage_row_kv(slot, true);
-    cudaEventRecord(b.stage_ev[slot], stream_);
-    if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
+    BatchCard& bc = b.card(0);
+    const int slot = (int) (bc.stage_n++ % kStage);   // the MTP caches' row table, staged as a window's
+    core::window_sync::host_sync(bc.stage_ev[slot]);
+    stage_row_kv(slot, true, 0);
+    cudaEventRecord(bc.stage_ev[slot], stream_);
+    if (!m_.experts(0)->begin_window(stream_, err, true)) return fail(err);
     try {
         const bk::PdlScope pdl(true, true);
         draft_rows(rows, most, most_keys);
@@ -200,13 +203,14 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
+    const core::OnDevice on(m_.card_device(0));
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
     m_.draft_ctx(nullptr, 0, anchor, stream_);
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (!m_.experts(0)->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
     const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
     try {
@@ -240,9 +244,10 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
+    const core::OnDevice on(m_.card_device(0));
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
     std::string err;
-    if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (m_.experts(0)->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];

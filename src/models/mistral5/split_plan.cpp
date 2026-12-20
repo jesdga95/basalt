@@ -1,14 +1,10 @@
 // src/models/mistral5/split_plan.cpp - see split_plan.hpp.
 #include "models/mistral5/split_plan.hpp"
-
+#include "models/mistral5/model.hpp"
 #include "models/mistral5/prompt.hpp"
-#include "models/mistral5/session_internal.hpp"
 
-#include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mx_screen.hpp"
-#include "basalt/kernels/window_segs.hpp"
-
 #include <algorithm>
 #include <iterator>
 #include <limits>
@@ -119,74 +115,12 @@ uint64_t main_card_bytes(const Pack& pack, const Geometry& g, KvFmt kv, int64_t 
     return n;
 }
 
-// The bytes `batch_bytes` counts for its batch-window pieces (a reference's alignment per allocation).
-uint64_t alloc_count(uint64_t bytes) { return core::cuda_malloc_bytes(std::max<uint64_t>(bytes, 16)); }
-
-uint64_t batch_row_tables_bytes(int caches) {
-    return alloc_count((uint64_t) std::max(caches, 0) * kBatchCap * sizeof(void*)) +
-           alloc_count((uint64_t) bk::kWindowSegsMax * sizeof(GdpSeg));
-}
-
-uint64_t batch_drafts_bytes(const Geometry& g, int rows) {
-    const uint64_t E = (uint64_t) std::max(g.n_embd, 0), V = (uint64_t) std::max(g.n_vocab, 0), R = (uint64_t) rows;
-    uint64_t n = 0;
-    n += alloc_count((uint64_t) (2 * kMaxDrafts + 1) * R * 4);
-    n += alloc_count(R * E * 4);
-    n += alloc_count(R * 2 * E * 4);
-    n += alloc_count(R * E * 4);
-    n += alloc_count(R * E * 4);
-    n += alloc_count((uint64_t) kMaxDrafts * R * bk::kLogprobStride * 4);
-    n += alloc_count((uint64_t) bk::row_logprobs_scratch_floats(rows, (int) V) * 4);
-    return n;
-}
-
-// The batch window's work buffers alone, as batch_bytes counts them less the solo window, the logits, the batched drafter,
-// the row tables and the graph room.
-uint64_t batch_work_bytes(const Geometry& g, int rows, int64_t ctx) {
-    if (rows <= 0) return 0;
-    uint64_t all0 = batch_bytes(g, 0, ctx), all = batch_bytes(g, rows, ctx);
-    uint64_t extra = all > all0 ? all - all0 : 0;
-    uint64_t rest = (256ull << 20) + alloc_count((uint64_t) rows * (uint64_t) std::max(g.n_vocab, 0) * 4);
-    rest += batch_drafts_bytes(g, rows);
-    rest += batch_row_tables_bytes(g.sdsa_layers() + 1);
-    rest += alloc_count((uint64_t) 2 * kBatchCap * sizeof(uint64_t));
-    rest += alloc_count((uint64_t) kBatchCap * sizeof(int32_t));
-    return extra > rest ? extra - rest : 0;
-}
-
-// The shared scratch of one card's windows: a session window's, a batch window's when rows batch, and its row tables.
-uint64_t work_scratch_bytes(const Geometry& g, int64_t ctx, int batch_rows, int card) {
-    uint64_t sum = 0;
-    Work w;
-    work_layout_for_card(w, g, card, kRows, ctx, nullptr, &sum);
-    if (batch_rows > 0) {
-        sum += batch_work_bytes(g, batch_rows, ctx);
-        const int caches = g.sdsa_layers() + (card == 0 ? 1 : 0);
-        sum += batch_row_tables_bytes(caches);
-    }
-    return sum;
-}
-
-
-// Card 0's shared scratch outside the windows: the log probabilities' scratch and the MTP chain's shared buffers.
-uint64_t main_shared_scratch_bytes(const Geometry& g, int64_t ctx, int batch_rows, bool mtp) {
-    const uint64_t lp = (uint64_t) (bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4;
-    uint64_t sum = core::cuda_malloc_bytes(lp);
-    if (batch_rows > 0) {
-        sum += alloc_count((uint64_t) 2 * kBatchCap * sizeof(uint64_t));
-        sum += alloc_count((uint64_t) kBatchCap * sizeof(int32_t));
-    }
-    if (!mtp) return sum;
-    Work w;
-    work_layout(w, g, 1, ctx, nullptr, &sum);
-    const uint64_t E = (uint64_t) std::max(g.n_embd, 0), V = (uint64_t) std::max(g.n_vocab, 0);
-    sum += core::cuda_malloc_bytes(E * 4);
-    sum += core::cuda_malloc_bytes(2 * E * 4);
-    sum += core::cuda_malloc_bytes(E * 4);
-    sum += core::cuda_malloc_bytes(E * 4);
-    sum += core::cuda_malloc_bytes(V * 4);
-    sum += core::cuda_malloc_bytes((uint64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab) * 4);
-    if (g.n_vocab > 0) sum += core::cuda_malloc_bytes(bk::mx_screen_scratch_bytes(g.n_vocab));
+// The shared scratch of one card's windows: the split's card Work, the batch window's Work and row tables when rows
+// batch (the row tables hold `caches` local cache rows, including card 0's MTP slot when the model has MTP).
+uint64_t work_scratch_bytes(const Geometry& g, int64_t ctx, int batch_rows, int card, int caches) {
+    const int window_rows = batch_rows > kRows ? batch_rows : kRows;
+    uint64_t sum = card_window_bytes(g, card, window_rows, ctx);
+    if (batch_rows > 0) sum += batch_card_bytes(g, batch_rows, ctx, caches);
     return sum;
 }
 
@@ -441,20 +375,31 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
     const int sess = std::max(1, slots);
     for (int c = 0; c < n; ++c) {
         const bool card0 = c == 0;
-        const uint64_t fixed = PromptPath::reserve_bytes(g, ctx) +
-                               work_scratch_bytes(g, ctx, batch_rows, c) +
-                               (uint64_t) sess * session_fixed_bytes(g, mtp, card0) +
-                               kModuleRoom +
-                               (card0 ? main_card_bytes(pack, g, kv, ctx, card0_has_mtp, vision) +
-                                            main_shared_scratch_bytes(g, ctx, batch_rows, card0_has_mtp)
-                                      : 0);
-        plan.spec.fixed.push_back(fixed);
         const uint64_t keep = kSplitMargin + (card0 && reserve_mib > 0 ? (uint64_t) reserve_mib * kMiB : 0);
         const uint64_t free = c < (int) free_per_card.size() ? free_per_card[(size_t) c] : cards[(size_t) c].free;
         const uint64_t room = free > keep ? free - keep : 0;
         plan.room.push_back(room);
         plan.spec.room.push_back(room);
     }
+    const auto fixed_for = [&](const std::vector<int>& caches, uint64_t expert_add) {
+        std::vector<uint64_t> fixed((size_t) n, 0);
+        for (int c = 0; c < n; ++c) {
+            const bool card0 = c == 0;
+            uint64_t bytes = PromptPath::reserve_bytes(g, ctx) +
+                             work_scratch_bytes(g, ctx, batch_rows, c, caches[(size_t) c]) +
+                             (uint64_t) sess * session_fixed_bytes(g, mtp, card0) +
+                             kModuleRoom;
+            if (card0)
+                bytes += main_card_bytes(pack, g, kv, ctx, card0_has_mtp, vision) +
+                         batch_main_bytes(g, batch_rows, ctx, card0_has_mtp) + expert_add;
+            fixed[(size_t) c] = bytes;
+        }
+        return fixed;
+    };
+    std::vector<int> caches((size_t) n, 0);
+    if (batch_rows > 0)
+        for (int c = 0; c < n; ++c) caches[(size_t) c] = g.sdsa_layers() + ((c == 0 && card0_has_mtp) ? 1 : 0);
+    plan.spec.fixed = fixed_for(caches, 0);
 
     // With room past the mandatory bytes, a share of the spare goes to the MoE layers by the tier's copy weights.
     model::GpuCards gpus = flags.gpus;
@@ -472,6 +417,7 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
         plan.spec.room.assign((size_t) n, std::numeric_limits<uint64_t>::max());
     }
 
+    uint64_t expert_fixed_add = 0;
     const int moe_layers = (int) pack.experts.size();
     if (gpus.diag_cut <= 0 && !same && g.n_expert > 0 && moe_layers > 0) {
         uint64_t mandatory = 0, room_total = 0;
@@ -504,15 +450,28 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
                 if (mtp_experts && !plan.spec.fixed.empty()) {
                     const uint64_t full = pack.experts[(size_t) g.n_moe].blob_bytes * (uint64_t) g.n_expert;
                     const uint64_t want = (uint64_t) (budget * layer_weight(g.n_moe) / wsum);
-                    plan.spec.fixed[0] += std::min(want, full);
+                    expert_fixed_add = std::min(want, full);
                 }
             }
         }
     }
 
-    plan.cut = model::split_cut(gpus, plan.spec);
-    if (!plan.cut.error.empty()) return plan;
-
+    for (int iter = 0; iter < 16; ++iter) {
+        plan.spec.fixed = fixed_for(caches, expert_fixed_add);
+        plan.cut = model::split_cut(gpus, plan.spec);
+        if (!plan.cut.error.empty()) return plan;
+        std::vector<int> next((size_t) n, 0);
+        if (batch_rows > 0)
+            for (int c = 0; c < n; ++c)
+                next[(size_t) c] = sdsa_n_of(g, plan.cut.first, c) + ((c == 0 && card0_has_mtp) ? 1 : 0);
+        if (next == caches) break;
+        caches = next;
+        if (iter == 15) {
+            plan.spec.fixed = fixed_for(caches, expert_fixed_add);
+            plan.cut = model::split_cut(gpus, plan.spec);
+            if (!plan.cut.error.empty()) return plan;
+        }
+    }
     for (int c = 0; c < n; ++c) {
         const BlockRange r = card_block_range(plan.cut.first, L, c);
         plan.block_begin.push_back(r.begin);
