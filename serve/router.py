@@ -426,7 +426,7 @@ class Router(RouterStatus):
                     close()
         self.stop_telemetry()
 
-    def sleep_control(self, wake: bool = False) -> str:
+    def sleep_control(self, wake: bool = False, gpu: int | None = None) -> str:
         """An external owner takes or returns the GPU between turns, for every loaded model at once; no swap or request
         may overlap."""
         with self.cv:
@@ -444,10 +444,12 @@ class Router(RouterStatus):
             self._unloading = svcs[-1]
         replicas = [r for svc in svcs for r in self.replicas_for(svc)]
         try:
+            if gpu is not None and len(replicas) != 1:
+                raise ValueError("GPU migration requires exactly one loaded engine")
             result = "not loaded"
             if wake:
                 for replica in replicas:
-                    result = replica.wake()
+                    result = replica.wake(**({"gpu": gpu} if gpu is not None else {}))
                     if result != "awake":
                         break
             else:
@@ -501,7 +503,7 @@ class Router(RouterStatus):
             return "busy"
         return "unloaded" if "unloaded" in results else "not loaded"
 
-    def sleep_model(self, svc, wake: bool = False) -> str:
+    def sleep_model(self, svc, wake: bool = False, gpu: int | None = None) -> str:
         """One model sleeps as idle-sleep does (its VRAM freed, its next request wakes it) or wakes, every loaded replica
         of a pool, while the others serve. It holds the model like an unload: no swap, unload, load or hold overlaps it."""
         with self.cv:
@@ -517,7 +519,9 @@ class Router(RouterStatus):
             self._unloading = svc                       # its new requests wait, and no swap starts
         want = "awake" if wake else "asleep"
         try:
-            results = [r.wake() if wake else r.sleep() for r in replicas]
+            if gpu is not None and len(replicas) != 1:
+                raise ValueError("GPU migration requires exactly one loaded engine")
+            results = [r.wake(**({"gpu": gpu} if gpu is not None else {})) if wake else r.sleep() for r in replicas]
             return next((r for r in results if r != want), want)
         finally:
             with self.cv:

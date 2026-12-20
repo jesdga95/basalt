@@ -336,6 +336,8 @@ class ServiceStatus:
         requested = asked if asked > 0 else serving
         return {
             "service": "basalt", "model": self.model,
+            "sleep_migratable": bool(getattr(self.engine, "sleep_migratable", False)),
+            "gpu_ids": list(getattr(self, "gpu_indices", [])),
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
             "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
             "external_sleep": self.external_sleep,

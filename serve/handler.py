@@ -17,7 +17,7 @@ from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
-                                 ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
+                                 ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting, WakeBlocked)
 from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
@@ -623,20 +623,26 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path in ("/sleep", "/wake"):
-                    if req and set(req) != {"model"}:
-                        raise ValueError('send an empty JSON object, or {"model": NAME}')
-                    if req:                                     # one model, as idle-sleep: its next request wakes it
+                    allowed = {"model", "gpu"} if path == "/wake" else {"model"}
+                    if set(req) - allowed:
+                        raise ValueError('send {}, {"model": NAME}, or for /wake {"gpu": PHYSICAL_INDEX}')
+                    gpu = req.get("gpu")
+                    if "gpu" in req and (type(gpu) is not int or gpu < 0):
+                        raise ValueError("gpu must be a nonnegative physical GPU index")
+                    if "model" in req:                          # one model, as idle-sleep: its next request wakes it
                         router.await_model(req["model"])
                         target = router.service_for(req["model"])
                         if target is None:
                             self._json(404, {"error": {"message": "model not found"}})
                             return
-                        result = router.sleep_model(target, wake=path == "/wake")
+                        result = router.sleep_model(target, wake=path == "/wake", **({"gpu": gpu} if gpu is not None else {}))
                     else:                                       # every loaded model, held until POST /wake
-                        result = router.sleep_control(wake=path == "/wake")
+                        result = router.sleep_control(wake=path == "/wake", **({"gpu": gpu} if gpu is not None else {}))
                     code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
                             else 501 if result == "unsupported" else 503)
                     body = {"status": str(result)}
+                    if code == 200 and gpu is not None:
+                        body["gpu"] = gpu
                     if getattr(result, "reason", None):                 # a refusal: its numbers, then why
                         body = {**result.fields, "status": str(result), "reason": result.reason}
                     self._json(code, body)
@@ -844,6 +850,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self._starting(e)
             except (QueueFull, QueueTimeout) as e:
                 self._queue_refused(e)
+            except WakeBlocked as e:
+                self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except (GpuBusy, EngineStarting, ModelUnavailable) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
             except EngineDied as e:                          # before the answer started

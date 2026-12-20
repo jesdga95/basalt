@@ -262,6 +262,10 @@ class EngineControl:
     def can_sleep(self) -> bool:
         return suspend.available()
 
+    @property
+    def sleep_migratable(self) -> bool:
+        return bool(self.parked and len(self.parked) == 1 and suspend.available())
+
     def sleep(self, ram_check=None, timeout: float = 120.0) -> dict:
         """SLEEP: the engine gives its expert cache's VRAM back (its experts stay in RAM), then the driver moves the
         rest of its GPU state to host memory and releases the VRAM. `ram_check()`, asked once the cache is down, says
@@ -281,22 +285,49 @@ class EngineControl:
             self.asleep = True
             return out
 
-    def wake(self, timeout: float = 120.0, vram_check=None) -> dict:
+    def wake(self, timeout: float = 120.0, vram_check=None, *, gpu: int | None = None) -> dict:
         """The driver puts the GPU state back, then WAKE refills the expert cache from RAM. `vram_check(parked)`,
         asked first, says why the VRAM the state needs is not free (None: it is); WakeBlocked then, the engine untouched
         and still asleep. EngineDied when the GPU state or the caches cannot come back: the engine is ended here, its
         death note the failed wake, so the caller's load starts it again at once."""
         with self.sleep_lock:
-            why = vram_check(self.parked) if vram_check is not None else None
+            parked = self.parked
+            pairs = None
+            if gpu is not None:
+                if not parked or len(parked) != 1:
+                    raise WakeBlocked("GPU migration requires a checkpoint measured on exactly one GPU")
+                source, = parked
+                if gpu != source:
+                    uuids = [vram.gpu_uuid(i) for i in range(vram.gpu_count())]
+                    if not (0 <= gpu < len(uuids) and 0 <= source < len(uuids)
+                            and all(uuids) and len(uuids) == len(set(uuids))):
+                        raise WakeBlocked("cannot resolve the physical GPU UUID map")
+                    # The driver needs a permutation of all devices, including masked devices.
+                    destinations = uuids.copy()
+                    destinations[source], destinations[gpu] = uuids[gpu], uuids[source]
+                    pairs = list(zip(uuids, destinations))
+                    parked = {gpu: parked[source]}
+            why = vram_check(parked) if vram_check is not None else None
             if why is not None:
                 raise WakeBlocked(why)
             t = time.time()
-            why = suspend.resume(self.proc.pid)
+            why = suspend.resume(self.proc.pid, pairs) if pairs else suspend.resume(self.proc.pid)
             self.restore_s = time.time() - t
+            if why is not None and pairs and suspend.checkpointed(self.proc.pid):
+                raise WakeBlocked(why)
             if why is None:
                 self.asleep = False
                 try:
-                    return self._vram_command("WAKE", timeout)
+                    result = self._vram_command("WAKE", timeout)
+                    if pairs:
+                        actual = vram.process_by_gpu(self.proc.pid)
+                        if actual is None or set(actual) != {gpu}:
+                            raise ValueError(f"GPU wake placement was not confirmed on GPU {gpu}")
+                        engine_bin, args, cwd, log, env = self.spawn
+                        self.spawn = (engine_bin, args, cwd, log,
+                                      {**(env or os.environ), "CUDA_VISIBLE_DEVICES": destinations[source]})
+                        self.parked = parked
+                    return result
                 except ValueError as e:                 # its caches could not come back: start it again
                     why = str(e)
             self.asleep = False

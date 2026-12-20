@@ -64,6 +64,28 @@ class SleepyEngine(ProcessEngine):
 
 
 class IdleSleep(unittest.TestCase):
+    def test_explicit_migration_updates_card_only_after_restore(self):
+        self.engine.asleep = True
+        self.svc.gpu_index, self.svc.gpu_indices = 0, [0]
+        self.svc.card = {"gpus": 1, "gpu_ids": [0]}
+        def restore(**kwargs):
+            self.assertEqual(kwargs["gpu"], 1)
+            self.engine.asleep = False
+        with mock.patch.object(self.engine, "wake", side_effect=restore):
+            self.assertEqual(self.svc.wake(gpu=1), "awake")
+        self.assertEqual(self.svc.gpu_indices, [1])
+        self.assertEqual(self.svc.card["gpu_ids"], [1])
+
+    def test_explicit_migration_refusal_keeps_checkpoint_and_hold(self):
+        self.engine.asleep = True
+        self.svc.external_sleep = True
+        with mock.patch.object(self.engine, "wake", side_effect=WakeBlocked("target busy")):
+            with self.assertRaises(WakeBlocked):
+                self.svc.wake(gpu=1)
+        self.assertTrue(self.engine.asleep)
+        self.assertTrue(self.svc.external_sleep)
+        self.assertEqual(self.engine.closes, 0)
+
     def test_idle_ram_refusal_leaves_the_unload_deadline_intact(self):
         self.svc.idle_unload_s = 600
         self.svc.last_request_at = time.time() - 330

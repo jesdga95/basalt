@@ -25,6 +25,7 @@ check that both pages still render.
 - `POST /pause` refuses new inference and load requests with 503 and `Retry-After`. Existing requests continue, and health
   and status remain available. Send `{"unload": true}` to release loaded models too. If the response says `"unload": "busy"`,
   retry after requests drain. A successful server-wide `POST /wake` resumes admission.
+  See [sleeping engine migration](gpu-migration.md) for restoring a single-GPU engine on a different physical GPU.
 - To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
   a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
   generation. Give independent workers distinct identifiers to let them run concurrently.
