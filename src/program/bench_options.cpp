@@ -149,7 +149,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             for (const auto& d : depths) {
                 long long t = 0;
                 if (!parse_depth(d, t)) { err = "-p: bad depth " + d; return false; }
-                o.depths.push_back(t);
+                o.depths.push_back({t});
             }
         } else if (a == "-t") {
             o.sel_decode = true;
