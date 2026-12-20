@@ -548,7 +548,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             const JsonValue* schema = params && params->is(Type::Object) ? params : &any;
             std::string args;
             try {
-                SchemaDocument d = build_schema_document(*schema);
+                SchemaDocument d = build_schema_document(*schema, nullptr, true);
                 if (form.sorted_args && d.root->kind == SchemaNode::Object) {
                     std::stable_sort(d.root->properties.begin(), d.root->properties.end(),
                                      [](const SchemaProperty& a, const SchemaProperty& b) { return a.name < b.name; });
