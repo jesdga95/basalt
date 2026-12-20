@@ -400,7 +400,7 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
 
 bool a16(const void* p) { return ((uintptr_t) p & 15) == 0; }
 int kv_mode_of(const QsaAttnPools& p) {
-    if (p.k_q4 != nullptr || p.v_q4 != nullptr)   // NVFP4 packed blocks, staged into the int8 rows
+    if (p.k_q4 != nullptr || p.v_q4 != nullptr)   // NVFP4 packed blocks, decoded directly into MMA fragments
         return (p.k_q4 != nullptr && p.v_q4 != nullptr && p.kv_fp4 && a16(p.k_q4) && a16(p.v_q4) &&
                 ((uintptr_t) p.k_q4 & 7) == 0) ? 6 : -1;
     if (p.k_q != nullptr)
@@ -432,17 +432,17 @@ template <int KIND> void opt_in_merge(void (*kernel)(AttnArgs), size_t bytes) {
     }
 }
 
-struct VCombineTree {
-    alignas(8) float2 acc[2][HD / 16][2][32];
-    float m[2][G], l[2][G];
+struct VCombine4 {
+    alignas(8) float2 acc[HD / 16][2][32];
+    float m[G], l[G];
 };
 struct VSmem4Direct {
     union {
         struct {
-            alignas(16) unsigned char kr[4][16 * NV4_ROWB];
-            alignas(16) unsigned char vr[4][16 * NV4_ROWB];
+            alignas(16) unsigned char kr[2][16 * NV4_ROWB];
+            alignas(16) unsigned char vr[2][16 * NV4_ROWB];
         } s;
-        VCombineTree cb;
+        VCombine4 cb;
     };
 };
 
@@ -455,10 +455,10 @@ __device__ __forceinline__ unsigned hmul2_u32_d(uint32_t a, __half2 b) {
     return *reinterpret_cast<const unsigned*>(&r);
 }
 
-// Direct-decode NVFP4 verify_attn: 4 warps x 16 keys/tile, 2 tiles per VSPAN (128), zero SMEM FP16 expansion,
-// zero bank conflicts, zero __syncthreads() inside the tile loop, 100% bitwise batch-invariant.
+// Each warp decodes its 16 entries directly into MMA fragments. Keep the same two-way
+// span split, tile order and four dot-product accumulators as verify_attn.
 template <bool SEG>
-__global__ void __launch_bounds__(128, 3) verify_attn_nvfp4(AttnArgs a) {
+__global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
     if constexpr (G == 8) {
         extern __shared__ __align__(16) unsigned char smem_raw[];
         VSmem4Direct& sm = *reinterpret_cast<VSmem4Direct*>(smem_raw);
@@ -507,12 +507,13 @@ __global__ void __launch_bounds__(128, 3) verify_attn_nvfp4(AttnArgs a) {
 
         uint32_t qf[HD / 16][2];
         {
-            const float* q = a.q + ((size_t) z * (a.n_kv_heads * G) + kvh * G + gid) * HD + 4 * lid;
+            const float* q = a.q + ((size_t) z * (a.n_kv_heads * G) + kvh * G + gid) * HD + 2 * lid;
 #pragma unroll
             for (int k = 0; k < HD / 16; ++k) {
-                const float4 x = __ldg(reinterpret_cast<const float4*>(q + 16 * k));
-                qf[k][0] = pack_h2(x.x, x.y);
-                qf[k][1] = pack_h2(x.z, x.w);
+                const float2 x0 = __ldg(reinterpret_cast<const float2*>(q + 16 * k));
+                const float2 x1 = __ldg(reinterpret_cast<const float2*>(q + 16 * k + 8));
+                qf[k][0] = pack_h2(x0.x, x0.y);
+                qf[k][1] = pack_h2(x1.x, x1.y);
             }
         }
 
@@ -523,34 +524,27 @@ __global__ void __launch_bounds__(128, 3) verify_attn_nvfp4(AttnArgs a) {
         for (int n = 0; n < HD / 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
         float m_run[2] = {NEG, NEG}, l_run[2] = {0.0f, 0.0f};
 
-        const int rows1 = load_rows(e0 + 64 + warp * 16);
-        const bool has_t1 = (e0 + 64 + warp * 16) < n_ids;
-
-        const int ntiles = has_t1 ? 2 : 1;
+        int cur_rows = rows0;
+        const int ntiles = min(VTPS, (n_ids - e0 + VT - 1) / VT);
         for (int tile = 0; tile < ntiles; ++tile) {
-            const int cur_rows = (tile == 0) ? rows0 : rows1;
+            const bool more = tile + 1 < ntiles;
+            const int next_rows = more ? load_rows(e0 + (tile + 1) * VT + warp * 16) : -1;
             cp_async_wait<1>();
             __syncwarp();
-            float sq0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            float sq1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float sq[4][4] = {};
             const unsigned char* kbase = sm.s.kr[warp];
-            const int k_off = 2 + 4 * lid;
+            const int k_off = 2 + 2 * lid;
 #pragma unroll
             for (int bi = 0; bi < 8; ++bi) {
                 const unsigned char* r0 = kbase + gid * NV4_ROWB + 18 * bi;
                 const unsigned char* r1 = kbase + (gid + 8) * NV4_ROWB + 18 * bi;
                 const __half2 sp0 = nv4_scale_pair(*reinterpret_cast<const uint16_t*>(r0));
                 const __half2 sp1 = nv4_scale_pair(*reinterpret_cast<const uint16_t*>(r1));
-                uint32_t w0, w1;
-                if ((bi & 1) == 1) {
-                    w0 = *reinterpret_cast<const uint32_t*>(r0 + k_off);
-                    w1 = *reinterpret_cast<const uint32_t*>(r1 + k_off);
-                } else {
-                    w0 = *reinterpret_cast<const uint16_t*>(r0 + k_off) |
-                         ((uint32_t) *reinterpret_cast<const uint16_t*>(r0 + k_off + 2) << 16);
-                    w1 = *reinterpret_cast<const uint16_t*>(r1 + k_off) |
-                         ((uint32_t) *reinterpret_cast<const uint16_t*>(r1 + k_off + 2) << 16);
-                }
+                // Keep the low and high eight dimensions in the same MMA lanes as the expanded tile.
+                const uint32_t w0 = *reinterpret_cast<const uint16_t*>(r0 + k_off) |
+                                    ((uint32_t) *reinterpret_cast<const uint16_t*>(r0 + k_off + 8) << 16);
+                const uint32_t w1 = *reinterpret_cast<const uint16_t*>(r1 + k_off) |
+                                    ((uint32_t) *reinterpret_cast<const uint16_t*>(r1 + k_off + 8) << 16);
                 uint32_t d0[4], d1[4];
                 e2m1x8_f16x2(w0, d0);
                 e2m1x8_f16x2(w1, d1);
@@ -564,15 +558,15 @@ __global__ void __launch_bounds__(128, 3) verify_attn_nvfp4(AttnArgs a) {
                     kf[1] = hmul2_u32_d(__byte_perm(d1[0], d1[1], sel), sc1);
                     kf[2] = hmul2_u32_d(__byte_perm(d0[2], d0[3], sel), sc0);
                     kf[3] = hmul2_u32_d(__byte_perm(d1[2], d1[3], sel), sc1);
-                    mma_16816(h == 0 ? sq0 : sq1, kf, qf[2 * bi + h][0], qf[2 * bi + h][1]);
+                    mma_16816(sq[(2 * bi + h) & 3], kf, qf[2 * bi + h][0], qf[2 * bi + h][1]);
                 }
             }
             float sc[4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) sc[j] = sq0[j] + sq1[j];
+            for (int j = 0; j < 4; ++j) sc[j] = (sq[0][j] + sq[1][j]) + (sq[2][j] + sq[3][j]);
 
             __syncwarp();
-            if (tile == 0 && has_t1) stage_warp(rows1, pools.k_q4, sm.s.kr[warp]);
+            if (more) stage_warp(next_rows, pools.k_q4, sm.s.kr[warp]);
             cp_async_commit();
 
             const bool v0 = __shfl_sync(0xffffffffu, cur_rows, gid) >= 0;
@@ -650,8 +644,9 @@ __global__ void __launch_bounds__(128, 3) verify_attn_nvfp4(AttnArgs a) {
                 }
             }
             __syncwarp();
-            if (tile == 0 && has_t1) stage_warp(rows1, pools.v_q4, sm.s.vr[warp]);
+            if (more) stage_warp(next_rows, pools.v_q4, sm.s.vr[warp]);
             cp_async_commit();
+            cur_rows = next_rows;
         }
         cp_async_wait<0>();
 
@@ -661,51 +656,15 @@ __global__ void __launch_bounds__(128, 3) verify_attn_nvfp4(AttnArgs a) {
             l_run[1] += __shfl_xor_sync(0xffffffffu, l_run[1], o);
         }
         __syncthreads();
-        if ((warp & 1) == 1) {
-            const int pair = warp >> 1;
+        if (warp == 1) {
 #pragma unroll
             for (int n = 0; n < HD / 16; ++n) {
-                sm.cb.acc[pair][n][0][lane] = make_float2(acc[n][0], acc[n][1]);
-                sm.cb.acc[pair][n][1][lane] = make_float2(acc[n][2], acc[n][3]);
+                sm.cb.acc[n][0][lane] = make_float2(acc[n][0], acc[n][1]);
+                sm.cb.acc[n][1][lane] = make_float2(acc[n][2], acc[n][3]);
             }
             if (gid == 0) {
-                sm.cb.m[pair][2 * lid] = m_run[0]; sm.cb.m[pair][2 * lid + 1] = m_run[1];
-                sm.cb.l[pair][2 * lid] = l_run[0]; sm.cb.l[pair][2 * lid + 1] = l_run[1];
-            }
-        }
-        __syncthreads();
-        if ((warp & 1) == 0) {
-            const int pair = warp >> 1;
-            float w0[2], w1[2], mc[2];
-#pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const float m1 = sm.cb.m[pair][2 * lid + j], l1 = sm.cb.l[pair][2 * lid + j];
-                mc[j] = fmaxf(m_run[j], m1);
-                w0[j] = l_run[j] > 0.0f ? v_ex2(m_run[j] - mc[j]) : 0.0f;
-                w1[j] = l1 > 0.0f ? v_ex2(m1 - mc[j]) : 0.0f;
-                m_run[j] = mc[j];
-                l_run[j] = fmaf(l1, w1[j], l_run[j] * w0[j]);
-            }
-#pragma unroll
-            for (int n = 0; n < HD / 16; ++n) {
-                const float2 a01 = sm.cb.acc[pair][n][0][lane];
-                const float2 a23 = sm.cb.acc[pair][n][1][lane];
-                acc[n][0] = fmaf(a01.x, w1[0], acc[n][0] * w0[0]);
-                acc[n][1] = fmaf(a01.y, w1[1], acc[n][1] * w0[1]);
-                acc[n][2] = fmaf(a23.x, w1[0], acc[n][2] * w0[0]);
-                acc[n][3] = fmaf(a23.y, w1[1], acc[n][3] * w0[1]);
-            }
-        }
-        __syncthreads();
-        if (warp == 2) {
-#pragma unroll
-            for (int n = 0; n < HD / 16; ++n) {
-                sm.cb.acc[0][n][0][lane] = make_float2(acc[n][0], acc[n][1]);
-                sm.cb.acc[0][n][1][lane] = make_float2(acc[n][2], acc[n][3]);
-            }
-            if (gid == 0) {
-                sm.cb.m[0][2 * lid] = m_run[0]; sm.cb.m[0][2 * lid + 1] = m_run[1];
-                sm.cb.l[0][2 * lid] = l_run[0]; sm.cb.l[0][2 * lid + 1] = l_run[1];
+                sm.cb.m[2 * lid] = m_run[0]; sm.cb.m[2 * lid + 1] = m_run[1];
+                sm.cb.l[2 * lid] = l_run[0]; sm.cb.l[2 * lid + 1] = l_run[1];
             }
         }
         __syncthreads();
@@ -713,7 +672,7 @@ __global__ void __launch_bounds__(128, 3) verify_attn_nvfp4(AttnArgs a) {
         float w0[2], w1[2], mc[2];
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const float m1 = sm.cb.m[0][2 * lid + j], l1 = sm.cb.l[0][2 * lid + j];
+            const float m1 = sm.cb.m[2 * lid + j], l1 = sm.cb.l[2 * lid + j];
             mc[j] = fmaxf(m_run[j], m1);
             w0[j] = l_run[j] > 0.0f ? v_ex2(m_run[j] - mc[j]) : 0.0f;
             w1[j] = l1 > 0.0f ? v_ex2(m1 - mc[j]) : 0.0f;
@@ -726,8 +685,8 @@ __global__ void __launch_bounds__(128, 3) verify_attn_nvfp4(AttnArgs a) {
         float* pa = part_acc + (size_t) slot * G * HD;
 #pragma unroll
         for (int n = 0; n < HD / 16; ++n) {
-            const float2 a01 = sm.cb.acc[0][n][0][lane];
-            const float2 a23 = sm.cb.acc[0][n][1][lane];
+            const float2 a01 = sm.cb.acc[n][0][lane];
+            const float2 a23 = sm.cb.acc[n][1][lane];
             pa[(2 * lid) * HD + 16 * n + 2 * gid] = fmaf(a01.x, w1[0], acc[n][0] * w0[0]);
             pa[(2 * lid + 1) * HD + 16 * n + 2 * gid] = fmaf(a01.y, w1[1], acc[n][1] * w0[1]);
             pa[(2 * lid) * HD + 16 * n + 2 * gid + 1] = fmaf(a23.x, w1[0], acc[n][2] * w0[0]);
@@ -754,7 +713,7 @@ template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_
         constexpr auto k = verify_attn_nvfp4<SEG>;
         constexpr size_t bytes = sizeof(VSmem4Direct);
         opt_in_merge<8 + SEG>(k, bytes);
-        launch_pdl(k, grid, dim3(128), bytes, st, a);
+        launch_pdl(k, grid, dim3(64), bytes, st, a);
     } else if (n_rows == 1) {
         constexpr auto k = verify_attn<1, VNW_ONE, VSTG_ONE, SEG>;
         constexpr size_t bytes = sizeof(VSmem<VSTG_ONE>);
