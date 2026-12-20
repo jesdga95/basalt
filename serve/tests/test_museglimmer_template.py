@@ -1,4 +1,5 @@
-"""Muse Glimmer's render against transformers' apply_chat_template: the date line, fixed or the day's."""
+"""Muse Glimmer's render against transformers' apply_chat_template: the date line, fixed or the day's, and the schema of a
+JSON response format."""
 from __future__ import annotations
 
 import unittest
@@ -21,6 +22,25 @@ class DateLine(unittest.TestCase):
 
     def test_without_one_the_day_is_written(self):
         self.assertEqual(self.render(), HF.replace("2026-01-02", datetime.now().strftime("%Y-%m-%d")))
+
+
+class JsonFormat(unittest.TestCase):
+    SCHEMA = {"type": "object", "properties": {"z": {"type": "string", "description": "upper case, é <b>"}, "a": {"type": "integer"}},
+              "required": ["z", "a"], "additionalProperties": False}
+    # what transformers' apply_chat_template(..., response_format={"type": "json_schema", "json_schema": {...}}) adds
+    LINE = ("In your final response to the user's latest message the output must adhere to the following json schema: "
+            '{"type": "object", "properties": {"z": {"type": "string", "description": "upper case, é <b>"}, "a": {"type": "integer"}}, '
+            '"required": ["z", "a"], "additionalProperties": false}')
+
+    def test_the_system_message_states_the_schema(self):
+        d, user = MuseGlimmer(), [{"role": "user", "content": "hi"}]
+        named = {"type": "json_schema", "json_schema": {"name": "w", "schema": self.SCHEMA}}
+        for effort, strength in ((None, "512"), ("low", "8")):
+            kw = d.template_kwargs({"current_date": "2026-01-02", **({"reasoning_effort": effort} if effort else {}), **d.format_kwargs(named)})
+            want = HF.replace("Reasoning strength: 512.", f"{self.LINE}\n\nReasoning strength: {strength}.")
+            self.assertEqual(d.template(TEMPLATE).render(user, **kw), want)
+        for other in (None, {"type": "text"}, {"type": "json_object"}):      # the template has words for a schema alone
+            self.assertEqual(d.format_kwargs(other), {})
 
 
 if __name__ == "__main__":

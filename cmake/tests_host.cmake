@@ -82,12 +82,26 @@ basalt_embed_manifest(load_summary_test)
 basalt_cpu_test(NAME load_summary_test COMMAND load_summary_test)
 set_tests_properties(load_summary_test PROPERTIES TIMEOUT 60)
 
+if(Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME bench_selectors_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
+                          BenchFlags.test_empty_workload_selectors_are_rejected)
+  set_tests_properties(bench_selectors_test PROPERTIES
+    ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
+endif()
+
 # the engine as a child process: an error line in a healthy start does not fail it, an exit before READY does (CPU only)
 add_executable(engine_session_test tests/program/engine_session_test.cpp)
 target_link_libraries(engine_session_test PRIVATE engine_session warnings)
 basalt_embed_manifest(engine_session_test)
 basalt_cpu_test(NAME engine_session_test COMMAND engine_session_test)
 set_tests_properties(engine_session_test PROPERTIES TIMEOUT 60)
+if(Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME bench_windows_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_windows_test.py
+                          $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
+  set_tests_properties(bench_windows_test PROPERTIES TIMEOUT 60)
+endif()
 
 # the idle wait's length: when it stays open for a conversation to ripen for parking (CPU only)
 add_executable(park_due_test tests/program/park_due_test.cpp)

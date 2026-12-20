@@ -142,16 +142,23 @@ void Session::kv_room_take() {
     if (!take_back(e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
 }
 
-std::vector<Session::CardKv> Session::kv_by_card() const {
-    return {{m_.device(), pk_.backing()}};
-}
-
 std::string Session::kv_pool_line() const {
     char line[200];
     const core::KvPool& p = m_.kv_pool().pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
     return line;
+}
+
+// The cells and the state are all on the main card (a second card holds experts only), so the INFO cards= line and
+// basalt_gpu_memory_part_bytes{part="kv"} carry what the slot maps: an idle slot's cached conversation too, which
+// basalt_kv_cache_used_tokens leaves out.
+std::vector<Session::CardKv> Session::kv_by_card() const { return {{m_.device(), pk_.backing()}}; }
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    const uint64_t held = m_.kv_pool().reservoir.free_bytes();
+    if (held == 0) return {};
+    return {{m_.device(), held}};
 }
 
 // The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.
