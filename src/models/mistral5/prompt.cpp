@@ -141,9 +141,7 @@ bool PromptPath::init(std::string& err) {
 uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
     const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
-    Work w;
-    uint64_t sum = 0;
-    work_layout(w, g, rows, context, nullptr, &sum);
+    uint64_t sum = prompt_work_bytes(g, rows, context, false);
     sum += mx::act_bytes(R, wide);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
@@ -175,7 +173,7 @@ cudaError_t PromptPath::alloc_all() {
     const size_t bytes = 2 * (size_t) stage_n_ * m_.stage_slot() + 4096;
     bool ok = true;
     if (stage_n_ > 0) staging_ = (uint8_t*) bufs_.take(bytes, ok);
-    if (ok) ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
+    if (ok) ok = work_layout(*w_, g, rows_, m_.context(), bufs_);
     const auto a = [&](size_t b) { return bufs_.take(b, ok); };
     xq_ = a(mx::act_bytes(R, wide));
     bounds1_ = (int32_t*) a(8);
@@ -255,8 +253,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
-    // The prompt layout shares three hidden rows, the normalized latent and all chosen expert rows.
-    const uint64_t shared_row = (3 * g.n_embd + (g.n_used + 1) * g.n_latent) * sizeof(float);
+    const auto savings = [&] {
+        const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false);
+        const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true);
+        return budget > used ? budget - used : 0;
+    };
     int most = most_off();
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
     uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
@@ -273,7 +274,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, rows_ * shared_row);
+        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings());
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
@@ -316,7 +317,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
-    bufs_.left = tier->lent_bytes();
+    // If sharing saves the entire loan, the allocations fit outside it. Protect even its last slot.
+    const uint64_t loan = tier->lent_bytes();
+    const bool protect = loan && loan <= savings();
+    bufs_.left = protect ? 0 : loan;
     stage_n_ = most;
     const cudaError_t status = alloc_all();
     if (status != cudaSuccess) {
@@ -346,6 +350,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                           "pass)", pass_cap(), rows_);
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
+    const uint64_t untouched = protect ? loan : bufs_.left;
     int reused = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
@@ -355,7 +360,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             const core::ExpertTier::Source src = tier->locate(l, e);
             const uint8_t* dev = src.dev;
             if (!dev) {
-                dev = tier->lent_copy(l, e, bufs_.left);
+                dev = tier->lent_copy(l, e, untouched);
                 if (dev) ++reused;
             }
             if (!dev) {
@@ -378,7 +383,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     if (reused)
         basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
-                          (unsigned long long) (bufs_.left >> 20));
+                          (unsigned long long) (untouched >> 20));
     cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     if (cudaStreamSynchronize(st) != cudaSuccess) {

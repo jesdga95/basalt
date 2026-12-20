@@ -10,8 +10,10 @@
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "bench_mma_peak.hpp"
+#include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
 #include "kernel_test.hpp"
+#include "scan_parity.hpp"
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
 
@@ -45,17 +47,10 @@ void expect(bool ok, const char* what) {
 void test_residual() {
     const int R = 5, W = 3072;
     const float eps = 1e-5f, mf = 0.1f;
-    // Power-of-two ranges and a fixed 24-bit fraction give the same hash inputs on every host.
-    const auto uniform = [](size_t n, float lo, float hi, unsigned seed) {
-        Rng rng(seed);
-        std::vector<float> v(n);
-        for (auto& x : v) x = lo + (hi - lo) * rng.unit();
-        return v;
-    };
-    auto st = uniform((size_t) R * kStreams * W, -2, 2, 1), lg = uniform(kStreams, -2, 2, 2), w = uniform(W, 0.5f, 1.5f, 3);
-    auto up = uniform((size_t) R * W, -1, 1, 4), wl = uniform(kStreams, -1, 1, 5), rl = uniform(kStreams, -1, 1, 6);
+    auto st = seeded_uniform((size_t) R * kStreams * W, -2, 2, 1), lg = seeded_uniform(kStreams, -2, 2, 2), w = seeded_uniform(W, 0.5f, 1.5f, 3);
+    auto up = seeded_uniform((size_t) R * W, -1, 1, 4), wl = seeded_uniform(kStreams, -1, 1, 5), rl = seeded_uniform(kStreams, -1, 1, 6);
     float *d_st = dev(st), *d_lg = dev(lg), *d_w = dev(w), *d_up = dev(up), *d_wl = dev(wl), *d_rl = dev(rl);
-    auto up2 = uniform((size_t) R * W, -1, 1, 11), lg2 = uniform(kStreams, -2, 2, 12), w2 = uniform(W, 0.5f, 1.5f, 13);
+    auto up2 = seeded_uniform((size_t) R * W, -1, 1, 11), lg2 = seeded_uniform(kStreams, -2, 2, 12), w2 = seeded_uniform(W, 0.5f, 1.5f, 13);
     float *d_up2 = dev(up2), *d_lg2 = dev(lg2), *d_w2 = dev(w2);
     float *d_out = zeros<float>((size_t) R * W), *d_out2 = zeros<float>((size_t) R * W);
     const size_t qb = (size_t) R * W / 32 * 36;
@@ -338,24 +333,7 @@ void test_gdp() {
         expect(host(f_ab, ab.size()) == host(p_ab, ab.size()), "gdp_conv_prep: decays and betas are bitwise");
         for (void* p : {(void*) f_conv, (void*) f_ab, (void*) f_in, (void*) p_conv, (void*) p_ab}) cudaFree(p);
     }
-    {   // a chunk's rows (a block a vector of 8 rows): the bits of gdp_conv then gdp_prep
-        const int RC = 600;
-        auto pj = rnd((size_t) RC * ld, -1, 1, 51);
-        auto ab2 = rnd((size_t) RC * ABW, -2, 2, 52);
-        float *d_pj = dev(pj), *f_ab = dev(ab2), *p_ab = dev(ab2);
-        float *f_conv = zeros<float>((size_t) RC * C), *p_conv = zeros<float>((size_t) RC * C), *f_in = zeros<float>((size_t) RC * C);
-        gdp_conv_prep(d_pj, ld, d_w, d_st0, RC, s, f_conv, f_in, f_ab, ABW, d_al, d_dt, nullptr);
-        gdp_conv(d_pj, ld, d_w, d_st0, RC, s, p_conv, nullptr, nullptr);
-        gdp_prep(p_conv, p_ab, ABW, d_al, d_dt, RC, s, nullptr);
-        expect(host(f_conv, (size_t) RC * C) == host(p_conv, (size_t) RC * C), "gdp_conv_prep of a chunk: conv and norms are bitwise");
-        expect(host(f_ab, ab2.size()) == host(p_ab, ab2.size()), "gdp_conv_prep of a chunk: decays and betas are bitwise");
-        const auto inc = host(f_in, (size_t) RC * C);
-        bool same = true;
-        for (int r = 0; r < RC; ++r)
-            for (int c = 0; c < C; ++c) same = same && inc[(size_t) r * C + c] == pj[(size_t) r * ld + c];
-        expect(same, "gdp_conv_prep of a chunk: the inputs' copy");
-        for (void* q : {(void*) d_pj, (void*) f_ab, (void*) p_ab, (void*) f_conv, (void*) p_conv, (void*) f_in}) cudaFree(q);
-    }
+    expect(test_conv_prompt(), "prompt convolution, gate, history and strided scan");
     {   // a batch window's segments in one launch each (gdp_conv_prep_segs, gdp_scan_segs): each segment the bits of its own
         // window's calls on its own buffers
         const int row0[2] = {0, 16}, rows[2] = {16, R - 16};
@@ -427,10 +405,12 @@ void test_gdp() {
         const int LW = ABW + H * s.rec_n();
         float* d_abw = zeros<float>((size_t) R * LW);
         cudaMemcpy2D(d_abw, (size_t) LW * 4, d_ab, (size_t) ABW * 4, (size_t) ABW * 4, R, cudaMemcpyDeviceToDevice);
-        gdp_gram(d_conv, d_abw, LW, R, s, nullptr);
+        gdp_gram(d_conv, C, d_abw, LW, R, s, nullptr);
         float* d_S2 = dev(S0);
         float* d_o2 = zeros<float>(oref.size());
-        gdp_scan_prompt(d_conv, d_abw, LW, d_S2, d_S2, R, s, d_o2, nullptr);
+        gdp_scan_prompt(d_conv, C, d_abw, LW, d_S2, d_S2, R, s, d_o2, nullptr);
+        report_error("prompt scan output", host(d_o2, oref.size()), oref);
+        report_error("prompt scan state", host(d_S2, S.size()), S);
         expect(rel_err(host(d_o2, oref.size()), oref, 1e-2) < 1e-3, "gdp_scan_prompt output");
         expect(rel_err(host(d_S2, S.size()), S, 1e-2) < 1e-3, "gdp_scan_prompt state");
         std::printf("gdp_scan vs FP64: output %.2e state %.2e; gdp_scan_prompt: output %.2e state %.2e\n", rel_err(out, oref, 1e-2),
@@ -481,10 +461,14 @@ void test_gdp() {
         const int LW = AB + full.heads * full.rec_n();
         float* b_abw = zeros<float>((size_t) RB * LW);
         cudaMemcpy2D(b_abw, (size_t) LW * 4, b_ab, (size_t) AB * 4, (size_t) AB * 4, RB, cudaMemcpyDeviceToDevice);
-        gdp_gram(b_conv, b_abw, LW, RB, full, nullptr);
-        std::printf("bench gdp_gram 2048 rows x 24 heads: %.0f us\n", time_us([&] { gdp_gram(b_conv, b_abw, LW, RB, full, nullptr); }, 5));
-        std::printf("bench gdp_scan_prompt 2048 rows x 24 heads: %.0f us\n",
-                    time_us([&] { gdp_scan_prompt(b_conv, b_abw, LW, b_S, b_S, RB, full, b_o, nullptr); }, 5));
+        gdp_gram(b_conv, CB, b_abw, LW, RB, full, nullptr);
+        const double gram = time_us([&] { gdp_gram(b_conv, CB, b_abw, LW, RB, full, nullptr); }, 5);
+        const double scan = time_us([&] { gdp_scan_prompt(b_conv, CB, b_abw, LW, b_S, b_S, RB, full, b_o, nullptr); }, 5);
+        const int records = full.heads * full.rec_n();
+        const double gram_bytes = 4. * RB * (full.q_cols() + full.k_cols() + records);
+        const double scan_bytes = 4. * (RB * (CB + records + full.out_cols()) + 2 * full.out_cols() * kGdpK);
+        std::printf("bench gdp_gram 2048 rows x 24 heads: %.1f us, %.0f effective GB/s\n", gram, gram_bytes / (gram * 1000.));
+        std::printf("bench gdp_scan_prompt 2048 rows x 24 heads: %.1f us, %.0f effective GB/s\n", scan, scan_bytes / (scan * 1000.));
         cudaFree(b_abw);
     }
     for (void* p : {(void*) d_proj, (void*) d_w, (void*) d_st0, (void*) d_ab, (void*) d_al, (void*) d_dt, (void*) d_conv,
@@ -972,6 +956,7 @@ int main(int argc, char** argv) {
         test_residual();
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();
+        expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
         test_gdp_commit();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);

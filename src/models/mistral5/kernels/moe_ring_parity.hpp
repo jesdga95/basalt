@@ -53,6 +53,35 @@ inline bool test_moe_ring() {
         ring.store(0, std::memory_order_relaxed);
         done.store(v + 1, std::memory_order_release);
     }
+    // Reuse the mapped input space as the host's reply. Only pairs on the host may replace their output.
+    constexpr int pairs = 4 * K;
+    static_assert(pairs * W + 1 <= R * W);
+    std::copy_n(x.data(), pairs * W + 1, h->x);
+    for (int n : {1, 4, 16, pairs}) {
+        std::vector<int32_t> selected(pairs);
+        for (int i = 0; i < pairs; ++i) selected[i] = i * 17 % pairs < n;
+        auto* ds = dev(selected);
+        for (int offset : {0, 1}) {
+            std::vector<float> want(pairs * W + 1, -2.f);
+            cudaMemcpy(out, want.data(), want.size() * sizeof(float), cudaMemcpyHostToDevice);
+            for (int i = 0; i < pairs; ++i)
+                if (selected[i]) std::copy_n(h->x + i * W + offset, W, want.data() + i * W + offset);
+            done.store(64, std::memory_order_release);
+            auto merge = [&] {
+                moe_merge(ds, 4, K, tab, d->x + offset, out + offset, W, &d->bell, seq, nullptr);
+            };
+            if (offset) {
+                merge();
+            } else {
+                const double us = time_us(merge, 200);
+                std::printf("bench moe_merge %d host pairs x %d: %.2f us, %.2f GB/s\n", n, W, us,
+                            n * W * sizeof(float) / (us * 1000.0));
+            }
+            auto got = host(out, want.size());
+            ok &= std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0;
+        }
+        cudaFree(ds);
+    }
     // Abort releases the unanswered visit. A later visit must leave the payload and the unanswered ticket alone.
     publish(4, 3, 0);
     if (cudaDeviceSynchronize() != cudaSuccess || !ring.load()) throw std::runtime_error("moe_ring unanswered visit");
