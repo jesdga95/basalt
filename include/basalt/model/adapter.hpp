@@ -251,12 +251,6 @@ public:
     }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
-    /// True when skipping draft_batch on a round leaves the drafter's context valid for later rounds
-    /// (e.g. a block drafter whose context commits in decode_kept, unlike a chained drafter updated in draft_batch).
-    virtual bool can_skip_draft() const { return false; }
-    /// True when draft_batch cost scales with the requested draft count (e.g. a chained autoregressive drafter),
-    /// so the planner bounds each slot's draft ask to its current window plus lookahead instead of max_window() - 1.
-    virtual bool sequential_drafter() const { return false; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().

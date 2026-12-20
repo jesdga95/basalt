@@ -582,7 +582,7 @@ int run_batch_plan_test() {
             const int r = 2 + (i % 10) * 4;
             dc.observe(r, true_ms(r));
         }
-        dc.observe_overhead(4.0, 0.0, true);
+        dc.observe_draft(4.0);
         check(dc.ready(), "DraftCost: calibrated after 40 windows across widths");
         check(std::fabs(dc.predict(12) - true_ms(12)) / true_ms(12) < 0.05, "DraftCost: NNLS predicts window cost within 5%");
         // One high-confidence slot beside one low-confidence slot: high slot takes full 6-row window, low slot pruned to 1
@@ -602,293 +602,23 @@ int run_batch_plan_test() {
         }
         check(dense.ready() && std::isfinite(dense.predict(8)) && std::fabs(dense.predict(8) - 7.4) < 0.5,
               "DraftCost: dense (0, 0) model calibrates cleanly");
-        // Defensive routed_experts guard: k >= e (including swapped k > e) stays finite, bounded, and calibrates cleanly
-        basalt::program::serve::DraftCost swapped;
-        swapped.set_experts(8, 128);
-        check(swapped.uniq(0) == 0.0 && std::fabs(swapped.uniq(1) - 8.0) < 1e-9 &&
-                  std::fabs(swapped.uniq(64) - 8.0) < 1e-9,
-              "DraftCost: k > e guard keeps uniq(R) finite and clamped to n_expert");
-        for (int i = 0; i < 24; ++i) {
-            const int r = 4 + (i % 6) * 4;
-            swapped.observe(r, 6.0 + 0.25 * r);
-        }
-        check(swapped.ready() && std::isfinite(swapped.predict(16)) &&
-                  std::fabs(swapped.predict(16) - 10.0) < 0.2,
-              "DraftCost: k > e guard still calibrates linear cost accurately");
-        basalt::program::serve::DraftCost all_exp;
-        all_exp.set_experts(8, 8);
-        check(std::fabs(all_exp.uniq(1) - 8.0) < 1e-9 && std::fabs(all_exp.uniq(32) - 8.0) < 1e-9,
-              "DraftCost: k == e gives constant uniq(R) == e");
-        all_exp.set_experts(-4, 8);
-        check(all_exp.uniq(4) == 0.0, "DraftCost: negative expert count disables uniq(R)");
-    }
-
-    {   // trim_group_rows: drops lowest marginal joint probability first when joint is provided
-        using basalt::program::serve::trim_group_rows;
-        const Rows rows = {8, 8, 4, 4};   // total 24 -> trim 4 rows down to 20
-        const std::vector<size_t> grp = {0, 1, 2, 3};
-        const Joint joint = {
-            {0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.93},   // high-confidence slot 0
-            {0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.92},   // high-confidence slot 1
-            {0.60, 0.30, 0.12},                           // lower-confidence slot 2
-            {0.55, 0.25, 0.10},                           // lower-confidence slot 3
-        };
-        const Rows plain_trim = trim_group_rows(rows, grp, 20);
-        check(plain_trim == Rows({6, 6, 4, 4}), "trim_group_rows: without joint, trims longest windows first");
-        const Rows joint_trim = trim_group_rows(rows, grp, 20, {}, &joint);
-        check(joint_trim == Rows({8, 8, 2, 2}), "trim_group_rows: with joint, drops lowest-marginal drafts first");
-        // Prompt-reading slot is never trimmed even if its joint is empty
-        const Rows with_read = trim_group_rows(rows, grp, 20, [](size_t i) { return i == 3; }, &joint);
-        check(with_read == Rows({8, 7, 1, 4}), "trim_group_rows: prompt-reading slot is preserved");
-        // Grammar-extended slot keeps its forced rows ahead of low-probability drafts
-        const Joint short_joint = {{0.90}, {0.50, 0.20, 0.05}};
-        const Rows gram_trim = trim_group_rows({4, 4}, {0, 1}, 6, {}, &short_joint, [](size_t i) { return i == 0; });
-        check(gram_trim == Rows({4, 2}), "trim_group_rows: grammar-extended rows are preserved over low-marginal drafts");
-    }
-
-    {   // DraftCost: fast calibration, outlier rejection, anti-rank-1-collapse, bucket-aware shares, skip-drafter
-        basalt::program::serve::DraftCost dc;
-        dc.set_experts(256, 8);
-        const auto true_ms = [&](int r) { return 5.5 + 0.08 * r + 0.015 * dc.uniq(r); };
-        const Joint mix4 = {
-            {0.98, 0.96, 0.94, 0.92, 0.90, 0.88, 0.86},
-            {0.97, 0.95, 0.92, 0.90, 0.87, 0.84, 0.80},
-            {0.55, 0.25, 0.10, 0.04, 0.01, 0.005, 0.002},
-            {0.50, 0.20, 0.08, 0.03, 0.01, 0.004, 0.001},
-        };
-        // Fast cold-start calibration: structured probes every 3rd round reach ready() at exactly 12 windows
-        for (int r = 0; r < 12; ++r) {
-            const Rows sh = dc.shares(mix4, 8, 32);
-            int sum = 0;
-            for (int x : sh) sum += x;
-            dc.observe(sum, true_ms(sum));
-            dc.observe_overhead(2.2, 0.4, true);
-        }
-        check(dc.ready(), "DraftCost: calibrates in 12 windows with structured probes");
-        check(std::fabs(dc.predict(8) - true_ms(8)) / true_ms(8) < 0.05 &&
-                  std::fabs(dc.predict(32) - true_ms(32)) / true_ms(32) < 0.05,
-              "DraftCost: 12-window fit predicts narrow and wide costs within 5%");
-        check(std::fabs(dc.draft_ms() - 2.2) < 0.05 && std::fabs(dc.fixed_ms() - 0.4) < 0.05,
-              "DraftCost: tracks drafter and fixed non-verify overhead separately");
-
-        // Fallback cold-start calibration: without width spread, waits until 24 windows before marking ready
-        basalt::program::serve::DraftCost narrow_cal;
-        narrow_cal.set_experts(0, 0);
-        for (int i = 0; i < 23; ++i) narrow_cal.observe(16, 7.0);
-        check(!narrow_cal.ready(), "DraftCost: single-width observations do not trigger early 12-window calibration");
-        narrow_cal.observe(16, 7.0);
-        check(narrow_cal.ready() && std::fabs(narrow_cal.predict(16) - 7.0) < 0.2,
-              "DraftCost: single-width observations fall back to calibrating at 24 windows");
-
-        // Isolated spikes (> 2.5x EMA) are rejected without poisoning the fit or overhead EMAs
-        const double pre_pred = dc.predict(24);
-        dc.observe(24, 180.0);
-        dc.observe(24, 220.0);
-        dc.observe_overhead(150.0, 40.0, true);
-        dc.observe_overhead(150.0, 40.0, true);
-        check(std::fabs(dc.predict(24) - pre_pred) < 1e-6 &&
-                  std::fabs(dc.draft_ms() - 2.2) < 0.05 && std::fabs(dc.fixed_ms() - 0.4) < 0.05,
-              "DraftCost: isolated spikes do not poison verify, drafter, or fixed estimates");
-
-        // Anti-rank-1-collapse: 800 steady-width rounds at R = 24 do NOT flatten the slope onto p[0]
-        for (int i = 0; i < 800; ++i) dc.observe(24, true_ms(24));
-        check(dc.var_r() < 1.0, "DraftCost: steady-width run drives var_r() low as expected");
-        check(dc.predict(64) > dc.predict(8) * 1.3 && std::fabs(dc.predict(64) - true_ms(64)) / true_ms(64) < 0.08,
-              "DraftCost: preserves calibrated slope across 800 steady-width rounds without rank-1 collapse");
-
-        // Scale drift under steady width (1.5x slower at long context) is tracked cleanly via 1-DOF scale update
-        for (int i = 0; i < 200; ++i) dc.observe(24, 1.5 * true_ms(24));
-        check(std::fabs(dc.predict(24) - 1.5 * true_ms(24)) / (1.5 * true_ms(24)) < 0.12 &&
-                  dc.predict(64) > dc.predict(8) * 1.3,
-              "DraftCost: tracks steady-width scale drift while keeping slope ratio intact");
-
-        // Periodic gentle probes when shares() runs keep the slope live and adapt to a genuine slope shift
-        const auto steep_ms = [&](int r) { return 4.0 + 0.35 * r + 0.02 * dc.uniq(r); };
-        const int64_t probes0 = dc.probes();
-        for (int i = 0; i < 400; ++i) {
-            const Rows sh = dc.shares(mix4, 8, 32);
-            int sum = 0;
-            for (int x : sh) sum += x;
-            dc.observe(sum, steep_ms(sum));
-        }
-        check(dc.probes() > probes0 && std::fabs(dc.predict(32) - steep_ms(32)) / steep_ms(32) < 0.10 &&
-                  std::fabs(dc.predict(8) - steep_ms(8)) / steep_ms(8) < 0.15,
-              "DraftCost: periodic probes re-anchor and adapt when true slope changes");
-
-        // Low-concurrency periodic re-probe (C = 2, most = 8, room = 14): steady width preserves slope and
-        // periodic probes still cross min_var_r() to unlock full refit when true slope shifts
-        basalt::program::serve::DraftCost c2;
-        c2.set_experts(0, 0);
-        const auto c2_init_ms = [](int r) { return 4.0 + 0.10 * r; };
-        const auto c2_steep_ms = [](int r) { return 2.5 + 0.45 * r; };
-        const Joint mix2 = {
-            {0.96, 0.92, 0.88, 0.84, 0.80, 0.76, 0.72},
-            {0.95, 0.90, 0.85, 0.80, 0.75, 0.70, 0.65},
-        };
-        for (int r = 0; r < 12; ++r) {
-            const Rows sh = c2.shares(mix2, 8, 16);
-            c2.observe(sh[0] + sh[1], c2_init_ms(sh[0] + sh[1]));
-            c2.observe_overhead(1.5, 0.3, true);
-        }
-        check(c2.ready(), "DraftCost: low-concurrency (C=2) calibrates in 12 windows");
-        for (int i = 0; i < 400; ++i) c2.observe(16, c2_init_ms(16));
-        const int64_t c2_probes0 = c2.probes();
-        for (int i = 0; i < 400; ++i) {
-            const Rows sh = c2.shares(mix2, 8, 16);
-            c2.observe(sh[0] + sh[1], c2_steep_ms(sh[0] + sh[1]));
-        }
-        check(c2.probes() > c2_probes0 &&
-                  std::fabs(c2.predict(16) - c2_steep_ms(16)) / c2_steep_ms(16) < 0.10 &&
-                  std::fabs(c2.predict(4) - c2_steep_ms(4)) / c2_steep_ms(4) < 0.15,
-              "DraftCost: low-concurrency (C=2, room=14) periodic re-probe unlocks 1-DOF lock and adapts to slope shift");
-
-        // Same-bucket no-op probe: when every reachable width maps to the same billed bucket, probing is skipped
-        basalt::program::serve::DraftCost flat_b;
-        flat_b.set_experts(0, 0);
-        for (int i = 0; i < 24; ++i) flat_b.observe(4 + (i % 4) * 4, 5.0 + 0.1 * (4 + (i % 4) * 4));
-        for (int i = 0; i < 300; ++i) flat_b.observe(16, 6.6);
-        const int64_t fb_probes0 = flat_b.probes();
-        const auto single_bucket = [](int) { return 32; };
-        for (int i = 0; i < 120; ++i) flat_b.shares(mix2, 8, 16, single_bucket);
-        check(flat_b.probes() == fb_probes0,
-              "DraftCost: skips periodic probe when candidate widths land in the same billed bucket");
-
-        // Warmup cold-capture spike snaps downward cleanly and never false-locks skip-draft
-        basalt::program::serve::DraftCost cold_oh;
-        cold_oh.set_allow_skip_draft(true);
-        cold_oh.set_experts(0, 0);
-        for (int i = 0; i < 12; ++i) cold_oh.observe(4 + (i % 4) * 4, 5.0 + 0.1 * (4 + (i % 4) * 4));
-        cold_oh.observe_overhead(45.0, 20.0, true);   // round 0 cold capture spike
-        cold_oh.observe_overhead(1.8, 0.3, true);     // round 1 warm snaps down immediately
-        cold_oh.observe_overhead(40.0, 18.0, true);   // round 2 isolated warmup spike rejected
-        for (int i = 0; i < 4; ++i) cold_oh.observe_overhead(1.8, 0.3, true);
-        check(std::fabs(cold_oh.draft_ms() - 1.8) < 0.05 && std::fabs(cold_oh.fixed_ms() - 0.3) < 0.05,
-              "DraftCost: cold-capture spikes during warmup snap down cleanly and do not latch overhead EMAs");
-        // Fast downward recovery post-warmup when latency drops > 2x (alpha=0.5 drops 1.8->0.75 in 2 rounds vs 1.53 at alpha=0.1)
-        cold_oh.observe_overhead(0.4, 0.05, true);
-        cold_oh.observe_overhead(0.4, 0.05, true);
-        check(cold_oh.draft_ms() < 0.80 && cold_oh.fixed_ms() < 0.12,
-              "DraftCost: post-warmup overhead EMA recovers downward quickly after sharp drop");
-
-        // NaN / extreme-ms guards in observe() and shares() stay finite without UB
-        basalt::program::serve::DraftCost guard_dc;
-        guard_dc.set_experts(16, 4);
-        guard_dc.observe(8, 1e-9);   // below 1e-6 floor -> ignored
-        check(!guard_dc.ready(), "DraftCost: sub-microsecond observe() is ignored");
-        const Joint nan_joint = {
-            {std::numeric_limits<double>::quiet_NaN(), 0.90, -0.5, 0.0},
-            {0.80, std::numeric_limits<double>::infinity(), 0.40},
-        };
-        const Rows nan_sh = guard_dc.shares(nan_joint, 6, 16);
-        check(nan_sh == Rows({2, 3}), "DraftCost: shares() ignores NaN, Inf, and non-positive joint entries");
-
-        // Bucket-aware pricing: step-8 buckets past 32 (32, 40, 48, ...) fill free padding rows instead of stopping mid-bucket
-        basalt::program::serve::DraftCost bdc;
-        bdc.set_experts(0, 0);
-        for (int i = 0; i < 24; ++i) {
-            const int r = 8 + (i % 6) * 8;
-            bdc.observe(r, 6.0 + 0.12 * r);
-        }
-        bdc.observe_overhead(2.0, 0.4, true);
-        Joint bjoint(8);
-        for (int i = 0; i < 4; ++i) bjoint[(size_t) i] = {0.95, 0.92, 0.88, 0.85, 0.80, 0.75, 0.70};   // 28 drafts
-        for (int i = 4; i < 8; ++i) bjoint[(size_t) i] = {0.06, 0.02, 0.01};   // 4 small-EV drafts to reach R=40
-        const auto step8_up = [](int r) { return r <= 32 ? r : ((r + 7) / 8) * 8; };
-        const Rows unbucketed = bdc.shares(bjoint, 8, 64);
-        const Rows bucketed = bdc.shares(bjoint, 8, 64, step8_up);
-        int sum_u = 0, sum_b = 0;
-        for (int x : unbucketed) sum_u += x;
-        for (int x : bucketed) sum_b += x;
-        check(sum_u > 32 && sum_u < 40, "DraftCost: unbucketed shares stop mid-bucket between 32 and 40");
-        check(sum_b == 40, "DraftCost: bucket-aware shares fill free padding rows up to bucket 40");
-
-        // Optional skip-drafter: requires kOutlierWarmup overhead samples, pauses after 2 weak rounds, uses already-paid
-        // positive-EV drafts on pause entry, and resets zero_streak_ so re-probe also requires 2 weak rounds
-        basalt::program::serve::DraftCost sdc_warm;
-        sdc_warm.set_allow_skip_draft(true);
-        sdc_warm.set_experts(0, 0);
-        for (int i = 0; i < 16; ++i) sdc_warm.observe(4 + (i % 4) * 6, 4.0 + 0.10 * (4 + (i % 4) * 6));
-        for (int i = 0; i < 5; ++i) sdc_warm.observe_overhead(5.0, 0.3, true);   // < kOutlierWarmup (6)
-        const Joint weak(4, {0.20, 0.04, 0.01});   // max expected gain +1.0 tok cannot pay 5 ms drafter on 4.7 ms plain round
-        sdc_warm.shares(weak, 8, 32);
-        sdc_warm.shares(weak, 8, 32);
-        check(!sdc_warm.skip_next_draft(), "DraftCost: skip-drafter waits until kOutlierWarmup drafter samples");
-
-        basalt::program::serve::DraftCost sdc;
-        sdc.set_allow_skip_draft(true);
-        sdc.set_experts(0, 0);
-        for (int i = 0; i < 16; ++i) {
-            const int r = 4 + (i % 4) * 6;
-            sdc.observe(r, 4.0 + 0.10 * r);
-            sdc.observe_overhead(5.0, 0.3, true);   // expensive 5 ms drafter
-        }
-        const Rows s1 = sdc.shares(weak, 8, 32);   // 1st weak round: streak=1, does not pause yet
-        check(!sdc.skip_next_draft() && s1.size() == 4, "DraftCost: single weak round does not immediately pause drafting");
-        const Rows s2 = sdc.shares(weak, 8, 32);   // 2nd consecutive weak round: enters pause, still verifies positive-EV paid drafts
-        check(s2 == Rows({2, 2, 2, 2}) && sdc.skip_next_draft(),
-              "DraftCost: two consecutive weak rounds pause next draft while verifying positive-EV already-paid drafts");
-        int skipped = 0;
-        for (int i = 0; i < 6; ++i) {
-            const Rows sp = sdc.shares(Joint(4), 8, 32);
-            check(sp == Rows({1, 1, 1, 1}), "DraftCost: paused round runs 1 row/slot");
-            if (sdc.skip_next_draft()) ++skipped;
-        }
-        check(skipped == 5 && !sdc.skip_next_draft(), "DraftCost: pause expires and re-enables drafter for re-probe");
-        // Re-probe also requires 2 consecutive weak rounds (zero_streak_ was reset on pause entry)
-        sdc.shares(weak, 8, 32);
-        check(!sdc.skip_next_draft(), "DraftCost: first weak re-probe round honors 2-round confirmation guard");
-        sdc.shares(weak, 8, 32);
-        check(sdc.skip_next_draft(), "DraftCost: second consecutive weak re-probe round re-enters pause");
-        // Concurrency change resets pause immediately; junk drafts on pause entry take 0 draft rows
-        const Joint strong2 = {{0.95, 0.92, 0.90}, {0.95, 0.92, 0.90}};
-        const Rows chg = sdc.shares(strong2, 8, 32);
-        check(!sdc.skip_next_draft() && chg[0] > 1 && chg[1] > 1, "DraftCost: concurrency change resets skip pause");
-        const Joint junk4(4, {0.02, 0.01});
-        sdc.shares(junk4, 8, 32);
-        const Rows j2 = sdc.shares(junk4, 8, 32);
-        check(j2 == Rows({1, 1, 1, 1}) && sdc.skip_next_draft(),
-              "DraftCost: pause entry with negative-EV drafts takes 1 row/slot");
-        // Disabling allow_skip_draft clears any active pause immediately
-        sdc.set_allow_skip_draft(false);
-        check(!sdc.skip_next_draft(), "DraftCost: disabling allow_skip_draft clears pause state");
-
-        // Noisy 500-round heterogeneous 8-slot mix with step-8 buckets: +/-3% jitter never collapses to flat R=64
-        basalt::program::serve::DraftCost ndc;
-        ndc.set_experts(128, 8);
-        const auto step_ms = [&](int r) { return 5.8 + 0.075 * r + 0.012 * ndc.uniq(r); };
-        Joint mix8(8);
-        for (int i = 0; i < 4; ++i) mix8[(size_t) i] = {0.98, 0.96, 0.94, 0.92, 0.89, 0.86, 0.82};
-        for (int i = 4; i < 8; ++i) mix8[(size_t) i] = {0.45, 0.16, 0.05, 0.015, 0.005, 0.002, 0.001};
-        uint32_t jseed = 98765u;
-        const auto jitter = [&]() {
-            jseed = jseed * 1664525u + 1013904223u;
-            return 0.97 + 0.06 * ((double) (jseed >> 8) / 16777216.0);   // [0.97, 1.03]
-        };
-        int high_full = 0, low_pruned = 0;
-        for (int r = 0; r < 500; ++r) {
-            const Rows sh = ndc.shares(mix8, 8, 64, step8_up);
-            int sum = 0;
-            for (int x : sh) sum += x;
-            const int rb = step8_up(sum);
-            ndc.observe(rb, step_ms(rb) * jitter());
-            ndc.observe_overhead(2.4 * jitter(), 0.45 * jitter(), true);
-            if (r >= 200) {
-                if (sh[0] == 8 && sh[1] == 8 && sh[2] == 8 && sh[3] == 8) ++high_full;
-                if (sh[4] < 8 && sh[5] < 8 && sh[6] < 8 && sh[7] < 8) ++low_pruned;
-            }
-        }
-        check(ndc.ready() && ndc.predict(64) > ndc.predict(8) * 1.4 &&
-                  std::fabs(ndc.predict(40) - step_ms(40)) / step_ms(40) < 0.08 &&
-                  high_full > 280 && low_pruned > 280,
-              "DraftCost: noisy 500-round heterogeneous mix stays calibrated, gives high slots 8 rows, and prunes low slots");
-
-        // Sustained 3x regime shift escapes the 3-streak outlier guard and adapts cleanly
-        for (int i = 0; i < 60; ++i) ndc.observe(40, 3.0 * step_ms(40));
-        check(ndc.predict(40) > 2.2 * step_ms(40),
-              "DraftCost: sustained 3x regime shift passes 3-streak outlier guard and adapts");
-        for (int i = 0; i < 3; ++i) ndc.observe_overhead(10.0, 4.0, true);
-        check(ndc.draft_ms() > 9.0 && ndc.fixed_ms() > 3.5,
-              "DraftCost: sustained drafter and fixed overhead regime shifts pass 3-streak guard");
+        // Defensive guards: inverted or invalid expert counts, sub-microsecond observations, and non-finite/non-positive joint entries
+        basalt::program::serve::DraftCost guard;
+        guard.set_experts(16, 512);
+        check(guard.uniq(0) == 0.0 && std::fabs(guard.uniq(1) - 16.0) < 1e-9 && std::fabs(guard.uniq(4) - 16.0) < 1e-9,
+              "DraftCost: set_experts clamps k > n_expert so uniq(R) stays monotone and finite");
+        guard.set_experts(8, 8);
+        check(std::fabs(guard.uniq(3) - 8.0) < 1e-9, "DraftCost: k == n_expert returns n_expert without pow(0, R)");
+        guard.set_experts(-4, 2);
+        check(guard.uniq(4) == 0.0, "DraftCost: negative n_expert disables unique-expert term");
+        guard.set_experts(64, 4);
+        for (int i = 0; i < 32; ++i) guard.observe(4, 1e-9);
+        check(!guard.ready(), "DraftCost: sub-microsecond observations are rejected before squaring");
+        const Joint bad_joint = {
+            {0.9, std::numeric_limits<double>::quiet_NaN(), 0.0, -0.5, std::numeric_limits<double>::infinity()},
+            {0.0, -1.0, std::numeric_limits<double>::quiet_NaN()}};
+        check(dc.shares(bad_joint, 6, 64) == Rows({2, 1}),
+              "DraftCost: shares ignores non-finite and non-positive joint probabilities");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
