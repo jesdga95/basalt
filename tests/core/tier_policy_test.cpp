@@ -927,6 +927,60 @@ int main() {
     CHECK(slot_state_room(200, 64, true) == 12800);
     CHECK(slot_state_room(200, 0, true) == 200);
 
+    // scale_share and split_ram_budgets: shared RAM pool across split stages
+    {
+        const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+        // 64-bit overflow safety and exact bounds in scale_share
+        CHECK(scale_share(100, 50, 0) == 0 && scale_share(0, 50, 100) == 0 && scale_share(100, 0, 100) == 0);
+        CHECK(scale_share(100, 150, 100) == 100);
+        CHECK(scale_share(UINT64_MAX, 1, 2) == UINT64_MAX / 2);
+        CHECK(scale_share(UINT64_MAX, 2, 3) == (UINT64_MAX / 3) * 2);
+        CHECK(scale_share(1ull << 62, 1ull << 61, 1ull << 62) == (1ull << 61));
+        CHECK(scale_share((1ull << 62) + 9, (1ull << 61) + 3, (1ull << 62) + 9) == (1ull << 61) + 3);
+
+        // Auto split on tight host RAM (50 GiB free across two 60 GiB stages): balanced split, neither stage starved
+        const auto b_auto = split_ram_budgets({{60 * GiB, 200 * MiB}, {60 * GiB, 200 * MiB}}, 50 * GiB);
+        CHECK(b_auto.size() == 2 && b_auto[0] == 25 * GiB && b_auto[1] == 25 * GiB);
+        // Tight explicit budget (29 GiB with 8 GiB reserve): total capped at 29 GiB across both stages
+        const auto b_29 = split_ram_budgets({{64 * GiB, 200 * MiB}, {64 * GiB, 200 * MiB}}, 29 * GiB);
+        CHECK(b_29[0] + b_29[1] == 29 * GiB && b_29[0] == 29 * GiB / 2 && b_29[1] == 29 * GiB - b_29[0]);
+        // Explicit 128 GiB budget cap across two 90 GiB stages: each gets 64 GiB, sum == 128 GiB (never 256 GiB)
+        const auto b_128 = split_ram_budgets({{90 * GiB, 250 * MiB}, {90 * GiB, 250 * MiB}}, 128 * GiB);
+        CHECK(b_128[0] == 64 * GiB && b_128[1] == 64 * GiB);
+        // Zero-spill fit: exact demand returned with zero waste
+        const auto b_fit = split_ram_budgets({{30 * GiB, 150 * MiB}, {45 * GiB, 200 * MiB}}, 120 * GiB);
+        CHECK(b_fit[0] == 30 * GiB && b_fit[1] == 45 * GiB);
+        // Asymmetric 0-demand: stage fitting in VRAM gets 0, sibling gets all needed RAM
+        const auto b_asym = split_ram_budgets({{0, 200 * MiB}, {50 * GiB, 200 * MiB}}, 40 * GiB);
+        CHECK(b_asym[0] == 0 && b_asym[1] == 40 * GiB);
+        // 1-slot LRU floor (2 * one_each_ram) keeps small active stage above 0 LRU slots
+        const auto b_floor = split_ram_budgets({{100 * GiB, 100 * MiB}, {500 * MiB, 100 * MiB}}, 20 * GiB);
+        CHECK(b_floor[1] >= 200 * MiB && b_floor[0] + b_floor[1] == 20 * GiB && b_floor[0] <= 100 * GiB);
+        // Zero and tiny room (< sum of 1-slot floors)
+        const auto b_zero = split_ram_budgets({{10 * GiB, 100 * MiB}, {10 * GiB, 100 * MiB}}, 0);
+        CHECK(b_zero[0] == 0 && b_zero[1] == 0);
+        const auto b_empty = split_ram_budgets({{0, 100 * MiB}, {0, 100 * MiB}}, 10 * GiB);
+        CHECK(b_empty[0] == 0 && b_empty[1] == 0);
+        const auto b_tiny = split_ram_budgets({{10 * GiB, 200 * MiB}, {10 * GiB, 200 * MiB}}, 300 * MiB);
+        CHECK(b_tiny[0] == 150 * MiB && b_tiny[1] == 150 * MiB);
+        // 3 and 4 stages: exact total conservation and per-stage bounds, including tight tail demand
+        for (const std::vector<SplitRamStage>& stages : {
+                 std::vector<SplitRamStage>{{40 * GiB, 100 * MiB}, {20 * GiB, 100 * MiB}, {60 * GiB, 100 * MiB}},
+                 std::vector<SplitRamStage>{{10, 0}, {10, 0}, {1, 0}},
+                 std::vector<SplitRamStage>{{30 * GiB, 80 * MiB}, {0, 80 * MiB}, {50 * GiB, 80 * MiB}, {20 * GiB, 80 * MiB}},
+             }) {
+            const uint64_t room = stages[0].demand_bytes == 10 ? 20 : 50 * GiB;
+            const auto out = split_ram_budgets(stages, room);
+            CHECK(out.size() == stages.size());
+            uint64_t sum = 0;
+            for (size_t i = 0; i < stages.size(); ++i) {
+                CHECK(out[i] <= stages[i].demand_bytes);
+                sum += out[i];
+            }
+            CHECK(sum == room);
+        }
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;

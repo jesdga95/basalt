@@ -228,6 +228,16 @@ public:
     /// Sizes the tiers and queues their experts' reads in `reads` (the start's one pass places them). `h_rows`: the mapped
     /// rows a second card shares with the CPU pool.
     bool open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err);
+    /// One stage of a layer split opened together with its siblings so host RAM and `--resident-budget-gib` are shared.
+    struct SplitStage {
+        ExpertTier* tier = nullptr;
+        Reserve reserve{};
+        float* h_rows = nullptr;
+        int device = 0;
+    };
+    /// Opens split stages together: probes each stage's GPU VRAM, divides the machine's available host RAM and shared
+    /// resident budget proportionally across stages before any stage commits RAM, then opens and queues every stage.
+    static bool open_split(const std::vector<SplitStage>& stages, core::LoadPlan& reads, std::string& err);
     /// Once the experts have landed: the RAM tier pinned, the main card's copies seeded, and the slots beside the base arena
     /// planned once (an exact --expert-cache that does not fit stops the start here) and opened.
     bool attach(std::string& err);
@@ -446,6 +456,35 @@ public:
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
 
 private:
+    /// Per-stage GPU/layout probe shared by open() and open_split(); owns any temporary early VRAM guard.
+    struct OpenProbe {
+        Reserve reserve{};
+        int device = 0;
+        uint64_t one_each = 0, one_each_ram = 0, max_blob = 0, compact_ram_total = 0;
+        uint64_t free_b = 0, ram_reserve = 0, vram_floor = 0, unified_gpu_reserve = 0;
+        uint64_t planned_vram_bytes = 0;
+        bool unified = false, any_per_expert = false;
+        int copies = 0, main_homes = 0, uniform_peer_slots = 0, peer_slots = 0;
+        void* early_vram_guard = nullptr;
+        std::vector<std::vector<uint64_t>> ranked_bytes;
+        OpenProbe() = default;
+        OpenProbe(const OpenProbe&) = delete;
+        OpenProbe& operator=(const OpenProbe&) = delete;
+        OpenProbe(OpenProbe&& o) noexcept;
+        ~OpenProbe();
+    };
+    uint64_t homes_room(const OpenProbe& p, int homes) const;
+    uint64_t main_homes_bytes(const OpenProbe& p, int homes) const;
+    uint64_t homes_commit(const OpenProbe& p, int homes) const;
+    uint64_t floor_credit(const OpenProbe& p, uint64_t beside) const;
+    int copies_in(const OpenProbe& p, uint64_t room) const;
+    int main_homes_in(const OpenProbe& p, uint64_t room) const;
+    uint64_t cold_ram_bytes(int homed) const;
+    int peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const;
+    bool probe_open(const Reserve& reserve, float* h_rows, uint64_t planned_vram_on_dev, OpenProbe& p, std::string& err);
+    bool finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, uint64_t avail, uint64_t tier_reserve,
+                     uint64_t est_ram_bytes, bool ram_given, bool log_ram_floor, core::LoadPlan& reads,
+                     std::string& err);
     bool plan_ext(std::string& err);
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.

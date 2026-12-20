@@ -415,16 +415,22 @@ model::Result ErnieSession::prepare() {
             !ck(cudaHostGetDevicePointer((void**) &d_rows_, st.h_rows, 0), "h_rows on the card", err))
             return {model::Status::Error, err};
     }
+    std::vector<int> open_cards;
+    std::vector<std::shared_ptr<core::ExpertTier>> built;
+    std::vector<core::ExpertTier::SplitStage> stages;
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         auto& st = m_.shared_tier(c);
         if (st.tier) continue;   // a second session runs on the card's tier that the first one opened
-
-        auto tier = std::make_shared<core::ExpertTier>(m_.tier_spec(c));
+        open_cards.push_back(c);
+        built.push_back(std::make_shared<core::ExpertTier>(m_.tier_spec(c)));
+        stages.push_back({built.back().get(), tier_reserve(), st.h_rows, m_.card_device(c)});
+    }
+    if (!stages.empty()) {
         core::LoadPlan* lp = m_.planning();
         core::LoadPlan local_lp;
-        if (!tier->open(tier_reserve(), st.h_rows, lp ? *lp : local_lp, err)) return {model::Status::Error, err};
-        st.tier = std::move(tier);
+        if (!core::ExpertTier::open_split(stages, lp ? *lp : local_lp, err)) return {model::Status::Error, err};
+        for (size_t i = 0; i < open_cards.size(); ++i) m_.shared_tier(open_cards[i]).tier = std::move(built[i]);
         opened_tier = true;
     }
     set_card(0);

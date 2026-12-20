@@ -213,6 +213,32 @@ model::Result Session::prepare() {
         set_card(c);
         if (!ensure_tier_staging(e)) { set_card(0); return {model::Status::Error, "hy4flash: " + e}; }
     }
+    if (ncards > 1) {
+        std::vector<int> open_cards;
+        std::vector<std::shared_ptr<core::ExpertTier>> built;
+        std::vector<core::ExpertTier::SplitStage> stages;
+        for (int c = 0; c < ncards; ++c) {
+            if (m_.shared_tier(c).tier) continue;
+            open_cards.push_back(c);
+            built.push_back(std::make_shared<core::ExpertTier>(m_.tier_spec(c)));
+            stages.push_back({built.back().get(), tier_reserve(), m_.shared_tier(c).h_rows, m_.card_device(c)});
+        }
+        if (!stages.empty()) {
+            core::LoadPlan* reads = m_.planning();
+            if (reads == nullptr) {
+                set_card(0);
+                return {model::Status::Error, "hy4flash: the expert tier opens only while the model starts"};
+            }
+            core::PeerExperts::set_capacity((int64_t) m_.batch_rows() * g_.n_used);
+            if (!core::ExpertTier::open_split(stages, *reads, e)) {
+                set_card(0);
+                return {model::Status::Error, "hy4flash: " + e};
+            }
+            for (size_t i = 0; i < open_cards.size(); ++i) m_.shared_tier(open_cards[i]).tier = std::move(built[i]);
+            if (auto* pool = m_.shared_tier(open_cards[0]).tier->pool(); pool && pool->groups() == 0)
+                pool->split_by_groups(platform::cpu_l3_groups(/*respect_affinity=*/true));
+        }
+    }
     for (int c = 0; c < ncards; ++c) {
         set_card(c);
         if (!ensure_tier(e)) { set_card(0); return {model::Status::Error, "hy4flash: " + e}; }
