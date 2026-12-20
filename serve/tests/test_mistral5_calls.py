@@ -75,7 +75,9 @@ class Replies(Base):
     MSG = [{"role": "user", "content": "weather in Paris and the time?"}]
 
     def test_malformed_arguments_are_only_text_even_in_a_stream(self):
-        for raw in ('{"wait": "20}', '{"}', '{" }', '["Paris"]', ''):
+        # Reject non-finite numbers even inside arrays or shadowed by a duplicate key.
+        for raw in ('{"wait": "20}', '{"}', '{" }', '["Paris"]', '',
+                    '{"x":NaN,"x":0}', '{"x":Infinity}', '{"x":-Infinity}', '{"x":[1e999]}'):
             with self.subTest(raw=raw):
                 text = '[TOOL_CALLS]get_weather[ARGS]' + raw
                 self.serve(text)
@@ -84,6 +86,12 @@ class Replies(Base):
                 self.assertEqual(choice["message"]["content"], text)
                 self.assertFalse(choice["message"].get("tool_calls"))
                 self.assertEqual(self.streamed(body), ("", text, [], "stop"))
+
+    def test_finite_exponent_and_quoted_nan_still_stream(self):
+        raw = '{"value":-1.25e2,"city":"NaN"}'
+        self.serve("[TOOL_CALLS]get_weather[ARGS]" + raw)
+        self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
+                         ("", "", [("get_weather", raw)], "tool_calls"))
 
     def test_valid_call_after_invalid_arguments_still_streams(self):
         bad = '[TOOL_CALLS]get_weather[ARGS]{"city":'

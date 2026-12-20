@@ -17,6 +17,7 @@ tokenizer orders them.
 from __future__ import annotations
 
 import json
+import math
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -190,6 +191,13 @@ class Mistral5Template:
         return "".join(texts), plain, cuts[:-1]
 
 
+def _finite_number(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("non-finite tool argument")
+    return value
+
+
 class Mistral5Parser:
     """Incremental parser of the model's text. `state` is "reasoning", "content" or "call". The model opens its thinking
     with [THINK] and closes it with [/THINK]; a call is [TOOL_CALLS]NAME[ARGS] then its arguments as one JSON object,
@@ -219,7 +227,7 @@ class Mistral5Parser:
     def _end_call(self, out: list) -> None:
         raw = "".join(self._args).strip()
         try:
-            args = json.loads(raw)
+            args = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number)
         except ValueError:
             args = None
         if isinstance(args, dict):
