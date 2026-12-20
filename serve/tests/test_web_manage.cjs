@@ -161,6 +161,22 @@ async function main() {
     assert.ok(!t.sent.some(([p, b]) => p === "api/manage/delete" && b.confirm), "keep deletes nothing");
   }
 
+  // ---- Register on an unregistered on-disk pack shows its card (it used to render nothing at all)
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    t.click({ do: "reg", file: "Q-NVFP4.basalt" });
+    await t.settle();
+    const html = t.getEl("#mgr-catalog").innerHTML;
+    assert.ok(html.includes('id="mgr-alias"'), "the register card is on the pane");
+    console.log("HTML-HEAD:", JSON.stringify(html.slice(0, 260)));
+    console.log("alias at:", html.indexOf('id="mgr-alias"'), "| q-basalt at:", html.indexOf(">Q-Basalt<"));
+    assert.ok(html.indexOf('id="mgr-alias"') < html.indexOf(">Q-Basalt<"), "the card sits at the top, not below the list");
+    t.click({ do: "dismiss" });
+    assert.ok(!t.getEl("#mgr-catalog").innerHTML.includes('id="mgr-alias"'), "later clears the card");
+  }
+
   // ---- adding a setting lands on the entry itself (it used to drift into a stray sub-object and vanish)
   {
     const t = bootManage();
@@ -175,6 +191,21 @@ async function main() {
     assert.ok(html.includes('data-key="models[0].kv"'), "the added setting is a row of its own");
     assert.ok(html.includes('value="fp8"'), "it starts at the flag table's default");
     assert.ok(!html.includes('data-key="models[0].0"'), "no stray sub-object takes the key");
+  }
+
+  // ---- removing a setting drops the key from the entry (the alias keeps its place)
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    t.getEl("#mgr-add-models-0").innerHTML = '<option value="kv">kv</option>';
+    t.click({ do: "add-setting", sector: "models", path: "0" });
+    await t.settle();
+    assert.ok(t.getEl("#mgr-settings").innerHTML.includes('data-key="models[0].kv"'), "kv is on the entry");
+    t.click({ do: "rm-setting", key: "models[0].kv" });
+    await t.settle();
+    assert.ok(!t.getEl("#mgr-settings").innerHTML.includes('data-key="models[0].kv"'), "the removed key is off the entry");
+    assert.ok(t.getEl("#mgr-settings").innerHTML.includes('data-key="models[0].alias"'), "the alias stays");
   }
 
   // ---- unregister: armed, then the entry-only post goes out

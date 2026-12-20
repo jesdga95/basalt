@@ -9,14 +9,16 @@
 .mgr-pane { min-width: 0; }
 
 /* ---------- a row: name and state | facts | actions; the catalog's rows add a badge line and a progress ---------- */
-.mgr-row { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(120px, max-content) auto; gap: 6px 18px;
+.mgr-row { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 1fr) auto; gap: 6px 18px;
   align-items: center; padding: 12px 4px; border-bottom: 1px solid var(--line-soft); }
 .mgr-row:hover { background: rgba(255, 255, 255, .015); }
 .mgr-name { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .mgr-name b { font: 500 var(--fs-body)/1.3 var(--font-sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mgr-name span { font: 400 var(--fs-meta)/1 var(--font-mono); color: var(--fg-3); }
 .mgr-facts { display: flex; gap: 12px; font: 400 var(--fs-meta)/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; flex-wrap: wrap; }
-.mgr-acts { display: flex; align-items: center; gap: 8px; justify-self: end; flex-wrap: wrap; }
+.mgr-acts { display: flex; align-items: center; gap: 8px; justify-self: end; white-space: nowrap; }
+.mgr-mid { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.mgr-tags { display: flex; flex-wrap: wrap; gap: 6px; }
 
 .mgr-badge { display: inline-flex; align-items: center; padding: 3px 8px; border: 1px solid var(--line);
   border-radius: 99px; font: 500 var(--fs-label)/1 var(--font-mono); letter-spacing: .02em; color: var(--fg-3); }
@@ -36,6 +38,9 @@
 .mgr-repo { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin: 22px 0 6px; font: 500 var(--fs-label)/1.4 var(--font-mono);
   text-transform: uppercase; letter-spacing: .06em; color: var(--fg-3); }
 .mgr-repo:first-child { margin-top: 4px; }
+.mgr-sec { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px 6px; margin: 6px 0 16px; }
+.mgr-sec.alt { border-top: 2px solid var(--accent-line); }
+select option, select optgroup { background-color: var(--surface); color: var(--fg); }
 .mgr-repo span { text-transform: none; letter-spacing: 0; color: var(--fg-2); font: 400 var(--fs-meta)/1.4 var(--font-mono); overflow-wrap: anywhere; }
 .mgr-reg { margin: 18px 0; padding: 16px 18px; border: 1px solid var(--accent-line); border-radius: 10px; background: var(--surface); }
 .mgr-reg h3 { font: 500 var(--fs-ui)/1.3 var(--font-sans); }
@@ -44,7 +49,12 @@
 /* ---------- the settings editor: label beside field, rows in the entry's own order ---------- */
 .mgr-field { display: grid; grid-template-columns: minmax(0, 240px) minmax(0, 1fr); gap: 4px 16px;
   align-items: center; padding: 6px 4px; }
-.mgr-field > span { font: 400 var(--fs-meta)/1.2 var(--font-mono); color: var(--fg-2); }
+.mgr-field > span, .mgr-field .mgr-lab { font: 400 var(--fs-meta)/1.2 var(--font-mono); color: var(--fg-2); }
+.mgr-val { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.mgr-val input { flex: 1; min-width: 0; }
+.mgr-rm { flex: none; width: 26px; height: 26px; border: 1px solid var(--line); border-radius: 6px; color: var(--fg-3);
+  font: 400 15px/1 var(--font-sans); }
+.mgr-rm:hover { color: var(--err); border-color: rgba(217, 58, 91, .4); }
 .mgr-field input[type="text"] { width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--bg); color: var(--fg); font: 400 var(--fs-body)/1.2 var(--font-mono); }
 .mgr-field select { width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
@@ -68,7 +78,7 @@
 @media (max-width: 860px) {
   .mgr { padding: 0 14px; }
   .mgr-row { grid-template-columns: 1fr; row-gap: 8px; }
-  .mgr-acts { justify-self: start; }
+  .mgr-acts { justify-self: start; white-space: nowrap; }
   .mgr-prog { grid-column: 1; }
   .mgr-field { grid-template-columns: 1fr; row-gap: 2px; padding: 8px 4px; }
 }

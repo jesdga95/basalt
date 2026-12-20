@@ -350,6 +350,7 @@ window.BASALT_LOCALES.zh = {
   "manage.unregister": "Unregister",
   "manage.unregisterSure": "Sure? The model leaves the config; the pack stays.",
   "manage.chooseModel": "Model",
+  "manage.remove": "Remove",
   "manage.localSection": "On this machine",
   "manage.add": "Add",
   "manage.delete": "Delete",

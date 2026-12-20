@@ -148,25 +148,27 @@ function drawCatalog() {
         + `<button type="button" class="btn q sm danger" data-do="del" data-file="${esc(p.file)}"${restarting ? " disabled" : ""}>${esc(BTI18N.t("manage.delete"))}</button>`
       : `<button type="button" class="btn sm" data-do="pull" data-repo="${esc(p.repo)}" data-file="${esc(p.file)}"` +
         (pulls ? " disabled" : "") + `>${esc(BTI18N.t("manage.download"))}</button>`;
-    return `<div class="mgr-row">${name}${facts}${prog}<div class="mgr-acts">${tags}${acts}</div></div>`;
+    return `<div class="mgr-row">${name}<div class="mgr-mid">${facts}<div class="mgr-tags">${tags}</div></div>${prog}<div class="mgr-acts">${acts}</div></div>`;
   };
   for (const [repo, list] of byRepo) {
     h += `<h3 class="mgr-repo">${esc(repo.split("/")[0])}<span>${esc(repo.split("/")[1])}</span></h3>`;
     h += list.map(row).join("");
   }
   if (local.length) h += `<h3 class="mgr-repo">${esc(BTI18N.t("manage.localSection"))}</h3>` + local.map(row).join("");
+  h = registerCard() + h;
   set(el, (h || `<p class="mgr-none">${esc(BTI18N.t("manage.noPacks"))}</p>`));
-  if (registering) {
-    h += "";
-    set(el, el.innerHTML + `<div class="mgr-reg">
-      <h3>${esc(BTI18N.t("manage.registerTitle"))}</h3>
-      <p>${esc(registering.file)}</p>
-      <label class="mgr-field"><span>${esc(BTI18N.t("manage.registerAlias"))}</span>
-        <input id="mgr-alias" type="text" value="${esc(registering.alias)}" autocomplete="off" spellcheck="false"></label>
-      <div class="mgr-acts"><button type="button" class="btn" data-do="register">${esc(BTI18N.t("manage.register"))}</button>
-        <button type="button" class="btn q" data-do="dismiss">${esc(BTI18N.t("manage.later"))}</button></div>
-      <p class="mgr-note">${esc(BTI18N.t("manage.registerNote"))}</p></div>`);
-  }
+}
+
+function registerCard() {
+  if (!registering) return "";
+  return `<div class="mgr-reg">
+    <h3>${esc(BTI18N.t("manage.registerTitle"))}</h3>
+    <p>${esc(registering.file)}</p>
+    <label class="mgr-field"><span>${esc(BTI18N.t("manage.registerAlias"))}</span>
+      <input id="mgr-alias" type="text" value="${esc(registering.alias)}" autocomplete="off" spellcheck="false"></label>
+    <div class="mgr-acts"><button type="button" class="btn" data-do="register">${esc(BTI18N.t("manage.register"))}</button>
+      <button type="button" class="btn q" data-do="dismiss">${esc(BTI18N.t("manage.later"))}</button></div>
+    <p class="mgr-note">${esc(BTI18N.t("manage.registerNote"))}</p></div>`;
 }
 
 /* ---------- settings: the config file's object, edited in place ---------- */
@@ -176,13 +178,14 @@ const EDITABLE = new Set(["alias", "kv", "max-context", "spec", "gpu", "gpu-mode
 function field(sector, path, key, value) {
   const id = `mgr-f-${sector}-${path}-${key}`.replace(/[^\w-]/g, "_");
   const name = `${sector}${path !== "" ? `[${path}]` : ""}.${key}`;
-  if (typeof value === "boolean") {
-    return `<label class="mgr-field sw" for="${id}"><span>${esc(key)}</span><span data-edit="${esc(name)}" data-was="${value}">
-      <input id="${id}" type="checkbox" data-key="${esc(name)}" ${value ? "checked" : ""}></span></label>`;
-  }
-  return `<label class="mgr-field" for="${id}"><span>${esc(key)}</span>
-    <input id="${id}" type="text" data-key="${esc(name)}" data-was="${esc(JSON.stringify(value ?? ""))}"
-      value="${esc(value == null ? "" : String(value))}" autocomplete="off" spellcheck="false"></label>`;
+  const control = typeof value === "boolean"
+    ? `<input id="${id}" type="checkbox" data-key="${esc(name)}" ${value ? "checked" : ""}>`
+    : `<input id="${id}" type="text" data-key="${esc(name)}" data-was="${esc(JSON.stringify(value ?? ""))}"
+        value="${esc(value == null ? "" : String(value))}" autocomplete="off" spellcheck="false">`;
+  const rm = key === "alias" ? "" :
+    `<button type="button" class="mgr-rm" data-do="rm-setting" data-key="${esc(name)}" title="${esc(BTI18N.t("manage.remove"))}" aria-label="${esc(BTI18N.t("manage.remove") + " " + key)}">×</button>`;
+  return `<div class="mgr-field"><span class="mgr-lab"><label for="${id}">${esc(key)}</label></span>
+    <span class="mgr-val">${control}${rm}</span></div>`;
 }
 function objectRows(sector, obj, path = "", skip = ["model"]) {
   return Object.keys(obj || {}).filter(k => !skip.includes(k) && EDITABLE.has(k)).sort()
@@ -209,7 +212,7 @@ function drawSettings() {
   if (cfgErr && !cfg) { set(el, `<p class="mgr-none">${esc(cfgErr)}</p>`); return; }
   if (!cfg || !cfg.config) { set(el, `<p class="mgr-none">${esc(BTI18N.t("manage.noConfig"))}</p>`); return; }
   const c = cfg.config;
-  const section = (title, body) => `<h3 class="mgr-repo">${esc(title)}</h3>${body}`;
+  const section = (title, body, cls) => `<h3 class="mgr-repo">${esc(title)}</h3><div class="mgr-sec${cls ? " " + cls : ""}">${body}</div>`;
   const models = c.models || [];
   if (settingsSel >= models.length) settingsSel = 0;
   const m = models[settingsSel];
@@ -227,8 +230,8 @@ function drawSettings() {
       + addControl("models", String(settingsSel), m)
       + (extra.length ? `<p class="mgr-note">${esc(BTI18N.t("manage.otherKeys", { keys: extra.join(", ") }))}</p>` : ""));
   }
-  h += section(BTI18N.t("manage.engineSection"), objectRows("engine", c.engine) + addControl("engine", "", c.engine));
-  h += section(BTI18N.t("manage.serverSection"), objectRows("server", c.server, "", ["models-dir", "mock-engine", "script", "tokenizer"]) + addControl("server", "", c.server));
+  h += section(BTI18N.t("manage.engineSection"), objectRows("engine", c.engine) + addControl("engine", "", c.engine), "alt");
+  h += section(BTI18N.t("manage.serverSection"), objectRows("server", c.server, "", ["models-dir", "mock-engine", "script", "tokenizer"]) + addControl("server", "", c.server), "alt");
   h += `<div class="mgr-acts"><button type="button" class="btn" data-do="save"${dirty && !restarting ? "" : " disabled"}>${esc(BTI18N.t("manage.save"))}</button></div>`;
   if (savedNote && !savedNote.changed.length) h += `<p class="mgr-note">${esc(BTI18N.t("manage.savedNothing"))}</p>`;
   h += restartCallout();
@@ -434,6 +437,18 @@ document.addEventListener("click", async e => {
   else if (act === "del-yes") { if (deleting) delGo(deleting.file, deleting.step); }
   else if (act === "del-no") { deleting = null; drawCatalog(); drawInstalled(); }
   else if (act === "restart") restartNow();
+  else if (act === "rm-setting") {
+    const key = t.dataset.key;
+    if (!key || !cfg || !cfg.config) return;
+    const parts = key.split(/[\[\].]/).filter(Boolean);
+    let o = cfg.config;
+    for (const p of parts.slice(0, -1)) o = Array.isArray(o) ? o[+p] : o[p];
+    if (!o || o[parts[parts.length - 1]] === undefined) return;
+    delete o[parts[parts.length - 1]];
+    dirty = true;
+    const save = $('[data-do="save"]'); if (save) save.disabled = false;
+    drawSettings();
+  }
   else if (act === "add-setting") {
     const sector = t.dataset.sector, path = t.dataset.path;
     const sel = $("#" + `mgr-add-${sector}-${path}`.replace(/[^\w-]/g, "_"));
