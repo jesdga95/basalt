@@ -118,6 +118,7 @@ def _schemas() -> dict:
                 "json_schema": {"type": "object"}},
                 "description": "`json_object` and `json_schema` are held to their schema by the engine's grammar"},
             "reasoning_effort": {"type": "string", "description": "the model's effort tiers, highest first in `/v1/models`' `reasoning.supported_efforts`; `none` or `minimal` leaves thinking off"},
+            "reasoning_budget_tokens": {"type": "integer", "description": "Thinking token limit. Omit to use the server settings. An explicit value of zero or less removes the thinking limit and opts out of the answer reserve."},
             "thinking": {"type": "boolean", "description": "Basalt's own: the thinking switch a request names"},
             "thinking_temperature": {"type": "number", "description": "Basalt's own: the thinking block's sampling"},
             "session_id": {"type": "string", "description": "Basalt's own: the conversation the request continues"},
@@ -391,13 +392,19 @@ def docs_page(kind: str) -> str:
     if kind == "/docs":
         return _DOCS.format(
             title="Swagger UI",
-            head='<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">',
+            head='<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css" '
+                 'integrity="sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc" '
+                 'crossorigin="anonymous">',
             dom="swagger",
-            tail='<script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>\n'
+            tail='<script src="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js" '
+                 'integrity="sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+" '
+                 'crossorigin="anonymous"></script>\n'
                  f'<script>SwaggerUIBundle({{url: {spec_url}, dom_id: "#swagger"}});</script>')
     return _DOCS.format(
         title="ReDoc",
         head="",
         dom="redoc",
-        tail='<script src="https://unpkg.com/redoc@2/bundles/redoc.standalone.js"></script>\n'
+        tail='<script src="https://unpkg.com/redoc@2.5.4/bundles/redoc.standalone.js" '
+             'integrity="sha384-w447zOpYfw/1Tv/5AK9NfHTlQIqE3RVR6KY62jCyy9zNDgO64cMwGGP1Fj0zJVf5" '
+             'crossorigin="anonymous"></script>\n'
              f'<script>Redoc.init({spec_url}, {{scrollingLimit: 600}}, document.getElementById("redoc"));</script>')

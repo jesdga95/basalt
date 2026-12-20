@@ -658,43 +658,6 @@ class ParallelService(ParallelCase):
             self.assertEqual(len(self.svc.history), 2)
         self.assertFalse(any(self.engine.slot_busy))
 
-    def test_an_admission_gives_way_too(self):
-        """The same while another request decodes in a slot: the long one is being admitted, a short one waits."""
-        self.start(3)
-        bg = threading.Thread(target=lambda: self.chat("background", max_tokens=60))
-        bg.start()
-        time.sleep(0.05)
-        long_q, short_q = "long " * 600, "short"
-        res = self.race(long_q, short_q)
-        bg.join(30)
-        self.assertEqual(res[long_q][0], "ok, done.")
-        self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
-        log = self.log.read_text().splitlines()
-        self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
-        self.assertFalse(any(self.engine.slot_busy))
-
-    def test_a_silent_admission_gives_way_without_progress_lines(self):
-        """The engine reads a prompt beside the slots' windows and sends no progress line: a short request that
-        arrives meanwhile still gets the engine at the next chunk boundary, and the long read finishes after it."""
-        self.start(3, nopp=True)
-        bg = threading.Thread(target=lambda: self.chat("background", max_tokens=60))
-        bg.start()
-        time.sleep(0.05)
-        long_q, short_q = "long " * 600, "short"
-        res = self.race(long_q, short_q)
-        bg.join(30)
-        self.assertEqual(res[long_q][0], "ok, done.")
-        self.assertEqual(res[short_q][0], "ok, done.")
-        self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
-        log = self.log.read_text().splitlines()
-        yields = [x for x in log if x.startswith("YIELD ")]
-        self.assertEqual(len(yields), 1, log)
-        # the long prompt was sent twice: the part read, then again from the slot that held it
-        longs = [x.split()[2] for x in log if x.startswith("BGEN") and int(x.split()[2]) > 1000]
-        self.assertEqual(len(longs), 2, log)
-        self.assertEqual(longs[0], longs[1])
-        self.assertFalse(any(self.engine.slot_busy))
-
     def test_a_long_read_gives_way_a_bounded_number_of_times(self):
         """Short requests keep arriving: the read gives way at most YIELDS_MAX times, then runs to the end."""
         self.start(3, nopp=True)

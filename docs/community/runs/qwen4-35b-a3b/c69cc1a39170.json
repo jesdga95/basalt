@@ -1,8 +1,8 @@
 {
   "submitter": "gihaume",
-  "date": "2026-12-16",
-  "commit": "bb70ebecd4",
-  "engine_version": "0.8.0",
+  "date": "2026-12-19",
+  "commit": "693d9dde51",
+  "engine_version": "0.10.0",
   "preset": "community-1",
   "model": "Qwen4-35B-A3B",
   "gpus": [
@@ -11,7 +11,9 @@
       "vram_gib": 32,
       "power_w": 500,
       "pcie": "4.0 x16",
-      "h2d_gbps": 24.0
+      "h2d_gbps": 22.2,
+      "sm_mhz": 2932,
+      "mem_mhz": 13801
     }
   ],
   "ram_gib": 126,
@@ -20,18 +22,18 @@
   "os": "Linux",
   "quant": "MXFP8",
   "kv": "int8",
-  "prefill_16k_tps": 15687.7,
-  "prefill_64k_tps": 20065.4,
-  "decode_tps": 693.7,
-  "decode_conv_tps": 430.1,
-  "decode_struct_tps": 906.1,
-  "decode_prose_tps": 368.5,
-  "accept_conv_pct": 56.4,
-  "accept_struct_pct": 90.6,
-  "accept_prose_pct": 52.0,
-  "draft_len_conv": 2.8,
+  "prefill_16k_tps": 15299.1,
+  "prefill_64k_tps": 20041.2,
+  "decode_tps": 728.2,
+  "decode_conv_tps": 478.7,
+  "decode_struct_tps": 934.5,
+  "decode_prose_tps": 384.1,
+  "accept_conv_pct": 60.9,
+  "accept_struct_pct": 91.8,
+  "accept_prose_pct": 49.4,
+  "draft_len_conv": 3.1,
   "draft_len_struct": 6.9,
-  "draft_len_prose": 1.9,
+  "draft_len_prose": 2.1,
   "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "Linux Mint 22.3, system power mode: performance; display driven by the CPU iGPU, dGPU for compute only; RAM: dual-channel DDR4-3600, 4x32 GiB."
+  "notes": "Linux Mint 22.3, system power mode: performance; display driven by the CPU iGPU, dGPU for compute only; CUDA 13.5; RAM: dual-channel DDR4-3600, 4x32 GiB."
 }

@@ -8,6 +8,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -45,7 +46,8 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     for (int attempt = 0;; ++attempt) {
         bool short_pool = false;
         std::string e;
-        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor())) break;
+        const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
+        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor() + prompt_room)) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);
@@ -72,7 +74,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (attempt == 0) {
             tier->shrink();
             shrunk = true;
-        } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions))) {
+        } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions) + prompt_room)) {
             lent = true;
         } else {
             std::string r;
@@ -97,6 +99,23 @@ model::Result Session::ensured(int64_t positions) {
 
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
+uint64_t Session::kv_room_wanted(int64_t positions) {
+    if (prompt_->began()) return 0;
+    core::ExpertTier* const t = m_.tier();
+    if (!t) return 0;
+    const core::OnDevice on(m_.device());
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
+    const uint64_t after = free_b > grow ? free_b - grow : 0;
+    if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
+    if (!t->frozen() && grow > 0 && free_b < t->free_floor() + grow) return t->free_floor() + grow - free_b;
+    return 0;
+}
+
 void Session::kv_trim(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
@@ -106,12 +125,33 @@ void Session::kv_trim(int64_t positions) {
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
 }
 
+void Session::kv_room_take() {
+    if (prompt_->began()) return;
+    core::ExpertTier* const t = m_.tier();
+    if (!t || !m_.experts() || t->closed_wanted(0) == 0) return;
+    const core::OnDevice on(m_.device());
+    cudaDeviceSynchronize();
+    std::string e;
+    if (!prompt_->restore_tier(stream_, e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+}
+
 std::string Session::kv_pool_line() const {
     char line[200];
     const core::KvPool& p = m_.kv_pool().pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
     return line;
+}
+
+// The cells and the state are all on the main card (a second card holds experts only), so the INFO cards= line and
+// basalt_gpu_memory_part_bytes{part="kv"} carry what the slot maps: an idle slot's cached conversation too, which
+// basalt_kv_cache_used_tokens leaves out.
+std::vector<Session::CardKv> Session::kv_by_card() const { return {{m_.device(), pk_.backing()}}; }
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    const uint64_t held = m_.kv_pool().reservoir.free_bytes();
+    if (held == 0) return {};
+    return {{m_.device(), held}};
 }
 
 // The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.
