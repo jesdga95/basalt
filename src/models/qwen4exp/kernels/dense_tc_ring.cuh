@@ -2,7 +2,7 @@
 // ring kernel, the 16-row tile kernel (one bulk copy per tile) and the one-column-group kernel with its smem size.
 #pragma once
 
-#include "dense_tc_dot.cuh"
+#include "dense_tc_pair.cuh"
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -18,6 +18,8 @@
 
 namespace basalt::kernels {
 namespace {
+constexpr int kTileWeightBytes = 90 * 1024;
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // block blk of nblk; smem: smem_bytes<TYPE, S, MT, KS>() bytes, 128-byte aligned: the ring, the warp sums and, for
 // IQ3_S, the codebook
@@ -150,13 +152,13 @@ template<int TYPE>
 __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
                                                     const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
                                                     int n_out, int ncols, int rs) {
-    constexpr int SB = Fmt<TYPE>::SB, CB = 2 * SB;
+    constexpr int SB = Fmt<TYPE>::SB;
     uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
     float* red = reinterpret_cast<float*>(smem + 128);   // [warp][row][column]
     uint32_t* gw = reinterpret_cast<uint32_t*>(smem + 128 + 8 * 16 * kMaxCols * 4);   // IQ3_S: the codebook
     uint8_t* slots = reinterpret_cast<uint8_t*>(gw) + (TYPE == 21 ? 2048 : 0);
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const int hb = wp & 3, sbi = hb >> 1, n = hb & 1;
+    const int hb = wp & 3, n = hb & 1;
     const int nchunk = n_in / 512, nb32 = n_in / 32;
     const int row_bytes = (n_in / 256) * SB, tb = 16 * row_bytes, ts = 16 * rs;
     const int ntiles = (n_out + 15) / 16;
@@ -216,9 +218,16 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
     }
     __syncthreads();
     pdl_wait();
-    const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
-    uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
-    if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
+    // Q6_K and Q8_0 fit at most six 512-value chunks in a tile. Each warp
+    // handles alternate chunks, so its activation fragments fit in three slots.
+    constexpr bool reuse = TYPE == 14 || TYPE == 8;
+    static_assert(!reuse || kTileWeightBytes / (2 * 16 * 2 * SB) <= 6);
+    XFrag xs[3];
+    if constexpr (reuse) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+            if ((wp >> 2) + 2 * j < nchunk) pair_xfrag(xs[j], (wp >> 2) + 2 * j, hb, g, t, x, nb32, ncols);
+    }
     for (int i = 0; i < mine; ++i) {
         int tile, lo, rows;
         item(i, tile, lo, rows);
@@ -233,30 +242,13 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
         }
         const uint8_t* slot = slots + (size_t) (i & 1) * ts;
         // rows past n_out read the slot's stale bytes: finite or not, they are never stored
-        const uint8_t* rowA = slot + g * rs + sbi * SB;
-        const uint8_t* rowB = slot + (g + 8) * rs + sbi * SB;
+        const uint8_t* rowA = slot + g * rs;
+        const uint8_t* rowB = slot + (g + 8) * rs;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int c = wp >> 2; c < nchunk; c += 2) {
-            XFrag xf;
-#pragma unroll
-            for (int k4 = 0; k4 < 4; ++k4) {
-                const int k = 16 * c + 4 * hb + k4;
-                xf.b0[k4] = xf.b1[k4] = 0;
-                if (g < ncols) {
-                    const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
-                    xf.b0[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                    xf.b1[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
-                }
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const int col = 2 * t + e;
-                    xf.d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                     x + ((size_t) col * nb32 + k) * kQ81)))
-                                               : 0.0f;
-                }
-            }
-            const uint8_t* const p[2] = {rowA + c * CB, rowB + c * CB};
-            half_sb_terms<TYPE>(acc, p, n, t, xf, t0, t1, t2, t3, grid);
+        if constexpr (reuse) {
+            pair_terms_xr<TYPE>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid);
+        } else {
+            pair_terms<TYPE>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid);
         }
         float* rw = red + wp * 16 * kMaxCols;
         rw[g * kMaxCols + 2 * t] = acc[0];
