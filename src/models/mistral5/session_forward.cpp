@@ -352,6 +352,18 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
+        // After sparse attention the card's experts can finish before the shared MLP. Collect
+        // and project the routed rows on their own stream while the mixer writes its update.
+        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa && !m_.experts()->peer();
+        const auto finish = [&] {
+            Mx8 warm;
+            if (bi + 1 < blocks.size()) {
+                const BlockWeights& next = blocks[bi + 1];
+                warm = next.b.kind == Kind::Gdp ? next.gdp.in : next.b.kind == Kind::Mlp ? next.up : next.sdsa.qkv;
+                if (overlap) warm.rows /= 4;   // leave bandwidth for the shared MLP
+            }
+            moe_finish(w, b.moe, rows, true, w.routed, &warm);
+        };
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             if (fork) {   // the card's own experts beside the mixer
@@ -367,6 +379,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 {
                     const bk::PdlScope pdl(true, true);
                     decode_own(w, b.moe, rows, ids);
+                    if (overlap) finish();
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
@@ -383,9 +396,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         ffn(b, b.moe.sh_up, b.moe.sh_down);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
-            const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-            const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-            moe_finish(w, b.moe, rows, true, w.routed, warm);
+            if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
+            else finish();
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
