@@ -27,6 +27,11 @@
 #include "late_bytes.hpp"
 #include "peer_keep.hpp"
 #include "pin_plan.hpp"
+#include "ple_auto.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/memory.hpp"
+#include "models/qwen4exp/adapter.hpp"
 #include "split_budget.hpp"
 #include "window_rows.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
@@ -325,6 +330,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
 // pack cannot be planned.
 struct PlanPack {
     std::string reason;
+    bool device_ple = false;
     core::ModelFile mf;
     core::ModelSources srcs;
     core::ModelGeometry g;
@@ -355,6 +361,10 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         const GgufFile meta(path);
         if (const std::string refused = geometry_from_meta(meta, g); !refused.empty()) return refuse(refused);
         select_shape(g);
+        if (const auto* t = meta.find("per_layer_token_embd.weight")) {
+            const std::string fmt = t->type_name();
+            k.device_ple = fmt == "Q8_0" || fmt == "IQ4_NL";
+        }
     } catch (const std::exception& e) {
         return refuse(e.what());
     }
@@ -419,9 +429,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         k.draft_bind = core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
 }
 
-}  // namespace
-
-void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+void plan_one(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const Options& raw_o = static_cast<const Options&>(*ask.o);
     const size_t n_cards = ask.cards.size();
     const bool peer = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Peer;
@@ -509,6 +517,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const uint64_t embd = tensor_bytes(tensors, "token_embd.weight");
     const int64_t n_vocab = k.n_vocab;
     if (ask.req.ple_io == "vram") {
+        if (!k.device_ple) {
+            p.reason = "--ple-io vram requires Q8_0 or IQ4_NL n-gram rows";
+            return;
+        }
         c.ple = tensor_bytes(tensors, "per_layer_token_embd.weight");
         if (!c.ple || !embd) {
             p.reason = "--ple-io vram requires both n-gram and token embeddings";
@@ -705,6 +717,37 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.why = "the experts need " + std::to_string(experts_bytes >> 30) + " GiB of RAM, " +
                 std::to_string(ask.host_available >> 30) + " GiB is available";
     }
+}
+
+}  // namespace
+
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+    if (ask.req.ple_io != "auto") return plan_one(ask, p);
+    const uint64_t reserve = core::plan_reserve((uint64_t) ask.o->ram_reserve_mib << 20);
+    p = plan_auto_ple(ask, reserve, core::current_device_unified_memory(), plan_one);
+}
+
+std::string auto_ple_mode(const Options& o) {
+    model::MemoryAsk ask;
+    ask.o = &o;
+    ask.req.paths = {o.model};
+    ask.req.ple_io = "auto";
+    ask.kv = o.kv.empty() ? model::kv_default(kv_formats()) : o.kv;
+    ask.context = o.max_context;
+    ask.host_available = platform::available_memory();
+    for (const auto& card : o.gpus.cards) {
+        const core::OnDevice on(card.device);
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return "direct";
+        }
+        ask.cards.push_back({card.device, card.index, free_b, total_b});
+    }
+    if (ask.cards.empty()) return "direct";
+    model::MemoryPlan p;
+    plan_memory(ask, p);
+    return p.host.ple_mode.empty() ? "direct" : p.host.ple_mode;
 }
 
 }  // namespace basalt::models::qwen4exp

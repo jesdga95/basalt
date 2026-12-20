@@ -49,6 +49,9 @@ CASES = [
     ("-", ["--gap-warnings=5"], None, "diag.gap_warnings_bar_ms=5"),                  # --flag=VALUE where the flag reads it
     ("-", ["--max-new=5"], 2, "unknown argument: --max-new=5"),
     ("-", ["-h"], 0, "basalt --model FILE.basalt"),
+    ("qwen4exp", [], None, 'ple_io="direct"'),
+    ("qwen4exp", ["--ple-io"], 2, "--ple-io needs a value"),
+    ("qwen4exp", ["--ple-io", "auto"], None, 'ple_io="auto"'),
     ("qwen4exp", ["--ple-io", "vram"], None, 'ple_io="vram"'),
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),

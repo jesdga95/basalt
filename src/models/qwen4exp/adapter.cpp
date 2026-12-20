@@ -8,6 +8,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
@@ -34,7 +35,13 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
     std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
-        return run_engine(static_cast<Options&>(o), cards);
+        auto& options = static_cast<Options&>(o);
+        if (options.ple_io == "auto") {
+            options.plan_spec = planned_spec(options);
+            options.ple_io = auto_ple_mode(options);
+            basalt::log::info("basalt generate", "--ple-io auto selected %s", options.ple_io.c_str());
+        }
+        return run_engine(options, cards);
     }
 
     model::KvFormats kv_formats() const override { return qwen4exp::kv_formats(); }

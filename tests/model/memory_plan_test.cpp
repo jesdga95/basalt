@@ -6,6 +6,7 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
 #include "peer_keep.hpp"
+#include "ple_auto.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -254,7 +255,53 @@ public:
 
 }  // namespace
 
+static void auto_ple_test() {
+    MemoryAsk ask;
+    ask.cards.resize(1);
+    ask.req.ple_io = "auto";
+    ask.host_available = 100;
+    MemoryPlan gpu, ram;
+    gpu.cards.resize(1);
+    gpu.cards[0].ple = 60;
+    gpu.experts_total = gpu.cards[0].experts = gpu.cards[0].experts_full = 8;
+    gpu.host.ple_mode = "vram";
+    ram.host.ple_mode = "ram";
+    ram.host.ple = 60;
+    ram.host.expert_bytes = 20;
+    ram.host.pinned = 10;
+    const auto mode = [&](bool unified = false) {
+        return basalt::models::qwen4exp::plan_auto_ple(ask, 10, unified, [&](const MemoryAsk& a, MemoryPlan& p) {
+            CHECK(a.reads == ask.reads);
+            if (a.req.ple_io == "vram") p = gpu;
+            else if (a.req.ple_io == "ram") p = ram;
+            else p.host.ple_mode = a.req.ple_io;
+        }).host.ple_mode;
+    };
+    CHECK(mode() == "vram");
+    CHECK(mode(true) == "direct");
+    gpu.cards[0].experts_full = 7;
+    CHECK(mode() == "ram");   // exact fit including the reserve
+    ask.host_available = 99;
+    CHECK(mode() == "direct");
+    ask.host_available = 5;
+    CHECK(mode() == "direct");
+    ask.host_available = 100;
+    gpu.cards[0].experts_full = 8;
+    gpu.reason = "unsupported table format";
+    CHECK(mode() == "ram");
+    ram.why = "no space for the mapping";
+    CHECK(mode() == "direct");
+    gpu.reason.clear();
+    ram.why.clear();
+    ask.cards.resize(2);
+    CHECK(mode() == "ram");
+    ram.host.ple = 0;
+    CHECK(mode() == "direct");
+    CHECK(ask.req.ple_io == "auto");
+}
+
 int main() {
+    auto_ple_test();
     // a cudaMalloc's device memory: whole 2 MiB pages past 1 MiB, 512-byte steps of shared pages below
     CHECK(basalt::core::cuda_malloc_bytes(4) == 512 && basalt::core::cuda_malloc_bytes(513) == 1024);
     CHECK(basalt::core::cuda_malloc_bytes(1ull << 20) == 1ull << 20 && basalt::core::cuda_malloc_bytes((1ull << 20) + 1) == 2ull << 20);
