@@ -25,6 +25,7 @@
     X(0, cublasSetWorkspace_v2, (cublasHandle_t handle, void* workspace, size_t workspaceSizeInBytes),                    \
       (handle, workspace, workspaceSizeInBytes))                                                                          \
     X(0, cublasSetMathMode, (cublasHandle_t handle, cublasMath_t mode), (handle, mode))                                   \
+    X(0, cublasSetPointerMode_v2, (cublasHandle_t handle, cublasPointerMode_t mode), (handle, mode))                      \
     X(0, cublasSgemm_v2,                                                                                                  \
       (cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,                    \
        const float* alpha, const float* A, int lda, const float* B, int ldb, const float* beta, float* C, int ldc),       \
@@ -154,13 +155,25 @@ const CublasLibrary& cublas_library() { return state().info; }
 std::string cublas_missing_line(const CublasLibrary& lib) {
     const std::string major = std::to_string(CUBLAS_VER_MAJOR);
 #if defined(_WIN32)
-    const std::string where = "put the folder that holds " + lib.file +
-                              " (the toolkit's bin\\x64, bin\\arm64 on Arm64) on PATH";
+#if defined(_M_ARM64) || defined(__aarch64__)
+    constexpr const char* arch = "arm64";
+    constexpr const char* redist_arch = "windows-arm64";
+#else
+    constexpr const char* arch = "x64";
+    constexpr const char* redist_arch = "windows-x86_64";
+#endif
+    const std::string sub = std::string("bin\\") + arch + "\\";
+    const std::string dlls = sub + file_name("cublas") + " and " + sub + file_name("cublasLt");
+    return "cuBLAS " + major + " did not load (" + lib.problem + "): download a CUDA " + major +
+           " libcublas zip from https://developer.download.nvidia.com/compute/cuda/redist/libcublas/" +
+           redist_arch + "/ and copy " + dlls +
+           " beside basalt.exe (or put that folder on PATH), or install the CUDA " + major +
+           " toolkit from https://developer.nvidia.com/cuda-downloads";
 #else
     const std::string where = "put its library folder on the loader path (ldconfig, or LD_LIBRARY_PATH)";
-#endif
     return "cuBLAS " + major + " did not load (" + lib.problem + "): install the CUDA " + major +
            " toolkit or its cuBLAS package from https://developer.nvidia.com/cuda-downloads and " + where;
+#endif
 }
 
 }  // namespace basalt::platform
