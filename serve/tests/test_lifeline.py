@@ -74,6 +74,36 @@ class Flags(unittest.TestCase):
             self.assertEqual(seen["args"][-2:], [sys.executable, "--serve"])
             self.assertEqual(seen["args"][0], sys.executable)
 
+    def test_runnable_searches_caller_env_path(self):
+        with mock.patch.object(lifeline.shutil, "which", return_value="/custom/bin/my-engine") as which:
+            self.assertTrue(lifeline._runnable(["my-engine"], None, env={"PATH": "/custom/bin"}))
+            which.assert_called_with("my-engine", path="/custom/bin")
+            self.assertTrue(lifeline._runnable(["my-engine"], None, env={}))
+            which.assert_called_with("my-engine", path=os.defpath)
+            self.assertTrue(lifeline._runnable(["my-engine"], None, env={b"PATH": b"/custom/bin"}))
+            which.assert_called_with("my-engine", path="/custom/bin")
+
+        def only_custom(prog, path=None):
+            return "/custom/bin/my-engine" if prog == "my-engine" and path == "/custom/bin" else None
+
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(lifeline.shutil, "which", side_effect=only_custom), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["my-engine", "--serve"], env={"PATH": "/custom/bin"})
+        wrapped = popen.call_args.args[0]
+        self.assertEqual(wrapped[0], sys.executable)
+        self.assertEqual(wrapped[-2:], ["my-engine", "--serve"])
+
+    def test_executable_override_is_not_wrapped(self):
+        self.assertFalse(lifeline._runnable([sys.executable], None, executable="/bin/true"))
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["ignored"], executable="/bin/true")
+        self.assertEqual(popen.call_args.args[0], ["ignored"])
+        self.assertEqual(popen.call_args.kwargs["executable"], "/bin/true")
+
     @unittest.skipUnless(lifeline.LINUX, "Linux")
     def test_a_missing_binary_raises_from_popen_itself(self):
         with self.assertRaises(FileNotFoundError):

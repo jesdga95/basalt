@@ -85,14 +85,24 @@ _WRAPPER = (
 )
 
 
-def _runnable(args, cwd) -> bool:
-    """Whether Popen would find ``args[0]``. If not, the caller starts it unwrapped so Popen raises its own
-    FileNotFoundError / PermissionError instead of a wrapper that exits 1 with a message nobody reads."""
+def _runnable(args, cwd, env=None, executable=None) -> bool:
+    """Whether Popen would find ``args[0]``. If not (or if ``executable`` overrides it), the caller starts it
+    unwrapped so Popen raises its own FileNotFoundError / PermissionError (or runs ``executable`` directly)
+    instead of a wrapper that exits 1 with a message nobody reads."""
+    if executable is not None:
+        return False
     prog = os.fspath(args[0])
     if os.sep in prog:
         prog = os.path.join(os.fspath(cwd), prog) if cwd and not os.path.isabs(prog) else prog
         return os.path.isfile(prog) and os.access(prog, os.X_OK)
-    return shutil.which(prog) is not None
+    path = None
+    if env is not None:
+        path = env.get("PATH")
+        if path is None and b"PATH" in env:
+            path = os.fsdecode(env[b"PATH"])
+        if path is None:
+            path = os.defpath
+    return shutil.which(prog, path=path) is not None
 
 
 def _with_death_signal(args, parent: int, strip_coerce: bool = False) -> list:
@@ -161,9 +171,10 @@ def popen(args, **kw) -> subprocess.Popen:
         _contain(child)
         return _remember(child)
     kw["process_group"] = 0                             # its own group, set by the C fork-exec code
-    if _prctl is not None and _runnable(args, kw.get("cwd")):
+    if _prctl is not None and _runnable(args, kw.get("cwd"), kw.get("env"), kw.get("executable")):
         # In the C locale Python exports LC_CTYPE=C.UTF-8 (PEP 538); the engine must not inherit what the caller never set.
-        strip = "LC_CTYPE" not in (os.environ if kw.get("env") is None else kw["env"])
+        env = os.environ if kw.get("env") is None else kw["env"]
+        strip = "LC_CTYPE" not in env and b"LC_CTYPE" not in env
         args = _with_death_signal(args, os.getpid(), strip)
     return _remember(_the_anchor().call(lambda: subprocess.Popen(args, **kw)))
 
