@@ -16,14 +16,16 @@ namespace {
 
 namespace bk = basalt::kernels;
 
+// The decode policies of stq_dense.cu's twin kernels here: the dynamic policy resolves the rate and decode
+// parameters per matrix (m = 0: w0, m = 1: w1) of a dual launch, the static one ignores m.
 template<int N>
 struct StaticWsPolicy {
     using LW = StaticPairWin<N>;
     static constexpr bool kStatic = true;
     static constexpr int kN = N;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
-    static __device__ __forceinline__ int rate_n(const DenseRowsArgs&) { return N; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const DenseRowsArgs&,
+    static __device__ __forceinline__ int rate_n(const DenseRowsArgs&, int) { return N; }
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
                                                 uint32_t (&af)[4]) {
         lw.frag(w, af);
     }
@@ -35,10 +37,10 @@ struct DynWsPolicy {
     static constexpr bool kStatic = false;
     static constexpr int kN = 0;
     static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n); }
-    static __device__ __forceinline__ int rate_n(const DenseRowsArgs& a) { return a.n; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const DenseRowsArgs& a,
+    static __device__ __forceinline__ int rate_n(const DenseRowsArgs& a, int m) { return m == 0 ? a.n : a.n1; }
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, a.mult, a.mask0, a.mask1, af);
+        lw.frag(w, pp.mult, pp.mask0, pp.mask1, af);
     }
 };
 
@@ -49,15 +51,15 @@ __device__ __forceinline__ void ws16_stage(const DenseRowsArgs& a, unsigned bx, 
                                            float (*part)[kDecodeWarps][16][16], uint32_t (*wsmem)[2][256]) {
     constexpr int G_MAX = 2;
     using LW = typename Policy::LW;
-    const int n = Policy::rate_n(a);
+    const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
+    const int n = Policy::rate_n(a, m);
     const int W = n >> 1;
     const LW lw = Policy::make(lane, n);
-    const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
+    const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1};
     const int kt_n = a.K / 16, nb = a.K / kHad;
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
-    bk::pdl_launch_dependents();
     auto issue_half = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) wsmem[warp][stage];
@@ -102,12 +104,12 @@ __device__ __forceinline__ void ws16_stage(const DenseRowsArgs& a, unsigned bx, 
                     uint32_t w0[LW::NW], af[4];
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
-                    Policy::frag(lw, w0, a, af);
+                    Policy::frag(lw, w0, pp, af);
                     mma16816(dh0[0], af, hv0.x, hv0.y);
                     mma16816(dh0[1], af, hv1.x, hv1.y);
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
-                    Policy::frag(lw, w0, a, af);
+                    Policy::frag(lw, w0, pp, af);
                     mma16816(dh1[0], af, hv0.x, hv0.y);
                     mma16816(dh1[1], af, hv1.x, hv1.y);
                 }
@@ -129,6 +131,8 @@ __device__ __forceinline__ void ws16_stage(const DenseRowsArgs& a, unsigned bx, 
             }
         }
     }
+    // Signal dependents only after the K-loop: launching them earlier parks their blocks on SM slots while they wait.
+    bk::pdl_launch_dependents();
 #pragma unroll
     for (int g = 0; g < G_MAX; ++g) {
         const int c0 = 8 * g + 2 * tig, c1 = c0 + 1;
@@ -170,15 +174,15 @@ __device__ __forceinline__ void ws32_stage(const DenseRowsArgs& a, unsigned bx, 
                                            float (*rsmem)[1024], uint32_t (*wsmem)[2][256]) {
     constexpr int G_MAX = 4;
     using LW = typename Policy::LW;
-    const int n = Policy::rate_n(a);
+    const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
+    const int n = Policy::rate_n(a, m);
     const int W = n >> 1;
     const LW lw = Policy::make(lane, n);
-    const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
+    const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1};
     const int kt_n = a.K / 16, nb = a.K / kHad;
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
-    bk::pdl_launch_dependents();
     auto issue_half = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) wsmem[warp][stage];
@@ -232,13 +236,13 @@ __device__ __forceinline__ void ws32_stage(const DenseRowsArgs& a, unsigned bx, 
                     uint32_t w0[LW::NW], af[4];
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
-                    Policy::frag(lw, w0, a, af);
+                    Policy::frag(lw, w0, pp, af);
 #pragma unroll
                     for (int g = 0; g < G_MAX; ++g)
                         if (8 * g < a.T) mma16816(dh0[g], af, hv[g].x, hv[g].y);
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
-                    Policy::frag(lw, w0, a, af);
+                    Policy::frag(lw, w0, pp, af);
 #pragma unroll
                     for (int g = 0; g < G_MAX; ++g)
                         if (8 * g < a.T) mma16816(dh1[g], af, hv[g].x, hv[g].y);
@@ -274,6 +278,8 @@ __device__ __forceinline__ void ws32_stage(const DenseRowsArgs& a, unsigned bx, 
         }
         __syncwarp();
     }
+    // Signal dependents only after the K-loop: launching them earlier parks their blocks on SM slots while they wait.
+    bk::pdl_launch_dependents();
     auto pidx = [](int bd, int tok, int o16) { return (bd * 32 + tok) * 16 + o16; };
 #pragma unroll
     for (int g = 0; g < G_MAX; ++g) {
@@ -317,16 +323,16 @@ __device__ __forceinline__ void ws64_stage(const DenseRowsArgs& a, unsigned bx, 
                                            float (*rsmem)[1024], uint32_t (*wsmem)[2][256]) {
     constexpr int G_MAX = 8;
     using LW = typename Policy::LW;
-    const int n = Policy::rate_n(a);
+    const int bands = a.rows / 16, m = (int) bx / bands, band = (int) bx % bands;
+    const int n = Policy::rate_n(a, m);
     const int W = n >> 1;
     const LW lw = Policy::make(lane, n);
-    const int bands = a.rows / 16, m = (int) bx / bands, band = (int) bx % bands;
+    const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1};
     const int kt_n = a.K / 16, nb = a.K / kHad;
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) (band >> 1) * (size_t) kt_n * (size_t) n;
     const int band_off = (band & 1) * W;
 
-    bk::pdl_launch_dependents();
     auto issue_half = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) wsmem[warp][stage];
@@ -365,7 +371,7 @@ __device__ __forceinline__ void ws64_stage(const DenseRowsArgs& a, unsigned bx, 
                     uint32_t w0[LW::NW], af[4];
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = tptr[lw.idx[j]];
-                    Policy::frag(lw, w0, a, af);
+                    Policy::frag(lw, w0, pp, af);
                     const int xoff = 32 * b + 16 * half + 4 * i;
 #pragma unroll
                     for (int g = 0; g < G_MAX; ++g) {
@@ -406,6 +412,8 @@ __device__ __forceinline__ void ws64_stage(const DenseRowsArgs& a, unsigned bx, 
         }
         __syncwarp();
     }
+    // Signal dependents only after the K-loop: launching them earlier parks their blocks on SM slots while they wait.
+    bk::pdl_launch_dependents();
 #pragma unroll
     for (int g = 0; g < G_MAX; ++g) {
         const int c0 = 8 * g + 2 * tig, c1 = c0 + 1;
@@ -437,45 +445,81 @@ __global__ void __launch_bounds__(32 * kDecodeWarps, 3) stq_dense_ws64_kernel(De
     ws64_stage<Policy>(a, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31, rsmem, wsmem);
 }
 
+template<class Kernel>
+void launch_ws_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const DenseRowsArgs& a) {
+    // Same Blackwell sub-wave PDL load-imbalance guard as stq_dense.cu (launch_t8_grid): sub-wave grids (< 512 blocks)
+    // launch plain so all SMs receive an even share of blocks.
+    if (grd.x < 512u) {
+        (void) bk::pdl_consume_plain();
+        kernel<<<grd, blk, 0, st>>>(a);
+    } else {
+        bk::launch_pdl(kernel, grd, blk, 0, st, a);
+    }
+}
+
 }  // namespace
 
 void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st) {
     const dim3 blk(32 * kDecodeWarps);
     if (a.T <= 16) {
         const dim3 grd((unsigned) (a.n_mat * (a.rows / 32)));
-        switch (a.n) {
-            case 40: bk::launch_pdl(stq_dense_ws16_kernel<StaticWsPolicy<40>>, grd, blk, 0, st, a); break;
-            case 48: bk::launch_pdl(stq_dense_ws16_kernel<StaticWsPolicy<48>>, grd, blk, 0, st, a); break;
-            case 56: bk::launch_pdl(stq_dense_ws16_kernel<StaticWsPolicy<56>>, grd, blk, 0, st, a); break;
-            case 64: bk::launch_pdl(stq_dense_ws16_kernel<StaticWsPolicy<64>>, grd, blk, 0, st, a); break;
-            default:
-                if (a.n <= 42) bk::launch_pdl(stq_dense_ws16_kernel<DynWsPolicy<1>>, grd, blk, 0, st, a);
-                else bk::launch_pdl(stq_dense_ws16_kernel<DynWsPolicy<2>>, grd, blk, 0, st, a);
-                break;
+        if (a.n_mat == 2 && a.n != a.n1) {
+            // Mixed-rate dual: stq_dense_swiglu / stq_dense_mlp keep both rates within one Dyn bucket.
+            if (a.n <= 42 && a.n1 <= 42) launch_ws_grid(stq_dense_ws16_kernel<DynWsPolicy<1>>, grd, blk, st, a);
+            else launch_ws_grid(stq_dense_ws16_kernel<DynWsPolicy<2>>, grd, blk, st, a);
+        } else {
+            // Static rates: the hot 40..64 (the -v2 packs' 46..62 among them); every other rate runs dynamic.
+            switch (a.n) {
+                case 40: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<40>>, grd, blk, st, a); break;
+                case 46: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<46>>, grd, blk, st, a); break;
+                case 48: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<48>>, grd, blk, st, a); break;
+                case 50: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<50>>, grd, blk, st, a); break;
+                case 52: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<52>>, grd, blk, st, a); break;
+                case 54: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<54>>, grd, blk, st, a); break;
+                case 56: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<56>>, grd, blk, st, a); break;
+                case 58: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<58>>, grd, blk, st, a); break;
+                case 60: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<60>>, grd, blk, st, a); break;
+                case 62: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<62>>, grd, blk, st, a); break;
+                case 64: launch_ws_grid(stq_dense_ws16_kernel<StaticWsPolicy<64>>, grd, blk, st, a); break;
+                default:
+                    if (a.n <= 42) launch_ws_grid(stq_dense_ws16_kernel<DynWsPolicy<1>>, grd, blk, st, a);
+                    else launch_ws_grid(stq_dense_ws16_kernel<DynWsPolicy<2>>, grd, blk, st, a);
+                    break;
+            }
         }
     } else if (a.T <= 32) {
         const dim3 grd((unsigned) (a.n_mat * (a.rows / 32)));
-        switch (a.n) {
-            case 40: bk::launch_pdl(stq_dense_ws32_kernel<StaticWsPolicy<40>>, grd, blk, 0, st, a); break;
-            case 48: bk::launch_pdl(stq_dense_ws32_kernel<StaticWsPolicy<48>>, grd, blk, 0, st, a); break;
-            case 56: bk::launch_pdl(stq_dense_ws32_kernel<StaticWsPolicy<56>>, grd, blk, 0, st, a); break;
-            case 64: bk::launch_pdl(stq_dense_ws32_kernel<StaticWsPolicy<64>>, grd, blk, 0, st, a); break;
-            default:
-                if (a.n <= 42) bk::launch_pdl(stq_dense_ws32_kernel<DynWsPolicy<1>>, grd, blk, 0, st, a);
-                else bk::launch_pdl(stq_dense_ws32_kernel<DynWsPolicy<2>>, grd, blk, 0, st, a);
-                break;
+        if (a.n_mat == 2 && a.n != a.n1) {
+            if (a.n <= 42 && a.n1 <= 42) launch_ws_grid(stq_dense_ws32_kernel<DynWsPolicy<1>>, grd, blk, st, a);
+            else launch_ws_grid(stq_dense_ws32_kernel<DynWsPolicy<2>>, grd, blk, st, a);
+        } else {
+            switch (a.n) {
+                case 40: launch_ws_grid(stq_dense_ws32_kernel<StaticWsPolicy<40>>, grd, blk, st, a); break;
+                case 48: launch_ws_grid(stq_dense_ws32_kernel<StaticWsPolicy<48>>, grd, blk, st, a); break;
+                case 56: launch_ws_grid(stq_dense_ws32_kernel<StaticWsPolicy<56>>, grd, blk, st, a); break;
+                case 64: launch_ws_grid(stq_dense_ws32_kernel<StaticWsPolicy<64>>, grd, blk, st, a); break;
+                default:
+                    if (a.n <= 42) launch_ws_grid(stq_dense_ws32_kernel<DynWsPolicy<1>>, grd, blk, st, a);
+                    else launch_ws_grid(stq_dense_ws32_kernel<DynWsPolicy<2>>, grd, blk, st, a);
+                    break;
+            }
         }
     } else {
         const dim3 grd((unsigned) (a.n_mat * (a.rows / 16)));
-        switch (a.n) {
-            case 40: bk::launch_pdl(stq_dense_ws64_kernel<StaticWsPolicy<40>>, grd, blk, 0, st, a); break;
-            case 48: bk::launch_pdl(stq_dense_ws64_kernel<StaticWsPolicy<48>>, grd, blk, 0, st, a); break;
-            case 56: bk::launch_pdl(stq_dense_ws64_kernel<StaticWsPolicy<56>>, grd, blk, 0, st, a); break;
-            case 64: bk::launch_pdl(stq_dense_ws64_kernel<StaticWsPolicy<64>>, grd, blk, 0, st, a); break;
-            default:
-                if (a.n <= 42) bk::launch_pdl(stq_dense_ws64_kernel<DynWsPolicy<1>>, grd, blk, 0, st, a);
-                else bk::launch_pdl(stq_dense_ws64_kernel<DynWsPolicy<2>>, grd, blk, 0, st, a);
-                break;
+        if (a.n_mat == 2 && a.n != a.n1) {
+            if (a.n <= 42 && a.n1 <= 42) launch_ws_grid(stq_dense_ws64_kernel<DynWsPolicy<1>>, grd, blk, st, a);
+            else launch_ws_grid(stq_dense_ws64_kernel<DynWsPolicy<2>>, grd, blk, st, a);
+        } else {
+            switch (a.n) {
+                case 40: launch_ws_grid(stq_dense_ws64_kernel<StaticWsPolicy<40>>, grd, blk, st, a); break;
+                case 48: launch_ws_grid(stq_dense_ws64_kernel<StaticWsPolicy<48>>, grd, blk, st, a); break;
+                case 56: launch_ws_grid(stq_dense_ws64_kernel<StaticWsPolicy<56>>, grd, blk, st, a); break;
+                case 64: launch_ws_grid(stq_dense_ws64_kernel<StaticWsPolicy<64>>, grd, blk, st, a); break;
+                default:
+                    if (a.n <= 42) launch_ws_grid(stq_dense_ws64_kernel<DynWsPolicy<1>>, grd, blk, st, a);
+                    else launch_ws_grid(stq_dense_ws64_kernel<DynWsPolicy<2>>, grd, blk, st, a);
+                    break;
+            }
         }
     }
 }

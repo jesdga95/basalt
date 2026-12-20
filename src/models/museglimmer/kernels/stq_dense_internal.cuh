@@ -21,6 +21,15 @@ struct DenseRowsArgs {
     float* out;
     int K, rows, T, n, n_mat;
     uint32_t mult, mask0, mask1;
+    // The second matrix's rate (a lone launch or a same-rate dual carries m0's): a mixed-rate dual decodes each
+    // matrix at its own rate. Appended last so w0/w1 keep their parameter offsets.
+    int n1;
+    uint32_t mult1, mask0_1, mask1_1;
+};
+
+/// One matrix's PAIR1 decode parameters (a mixed-rate dual's two matrices differ).
+struct PairParams {
+    uint32_t mult, mask0, mask1;
 };
 
 /// Launches the T = 9..64 weight-stationary dense STQ decode kernels (implemented in stq_dense_ws.cu).
