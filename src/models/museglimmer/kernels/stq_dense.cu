@@ -119,7 +119,7 @@ __device__ __forceinline__ void dense_in_stage(unsigned bx, unsigned by, unsigne
     const float xv = load_act(x, x_bf16, (size_t) t * (size_t) K + (size_t) i);
     const float sv = __half2float(__ushort_as_half(suh[i]));
     const float v = fwht128(xv * sv, sm, (int) tx);
-    split128_hi(v, smax, hi, inv, (size_t) m * (size_t) T + (size_t) t, K, b, tx);
+    split128_hi(v, smax, hi, inv, m, t, T, K, b, tx);
 }
 
 __global__ void __launch_bounds__(kHad) stq_dense_in_kernel(const void* x, bool x_bf16, const uint16_t* suh0,
@@ -157,13 +157,13 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
     if (b0 < b1) issue_half(0, 2 * b0);
     bk::pdl_wait();
 
-    const size_t row0 = (size_t) m * (size_t) a.T;
     const int gid = lane >> 2, tig = lane & 3;
     const int eb = gid, ec0 = 2 * tig, ec1 = ec0 + 1;
-    const size_t xrow = (row0 + (size_t) min(eb, a.T - 1)) * (size_t) a.K;
-    const uint2* __restrict__ xh = (const uint2*) (a.hi + xrow) + tig;
-    const float* __restrict__ inv0 = a.inv + (row0 + (size_t) min(ec0, a.T - 1)) * (size_t) nb;
-    const float* __restrict__ inv1 = a.inv + (row0 + (size_t) min(ec1, a.T - 1)) * (size_t) nb;
+    const int t_act = min(eb, a.T - 1), c0 = min(ec0, a.T - 1), c1 = min(ec1, a.T - 1);
+    const int kt_stride = a.T * 4;
+    const uint2* __restrict__ xh =
+        (const uint2*) a.hi + ((size_t) m * (size_t) kt_n * (size_t) a.T + (size_t) t_act) * 4u + tig;
+    const float* __restrict__ inv_m = a.inv + (size_t) m * (size_t) nb * (size_t) a.T;
 
     float rh0[4] = {0.f, 0.f, 0.f, 0.f};
     float rh1[4] = {0.f, 0.f, 0.f, 0.f};
@@ -172,15 +172,16 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
         int stage = 0;
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
-            float dh0[4] = {0.f, 0.f, 0.f, 0.f};
-            float dh1[4] = {0.f, 0.f, 0.f, 0.f};
+            uint32_t dh0[2] = {0u, 0u};
+            uint32_t dh1[2] = {0u, 0u};
 #pragma unroll 1
             for (int half = 0; half < 2; ++half) {
                 const bool has_next = (half == 0) || (b + 1 < b1);
                 if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
+                const uint2* xh_h = xh + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
                 uint2 h[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                for (int i = 0; i < 4; ++i) h[i] = __ldg(xh_h + i * kt_stride);
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
@@ -192,24 +193,19 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
                     Policy::frag(lw, w0, pp, af);
-                    mma16816(dh0, af, hv.x, hv.y);
+                    mma16816_f16(dh0, af, hv.x, hv.y);
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
                     Policy::frag(lw, w0, pp, af);
-                    mma16816(dh1, af, hv.x, hv.y);
+                    mma16816_f16(dh1, af, hv.x, hv.y);
                 };
 #pragma unroll
                 for (int i = 0; i < 4; ++i) body(i, h[i]);
                 __syncwarp();
                 stage ^= 1;
             }
-            const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float sc = (j & 1) ? s1 : s0;
-                rh0[j] = fmaf(dh0[j], sc, rh0[j]);
-                rh1[j] = fmaf(dh1[j], sc, rh1[j]);
-            }
+            const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
+            fold_f16_block(rh0, rh1, dh0, dh1, __ldg(inv_b + c0), __ldg(inv_b + c1));
         }
     }
     // Signal dependents only after the K-loop: launching them earlier parks their blocks on SM slots while they wait.
@@ -276,7 +272,7 @@ __device__ __forceinline__ void dense_swiglu_stage(unsigned bx, unsigned by, uns
     if (y_f32) y_f32[(size_t) t * (size_t) rows + (size_t) i] = h;
     if (down_suh) {
         const float dv = fwht128(h * __half2float(__ushort_as_half(down_suh[i])), sm, (int) tx);
-        split128_hi(dv, smax, down_hi, down_inv, (size_t) t, rows, (int) bx, tx);
+        split128_hi(dv, smax, down_hi, down_inv, 0, t, (int) gridDim.y, rows, (int) bx, tx);
     }
 }
 
@@ -292,11 +288,12 @@ __global__ void __launch_bounds__(kHad) stq_dense_swiglu_kernel(const float* ug,
 
 template<class Kernel>
 void launch_t8_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const DenseRowsArgs& a) {
-    // Sub-wave grids (e.g. ffn_down/attn_o = 208 blocks, attn_qgkv = 272 blocks < 70 SMs * 6 blk/SM) suffer severe
-    // CTA load imbalance under PDL when scheduled onto SMs still draining the preceding kernel (+50 us/layer on
-    // ffn_down). Plain launches let the hardware distribute sub-wave CTAs evenly across all SMs while preserving
+    // Sub-wave grids (< 1 full wave = sm_count * 6 blk/SM, e.g. ffn_down/attn_o = 208, attn_qgkv = 272 on 70 SMs)
+    // suffer severe CTA load imbalance under PDL when scheduled onto SMs still draining the preceding kernel
+    // (+50 us/layer on ffn_down). Plain launches distribute sub-wave CTAs evenly across all SMs while preserving
     // post-K-loop pdl_launch_dependents() for the following stage.
-    if (grd.x < 512u) {
+    const unsigned wave = (unsigned) current_device_sm_count() * 6u;
+    if (grd.x < wave) {
         (void) bk::pdl_consume_plain();
         kernel<<<grd, blk, 0, st>>>(a);
     } else {

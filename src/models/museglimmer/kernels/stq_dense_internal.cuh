@@ -7,11 +7,30 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 
 namespace basalt::models::museglimmer::stq_detail {
 
 constexpr int kDecodeWarps = 4;
+
+/// Cached SM count of the current CUDA device (lock-free, safe inside CUDA Graph capture).
+inline int current_device_sm_count() {
+    static std::atomic<int> cache[32]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) return 70;
+    int n = cache[dev].load(std::memory_order_relaxed);
+    if (n <= 0) {
+        int attr = 0;
+        if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && attr > 0) {
+            n = attr;
+            cache[dev].store(n, std::memory_order_relaxed);
+        } else {
+            n = 70;
+        }
+    }
+    return n;
+}
 
 struct DenseRowsArgs {
     const uint32_t* w0;

@@ -75,6 +75,25 @@ __device__ __forceinline__ void mma16816_f16(uint32_t (&d)[2], const uint32_t (&
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// Fold one FP16 pair-accumulated 16x8 block into FP32 outer accumulators with identical rounding order in every
+// decode kernel, so all T = 1..64 produce bit-identical rows.
+__device__ __forceinline__ void fold_f16_block(float (&rh0)[4], float (&rh1)[4],
+                                               const uint32_t (&dh0)[2], const uint32_t (&dh1)[2],
+                                               float s0, float s1) {
+    const float2 p0a = __half22float2(*reinterpret_cast<const __half2*>(&dh0[0]));
+    const float2 p0b = __half22float2(*reinterpret_cast<const __half2*>(&dh0[1]));
+    const float2 p1a = __half22float2(*reinterpret_cast<const __half2*>(&dh1[0]));
+    const float2 p1b = __half22float2(*reinterpret_cast<const __half2*>(&dh1[1]));
+    rh0[0] = fmaf(p0a.x, s0, rh0[0]);
+    rh0[1] = fmaf(p0a.y, s1, rh0[1]);
+    rh0[2] = fmaf(p0b.x, s0, rh0[2]);
+    rh0[3] = fmaf(p0b.y, s1, rh0[3]);
+    rh1[0] = fmaf(p1a.x, s0, rh1[0]);
+    rh1[1] = fmaf(p1a.y, s1, rh1[1]);
+    rh1[2] = fmaf(p1b.x, s0, rh1[2]);
+    rh1[3] = fmaf(p1b.y, s1, rh1[3]);
+}
+
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
     const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
@@ -214,22 +233,31 @@ __device__ __forceinline__ int frag_pos(int i) {
     return (i & ~15) + 4 * t + j;
 }
 
-// Power-of-two per-128-block scaling into single FP16 (11-bit mantissa; decode path), stored in mma B-fragment order.
+// Power-of-two per-128-block scaling into single FP16 (11-bit mantissa; decode path), stored in coalesced tile-major
+// layout hi[((m * (n/16) + kt) * T + t) * 16 + frag_pos16] and inv[(m * (n/128) + blk) * T + t] so every warp's
+// 8-token LDG.E.64 reads 2 contiguous 128-byte cache lines instead of 8 scattered rows.
 __device__ __forceinline__ void split128_hi(float v, float* smax, __half* hi, float* inv,
-                                            size_t row, int n, int blk, unsigned tx) {
+                                            int m, int t, int T, int n, int blk, unsigned tx) {
     const int warp = tx >> 5, lane = tx & 31;
-    float m = fabsf(v);
+    float mx = fabsf(v);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    if (lane == 0) smax[warp] = m;
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) smax[warp] = mx;
     __syncthreads();
     const float amax = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
     const bool live = amax >= 0x1p-100f;
     const int ex = live ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
-    const float s = live ? __uint_as_float((uint32_t) (127 + 14 - ex) << 23) : 0.f;
-    const size_t p = row * (size_t) n + (size_t) blk * kHad + frag_pos((int) tx);
+    // Scale amax to <= 2^6 = 64 so a 128-element partial dot product with PAIR1 weights (|w| <= 4) is bounded by
+    // 32768 < 65504 (overflow-proof for FP16-accumulate MMA) while retaining 20 binary orders of normal FP16 range.
+    const float s = live ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
+    const size_t kt = (size_t) blk * 8u + (size_t) (tx >> 4);
+    const size_t p = (((size_t) m * (size_t) (n >> 4) + kt) * (size_t) T + (size_t) t) * 16u +
+                     (size_t) frag_pos((int) (tx & 15u));
     hi[p] = __float2half_rn(v * s);
-    if (tx == 0) inv[row * (size_t) (n / kHad) + blk] = live ? __uint_as_float((uint32_t) (127 + ex - 14) << 23) : 0.f;
+    if (tx == 0) {
+        inv[((size_t) m * (size_t) (n / kHad) + (size_t) blk) * (size_t) T + (size_t) t] =
+            live ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 0.f;
+    }
 }
 
 // Power-of-two per-128-block scaling into single FP16 (11-bit mantissa; prompt path), stored in mma B-fragment order.
