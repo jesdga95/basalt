@@ -470,7 +470,7 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
-void PromptPath::issue(int l) {
+void PromptPath::issue(int l, int rows) {
     const int b = l & 1;
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
@@ -496,20 +496,31 @@ void PromptPath::issue(int l) {
         cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
         cudaSetDevice(m_.device());
     }
-    // the RAM homes: the page-locked ones in one call, any other (a file's memory) a call each
+    const auto queue = [&](int half, const Staged& x) {
+        batch_dst_.push_back(staging_ + ((size_t) half * stage_n_ + x.k) * slot);
+        batch_src_.push_back(x.host);
+        batch_len_.push_back(x.bytes);
+    };
     for (Staged& x : ram_[(size_t) l]) {
         if (!x.host) continue;
         if (x.ready) {
             x.ready = false;
-            continue;
-        }
-        uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
-        if (x.batch) {
-            batch_dst_.push_back(to);
-            batch_src_.push_back(x.host);
-            batch_len_.push_back(x.bytes);
+        } else if (x.batch) {
+            queue(b, x);
         } else {
+            uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
             cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+        }
+    }
+    // Both halves are free at the start of a pass. On wide chunks the dense blocks can
+    // cover a full layer of transfers. Fill a short first batch from the second layer.
+    if (l == 0 && rows >= kHomeChunk && ram_.size() > 1 && m_.tier()->peers().empty()) {
+        cudaStreamWaitEvent(copy_, done_[1], 0);
+        for (Staged& x : ram_[1]) {
+            if (batch_dst_.size() >= (size_t) stage_n_) break;
+            if (x.ready || !x.batch) continue;
+            queue(1, x);
+            x.ready = true;
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
@@ -629,7 +640,7 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     // A kernel's first load can wait for the copy stream. Submit the dense blocks first, then
     // stage the first layer alongside their execution and the router's products.
     if (first_pending_) {
-        issue(0);
+        issue(0, rows);
         first_pending_ = false;
     }
     bk::f32_to_bf16_bulk(x, act_, n, st);
@@ -691,7 +702,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.
-        if (l + 1 < g.n_moe) issue(l + 1);
+        if (l + 1 < g.n_moe) issue(l + 1, rows);
     }
 }
 
