@@ -244,7 +244,8 @@ bool Runtime::batch_round() {
         return s.measured_rounds() && s.routed_experts().first > 0;
     };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
-                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots) {
+                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots,
+                                  bool use_dcost) {
         constexpr int kShortSpecCap = 16;
         constexpr int kLongSpecCap = 96;
         const int n_local = (int) slots_in.size();
@@ -255,15 +256,20 @@ bool Runtime::batch_round() {
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
-        if (use_draft_cost(slot_session(slots_in[0]), total_act) && total_act > 1) {
+        if (use_dcost && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const basalt::model::ModelSession& sess0 = slot_session(slots_in[0]);
             const int most = std::max(1, sess0.max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
-                const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                const int b = slots_in[(size_t) i];
+                const BSlot& sl = bs[(size_t) b];
+                const int own_lim = slot_session(b).window_limit(sl.p);
+                const int lim = (int) std::min<int64_t>(
+                    {(int64_t) sl.n_dr, (int64_t) most - 1, std::max<int64_t>(0, slot_context(b) - sl.p - 1),
+                     own_lim > 0 ? (int64_t) std::max(0, own_lim - 1) : INT64_MAX});
                 double all = 1.0;
-                for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+                for (int k = 0; k < lim; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
             const auto trim_rows = [&](int r) { return sess0.window_rows_class(r); };
             const std::vector<int> share = dcost.shares(joint, most, cap, trim_rows);
@@ -446,7 +452,7 @@ bool Runtime::batch_round() {
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
             const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
             const int share = pipeline_share_slots((int) avail.size(), total_act, full);
-            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share);
+            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
             if (groups.size() == 1) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
@@ -574,7 +580,7 @@ bool Runtime::batch_round() {
     // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
     // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
-    const bool dcost_on = use_draft_cost(slot_session(act[0]), n_act);
+    const bool dcost_on = !any_reading && use_draft_cost(slot_session(act[0]), n_act);
     if (dcost_on) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
@@ -588,7 +594,7 @@ bool Runtime::batch_round() {
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act);
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {

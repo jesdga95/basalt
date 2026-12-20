@@ -418,7 +418,7 @@ public:
     }
     /// A window of `rows` rows took `ms`.
     void observe(int rows, double ms) {
-        if (rows < 1 || !(ms >= 1e-6) || !std::isfinite(ms)) return;
+        if (rows < 1 || !(ms >= 1e-3) || !std::isfinite(ms)) return;
         // relative rows (features / ms against 1): every window weighs the same whatever its cost
         const double f[3] = {1.0 / ms, (double) rows / ms, uniq(rows) / ms};
         if (!std::isfinite(f[0] * f[0]) || !std::isfinite(f[1] * f[1]) || !std::isfinite(f[2] * f[2])) return;

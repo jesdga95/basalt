@@ -612,8 +612,10 @@ int run_batch_plan_test() {
         guard.set_experts(-4, 2);
         check(guard.uniq(4) == 0.0, "DraftCost: negative n_expert disables unique-expert term");
         guard.set_experts(64, 4);
-        for (int i = 0; i < 32; ++i) guard.observe(4, 1e-9);
-        check(!guard.ready(), "DraftCost: sub-microsecond observations are rejected before squaring");
+        for (int i = 0; i < 32; ++i) guard.observe(4, 5e-4);
+        check(!guard.ready(), "DraftCost: sub-microsecond observations (< 1e-3 ms) are rejected before squaring");
+        for (int i = 0; i < 32; ++i) guard.observe(2 + (i % 4), 1e-3);
+        check(guard.ready() && std::isfinite(guard.predict(4)), "DraftCost: 1-microsecond boundary observation calibrates cleanly");
         const Joint bad_joint = {
             {0.9, std::numeric_limits<double>::quiet_NaN(), 0.0, -0.5, std::numeric_limits<double>::infinity()},
             {0.0, -1.0, std::numeric_limits<double>::quiet_NaN()}};
