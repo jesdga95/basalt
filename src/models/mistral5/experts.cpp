@@ -155,27 +155,28 @@ struct TierExperts::Impl {
         }
         // Leave room for graph capture and eager KV growth above the configured floor.
         if (free < tier->free_floor() + bytes + pad + (512ull << 20)) return true;
-        draft_copy.assign((size_t) n_expert, nullptr);
-        const cudaError_t rc = cudaMalloc(&extra, bytes + pad);
+        std::vector<const uint8_t*> copies((size_t) n_expert, nullptr);
+        uint8_t* allocation = nullptr;
+        cudaError_t rc = cudaMalloc(&allocation, bytes + pad);
         if (rc == cudaErrorMemoryAllocation) {
             cudaGetLastError();
-            extra = nullptr;
             return true;
         }
-        if (rc != cudaSuccess || cudaMemsetAsync(extra + bytes, 0, pad, st) != cudaSuccess) {
-            err = "cannot set up draft copies";
+        if (rc == cudaSuccess) rc = cudaMemsetAsync(allocation + bytes, 0, pad, st);
+        int i = 0;
+        for (int e = 0; e < n_expert && rc == cudaSuccess; ++e) {
+            if (tier->locate(l, e).dev) continue;
+            auto* dst = allocation + i++ * draft_bytes;
+            rc = cudaMemcpyAsync(dst, tier->pinned_blob(l, e), draft_bytes, cudaMemcpyHostToDevice, st);
+            copies[(size_t) e] = dst;
+        }
+        if (rc != cudaSuccess) {
+            if (allocation) cudaFree(allocation);
+            err = std::string("cannot stage draft experts: ") + cudaGetErrorString(rc);
             return false;
         }
-        int i = 0;
-        for (int e = 0; e < n_expert; ++e) {
-            if (tier->locate(l, e).dev) continue;
-            auto* dst = extra + i++ * draft_bytes;
-            if (cudaMemcpyAsync(dst, tier->pinned_blob(l, e), draft_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess) {
-                err = "cannot copy draft expert";
-                return false;
-            }
-            draft_copy[(size_t) e] = dst;
-        }
+        draft_copy.swap(copies);
+        extra = allocation;
         basalt::log::info("basalt mistral5", "draft copies: %d experts, %.1f MiB", count, bytes / 1048576.0);
         return true;
     }

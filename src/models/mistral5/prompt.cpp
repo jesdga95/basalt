@@ -371,7 +371,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const size_t bytes = 2 * (size_t) most * slot + pad;
         // Split only if both read pads and allocation rounding fit beside the selected pass.
         const uint64_t streams = (uint64_t) (pass - 1) * rows_ * pass_row_bytes(g);
-        if (text && rows >= 8192 && m_.slots() == 1 && slot == PromptRefill::bytes &&
+        if (text && rows >= 8192 && (rows > rows_ || rows > kSelectiveRows) &&
+            m_.slots() == 1 && slot == PromptRefill::bytes &&
             spare_stage >= streams + 8 * kMiB && m_.experts()->plan_refill(refill_, most)) {
             const size_t split = refill_.count * slot;
             status = cudaMalloc((void**) &draft_stage_, split + pad);
@@ -594,7 +595,7 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
         ok = false;
         for (size_t i = 0; i < batch_dst_.size(); ++i) {
             const auto rc = cudaMemcpyAsync(batch_dst_[i], batch_src_[i], batch_len_[i], kind, st);
-            if (rc != cudaSuccess && (selective_rows_ || refill_last_)) {
+            if (rc != cudaSuccess) {
                 batch_dst_.clear();
                 batch_src_.clear();
                 batch_len_.clear();
