@@ -14,8 +14,7 @@ uint64_t less_cma(uint64_t avail, uint64_t cma_free, uint64_t cma_total) {
 
 #if defined(_WIN32)
 namespace {
-/// The two figures the sizing reads, from one query: available and total physical RAM in bytes. Both are 0 when the
-/// query fails, which the callers read as unknown rather than as none.
+/// Available memory after the commit cap and total physical RAM in bytes. A failed query returns two zeros.
 void memory_status(uint64_t& avail, uint64_t& total) {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
