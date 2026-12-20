@@ -68,6 +68,13 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// 2x GeForce sm_120 rate FP16-accumulate MMA (used for per-128-K-block partial sums folded into FP32 outer accum).
+__device__ __forceinline__ void mma16816_f16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
     const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
@@ -207,9 +214,9 @@ __device__ __forceinline__ int frag_pos(int i) {
     return (i & ~15) + 4 * t + j;
 }
 
-// Power-of-two per-128-block scaling into hi + lo FP16 (22-bit mantissa; decode path).
-__device__ __forceinline__ void split128_hilo(float v, float* smax, __half* hi, __half* lo, float* inv,
-                                              size_t row, int n, int blk, unsigned tx) {
+// Power-of-two per-128-block scaling into single FP16 (11-bit mantissa; decode path), stored in mma B-fragment order.
+__device__ __forceinline__ void split128_hi(float v, float* smax, __half* hi, float* inv,
+                                            size_t row, int n, int blk, unsigned tx) {
     const int warp = tx >> 5, lane = tx & 31;
     float m = fabsf(v);
 #pragma unroll
@@ -220,11 +227,8 @@ __device__ __forceinline__ void split128_hilo(float v, float* smax, __half* hi, 
     const bool live = amax >= 0x1p-100f;
     const int ex = live ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
     const float s = live ? __uint_as_float((uint32_t) (127 + 14 - ex) << 23) : 0.f;
-    const float x = v * s;
-    const __half h = __float2half_rn(x);
     const size_t p = row * (size_t) n + (size_t) blk * kHad + frag_pos((int) tx);
-    hi[p] = h;
-    lo[p] = __float2half_rn(x - __half2float(h));
+    hi[p] = __float2half_rn(v * s);
     if (tx == 0) inv[row * (size_t) (n / kHad) + blk] = live ? __uint_as_float((uint32_t) (127 + ex - 14) << 23) : 0.f;
 }
 
@@ -241,8 +245,10 @@ __device__ __forceinline__ void split128_hi_t(float v, float* smax, __half* hi, 
     __syncthreads();
     const float amax = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
     const bool live = amax >= 0x1p-100f;
+    // Scale amax to <= 2^6 = 64 so a 128-element partial dot product with PAIR1 weights (|w| <= 4) is bounded by
+    // 32768 < 65504 (overflow-proof for FP16-accumulate MMA) while retaining 20 binary orders of normal FP16 range.
     const int ex = live ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
-    const float s = live ? __uint_as_float((uint32_t) (127 + 14 - ex) << 23) : 0.f;
+    const float s = live ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
     const __half h = __float2half_rn(v * s);
     const size_t row = (size_t) mat * (size_t) M + (size_t) t;
     const size_t p = row * (size_t) n + (size_t) blk * kHad + frag_pos((int) tx);
@@ -250,7 +256,7 @@ __device__ __forceinline__ void split128_hi_t(float v, float* smax, __half* hi, 
     if (tx == 0) {
         const size_t nb = (size_t) (n / kHad);
         inv[((size_t) mat * nb + (size_t) blk) * (size_t) M + (size_t) t] =
-            live ? __uint_as_float((uint32_t) (127 + ex - 14) << 23) : 0.f;
+            live ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 0.f;
     }
 }
 

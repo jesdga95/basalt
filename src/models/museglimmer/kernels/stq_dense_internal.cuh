@@ -17,7 +17,6 @@ struct DenseRowsArgs {
     const uint32_t* w0;
     const uint32_t* w1;
     const __half* hi;
-    const __half* lo;
     const float* inv;
     float* out;
     int K, rows, T, n, n_mat;

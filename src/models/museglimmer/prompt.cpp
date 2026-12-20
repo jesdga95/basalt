@@ -64,6 +64,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
             stq_.max_f = (int64_t) F;
             stq_.hi_in = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at) : nullptr;
             stq_.hi_down = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + hi_down_off) : nullptr;
+            stq_.attn_pool_bytes = qp_bytes;
+            stq_.mlp_pool_bytes = attn_pool_bytes;
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
             stq_.inv_down = c.take<float>(C * (F / 128));
             stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
@@ -269,9 +271,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
-            stq_prompt_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), tmp_, false, mlp_, E, rows,
-                           stq_, st);
+            stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
+                                g.rms_eps, mlp_, E, rows, stq_, st);
         } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
             fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
             fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);

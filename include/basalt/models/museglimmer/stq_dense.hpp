@@ -1,6 +1,6 @@
 // include/basalt/models/museglimmer/stq_dense.hpp - dense STQ-Trellis (PAIR1) CUDA kernels for Muse Glimmer:
-// decode (T = 1..64, hi+lo 22-bit activations, bit-identical across T and position, CUDA-graph-capturable) and
-// prompt (M = 1..kChunk, fused on-the-fly PAIR1 decode + row-invariant FP16 tensor-core GEMM, zero weight buffer).
+// decode (T = 1..64, per-128-block scaled FP16 activations, bit-identical across T and position, CUDA-graph-capturable)
+// and prompt (M = 1..kChunk, row-invariant tensor-core GEMMs with zero persistent weight dequant buffer).
 #pragma once
 
 #include <cstddef>
@@ -21,7 +21,6 @@ struct StqDenseMat {
 /// Carved device scratch for dense STQ decode calls of up to R rows.
 struct StqDecodeScratch {
     uint16_t* act_hi = nullptr;   ///< [R][max(2 * max(E, qd), F)] fp16 (mma B-fragment order per 16-input tile)
-    uint16_t* act_lo = nullptr;   ///< [R][max(2 * max(E, qd), F)] fp16
     float* act_inv = nullptr;     ///< [R][max(2 * max(E, qd), F) / 128] fp32
     float* inner_u = nullptr;     ///< [2][R][max(F, QG)] fp32 pre-Hadamard inner product
     int max_rows = 0;
@@ -32,15 +31,29 @@ struct StqDecodeScratch {
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
     static constexpr int kStripRows = 2048;   ///< FFN gate/up strip width (multiple of 128, L2-friendly)
-    uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (single or gate+up transformed activations)
+    uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
     float* inv_in = nullptr;       ///< [2][C][max(E, qd) / 128] fp32
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
     float* inv_down = nullptr;     ///< [C][F / 128] fp32
-    float* u_gu = nullptr;         ///< [2][C][kStripRows] fp32 (gate+up strip pre-Hadamard inner outputs)
+    float* u_gu = nullptr;         ///< [2][C][kStripRows] fp32 (gate+up strip outputs)
     int max_rows = 0;
     int64_t max_e = 0;
     int64_t max_f = 0;
+    size_t attn_pool_bytes = 0;    ///< contiguous bytes available at hi_in during single-matrix attention calls
+    size_t mlp_pool_bytes = 0;     ///< contiguous bytes available at hi_in during MLP (gate+up+down) calls
 };
+
+/// Prompt precision mode for dense STQ-Trellis projections (decode T = 1..64 is always FP16).
+enum class StqPromptMode {
+    Hybrid = 0,     ///< Attention in FP16 (f16 block accum + f32 outer), MLP in MXFP8 (mxf8f6f4, f32 accum)
+    Fp16 = 1,       ///< Exact FP16->FP32 path for both Attention and MLP (reference baseline)
+    Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
+};
+
+/// Active prompt mode (initialized from BASALT_STQ_PROMPT_MODE={hybrid,fp16,mxfp8}, default Hybrid).
+StqPromptMode stq_prompt_mode();
+/// Overrides the active prompt mode (useful for A/B tests and parity checks).
+void stq_set_prompt_mode(StqPromptMode mode);
 
 /// Bytes of StqDecodeScratch for up to `rows` rows and projection limits (`max_k` = max(2*max(E, qd), F),
 /// `max_out` = max(F, QG)).
@@ -87,8 +100,14 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
                        uint16_t* act_h, int M, const StqPromptScratch& sc, void* stream);
 
 /// Fused dense STQ prompt MLP for M in 1..kChunk: strips gate+up in L2-friendly chunks of kStripRows, fuses SwiGLU
-/// with down's input Hadamard + FP16 block scaling, then runs down into y[M][ld_y].
+/// with down's input Hadamard + scaling, then runs down into y[M][ld_y].
 void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x, bool x_bf16,
                     float* y, int64_t ld_y, int M, const StqPromptScratch& sc, void* stream);
+
+/// Fused RMS norm + dense STQ prompt MLP for M in 1..kChunk: avoids materializing the [M][E] normed FP32 buffer
+/// between add_norm and gate/up input Hadamard/quantization.
+void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
+                         const float* norm_w, float eps, float* y, int64_t ld_y, int M, const StqPromptScratch& sc,
+                         void* stream);
 
 }  // namespace basalt::models::museglimmer
