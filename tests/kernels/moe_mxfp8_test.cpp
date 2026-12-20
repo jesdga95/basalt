@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 namespace mx = basalt::prefill::mxfp8;
@@ -284,11 +285,96 @@ void mxfp4_bench() {
     }
     for (void* q : {(void*) dw, dax, dah, (void*) dout, (void*) db, (void*) dids, (void*) dblk}) cudaFree(q);
 }
+// Reverse the tokens via the unchanged gather path. A partial stripe must write every live element exactly once.
+int dense_case(int rows, int width, int cols, bool bench) {
+    std::vector<uint8_t> weights((size_t) width * (cols / 128) * sizeof(block_mxfp8));
+    fill_blocks(weights, 371);
+    std::mt19937 rng(309);
+    std::vector<float> x((size_t) rows * cols);
+    for (auto& f : x) f = (int(rng() % 4097) - 2048) / 2048.f;
+    std::vector<int32_t> ids(rows);
+    for (int i = 0; i < rows; ++i) ids[i] = rows - 1 - i;
+    auto upload = [](const auto& data) {
+        using T = typename std::decay_t<decltype(data)>::value_type;
+        T* d;
+        ck(cudaMalloc(&d, data.size() * sizeof(T)), "dense allocation");
+        ck(cudaMemcpy(d, data.data(), data.size() * sizeof(T), cudaMemcpyHostToDevice), "dense input");
+        return d;
+    };
+    auto* dw = upload(weights);
+    auto* dx = upload(x);
+    auto *di = upload(ids), *db = upload(std::vector<int32_t>{0, rows});
+    void* da;
+    float* dy;
+    int32_t* plan;
+    const size_t elements = (size_t) rows * width;
+    std::vector<uint8_t> act(mx::act_bytes(rows, cols));
+    ck(cudaMalloc(&plan, 2 * sizeof(int32_t)), "dense plan");
+    ck(cudaMalloc(&da, act.size()), "dense planes");
+    ck(cudaMalloc(&dy, elements * sizeof(float)), "dense result");
+    mx::quantize_tokens(dx, rows, cols, cols, da, nullptr);
+    mx::plan_blocks(db, 1, plan, nullptr);
+    mx::Product p{};
+    p.base = dw; p.w_rows = width; p.w_cols = cols; p.n = 1; p.act = da; p.act_rows = rows;
+    p.bounds = db; p.blk_off = plan; p.blocks = mx::max_blocks(rows, 1); p.dst = dy; p.ld_dst = width;
+    ck(cudaMemset(dy, 0xff, elements * sizeof(float)), "dense sentinel");
+    mx::run(p, nullptr);
+    if (bench) {
+        cudaEvent_t start, end;
+        ck(cudaEventCreate(&start), "start"); ck(cudaEventCreate(&end), "end");
+        ck(cudaEventRecord(start), "start time");
+        for (int i = 0; i < 10; ++i) mx::run(p, nullptr);
+        ck(cudaEventRecord(end), "end time"); ck(cudaEventSynchronize(end), "dense bench");
+        float ms;
+        ck(cudaEventElapsedTime(&ms, start, end), "elapsed");
+        const double us = ms * 100.;
+        std::printf("dense %d x %d x %d: %.2f us %.3f TFLOP/s\n", rows, width, cols, us, 2. * rows * width * cols / us / 1e6);
+        cudaEventDestroy(start); cudaEventDestroy(end);
+    }
+    std::vector<float> y(elements), rev(elements);
+    ck(cudaMemcpy(y.data(), dy, elements * sizeof(float), cudaMemcpyDeviceToHost), "dense output");
+    ck(cudaMemcpy(act.data(), da, act.size(), cudaMemcpyDeviceToHost), "dense planes");
+    p.ids = di;
+    ck(cudaMemset(dy, 0xff, elements * sizeof(float)), "reverse sentinel");
+    mx::run(p, nullptr);
+    ck(cudaMemcpy(rev.data(), dy, elements * sizeof(float), cudaMemcpyDeviceToHost), "reverse output");
+    bool same = true;
+    double abs_err = 0., rel_err = 0.;
+    for (int i = 0; i < rows; ++i) {
+        same &= std::memcmp(&y[(size_t) i * width], &rev[(size_t) ids[i] * width], width * sizeof(float)) == 0;
+        if (i % 127 != 0 && i != rows - 1) continue;
+        for (int j : {0, 127, 128, width - 1}) {
+            double sum = 0.;
+            for (int k = 0; k < cols; ++k) {
+                const size_t a = (size_t) i * cols + k;
+                const auto* w = weights.data() + ((size_t) j * cols + k) / 128 * sizeof(block_mxfp8);
+                sum += e4m3_d(act[a]) * ue8m0_d(act[x.size() + a / 32]) * e4m3_d(w[4 + k % 128]) * ue8m0_d(w[k % 128 / 32]);
+            }
+            const double err = std::abs(y[(size_t) i * width + j] - sum);
+            abs_err = std::max(abs_err, err);
+            rel_err = std::max(rel_err, err / std::max(1., std::abs(sum)));
+        }
+    }
+    unsigned long long hash = 14695981039346656037ull;
+    for (float v : y) {
+        same &= std::isfinite(v);
+        uint32_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        hash = (hash ^ bits) * 1099511628211ull;
+    }
+    std::printf("dense rows=%d hash=%016llx reversed=%d FP64 sampled max abs=%.3e rel=%.3e\n",
+                rows, hash, int(same), abs_err, rel_err);
+    cudaFree(dw); cudaFree(dx); cudaFree(di); cudaFree(db); cudaFree(plan); cudaFree(da); cudaFree(dy);
+    return !same || rel_err > 1e-4;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    if (argc == 2 && std::strcmp(argv[1], "--dense") == 0) return dense_case(8192, 18432, 3072, true);
+    for (int rows : {384, 385, 1024, 1025}) if (dense_case(rows, 1152, 256, false)) return 1;
+    if (argc == 2 && std::strcmp(argv[1], "--dense-check") == 0) return 0;
 
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         const int E = 2304, F = 1152, n = 128, rows = 4096, k_used = 8, pairs = rows * k_used;

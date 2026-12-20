@@ -20,6 +20,7 @@ constexpr int kBR = 128;                         // 128 weight rows per CTA (64 
 constexpr int kBK = 128;                         // 128 K per stage (= 1 block_mxfp8 = 4 x k32 MMA)
 constexpr int kThreads = 256;                    // 8 warps: 2 (tokens) x 4 (weight rows)
 constexpr int kNS = 2;                           // double-buffered cp.async stages
+constexpr int kTokenGroup = 8;                   // adjacent token blocks sharing a weight tile
 constexpr int kBlockBytes = 132;                 // sizeof(block_mxfp8): 4 UE8M0 + 128 E4M3
 constexpr int kBRowStride = 144;                 // 16B-aligned staging per weight row (covers pad <= 12 + 132)
 constexpr int kACodeBytes = kBT * kBK;           // 16384 B
@@ -283,8 +284,9 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     }
 }
 
-template <bool GATHER, bool SWIGLU, bool W4>
+template <bool GATHER, bool SWIGLU, bool W4, bool GroupTokens = false>
 __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmArgs a) {
+    static_assert(!GroupTokens || (!GATHER && !SWIGLU && !W4));
     constexpr int BT = W4 ? kBT4 : kBT;
     constexpr int Tile = W4 ? kTileTokensW4 : kTileTokens;
     constexpr int BlockTiles = W4 ? kBlockTilesW4 : kBlockTiles;
@@ -300,7 +302,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     // W4 tasks are one 1D grid in expert-major order, row tile outer and token block inner: each row tile's
     // weight slice stays hot across an expert's token blocks.
     const int rt = a.row_tiles;
-    const int key = W4 ? (int) blockIdx.x : (int) blockIdx.y;
+    // A dense stripe walks up to kTokenGroup token blocks before advancing to the next weight tile.
+    // The usual plan bound also masks unused lanes of the last stripe.
+    const int key = W4 ? (int) blockIdx.x : GroupTokens ? (int) blockIdx.y * kTokenGroup + (int) blockIdx.x % kTokenGroup
+                                                       : (int) blockIdx.y;
     if (key >= (W4 ? a.blk_off[a.n] * rt : a.blk_off[a.n])) return;
     int lo = 0, hi = a.n;
     while (hi - lo > 1) {
@@ -316,7 +321,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         tp = local - rb * nb;
     } else {
         tp = key - a.blk_off[j];
-        rb = (int) blockIdx.x;
+        rb = GroupTokens ? (int) blockIdx.x / kTokenGroup : (int) blockIdx.x;
     }
     const int cnt = a.bounds[j + 1] - a.bounds[j];
     const int first = tp * BT;
@@ -693,10 +698,15 @@ void run(const Product& p, void* stream) {
                            (long long) p.w_rows, (long long) p.w_cols, p.n);
         std::exit(1);
     }
-    static std::atomic<bool> raised[64];
+    enum { Unset, Plain, Grouped };
+    static std::atomic<int> policy[64]{};
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (!raised[dev].load(std::memory_order_acquire)) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        basalt::log::error("basalt", "prefill mxfp8: cannot select device");
+        std::exit(1);
+    }
+    int pick = policy[dev].load(std::memory_order_acquire);
+    if (pick == Unset) {
         auto opt = [](auto fn) {
             if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {
                 basalt::log::error("basalt", "prefill mxfp8: shared-memory opt-in failed");
@@ -707,6 +717,13 @@ void run(const Product& p, void* stream) {
         opt(gemm_kernel<false, true, false>);
         opt(gemm_kernel<true, false, false>);
         opt(gemm_kernel<false, false, false>);
+        int integrated = 0;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) {
+            basalt::log::error("basalt", "prefill mxfp8: cannot query device");
+            std::exit(1);
+        }
+        pick = integrated ? Grouped : Plain;
+        if (pick == Grouped) opt(gemm_kernel<false, false, false, true>);
         if (cudaFuncSetAttribute(gemm_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
@@ -714,7 +731,7 @@ void run(const Product& p, void* stream) {
             basalt::log::error("basalt", "prefill mxfp8: shared-memory opt-in failed");
             std::exit(1);
         }
-        raised[dev].store(true, std::memory_order_release);
+        policy[dev].store(pick, std::memory_order_release);
     }
     GemmArgs a{};
     a.base = p.base;
@@ -756,6 +773,11 @@ void run(const Product& p, void* stream) {
         const dim3 wgrid((unsigned) (p.blocks * a.row_tiles));
         if (p.ids) gemm_kernel<true, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
         else       gemm_kernel<false, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
+    }
+    else if (pick == Grouped && p.n == 1 && !p.ids && !p.dst_ids && !p.blobs && !p.swiglu && !p.relu2_act && !p.dst_f16 &&
+             p.blocks >= 5 && a.row_tiles >= kTokenGroup && a.row_tiles <= 0x7fffffff / kTokenGroup) {
+        const dim3 stripe(grid.x * kTokenGroup, (grid.y + kTokenGroup - 1) / kTokenGroup);
+        gemm_kernel<false, false, false, true><<<stripe, kThreads, kSmemBytes, s>>>(a);
     }
     else if (p.ids && p.swiglu)  gemm_kernel<true, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else if (!p.ids && p.swiglu) gemm_kernel<false, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
