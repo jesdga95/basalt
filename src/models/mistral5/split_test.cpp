@@ -306,11 +306,15 @@ void test_plan_maps_and_accounting() {
         Pack q = make_pack(g, kBlockBytes);
         const SplitPlan base = plan_for(q, g, req, KvFmt::Fp8, ctx, slots, 0, false, 8 * kGiB, cards, false, reserve_mib);
         add_tensor(q, "token_embd", 1 * kMiB);
+        const SplitPlan pinned = plan_for(q, g, req, KvFmt::Fp8, ctx, slots, 0, false, 8 * kGiB, cards, false, reserve_mib);
+        check(pinned.ok() && pinned.spec.fixed[0] == base.spec.fixed[0] && pinned.spec.fixed[1] == base.spec.fixed[1] &&
+                  pinned.spec.fixed[2] == base.spec.fixed[2],
+              "the pinned embedding adds nothing to any card's fixed part");
         add_tensor(q, "output", 2 * kMiB);
         const SplitPlan emb = plan_for(q, g, req, KvFmt::Fp8, ctx, slots, 0, false, 8 * kGiB, cards, false, reserve_mib);
-        check(emb.ok() && emb.spec.fixed[0] == base.spec.fixed[0] + 3 * kMiB &&
+        check(emb.ok() && emb.spec.fixed[0] == base.spec.fixed[0] + 2 * kMiB &&
                   emb.spec.fixed[1] == base.spec.fixed[1] && emb.spec.fixed[2] == base.spec.fixed[2],
-              "the embedding and head bytes add to card 0's fixed part only");
+              "the head bytes add to card 0's fixed part only");
         const SplitPlan mtp = plan_for(q, g, req, KvFmt::Fp8, ctx, slots, 0, true, 8 * kGiB, cards, false, reserve_mib);
         check(mtp.ok() && mtp.spec.fixed[0] > emb.spec.fixed[0] && mtp.spec.fixed[1] == emb.spec.fixed[1],
               "the MTP block and drafter bytes add to card 0's fixed part only");
@@ -828,6 +832,42 @@ void test_split_batch_scratch() {
           "cards with no sparse attention keep empty local row tables and the planned batch scratch still matches");
 }
 
+// The dry run over an in-memory pack: the split's plan matches the single-card convention on the pinned embedding.
+void test_dry_run_split() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, true);
+    Pack pack = make_pack(g, kBlockBytes);
+    pack.experts.resize((size_t) g.n_moe);
+    for (ExpertLayer& e : pack.experts) e.blob_bytes = 8 * kMiB;
+    add_tensor(pack, "output", 16 * kMiB);
+    model::MemoryAsk ask;
+    ask.req.gpus.mode = program::GpuMode::Split;
+    ask.context = 4096;
+    for (int i = 0; i < 2; ++i) {
+        model::CardRoom r;
+        r.device = i;
+        r.visible = i;
+        r.free = 8 * kGiB;
+        r.total = 16 * kGiB;
+        ask.cards.push_back(r);
+    }
+    model::MemoryPlan p;
+    plan_memory_from_pack(ask, pack, p);
+    check(p.why.empty() && p.cards.size() == 2, "the split dry run plans two cards");
+    const uint64_t blk_weights = p.cards[0].weights;
+    add_tensor(pack, "token_embd", 32 * kMiB);
+    model::MemoryPlan pinned;
+    plan_memory_from_pack(ask, pack, pinned);
+    check(pinned.why.empty() && pinned.cards[0].weights == blk_weights && pinned.cards[1].weights == p.cards[1].weights,
+          "the pinned token embedding adds nothing to any split card's weights in the dry run");
+    add_tensor(pack, "output", 16 * kMiB + 8 * kMiB);
+    model::MemoryPlan bigger;
+    plan_memory_from_pack(ask, pack, bigger);
+    check(bigger.why.empty() && bigger.cards[0].weights == blk_weights + 8 * kMiB,
+          "the head's bytes add to card 0's weights in the dry run");
+}
+
 }  // namespace
 
 int main() {
@@ -843,5 +883,6 @@ int main() {
     test_split_prompt_helpers();
     test_split_part_and_main_card_bytes();
     test_split_batch_scratch();
+    test_dry_run_split();
     return fail ? 1 : 0;
 }

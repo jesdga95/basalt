@@ -63,16 +63,34 @@ bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int h
     const auto stream_c = [&](int c) -> cudaStream_t {
         return same ? sp->card(0).stream : sp->card(c).stream;
     };
+    const auto close_begun = [&](int begun) {   // the windows begun on cards [0, begun) close again
+        for (int c = begun - 1; c >= 0; --c) {
+            const core::OnDevice on(m_.card_device(c));
+            if (TierExperts* ex = m_.experts(c)) {
+                ex->end_window(rows, stream_c(c));
+                (void) cudaGetLastError();   // best-effort close: keep its error out of the caller's own check
+            }
+        }
+    };
     for (int c = 0; c < n; ++c) {
         const core::OnDevice on(m_.card_device(c));
         TierExperts* ex = m_.experts(c);
-        if (ex && !ex->begin_window(stream_c(c), err)) return false;
+        if (ex && !ex->begin_window(stream_c(c), err)) {
+            close_begun(c);
+            return false;
+        }
     }
     if (same) {
-        if (!sp->stage(0, tokens, rows, pos0, err)) return false;
+        if (!sp->stage(0, tokens, rows, pos0, err)) {
+            close_begun(n);
+            return false;
+        }
     } else {
         for (int c = 0; c < n; ++c)
-            if (!sp->stage(c, tokens, rows, pos0, err)) return false;
+            if (!sp->stage(c, tokens, rows, pos0, err)) {
+                close_begun(n);   // every card's window began before any staging ran
+                return false;
+            }
     }
     bool ok = true;
     try {
@@ -162,7 +180,12 @@ bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int h
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
     if (m_.split()) return split_forward(tokens, rows, pos0, head, embeds, err);
     TierExperts* ex = m_.experts();
-    if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
+    if (!ex->begin_window(stream_, err)) return false;
+    if (!ex->launch_peers(rows, err)) {
+        ex->end_window(rows, stream_);
+        (void) cudaGetLastError();
+        return false;
+    }
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;

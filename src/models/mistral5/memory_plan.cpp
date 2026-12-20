@@ -169,7 +169,7 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
     const bool vision = req.vision && g.vision;
     p.host.available = ask.host_available;
     // the token embedding is pinned host memory: counted here alone, never in any card's weights
-    p.host.pinned = tensor_bytes(pack, "token_embd");
+    p.host.pinned = tensor_bytes(pack, "token_embd") + (vision ? vision_host_bytes(pack) : 0);
 
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
@@ -191,7 +191,6 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
         p.reason = "mistral5: the dry run covers the chosen cards, not --diag-gpu-same";
         return;
     }
-    if (vision) p.host.pinned += split ? vision_host_bytes(pack) : ImageEncoder::staged_bytes(g);
 
     std::vector<model::GpuCards::Card> cards;
     cards.reserve(ask.cards.size());

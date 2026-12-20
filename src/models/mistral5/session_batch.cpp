@@ -50,12 +50,26 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         return false;
     }
     if (!m_.split()) {
-        if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
+        if (!m_.experts()->begin_window(stream_, err)) return false;
+        if (!m_.experts()->launch_peers(v.w.rows, err)) {
+            m_.experts()->end_window(v.w.rows, stream_);
+            (void) cudaGetLastError();
+            return false;
+        }
     } else {
         for (int c = 0; c < m_.cards(); ++c) {
             const core::OnDevice on(m_.card_device(c));
             TierExperts* ex = m_.experts(c);
-            if (ex && !ex->begin_window(stream_of(c), err)) return false;
+            if (ex && !ex->begin_window(stream_of(c), err)) {
+                for (int d = c - 1; d >= 0; --d) {   // the windows begun on the cards before close again
+                    const core::OnDevice off(m_.card_device(d));
+                    if (TierExperts* e = m_.experts(d)) {
+                        e->end_window(v.w.rows, stream_of(d));
+                        (void) cudaGetLastError();   // best-effort close: keep its error out of the caller's own check
+                    }
+                }
+                return false;
+            }
         }
     }
     segs_.clear();

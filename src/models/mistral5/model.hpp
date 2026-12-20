@@ -104,7 +104,6 @@ public:
     std::string gpu_report(int card) const override;
     /// The dry run of a start (memory_plan.hpp).
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
-
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
@@ -288,6 +287,9 @@ private:
     const model::LoadRequest* req_ = nullptr;
     bool split_same_ = false, split_mode_ = false;
 };
+
+/// The dry run over an already opened pack (no file read): `Mistral5Model::plan_memory` reads the pack and calls this.
+void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack, model::MemoryPlan& p);
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();

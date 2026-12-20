@@ -111,7 +111,7 @@ uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int
 uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0);
 /// Card 0's fixed bytes beyond the common per-card part, by what allocates them.
 struct MainCardBytes {
-    uint64_t embedding = 0;   ///< the token embedding's headroom
+    uint64_t embedding = 0;   ///< the token embedding's headroom (pinned host memory: reported, never priced into a card's bytes)
     uint64_t head = 0;        ///< the output head, its norm and the readout ports
     uint64_t mtp_weights = 0; ///< the MTP block's weights
     uint64_t mtp_cell = 0;    ///< the MTP block's sparse caches at `ctx`
@@ -144,9 +144,10 @@ std::string split_part_text(size_t card, uint64_t need, bool drafter, bool visio
 
 /// Plans a split over `cards` with `free_per_card` bytes free on each. `spec.layer` counts each block's weights plus its
 /// cells and state; `spec.fixed` counts the prompt floor, window and batch scratch, the slots' fixed state, the module
-/// room and, on card 0, the embedding, head, norm, readout, MTP block, drafter and vision room. When the cards' room
-/// exceeds the mandatory bytes, a share of the spare room is added to the MoE blocks' layers (the MTP layer's to card 0's
-/// fixed part) by the tier's layer weights. `flags.gpus` supplies the mode's shares, cut and direction; `cards` the
+/// room and, on card 0, the head, norm, readout, MTP block, drafter and vision room (not the embedding: it is pinned
+/// host memory). When the cards' room exceeds the mandatory bytes, a share of the spare room is added to the MoE blocks'
+/// layers (the MTP layer's to card 0's fixed part) by the tier's layer weights. `flags.gpus` supplies the mode's shares,
+/// cut and direction; `cards` the
 /// devices and labels. With `diag_same` (or `flags.gpus.diag_same`), the cut must be a two-card --diag-gpu-cut and the
 /// rooms are left to the model's fit.
 SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,

@@ -388,9 +388,12 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
                              work_scratch_bytes(g, ctx, batch_rows, c, caches[(size_t) c]) +
                              (uint64_t) sess * session_fixed_bytes(g, mtp, card0) +
                              kSplitModuleRoom;
-            if (card0)
-                bytes += main_card_bytes(pack, g, kv, ctx, card0_has_mtp, vision).total() +
-                         batch_main_bytes(g, batch_rows, ctx, card0_has_mtp) + expert_add;
+            if (card0) {
+                // The embedding is pinned host memory: the single-card plan prices it at 0, so card 0's fixed part
+                // leaves it out (a pin failure falls back to VRAM, unpriced either way).
+                const MainCardBytes mb = main_card_bytes(pack, g, kv, ctx, card0_has_mtp, vision);
+                bytes += mb.total() - mb.embedding + batch_main_bytes(g, batch_rows, ctx, card0_has_mtp) + expert_add;
+            }
             fixed[(size_t) c] = bytes;
         }
         return fixed;

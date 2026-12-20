@@ -240,17 +240,33 @@ bool Mistral5Model::split_place(const model::SplitCut& cut, const std::vector<in
         split_need_ = cut.need;
         split_need_.resize((size_t) n, 0);
     }
-    for (int c = 0; c < n; ++c) {
-        const uint64_t room = (size_t) c < split_room_.size() ? split_room_[(size_t) c] : 0;
-        basalt::log::info("basalt mistral5", "layer split card %d: %.1f GiB need, %.1f GiB room", c,
-                          (double) split_need_[(size_t) c] / (double) kGiB, (double) room / (double) kGiB);
-        if ((size_t) c < split_room_.size() && split_need_[(size_t) c] > room) {
-            const std::string label = req_ && (size_t) c < req_->gpus.cards.size() && !req_->gpus.cards[(size_t) c].label.empty()
-                                          ? req_->gpus.cards[(size_t) c].label
-                                          : "card " + std::to_string(c);
-            err = "gpu-mode split: " + label + " needs " + std::to_string(split_need_[(size_t) c] >> 20) + " MiB, " +
+    if (split_same_) {   // every part runs on card 0, so their needs add against card 0's room, not one each
+        uint64_t need = 0;
+        for (int c = 0; c < n; ++c) need += split_need_[(size_t) c];
+        const uint64_t room = split_room_.empty() ? 0 : split_room_[0];
+        basalt::log::info("basalt mistral5", "layer split parts on one card: %.1f GiB need, %.1f GiB room",
+                          (double) need / (double) kGiB, (double) room / (double) kGiB);
+        if (!split_room_.empty() && need > room) {
+            const std::string label =
+                req_ && !req_->gpus.cards.empty() && !req_->gpus.cards[0].label.empty() ? req_->gpus.cards[0].label : "card 0";
+            err = "gpu-mode split: the parts together need " + std::to_string(need >> 20) + " MiB on " + label + ", " +
                   std::to_string(room >> 20) + " MiB free; lower --gpu-share, --max-context or --max-running";
             return false;
+        }
+    } else {
+        for (int c = 0; c < n; ++c) {
+            const uint64_t room = (size_t) c < split_room_.size() ? split_room_[(size_t) c] : 0;
+            basalt::log::info("basalt mistral5", "layer split card %d: %.1f GiB need, %.1f GiB room", c,
+                              (double) split_need_[(size_t) c] / (double) kGiB, (double) room / (double) kGiB);
+            if ((size_t) c < split_room_.size() && split_need_[(size_t) c] > room) {
+                const std::string label =
+                    req_ && (size_t) c < req_->gpus.cards.size() && !req_->gpus.cards[(size_t) c].label.empty()
+                        ? req_->gpus.cards[(size_t) c].label
+                        : "card " + std::to_string(c);
+                err = "gpu-mode split: " + label + " needs " + std::to_string(split_need_[(size_t) c] >> 20) + " MiB, " +
+                      std::to_string(room >> 20) + " MiB free; lower --gpu-share, --max-context or --max-running";
+                return false;
+            }
         }
     }
     moe_lo_.assign((size_t) n, 0);
@@ -693,6 +709,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     } else {
         const int nc = cards();
         std::vector<uint64_t> card_need((size_t) nc, 0);
+        // With split_same_ every part runs on card 0: one free reading, the parts' needs summed against it
+        const bool same = split_same();
+        uint64_t need_sum = 0, free_one = 0;
         for (int c = 0; c < nc; ++c) {
             const core::OnDevice on(card_device(c));
             const bool card0 = c == 0;
@@ -712,12 +731,29 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             size_t free_c = 0, total_c = 0;
             if (basalt::core::gpu_mem_info(&free_c, &total_c) != cudaSuccess)
                 return fail("cannot query the free device memory");
-            const uint64_t keep = card0 ? (uint64_t) reserve.mib * kMiB : 0;
-            if (card_need[(size_t) c] + keep > free_c)
-                return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " +
-                                                                    std::to_string(card_need[(size_t) c] >> 20) + " MiB on card " +
-                                                                    std::to_string(c) + ", " + std::to_string(free_c >> 20) +
-                                                                    " MiB available; lower --gpu-share, --max-context or --max-running, or use --kv int8")};
+            if (same) {
+                need_sum += card_need[(size_t) c];
+                if (c == 0) free_one = free_c;
+            } else {
+                const uint64_t keep = card0 ? (uint64_t) reserve.mib * kMiB : 0;
+                if (card_need[(size_t) c] + keep > free_c)
+                    return {model::Status::Error,
+                            core::refuse_settings("--max-context " + std::to_string(want) + " needs " +
+                                                  std::to_string(card_need[(size_t) c] >> 20) + " MiB on card " +
+                                                  std::to_string(c) + ", " + std::to_string(free_c >> 20) +
+                                                  " MiB available; lower --gpu-share, --max-context or --max-running, or use --kv int8")};
+            }
+        }
+        if (same) {
+            const uint64_t room = need_sum + (uint64_t) reserve.mib * kMiB;
+            basalt::log::info("basalt mistral5", "split parts together on card 0: %.0f MiB needed, %.0f MiB free",
+                              (double) need_sum / 1048576.0, (double) free_one / 1048576.0);
+            if (room > free_one)
+                return {model::Status::Error,
+                        core::refuse_settings("--max-context " + std::to_string(want) + " needs " +
+                                              std::to_string(need_sum >> 20) + " MiB for the split's parts together, " +
+                                              std::to_string(free_one >> 20) +
+                                              " MiB available; lower --gpu-share, --max-context or --max-running, or use --kv int8")};
         }
         ctx_ = want;
         if (!open_tier(req, card_need, reads, err)) return fail(err);

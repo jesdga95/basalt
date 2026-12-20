@@ -151,14 +151,17 @@ bool PromptPath::init(std::string& err) {
     return open_bounce(err);
 }
 
+// The expert-pointer tables the budget and alloc_all both take: every routed layer of the pack, plus the MTP block's
+// when it has one (a split's slice of them is never longer than that).
+static uint64_t expert_table_layers(const Geometry& g) { return (uint64_t) g.n_moe + (g.mtp_layers > 0 ? 1 : 0); }
+
 // Placement budget before sharing buffers (the staging apart).
 uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
     const int64_t R = rows, P = R * g.n_used;
     uint64_t sum = prompt_work_bytes(g, rows, context, false);
     sum += input_bytes(g, R, false);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
-    const uint64_t layers = (uint64_t) g.n_moe + (g.mtp_layers > 0 ? 1 : 0);
-    sum += 2 * layers * (uint64_t) g.n_expert * sizeof(void*);
+    sum += 2 * expert_table_layers(g) * (uint64_t) g.n_expert * sizeof(void*);
     sum += kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
 }
@@ -184,7 +187,6 @@ int PromptPath::pack_layer(int l) const { return m_.tier_expert_layer(card_, l);
 
 cudaError_t PromptPath::alloc_all() {
     const core::OnDevice on(m_.card_device(card_));
-    const int NL = n_layers();
     const Geometry& g = m_.geo();
     const int64_t R = rows_, P = R * g.n_used;
     // When both fit in the loan, put work at the deep end. The first layers have many
@@ -217,8 +219,9 @@ cudaError_t PromptPath::alloc_all() {
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    up_ptrs_ = (const void**) a((size_t) NL * g.n_expert * sizeof(void*));
-    dn_ptrs_ = (const void**) a((size_t) NL * g.n_expert * sizeof(void*));
+    const uint64_t tables = expert_table_layers(g) * (uint64_t) g.n_expert * sizeof(void*);
+    up_ptrs_ = (const void**) a((size_t) tables);
+    dn_ptrs_ = (const void**) a((size_t) tables);
     blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
