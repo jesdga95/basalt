@@ -54,7 +54,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t tail = std::max({att, pairs, hidden});
     const bool split = share && front % 64 == 0 && front + tail <= (int64_t) (proj / sizeof(float));
     // The router and MLP finish reading their inputs before their products write the hidden planes.
-    // Keep xr beyond QKV and the MTP concat, before the final rows. The scan and gate then share xa.
+    // Keep xr beyond QKV and the MTP concat, before the final rows. The two indexer buffers then share xa.
     const bool pack = split && prefix % 64 == 0 && prefix + hidden <= front && out % 64 == 0 && 2 * out <= hidden;
     // Once the experts have been combined their rows can hold the update. Keep it past both
     // the sparse attention output and the final rows, which can be live with the update.
@@ -79,10 +79,11 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // The decay product consumes xa into BF16 planes first. Its records then fit past
     // the history and scan output, and are dead before the gate runs.
     w.ab = overlay && w.xa ? w.xa + (hidden - records) : temp(records, w.upd);
-    w.go = temp(out, w.xa), w.gn = pack && w.xa ? w.xa + out : temp(out, w.xr);
+    w.go = temp(out, w.xa);
     w.xln = share ? w.xr : f(hidden);
     w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
-    w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
+    w.qf = chunk ? (pack && w.xa ? w.xa + out : temp(out, w.xr)) : f(idx);
+    w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? scratch : f(att);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
@@ -332,8 +333,11 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
 bool Mistral5Model::shared_init(std::string& err) {
     int prio_least = 0, prio_greatest = 0;
     cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_greatest) != cudaSuccess) {
+    // On one card let the mixer's short kernels run between waves of the routed products.
+    // A peer tier keeps the side stream at high priority for its handoffs.
+    const bool peer = experts_->peer();
+    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }

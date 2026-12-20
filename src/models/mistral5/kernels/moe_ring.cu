@@ -31,10 +31,10 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
                                                                 int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode,
                                                                 const uint8_t* __restrict__ has) {
     namespace bk = basalt::kernels;
-    __shared__ uint32_t off_rows[kBatchCap / 32], any, stopped;
+    __shared__ uint32_t off_rows[kBatchCap / 32], stopped;
     const int n = rows * k;
     if (threadIdx.x < kBatchCap / 32) off_rows[threadIdx.x] = 0;
-    if (threadIdx.x == 0) any = 0;
+    int any = 0;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
@@ -43,15 +43,15 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
             any = 1;
         }
     }
-    __syncthreads();
-    if (!any) return;
+    if (!__syncthreads_or(any)) return;
     uint32_t ticket = 0;
     if (threadIdx.x == 0) {
         ticket = *seq + 1;
         if (!ticket) ticket = 1;
         *seq = ticket;
-        stopped = bk::doorbell_load_acquire(&bell->abort);
     }
+    // Another warp can read the host flag while the first advances the ticket.
+    if (threadIdx.x == 32) stopped = bk::doorbell_load_acquire(&bell->abort);
     __syncthreads();
     if (stopped) return;
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
