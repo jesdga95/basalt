@@ -95,6 +95,14 @@ class Flags(unittest.TestCase):
         self.assertEqual(wrapped[0], sys.executable)
         self.assertEqual(wrapped[-2:], ["my-engine", "--serve"])
 
+        # os.environ rejects bytes keys (TypeError in encodekey): popen() with env=None must not probe b"LC_CTYPE" on it.
+        with mock.patch.object(lifeline, "WINDOWS", False), \
+                mock.patch.object(lifeline, "_prctl", object()), \
+                mock.patch.object(lifeline.shutil, "which", return_value="/usr/bin/my-engine"), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["my-engine", "--serve"])
+        self.assertEqual(popen.call_args.args[0][0], sys.executable)
+
     def test_executable_override_is_not_wrapped(self):
         self.assertFalse(lifeline._runnable([sys.executable], None, executable="/bin/true"))
         with mock.patch.object(lifeline, "WINDOWS", False), \
