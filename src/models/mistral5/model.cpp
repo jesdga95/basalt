@@ -433,10 +433,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
 // which a long prompt and SLEEP give back.
 bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads,
                               std::string& err) {
-    (void) free_b;
     const Geometry& g = pack_.geo;
-    uint64_t slot = 0;
-    for (const ExpertLayer& el : pack_.experts) slot = std::max(slot, (el.blob_bytes + 255) / 256 * 256);
+    uint64_t slot = 0, one_each = 0;
+    for (const ExpertLayer& el : pack_.experts) {
+        const uint64_t aligned = (el.blob_bytes + 255) / 256 * 256;
+        slot = std::max(slot, aligned);
+        one_each += aligned;
+    }
     const int layers = (int) pack_.experts.size();
     stage_slot_ = slot;
     core::ExpertTierSpec s;
@@ -504,10 +507,13 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
     res.copies = need;
-    // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
-    const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_);
-    res.homes = need + prompt_room;
-    res.per_off = 2 * slot;
+    // A single session already budgets its full KV. If staging alone cannot fit, decode windows
+    // can keep expert homes. Additional sessions and peer tiers still need lendable copies.
+    const bool stage = slots_ > 1 || req.gpus.cards.size() > 1 ||
+                       core::policy::staging_possible(free_b, one_each, 2 * slot, g.n_expert);
+    prompt_reserve_bytes_ = stage ? PromptPath::reserve_bytes(g, ctx_) : 0;
+    res.homes = need + prompt_reserve_bytes_;
+    res.per_off = stage ? 2 * slot : 0;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
     res.beside_homes = res.homes - kModuleRoom;
@@ -525,8 +531,8 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     // a prompt borrows the copies (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts
     // the card holds no copy of now: copies beside the homes that a shrink drops free far more than their staging takes
     // (every layer against two).
-    prompt_reserve_bytes_ = 0;
-    if (tier_->main_card_homes() > 0) {
+    if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
+    if (prompt_reserve_bytes_ > 0) {
         int max_off = 0;
         const int layers = (int) pack_.experts.size();
         for (int l = 0; l < layers; ++l) {
@@ -535,7 +541,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 off += tier_->locate(l, e).dev == nullptr;
             max_off = std::max(max_off, off);
         }
-        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
+        prompt_reserve_bytes_ += 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }

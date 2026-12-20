@@ -95,6 +95,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
+  With one GPU and one running slot, if even the two layers of staging alone cannot fit after loading the weights,
+  the planner skips the prompt reserve and can keep expert homes for decode. Prompts then use decode windows.
+  The context budget and VRAM floor still apply.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
